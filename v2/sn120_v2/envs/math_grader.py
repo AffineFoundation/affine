@@ -42,7 +42,7 @@ from ..errors import InfraError
 from ..types import CAP, ERROR, FAIL, PASS
 from .math_pool import ENV_ID, POOL_SHA256, Task
 
-GRADER_VERSION = "math-verify-0.9.0+lenient-v1"
+GRADER_VERSION = "math-verify-0.9.0+lenient-v2"
 # The exact packages the grader needs. Another version can change a verdict, so it is refused.
 PINNED = {
     "math-verify": "0.9.0",
@@ -214,6 +214,7 @@ def _same(gold: str, box: str) -> bool | None:
 
 _TEXT_WRAPPER = re.compile(r"\\(?:text|textbf|mathrm|mbox)\s*\{([^{}]*)\}")
 _LETTER_LIST = re.compile(r"^\(?([A-Z])\)?(\s*,\s*\(?([A-Z])\)?)*$")
+_ORDERED_CHOICE_LIST = re.compile(r"^\(?[A-Z]\)?(?:\s*(?:,|\s)\s*\(?[A-Z]\)?)*$")
 _OPTION_BOLD = re.compile(r"\\textbf\{\(([A-E])\)\}\\?\s*(.*?)(?=\\qquad|\\textbf\{\([A-E]\)\}|\$\s*$|$)", re.S)
 _OPTION_TEXT = re.compile(r"\\text\s*([A-E])\.\s*(?:\\ )*\s*(.*?)(?=\\qquad|\\text\s*[A-E]\.|\$\$|$)", re.S)
 _OPTION_LABEL = re.compile(r"^\s*\\?(?:text|textbf)?\{?\(?([A-E])\)?\}?\s*(\\\s)?\s*")
@@ -238,6 +239,12 @@ def _letters(latex: str) -> frozenset[str] | None:
     """E2: the set of choice letters, when the text is only a list of letters such as ``(A), (C)``."""
     text = _plain(latex).replace("\\ ", " ").strip().strip("$")
     return frozenset(re.findall(r"[A-Z]", text)) if _LETTER_LIST.match(text.replace(" ", "")) else None
+
+
+def _choice_letters(text: str) -> frozenset[str] | None:
+    """Comma or whitespace separated choice letters, for the order guard only."""
+    letters = re.findall(r"[A-Z]", text)
+    return frozenset(letters) if len(letters) >= 2 and _ORDERED_CHOICE_LIST.fullmatch(text) else None
 
 
 def _options(problem: str) -> dict[str, str]:
@@ -291,8 +298,84 @@ def _complex_equal(answer: str, gold: str) -> bool:
         return False
 
 
+def _plain_answer(latex: str) -> str:
+    """Normalize simple answer text without dropping escaped set braces."""
+    text = _plain(latex).replace("\\ ", " ").strip().strip("$").strip()
+    return re.sub(r"\s+(?:and|or)\s+", ", ", text, flags=re.I)
+
+
+def _list_items(text: str) -> list[str] | None:
+    """Items of a flat list, without confusing a command or an operator for a separator."""
+    wrapped = re.fullmatch(r"(\\\{|\\lbrace|\[|\()(.*)(\\\}|\\rbrace|\]|\))", text, re.S)
+    if wrapped:
+        if (wrapped[1], wrapped[3]) not in (("\\{", "\\}"), ("\\lbrace", "\\rbrace"), ("[", "]"), ("(", ")")):
+            return None
+        text = wrapped[2].strip()
+    elif re.search(r"[\\\[\]{}()]", text):
+        return None
+    if not text or re.search(r"\\[A-Za-z]+", text) or any(
+        re.search(r"\d(?:,|\{,\}|,\\!)\d", item) for item in text.split(",")
+    ):
+        return None
+    if "," in text:
+        if re.fullmatch(r"\d(?:\d{0,2}(?:,|\{,\}|,\\!)\d{3})*\s*[A-Za-z]+", text):
+            return None
+        return [item.strip() for item in text.split(",")]
+    return text.split() if re.search(r"\S\s+\S", text) and not re.search(r"[+\-*/^=<>]", text) else None
+
+
+def _set_notation(text: str) -> bool:
+    return bool(re.fullmatch(r"(?:\\\{|\\lbrace\s*\{?).*?(?:\\\}|\\rbrace)", text, re.S))
+
+
+def _order_sensitive(gold: str, answer: str, problem: str) -> bool:
+    """False only when an otherwise-equal answer rearranges ordered text or list items."""
+    left, right = _plain_answer(gold), _plain_answer(answer)
+    if _choice_letters(left) and _choice_letters(right):
+        return _choice_letters(left) == _choice_letters(right)
+    if re.fullmatch(r"[A-Za-z]{2,}", left):
+        return left.lower() == right.lower()
+    gold_items, answer_items = _list_items(left), _list_items(right)
+    if gold_items is None or answer_items is None:
+        return True
+    if _set_notation(left) and _set_notation(right):
+        return True
+    if _unordered_equal(gold, answer, problem):
+        return True
+    if _set_notation(left) != _set_notation(right):
+        return False
+    return len(gold_items) == len(answer_items) and all(
+        _same(BOX + expected + "}", BOX + actual + "}") for expected, actual in zip(gold_items, answer_items)
+    )
+
+
+def _unordered_equal(gold: str, answer: str, problem: str) -> bool:
+    """A list may be permuted only when its problem explicitly asks for an unordered set."""
+    if not re.search(
+        r"\b(?:in any order|any order|unordered|as a set|the set of|a set of|up to order|"
+        r"up to permutation|order does not matter|ignore order)\b", problem, re.I,
+    ):
+        return False
+    left, right = _plain_answer(gold), _plain_answer(answer)
+    if _list_items(left) is None or _list_items(right) is None:
+        return False
+
+    def as_set(text: str) -> str:
+        match = re.fullmatch(r"(?:\\\{|\\lbrace|\[|\()(.*)(?:\\\}|\\rbrace|\]|\))", text, re.S)
+        return (match[1] if match else text).replace(",", ";")
+
+    return _same(BOX + as_set(left) + "}", BOX + as_set(right) + "}")
+
+
+def _standalone_i(latex: str) -> bool:
+    """E7: ``i`` is an imaginary unit only outside a larger letter or command token."""
+    return bool(re.search(r"(?<![A-Za-z\\])i(?![A-Za-z])", _plain(latex)))
+
+
 def _equal_rule(gold: str, box: str, problem: str) -> str | None:
     """The rule under which ``box`` equals ``gold``: ``""`` for math-verify, ``E1`` to ``E7``, or ``None``."""
+    if _unordered_equal(gold, box[len(BOX) : -1], problem):
+        return "E1"
     if _same(gold, box):
         return ""
     answer = box[len(BOX) : -1]
@@ -317,7 +400,7 @@ def _equal_rule(gold: str, box: str, problem: str) -> str | None:
     matrix = _scalar_matrix(answer, gold)
     if matrix and _same(gold, BOX + matrix + "}"):
         return "E6"
-    if "i" in gold and "i" in answer and _complex_equal(answer, gold):
+    if _standalone_i(gold) and _standalone_i(answer) and _complex_equal(answer, gold):
         return "E7"
     return None
 
@@ -344,6 +427,8 @@ def grade_answer(gold: str, problem: str, output: str, capped: bool) -> Grade:
         if box is None:
             box, found_by = _lenient_box(output, reason)
         equal_by = _equal_rule(gold, box, problem) if box is not None else None
+        if equal_by is not None and not _order_sensitive(gold, box[len(BOX) : -1], problem):
+            equal_by = None
         if equal_by is not None:
             return Grade(PASS, 1.0, False, box, "+".join(rule for rule in (found_by, equal_by) if rule) or "live")
         if strict is not None:
