@@ -19,6 +19,7 @@ rule of its own.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import importlib
 import json
 import os
@@ -30,7 +31,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from sn120_v2 import judging, layout
-from sn120_v2.admission import Batch, Grader, HFTokens, Invalid, Tokens, check_batch, env_grader
+from sn120_v2.admission import Batch, Grader, HFTokens, Invalid, Tokens, check_batch, env_grader, frozen_batch
 from sn120_v2.canonical import to_jsonable
 from sn120_v2.envs.math_pool import ENV_ID, load_pool
 from sn120_v2.errors import ConfigError, ContractError, InfraError, V2Error
@@ -143,11 +144,17 @@ def reproduce(
     shape and passes the same gate (``Recipe.for_miner``).
     """
     batch = check_batch(raw, hotkey, params, tokens=tokens, grader=grader)
-    train = dict(batch.train if train is None else train)
+    if train is not None:
+        # Keep the existing local --train override; admission still validates it.
+        batch = dataclasses.replace(batch, train=dict(train), stages=tuple(
+            (stage[0], stage[1], {key: value for key, value in stage[2].items() if key in batch.train})
+            for stage in batch.stages
+        )) if batch.stages else dataclasses.replace(batch, train=dict(train))
+    train = dict(batch.train)
     report = check_report(batch, params) | {"train_applied": applied_train(params, train)}
     key, now = layout.frozen_batch(ROUND_ID, hotkey), int(time.time())
     store.put(key, raw)
-    frozen = FrozenBatch(hotkey, batch.sha256, key, batch.format, batch.n_prompts, batch.n_rollouts, train)
+    frozen = frozen_batch(batch, Registration(0, hotkey, 0), key, params)
     entry = Entry(0, Registration(0, hotkey, 0), frozen)
     ticket = RoundTicket(ROUND_ID, LEASE_ID, BOX_ID, head, params, draw, (entry,), now, now + params.lease_timeout_s)
     result = runner.run(ticket)

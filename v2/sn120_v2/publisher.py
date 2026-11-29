@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 from . import layout
-from .admission import CONTROL_TOKENS, FAULT_HOLD_S, FAULT_TRIES, FORMATS, MIN_ROLLOUTS, NO_SIGNAL, RULES, TIME_LIMIT, TRAIN_COST, TRANSIENT
+from .admission import CONTROL_TOKENS, FAULT_HOLD_S, FAULT_TRIES, FORMAT_V4, FORMATS, MIN_ROLLOUTS, NO_SIGNAL, RULES, STAGE_TRAIN_KEYS, TIME_LIMIT, TRAIN_COST, TRANSIENT
 from .canonical import digest, sha256_hex, to_jsonable
 from .envs.math_pool import ENV_ID, POOL_FILE, POOL_SHA256, POOL_V2_0_SHA256, Task, load_pool
 from .errors import ConfigError, ContractError, InfraError, V2Error
@@ -117,7 +117,9 @@ UPDATE_COST_S = 0.1
 BOX_TRIES = inspect.signature(LocalRunner.__init__).parameters["attempts"].default
 TRAIN_FORMATS = FORMATS[1:]  # the first format may not carry "train"
 # Batch content and non-public store zones. A snapshot that holds one of these is refused.
-PRIVATE_KEYS = frozenset({"groups", "rollouts", "put_url", "put_headers"})
+# ``stages`` also names the public v4 contract documentation. Only state is
+# checked here; that documentation is added after the state passes the filter.
+PRIVATE_KEYS = frozenset({"groups", "rollouts", "sft", "stages", "stage_count", "sft_count", "n_stages", "n_sft", "put_url", "put_headers"})
 PRIVATE_ZONES = ("private/", "pending/")
 OWN_KEYS = ("snapshot_digest", "contract")
 # A presigned upload link signs these headers (``Presigner.presign_put``). An upload without them is refused.
@@ -283,10 +285,21 @@ def contract(params: Params, public_url: str, links_url: str = "") -> dict[str, 
         "batch_file": {
             "versions": list(FORMATS),
             "train_allowed_in": list(TRAIN_FORMATS),
+            "v4": {
+                "format": FORMAT_V4,
+                "max_stages": params.max_stages,
+                "top_level_keys": ["version", "hotkey", "stages", "train"],
+                "stage_keys": ["train", "groups", "sft"],
+                "stage_train_keys": sorted(STAGE_TRAIN_KEYS),
+                "steps": "epochs (full passes) over the stage",
+                "cost": "sum over stages of steps * (grpo_tokens + sft_tokens) + grpo_tokens",
+                "sft": "official verification requires a known prompt with official reward exactly 1",
+            },
             "forbidden_text": list(CONTROL_TOKENS),
             "private_object": layout.miner_object("HOTKEY"),
             "upload_headers": UPLOAD_HEADERS,
         },
+        "training_time_floor": None,
         "duplicate_policy": {
             "enabled": params.dedup_enabled,
             "stage_a": {
@@ -385,6 +398,96 @@ def mining_document(snapshot: Mapping[str, Any], public_url: str = "", links_url
     return {"snapshot_digest": digest(plain), **plain, "contract": contract(params, public_url, links_url)}
 
 
+def _v4_recipe_lines(params: Params) -> list[str]:
+    """The v4 stage recipe, distinct from the unchanged flat-batch rules."""
+    settable = {row["key"] for row in miner_settable(params.recipe)}
+    stage_keys = [f"`{key}`" for key in sorted(STAGE_TRAIN_KEYS)]
+    usable = [f"`{key}`" for key in sorted(STAGE_TRAIN_KEYS & settable)]
+    sft_bound = params.recipe.bound("sft_weight")
+    sft_setting = (
+        f"`sft_weight` is opt-in here: its published MinerBound allows {bound_text(sft_bound)}, with default {show(params.recipe.sft_weight)}. "
+        "Set it in top-level `train`, or override it in a stage's `train`; 0 disables the SFT loss contribution."
+        if sft_bound is not None else
+        f"The recipe default is `sft_weight={show(params.recipe.sft_weight)}`. This recipe publishes no `sft_weight` MinerBound, "
+        "so a miner may not set that key at either level until the bound is explicitly enabled."
+    )
+    return [
+        "",
+        f"### Ordered GRPO and SFT stages (`{FORMAT_V4}`)",
+        "",
+        f"- A v4 file has `stages`: an ordered list of 1 to {params.max_stages} stages (`max_stages`). Each stage has",
+        "  optional `train`, plus `groups` and/or `sft` (at least one, non-empty when present). Stages train one LoRA",
+        "  in order. Each stage resolves top-level `train`, then its own `train`, gets a fresh Adam state, and measures",
+        "  GRPO's old policy and support again after all earlier stage updates. Every stage needs a trainable row:",
+        "  nonzero-advantage GRPO or SFT with a positive `sft_weight`.",
+        "- A stage's `train` allowlist is " + ", ".join(stage_keys) + ". Keys outside this list, including",
+        "  `rank`, `alpha`, `target_modules`, `global_norm_cap` and `dropout`, belong at top level where their bounds",
+        "  permit them, never in a stage. Every stage value must also have a published MinerBound; in this recipe the",
+        "  usable stage keys are " + ", ".join(usable) + ".",
+        "- `steps` means epochs: full passes over that stage's trainable rows, not gradient-update counts. Each pass",
+        "  has `minibatches` updates (fewer when fewer active rows train). Per-stage cost is",
+        "  `steps * (grpo_tokens + sft_tokens) + grpo_tokens`; the added GRPO tokens are its q_old rescoring pass.",
+        "  File cost is the sum of this value over all stages. The top-level `steps` supplies the default for a stage,",
+        "  and the stage's `steps` replaces it for that stage only. SFT trained tokens count in the training passes,",
+        "  but have no q_old pass.",
+        "- SFT rows have exactly `prompt` and `output`, with no reward or rollouts. They train token-mean",
+        "  cross-entropy, not GRPO advantage. Official verification requires a prompt known to the official grader",
+        "  and an output whose official reward is exactly 1. A grader failure or time limit leaves the trace",
+        "  unverified; an SFT output at the scoring cap or one that training token caps would cut is invalid.",
+        f"- {sft_setting}",
+        "- Only a crowned winner's batch file, including its stages and SFT rows, becomes public. Waiting and losing",
+        "  seats reveal no batch content, stage counts, SFT counts, stage train values or SFT verification details.",
+    ]
+
+
+def _v4_example(params: Params) -> dict[str, Any]:
+    recipe = params.recipe
+    stage_train: dict[str, Any] = {"steps": recipe.steps}
+    if recipe.bound("sft_weight") is not None:
+        stage_train["sft_weight"] = recipe.sft_weight
+    return {
+        "version": FORMAT_V4,
+        "hotkey": "5ReplaceWithYourHotkey",
+        "stages": [{
+            "train": stage_train,
+            "groups": [{
+                "prompt": "Replace with an official prompt",
+                "rollouts": [
+                    {"output": "Replace with reasoning and a correct answer \\boxed{1}", "reward": 1.0},
+                    {"output": "Replace with different reasoning and an incorrect answer \\boxed{0}", "reward": 0.0},
+                ],
+            }],
+            "sft": [{"prompt": "Replace with a known official prompt", "output": "Replace with reasoning whose official reward is exactly 1 \\boxed{1}"}],
+        }],
+    }
+
+
+def _v4_file_lines(params: Params) -> list[str]:
+    return [
+        "",
+        f"### The `{FORMAT_V4}` file",
+        "",
+        "The same prompt/output token and control-text rules apply across all stages. Whole groups and SFT traces",
+        "share the file-wide prompt and rollout caps in stage order; each SFT trace counts as one prompt and one",
+        "rollout for those caps and for the public counts of a crowned winner. A v4 example:",
+        "",
+        "```json",
+        json.dumps(_v4_example(params), indent=1),
+        "```",
+        "",
+        "GRPO `groups` have the same shape as the flat example above. `sft` traces have exactly `prompt` and",
+        "`output`. There is no miner-supplied SFT reward: the official grader must verify reward exactly 1 for a",
+        "known prompt. Run the same `check --tokenizer ... --grade` command below; it checks every stage and trace.",
+        "Only the crowned winner's exact batch file is published; waiting and losing seats expose no stage or SFT",
+        "counts, content or train values.",
+        "",
+        "The miner guide is `v2/docs/affine-batch-v4.md`, with strategy-neutral examples at",
+        "`v2/examples/affine-batch-v4-multistep-grpo.json` and `v2/examples/affine-batch-v4-sft-grpo.json`:",
+        f"{REPO}/blob/v2/v2/docs/affine-batch-v4.md",
+    ]
+
+
+
 def _recipe_lines(params: Params) -> list[str]:
     recipe, recipe_id = params.recipe, params.recipe_id
     cap, cap_bound = recipe.global_norm_cap, recipe.bound("global_norm_cap")
@@ -436,7 +539,8 @@ def _recipe_lines(params: Params) -> list[str]:
         "",
         *table(("field", "value", "meaning"), rows),
         "",
-        f"- Training code: `sn120_v2/gpu/` in {REPO}/tree/v2/v2 (sha256 `{show(recipe.code_digest)}`).",
+        f"- Training code: `sn120_v2/gpu/` in {REPO}/tree/v2/v2 (sha256 `{show(recipe.code_digest)}`). The live GPU",
+        "  pin is tag `v2-live-cac896e4`, digest `cac896e4` in short form.",
         *pinned,
         "- Every prompt is a system message containing the instruction of section 6, then a user message. For a batch",
         "  row the user text is `prompt` with a leading instruction + blank line removed. The trainer applies the chat",
@@ -460,6 +564,7 @@ def _recipe_lines(params: Params) -> list[str]:
         "  `train` makes the whole file invalid.",
         f"- `train` is allowed in {show(TRAIN_FORMATS)}. It is not allowed in {FORMATS[0]}.",
         "- Your `train` values are published only if your batch wins.",
+        *_v4_recipe_lines(params),
         "- A file with `train` keys that only v1 had (`lr`, `kl`, `step_mult`, the knobs) is invalid. The seat is",
         "  skipped and not charged, as with any invalid file (section 4), until the miner uploads a valid file.",
         "",
@@ -916,6 +1021,7 @@ def _file_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         "```json",
         json.dumps(example, indent=1),
         "```",
+        *_v4_file_lines(params),
         "",
         f"- UTF-8 JSON, at most {params.max_batch_bytes} bytes. Top keys: `version`, `hotkey`, `groups`, and the optional",
         f"  `train`. `version` is one of {show(FORMATS)}. `hotkey` must be the owner of the object.",
@@ -1603,6 +1709,9 @@ def _replicate_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         "  Run each command below at that repository root; the editable install makes `sn120_v2` importable. If an old",
         "  torch pin conflicts, use a clean venv: `vllm==0.32.0` requires torch 2.13. No secrets are needed for these",
         "  public reads. N is the number of your GPUs.",
+        "- The live GPU pin is tag `v2-live-cac896e4`, with `code_digest`",
+        "  `cac896e4b4c825522e57cdaa15406052f35de4074f068c6eb240f16a8db12e0b`. Once the operator tags the merge commit",
+        "  on v2, select it with `git fetch origin tag v2-live-cac896e4 && git switch --detach v2-live-cac896e4`.",
         f"- `{tool} compare --mining-json {mining} --gpus <N>` prints what differs between your machine and the box.",
         "  It starts nothing and needs no GPU.",
         f"- `{tool} fetch --mining-json {mining} --work <directory>` gets the base files of head M through the signed",
