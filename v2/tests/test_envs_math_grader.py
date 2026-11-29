@@ -85,7 +85,17 @@ def test_every_recorded_v1_verdict_is_matched(recorded):
     meta, cases, grades = recorded
     assert len(cases) == len(grades) == meta["cases"] == 2458
     assert meta["packages"] == math_grader.PINNED, "v1 was recorded with the packages that v2 pins"
-    differ = [case["id"] for case, grade in zip(cases, grades) if as_v1(grade) != (case["kind"], case["how"] if case["kind"] == "positive" else None)]
+    # v1 accepted these synthetic ordered answers as permutations; v2 must reject them.
+    v1_false_passes = {206, 207, 278, 279}
+    for case, grade in zip(cases, grades):
+        if case["id"] in v1_false_passes:
+            expected = "wrong" if case["how"] == "live" else "unresolved:tail"
+            assert (case["kind"], grade.code, grade.rule) == ("positive", FAIL, expected)
+    differ = [
+        case["id"] for case, grade in zip(cases, grades)
+        if case["id"] not in v1_false_passes
+        and as_v1(grade) != (case["kind"], case["how"] if case["kind"] == "positive" else None)
+    ]
     assert not differ, f"{len(differ)} cases differ from v1, first ids {differ[:20]}"
 
 
@@ -116,6 +126,68 @@ def test_grade_accepts_a_task_mapping_without_weakening_task_fields(task):
             math_grader.grade(malformed, right, False)
     with pytest.raises(TypeError, match="task must be a Task or a mapping"):
         math_grader.grade("math:0", right, False)
+
+
+# ---- lesson: ordered answers are not bags of symbols or list items ----
+
+
+@pytest.mark.parametrize(
+    ("gold", "answer"),
+    [
+        ("cat", "tac"),
+        ("abc", "cba"),
+        ("listen", "silent"),
+        ("YTRIAN", "YARTNI"),
+        ("ytrian", "yartni"),
+        ("ABC", "CBA"),
+        ("aab", "aba"),
+        ("aab", "baa"),
+        ("xy", "yx"),
+        ("1,2,3", "3,2,1"),
+        ("1 2 3", "3 2 1"),
+        ("(1, 2, 3)", "(3, 2, 1)"),
+        ("[1, 2, 3]", "[3, 2, 1]"),
+        ("(a, b, c)", "(c, b, a)"),
+        ("\\{1, 2, 3\\}", "(1, 2, 3)"),
+        ("y t r i a n", "yartni"),
+    ],
+)
+def test_rearranged_ordered_answers_do_not_pass(gold, answer):
+    grade = math_grader.grade_answer(gold, "Give the answer.", THINK + "\\boxed{" + answer + "}", False)
+    assert (grade.code, grade.rule) == (FAIL, "wrong")
+
+
+@pytest.mark.parametrize(("gold", "answer"), [("123", "321"), ("12", "21")])
+def test_whole_number_digit_permutations_still_fail(gold, answer):
+    assert math_grader.grade_answer(gold, "p", THINK + "\\boxed{" + answer + "}", False).code == FAIL
+
+
+@pytest.mark.parametrize(
+    ("gold", "answer"),
+    [
+        ("ABC", "abc"),
+        ("2x+y", "y+2x"),
+        ("2x", "x2"),
+        ("1/2", "0.5"),
+        ("\\frac{1}{2}", "1/2"),
+        ("3+4i", "4i+3"),
+        ("\\{1, 2, 3\\}", "\\{3, 2, 1\\}"),
+        ("A,B,C", "C,B,A"),
+        ("(A), (C)", "(C), (A)"),
+    ],
+)
+def test_equivalent_math_and_choice_lists_still_pass(gold, answer):
+    assert math_grader.grade_answer(gold, "p", THINK + "\\boxed{" + answer + "}", False).code == PASS
+
+
+@pytest.mark.parametrize("problem", ["List the solutions in any order.", "Write an unordered set.", "Give the set of roots."])
+@pytest.mark.parametrize(("gold", "answer"), [("1,2,3", "3,2,1"), ("(1,2,3)", "(3,2,1)")])
+def test_problem_can_explicitly_request_an_unordered_answer(gold, answer, problem):
+    assert math_grader.grade_answer(gold, problem, THINK + "\\boxed{" + answer + "}", False).code == PASS
+
+
+def test_an_unordered_set_is_not_an_unordered_letter_string():
+    assert math_grader.grade_answer("cat", "Write an unordered set.", THINK + "\\boxed{tac}", False).code == FAIL
 
 
 # ---- lesson: a capped reply is unresolved ----
