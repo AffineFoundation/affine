@@ -217,6 +217,7 @@ class Params(Record):
         "kl_max_tokens", "kl_time_limit_s", "confirm_next_round", "max_stages", "train_tokens_per_s_floor",
         "z_crown", "recite_max_share", "max_kl_tok", "anchor_n", "anchor_min_p", "anchor_min_rollouts", "anchor_hi_p",
         "anchor_hi_share", "anchor_z_veto", "anchor_min_scored", "merge_after_confirm",
+        "king_pool_max", "king_pool_from_round",
     )
 
     netuid: int = 120
@@ -307,6 +308,14 @@ class Params(Record):
     anchor_hi_share: float = 0.25
     anchor_z_veto: float = 1.645  # one-sided: veto when anchor z < -anchor_z_veto
     anchor_min_scored: int = 100  # fewer scored anchors: the check is not evaluated and does not veto
+
+    # King prior pool (crown scoring only). With ``king_pool_max`` > 0 the controller pins, at round open, up to
+    # that many of the same king's earlier sealed null-M rollouts per gate task (same head version, same
+    # params_hash, round_id >= ``king_pool_from_round``) into the draw; crown scoring averages them with the
+    # fresh king samples. params_hash does not pin the grader: bump ``king_pool_from_round`` after any grader or
+    # env change. 0 = off; both defaults are omitted from JSON.
+    king_pool_max: int = 0
+    king_pool_from_round: str = ""
 
     recipe: Recipe = field(default_factory=Recipe)
 
@@ -473,6 +482,10 @@ class Params(Record):
         _need(math.isfinite(self.anchor_z_veto) and self.anchor_z_veto >= 0, "anchor_z_veto must be zero or more")
         # Anchors live only on the argmax path: it has no early drops, so no anchor can enter a drop test.
         _need(self.anchor_n == 0 or self.crown_gate == "argmax_symmetric", "anchor_n applies only to crown_gate argmax_symmetric")
+        _need(type(self.king_pool_max) is int and 0 <= self.king_pool_max <= 64, "king_pool_max must be an integer from 0 to 64")
+        _need(isinstance(self.king_pool_from_round, str) and (not self.king_pool_from_round or re.fullmatch(r"r\d{6}", self.king_pool_from_round)), "king_pool_from_round must be empty or rNNNNNN")
+        _need(self.king_pool_max == 0 or self.crown_gate == "argmax_symmetric", "king_pool_max applies only to crown_gate argmax_symmetric")
+        _need(self.king_pool_max == 0 or bool(self.king_pool_from_round), "king_pool_max needs king_pool_from_round")
         _need(0.0 < self.drop_alpha < 1.0, "drop_alpha must be between 0 and 1")
         _need(_unit(self.cap_hit_floor) and _unit(self.cap_hit_margin), "cap-hit settings must be in [0, 1]")
         _need(_unit(self.min_cover) and self.min_cover > 0, "min_cover must be in (0, 1]")
@@ -530,6 +543,13 @@ class Params(Record):
     @property
     def params_hash(self) -> str:
         return self.digest()
+
+    def pool_identity_hash(self) -> str:
+        """``params_hash`` with ``king_pool_max`` and ``king_pool_from_round`` at their defaults.
+
+        The king prior pool compares this, so enabling or retuning the pool keeps the prior; any other change resets it.
+        """
+        return dataclasses.replace(self, king_pool_max=0, king_pool_from_round="").params_hash
 
     @property
     def recipe_id(self) -> str:

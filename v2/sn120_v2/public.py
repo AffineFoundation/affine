@@ -121,6 +121,8 @@ def entry_view(entry: EntryDecision) -> dict[str, Any]:
     view |= {name: value for name in ("kl_seq", "kl_seq_se", "kl_tok", "kl_k", "kl_tokens") if (value := getattr(entry, name)) is not None}
     if entry.status == WINNER:
         view |= {"lora_hash": entry.lora_hash, "pass_rate": entry.score.pass_rate, "null_pass_rate": entry.score.null_pass_rate}
+        if entry.score.null_pooled_pass_rate is not None:
+            view["null_pooled_pass_rate"] = entry.score.null_pooled_pass_rate
     return view
 
 
@@ -198,6 +200,8 @@ def round_view(record: RoundRecord) -> dict[str, Any]:
         decision = record.decision
         view["entries"] = [entry_view(entry) for entry in decision.entries]
         view |= {"winner_uid": decision.winner.uid if decision.winner else None, "reason": public_text(decision.reason), "null_pass_rate": decision.null_pass_rate, "null_cap_rate": decision.null_cap_rate}
+        if decision.king_luck_z is not None:  # diagnostic of the pinned king prior; absent when the draw has none
+            view["king_luck_z"] = decision.king_luck_z
         view["duplicate_clusters"] = [*record.duplicate_clusters, *decision.duplicate_clusters]
         view["duplicates"] = [entry_view(entry) | {"reason": public_text(entry.reason)} for entry in decision.entries if entry.status == "duplicate"]
     if record.rotation is not None:

@@ -71,6 +71,7 @@ from .queue import SECONDS_PER_DAY
 from .sampling import SEED_BITS
 from .seams import ObjectStore
 from .state import ABANDONED, load
+from .king_prior import LOOKBACK_ROUNDS as KING_POOL_LOOKBACK
 from .types import CAP, DUPLICATE, ERROR, FAIL, NO_DECISION, NOT_RUN, NOT_SCORED, NOT_TRAINED, NULL_MODEL, NULL_UPDATE, PASS, SKIP, HeadManifest, HeadVersion
 from .worker import AT_THE_LEASE_S, LocalRunner
 
@@ -187,6 +188,11 @@ Z_CROWN_RULE_CHANGELOG = (
     "- 2026-11-27 / `z_crown` / crown and confirmation shared `z_bar` (strict `z > 0.5`) → the crown uses `z_crown` (strict `z > 1.5` in the approved params); confirmation keeps `z_bar` (fresh paired `z > 0.5` and recorded crown-round `z > 0.5`); `confirm_next_round` stays on; existing params hashes are unchanged.",
 )
 RULE_CHANGELOG += Z_CROWN_RULE_CHANGELOG
+
+KING_POOL_RULE_CHANGELOG = (
+    "- 2026-11-29 / `king_pool_max` + `king_pool_from_round` / fresh king samples only → off by default; when set, crown scoring averages the king's fresh samples with up to `king_pool_max` of its own earlier sealed samples on the same task (same head and same params apart from the `king_pool_*` pair, rounds from `king_pool_from_round` on), pinned publicly in the draw at open; confirmation, anchors and cap-hit stay fresh-only; existing params hashes are unchanged while off.",
+)
+RULE_CHANGELOG += KING_POOL_RULE_CHANGELOG
 
 GENERATOR_SIDELINED_URL = "https://affine.io/generator/sidelined.jsonl"
 GENERATOR_GUIDE_URL = "https://affine.io/generator/generator-guide.md"
@@ -1866,6 +1872,22 @@ def _win_rule_lines(params: Params) -> list[str]:
     ]
 
 
+def _king_pool_lines(params: Params) -> list[str]:
+    """The king prior pool (crown scoring only). No text while ``king_pool_max`` is 0."""
+    if params.king_pool_max <= 0:
+        return []
+    return [
+        "- King prior (crown scoring only): at open, before any fresh sample of the round, the controller pins into the draw",
+        f"  (`draw.king_prior_passes`, `draw.king_prior_rollouts`, aligned with `draw.task_ids`) up to `king_pool_max` ({show(params.king_pool_max)})",
+        "  of the king's own earlier null-M outcomes per gate task, newest first, from settled rounds of the same head version",
+        f"  and the same params apart from the two `king_pool_*` params, with a round id of at least `king_pool_from_round` ({show(params.king_pool_from_round)}), within the",
+        f"  last {KING_POOL_LOOKBACK} closed rounds. `{PASS}` counts as a pass, `{FAIL}` and `{CAP}` as rollouts without a pass; `{ERROR}` and `{NOT_RUN}` are skipped. Anchors get none.",
+        "  In delta, the king's per-task rate is (fresh passes + prior passes) / (fresh samples + prior rollouts). `null_pass_rate`,",
+        "  the cap-hit and cover checks, anchors, confirmation, the IRT update and rotation stay fresh-only. The draw (with the",
+        "  prior) is in the round file; the earlier rounds' null outcomes are public, so the prior can be recomputed.",
+    ]
+
+
 def _anchor_lines(params: Params) -> list[str]:
     """Anchors (easy-task regression check). No text while ``anchor_n`` is 0."""
     if params.anchor_n <= 0:
@@ -2024,6 +2046,7 @@ def _judging_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         ]),
         *_win_rule_lines(params),
         *_anchor_lines(params),
+        *_king_pool_lines(params),
         "- The eligible LoRA with the highest delta wins. A tie goes to the miner that was earlier in the queue.",
         "  With no eligible LoRA, M stays and there is no king. There is no second confirmation round."
         if not params.confirm_next_round else
@@ -2317,7 +2340,7 @@ def llms_text(doc: Mapping[str, Any]) -> str:
     params, head = Params.from_dict(doc["params"]), HeadManifest.from_dict(doc["head"]).head
     loras = [(ref.lora_hash, ref.round_id, ref.miner_uid, ref.batch_sha256) for ref in head.loras]
     numbers = [(f"`{f.name}`", getattr(params, f.name)) for f in dataclasses.fields(params)
-               if not f.name.startswith("_") and f.name != "recipe" and not (f.name in Params.LEFT_OUT_AT_DEFAULT and (f.name == "null_samples_per_task" or f.name == "min_kl_tok" or f.name.startswith("rotation_") or f.name == "confirm_next_round" or f.name == "merge_after_confirm" or f.name == "z_crown" or f.name in ("recite_max_share", "max_kl_tok")) and getattr(params, f.name) == f.default) and not (f.name.startswith("anchor_") and params.anchor_n == 0)]
+               if not f.name.startswith("_") and f.name != "recipe" and not (f.name in Params.LEFT_OUT_AT_DEFAULT and (f.name == "null_samples_per_task" or f.name == "min_kl_tok" or f.name.startswith("rotation_") or f.name == "confirm_next_round" or f.name == "merge_after_confirm" or f.name == "z_crown" or f.name in ("recite_max_share", "max_kl_tok")) and getattr(params, f.name) == f.default) and not (f.name.startswith("anchor_") and params.anchor_n == 0) and not (f.name.startswith("king_pool_") and params.king_pool_max == 0)]
     url = doc["contract"]["public_url"]
     if params.merge_after_confirm:
         winner_action = ("The winner becomes a pending crown and is not merged into the head until next round's fresh paired confirmation passes. "
@@ -2447,7 +2470,7 @@ def check_pair(mining: bytes, llms: bytes, live: Params | None = None, whole_tex
         problems.append(f"llms.txt and mining.json are not a pair: llms.txt names snapshot {found and found.group(1)}, mining.json {doc['snapshot_digest']}")
     stated = stated_params(text)
     values = {f.name: show(getattr(params, f.name)) for f in dataclasses.fields(params)
-              if not f.name.startswith("_") and f.name != "recipe" and not (f.name in Params.LEFT_OUT_AT_DEFAULT and (f.name == "null_samples_per_task" or f.name == "min_kl_tok" or f.name.startswith("rotation_") or f.name == "confirm_next_round" or f.name == "merge_after_confirm" or f.name == "z_crown" or f.name in ("recite_max_share", "max_kl_tok")) and getattr(params, f.name) == f.default) and not (f.name.startswith("anchor_") and params.anchor_n == 0)}
+              if not f.name.startswith("_") and f.name != "recipe" and not (f.name in Params.LEFT_OUT_AT_DEFAULT and (f.name == "null_samples_per_task" or f.name == "min_kl_tok" or f.name.startswith("rotation_") or f.name == "confirm_next_round" or f.name == "merge_after_confirm" or f.name == "z_crown" or f.name in ("recite_max_share", "max_kl_tok")) and getattr(params, f.name) == f.default) and not (f.name.startswith("anchor_") and params.anchor_n == 0) and not (f.name.startswith("king_pool_") and params.king_pool_max == 0)}
     for name in sorted(values.keys() | stated.keys()):
         if stated.get(name) != values.get(name):
             problems.append(f"`{name}`: llms.txt states {stated.get(name, 'no value')}, mining.json has {values.get(name, 'no such parameter')}")
