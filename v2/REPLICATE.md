@@ -10,7 +10,9 @@ Nothing here touches the subnet. The tool reads public files. It writes only bel
 
 ## Batch formats and recipe ranges
 
-Valid official batch formats include `affine-batch-v3` (GRPO) and `affine-batch-v4` (ordered stages, including SFT-only). The live contract is the authority for the full version list.
+Valid official batch formats include `affine-batch-v3` (GRPO) and `affine-batch-v4` (ordered stages, including SFT-only). The live contract is the authority for the full version list. See the [v4 miner guide](docs/affine-batch-v4.md) and the strategy-neutral [multi-step GRPO](examples/affine-batch-v4-multistep-grpo.json) and [SFT+GRPO](examples/affine-batch-v4-sft-grpo.json) examples.
+
+The live GPU pin is tag `v2-live-cac896e4`, digest `cac896e4b4c825522e57cdaa15406052f35de4074f068c6eb240f16a8db12e0b`. Once the operator tags the merge commit on `v2`, use `git fetch origin tag v2-live-cac896e4 && git switch --detach v2-live-cac896e4` to select the exact pin.
 
 The following public bounds are a snapshot of the live llms.txt "What you may set" table generated 2026-11-27 18:30:00 UTC:
 

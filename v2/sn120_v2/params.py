@@ -94,6 +94,8 @@ class MinerBound(Record):
 # and sampling temperature; LoRA rank and alpha; target modules; the cap on
 # the norm of the whole update.
 # PLACEHOLDER marks a bound the spec does not give. It is not a decision.
+SFT_MINER_BOUND = MinerBound("sft_weight", 0.0, 1.0, decided=True)
+
 DEFAULT_MINER_BOUNDS = (
     MinerBound("lora_lr", 1e-6, 1e-4),  # PLACEHOLDER
     MinerBound("adam_eps", 1e-10, 1e-4, decided=True),
@@ -169,7 +171,7 @@ class Recipe(Record):
         _need(bool(self.target_modules), "recipe.target_modules must not be empty")
         for name, needed in TARGET_MODULE_NEEDS:
             _need(name not in self.target_modules or needed in self.target_modules, f"recipe.target_modules with {name} must hold {needed} too")
-        settable = {f.name for f in dataclasses.fields(self)} - {"miner_bounds", "code_digest", "image_digests", "method"}
+        settable = self.settable_fields
         keys = [bound.key for bound in self.miner_bounds]
         _need(len(set(keys)) == len(keys) and set(keys) <= settable, "miner_bounds must name distinct recipe fields")
         for bound in self.miner_bounds:
