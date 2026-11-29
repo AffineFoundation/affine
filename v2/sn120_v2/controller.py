@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import sys
 import time
 from pathlib import Path
@@ -897,20 +898,42 @@ class Controller:
     # ------------------------------------------------------------ anti-recitation and the KL ceiling
 
     def _recite_index(self) -> PoolIndex | None:
-        """The index of the active pool the round draws from (cached per active set), or ``None``."""
+        """The usable active-pool index (cached per active set), or ``None`` when too little resolves."""
         pool = self.pool if self.pool is not None else self.prompt_pool
         if pool is None or not hasattr(pool, "task"):
+            print("anti-recitation: unusable index (no active pool is loaded; active=0, resolved=0, skipped=0)",
+                  file=sys.stderr, flush=True)
             return None
         ids = tuple(getattr(pool, "active_ids", None) or getattr(pool, "task_ids", ()))
         if not ids:
+            print("anti-recitation: unusable index (active=0, resolved=0, skipped=0)", file=sys.stderr, flush=True)
             return None
         cached = self._recite_cache
         if cached is not None and cached[0] == ids:
             return cached[1]
-        tasks = []
+        tasks, skipped = [], []
         for task_id in ids:
-            task = pool.task(task_id)
-            tasks.append((task.task_id, task.problem, task.answer))
+            try:
+                task = pool.task(task_id)
+                if task is None:
+                    skipped.append(task_id)
+                    continue
+                tasks.append((task.task_id, task.problem, task.answer))
+            except Exception:
+                skipped.append(task_id)
+        if skipped:
+            shown = ", ".join(repr(task_id) for task_id in skipped[:20])
+            more = f", ... ({len(skipped) - 20} more)" if len(skipped) > 20 else ""
+            print(f"anti-recitation: unresolved task ids skipped "
+                  f"(active={len(ids)}, resolved={len(tasks)}, skipped={len(skipped)}): {shown}{more}",
+                  file=sys.stderr, flush=True)
+        if not skipped:
+            print(f"anti-recitation: index built (active={len(ids)}, resolved={len(tasks)}, skipped=0)",
+                  file=sys.stderr, flush=True)
+        if len(tasks) < math.ceil(0.9 * len(ids)):
+            print(f"anti-recitation: unusable index (active={len(ids)}, resolved={len(tasks)}, "
+                  f"skipped={len(skipped)})", file=sys.stderr, flush=True)
+            return None
         index = PoolIndex(tasks)
         self._recite_cache = (ids, index)
         return index
@@ -919,17 +942,22 @@ class Controller:
         """The anti-recitation failure text of one batch file, or ``""``. Raises on internal error."""
         index = index if index is not None else self._recite_index()
         if index is None:
-            raise ConfigError("no active pool is loaded for the anti-recitation check")
+            raise ConfigError("anti-recitation index is unusable")
         report = measure_batch(raw, index)
         print(f"anti-recitation: batch {sha256_hex(raw)[:SHA_SHOWN]}: {json.dumps(report.to_dict(), sort_keys=True)}",
               file=sys.stderr, flush=True)
         return recite_fail_reason(report, self.params.recite_max_share)
 
     def _crown_gates(self, pairs: Leases) -> dict[int, str]:
-        """Queue positions whose frozen batch fails anti-recitation. Fails open (no gate) on an internal error."""
+        """Queue positions whose frozen batch fails anti-recitation. Per-entry errors fail open; an unusable index does not."""
         params = pairs[0][0].params
         if params.recite_max_share <= 0:
             return {}
+        index = self._recite_index()
+        if index is None:
+            reason = "anti-recitation index is unusable"
+            return {seat.queue_pos: reason for ticket, result in pairs for seat in ticket.entries
+                    if seat.queue_pos in {entry.queue_pos for entry in result.entries if entry.status == "scored"}}
         gates: dict[int, str] = {}
         for ticket, result in pairs:
             scored = {entry.queue_pos for entry in result.entries if entry.status == "scored"}
@@ -940,7 +968,7 @@ class Controller:
                     raw = self.store.get(seat.batch.uri)
                     if sha256_hex(raw) != seat.batch.batch_sha256:
                         raise VerifyError("frozen batch does not match its sha256")
-                    reason = self._recite_check(raw)
+                    reason = self._recite_check(raw, index)
                 except Exception as exc:  # the check fails open; the rest of the decision is unchanged
                     print(f"anti-recitation: check of entry {seat.queue_pos} failed open ({type(exc).__name__}: {exc})",
                           file=sys.stderr, flush=True)
@@ -959,11 +987,14 @@ class Controller:
             if kl_tok is not None and kl_tok > params.max_kl_tok:
                 return f"failed: behaviour KL {kl_tok:.3g} nats/token is above max_kl_tok {params.max_kl_tok:g}"
         if params.recite_max_share > 0:
+            index = self._recite_index()
+            if index is None:
+                return "failed: anti-recitation index is unusable"
             try:
                 raw = self.store.get(layout.winner_batch(pending.crown_round_id))
                 if sha256_hex(raw) != pending.batch_sha256:
                     raise VerifyError("the pending crown's winner batch does not match its batch sha256")
-                reason = self._recite_check(raw)
+                reason = self._recite_check(raw, index)
             except Exception as exc:  # fails open: the ordinary confirmation runs
                 print(f"anti-recitation: confirmation check failed open ({type(exc).__name__}: {exc})", file=sys.stderr, flush=True)
                 reason = ""
