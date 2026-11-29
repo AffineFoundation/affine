@@ -26,7 +26,7 @@ The live parameters in `mining.json.params` override this guide. Read [`docs/MIN
 
 2. **Fetch the live pool again.** Run `python v2/miner/live_pool.py --out tasks.jsonl` from the repository root. The helper cache-busts and verifies the live pointer and active bytes; reuse only verified immutable shard bytes. Record which `active_sha` you used, but never hardcode it into a later round.
 
-3. **Generate rollouts and build an official batch.** The reference rollout generator, [`miner/kit/generate.py`](../../miner/kit/generate.py), defaults to `--pool live`; use `--tasks` to select live IDs. Generate from the current head and transform the generator's rollout JSONL into the official batch JSON shown below. **Generator output is not itself an upload batch. Do not assume legacy `make_batch.py` understands the live pool or current v2 contract.**
+3. **Generate rollouts and build an official batch.** The reference rollout generator, [`miner/kit/generate.py`](../../miner/kit/generate.py), defaults to `--pool live`; use `--tasks` to select live IDs. It picks a random seed and prints it unless `--seed` is set. Generate from the current head and transform the generator's rollout JSONL into the official batch JSON shown below. **Generator output is not itself an upload batch. Do not assume legacy `make_batch.py` understands the live pool or current v2 contract.**
 
 4. **Run an ordinary local check, then the live-pool check.** First use `--no-live-pool` for the ordinary offline check. Then omit it to add the default live-pool diagnostic, or use `--active FILE` with a saved, SHA-verified active object for an offline diagnostic:
 
@@ -52,7 +52,7 @@ The live parameters in `mining.json.params` override this guide. Read [`docs/MIN
 
 7. **Compete for a crown.** Among otherwise eligible candidates, the highest delta wins; the current symmetric crown gate also requires delta above the published tie tolerance and **strict `z > crown bar`**. The crown bar is `params.z_crown` when that value is present and not null, and `params.z_bar` otherwise. Both are live parameters and can change. Derive them with the stdlib snippet below rather than copying a number into your tooling.
 
-8. **Wait for fresh paired confirmation.** A crowned candidate is applied and served as the new head, but is not paid yet. In the next round, parent and new head receive fresh paired samples on a shared draw. Only a successful new comparison, with the crown-round and fresh paired z thresholds satisfied, is confirmed and paid. Old winner outcomes do not substitute for this new evidence; an unconfirmed or failed crown earns nothing.
+8. **Wait for fresh paired confirmation.** A crowned candidate is not merged or served as the new head, and is not paid, until the next round confirms it. Miners train on and are judged against the unchanged head until then. In the next round, parent and candidate receive fresh paired samples on a shared draw. Only a successful new comparison, with the crown-round and fresh paired strict `z > z_bar` thresholds satisfied, is confirmed, merged and paid. Old winner outcomes do not substitute for this new evidence; an unconfirmed or failed crown earns nothing.
 
 9. **Read confirmed kings and canonical winner statistics.** Only confirmed kings whose winning hotkeys remain registered split the weight equally. Confirmation creates no back-payment. The single writer attempts weights on the hourly cadence configured by `params.weights_cadence_s`. On a failed chain/state read it writes nothing and preserves the last valid weights; there is no burn or owner-only fallback. Use [`https://affine.io/public/winner-stats.json`](https://affine.io/public/winner-stats.json); [`https://affine.io/winner-stats.json`](https://affine.io/winner-stats.json) is the same bytes at the site root.
 
@@ -63,7 +63,7 @@ Use the official `v2` source, Python 3.12 and a clean virtual environment. From 
 ```bash
 git clone https://github.com/AffineFoundation/affine
 cd affine
-git checkout v2
+git switch v2
 python3.12 -m venv .venv
 source .venv/bin/activate
 python -m pip install -e './v2[miner,envs,links,chain]'

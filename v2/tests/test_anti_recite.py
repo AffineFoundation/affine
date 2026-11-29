@@ -12,6 +12,7 @@ import pytest
 from sn120_v2 import layout
 from sn120_v2.canonical import canonical_json
 from sn120_v2.cli import main as cli_main
+from sn120_v2.envs.math_pool import MathPool, Task
 from sn120_v2.errors import V2Error
 from sn120_v2.headchain import chain_doc, check_chain, route, tail
 from sn120_v2.journal import JOURNAL_FILE, read_journal
@@ -180,6 +181,8 @@ def test_recite_gate_blocks_winner_and_keeps_others(build):
 
 def recite_world(tmp_path, **changes) -> SimWorld:
     world = SimWorld(tmp_path, sim_params(confirm_next_round=True, **changes))
+    tasks = pool_tasks(10)
+    world.controller.prompt_pool = MathPool(tuple(Task(task_id, "math", problem, answer) for task_id, problem, answer in tasks), "pool")
     marked = set()
 
     def check(raw, index=None):
@@ -204,8 +207,126 @@ def test_controller_recite_gate_stops_a_crown(tmp_path):
 
 def test_controller_recite_check_fails_open_on_internal_error(tmp_path):
     world = SimWorld(tmp_path, sim_params(recite_max_share=0.05))  # sim batches are not affine files: the check errors
+    tasks = pool_tasks()
+    world.controller.prompt_pool = MathPool(tuple(Task(task_id, "math", problem, answer) for task_id, problem, answer in tasks), "pool")
     world.register(1, 0.3)
     assert world.round().outcome == "applied"
+
+
+class CatalogOnlyPool(MathPool):
+    """A runtime-like catalog with active ids that the base prompt pool cannot resolve."""
+
+    def __init__(self, tasks, active_ids=None):
+        super().__init__(tuple(Task(task_id, "math", problem, answer) for task_id, problem, answer in tasks), "catalog")
+        self.active_ids = tuple(active_ids if active_ids is not None else self.task_ids)
+
+
+def catalog_world(tmp_path, tasks, active_ids=None):
+    world = SimWorld(tmp_path, sim_params(confirm_next_round=True, recite_max_share=0.05))
+    world.controller.prompt_pool = CatalogOnlyPool(tasks, active_ids)
+    return world
+
+
+def reciting_batch(tasks, own=0):
+    return canonical_json({"version": "affine-batch-v1", "hotkey": "test", "quality": 0.3, "cap_rate": 0.0,
+                           "train": {}, "valid": True, "groups": [
+        {"prompt": tasks[own][1], "rollouts": [{"output": recited_answer_key(tasks, own), "reward": 0.0}]}
+    ]})
+
+
+def test_missing_catalog_id_keeps_recite_gate_and_cache(tmp_path, capsys):
+    tasks = pool_tasks(10)
+    world = catalog_world(tmp_path, tasks, [task[0] for task in tasks] + ["gen:missing"])
+    world.register(1, 0.3)
+    world.controller.store.put(layout.miner_object("hk1"), reciting_batch(tasks))
+    index = world.controller._recite_index()
+    assert index is not None and index.task_ids == [task[0] for task in tasks]
+    log = capsys.readouterr().err
+    assert "unresolved task ids skipped (active=11, resolved=10, skipped=1)" in log
+    assert "'gen:missing'" in log and "failed open" not in log
+    assert world.controller._recite_index() is index
+    assert capsys.readouterr().err == ""
+    record = world.round()
+    assert record.decision.winner is None and record.decision.entries[0].status == LOST
+    assert record.decision.entries[0].charged
+    assert record.decision.entries[0].reason.startswith("training targets reproduce pool task text/answers:")
+    assert "failed open" not in capsys.readouterr().err
+
+
+def test_catalog_only_task_is_indexed_and_recitation_is_blocked(tmp_path):
+    tasks = pool_tasks(1) + [("gen:1", pool_tasks(2)[1][1], pool_tasks(2)[1][2])]
+    world = catalog_world(tmp_path, tasks)
+    base = world.controller.prompt_pool
+    world.controller.pool = CatalogOnlyPool(tasks)
+    world.controller.prompt_pool = MathPool((), "base")
+    index = world.controller._recite_index()
+    assert index is not None and index.task_ids == ["t0", "gen:1"]
+    assert world.controller._recite_index() is index
+    world.controller.pool = None
+    world.controller.prompt_pool = base
+    world.controller._recite_cache = None
+    world.register(1, 0.3)
+    world.controller.store.put(layout.miner_object("hk1"), reciting_batch(tasks))
+    record = world.round()
+    assert record.decision.winner is None and record.decision.entries[0].status == LOST
+    assert record.decision.entries[0].reason.startswith("training targets reproduce pool task text/answers:")
+
+
+@pytest.mark.parametrize(("active", "resolved"), [(20, 0), (20, 1)])
+def test_unusable_index_fails_crown_closed_and_is_not_cached(tmp_path, capsys, active, resolved):
+    tasks = pool_tasks(resolved) if resolved else [("only:1", "A catalog task outside the active set has a long enough prompt.", "1")]
+    active_ids = ([tasks[0][0]] if resolved else []) + [f"gen:{i}" for i in range(active - resolved)]
+    world = catalog_world(tmp_path, tasks, active_ids)
+    world.register(1, 0.3)
+    record = world.round()
+    entry = record.decision.entries[0]
+    assert record.decision.winner is None and entry.status == LOST and entry.charged
+    assert entry.reason == "anti-recitation index is unusable"
+    log = capsys.readouterr().err
+    assert f"anti-recitation: unusable index (active={active}, resolved={resolved}, skipped={active - resolved})" in log
+    assert "failed open" not in log
+    assert world.controller._recite_cache is None
+
+
+@pytest.mark.parametrize("unresolvable", [None, KeyError("missing")])
+def test_unresolvable_task_results_and_errors_are_skipped(tmp_path, unresolvable):
+    world = SimWorld(tmp_path, sim_params(recite_max_share=0.05))
+    tasks = pool_tasks(10)
+    pool = MathPool(tuple(Task(task_id, "math", problem, answer) for task_id, problem, answer in tasks), "pool")
+    if unresolvable is not None:
+        pool.task = lambda task_id: (_ for _ in ()).throw(unresolvable) if task_id == "t9" else MathPool.task(pool, task_id)
+    else:
+        pool.task = lambda task_id: None if task_id == "t9" else MathPool.task(pool, task_id)
+    world.controller.prompt_pool = pool
+    assert world.controller._recite_index().task_ids == [task[0] for task in tasks[:-1]]
+
+
+def test_no_active_pool_fails_crown_closed(tmp_path, capsys):
+    world = SimWorld(tmp_path, sim_params(recite_max_share=0.05))
+    world.register(1, 0.3)
+    entry = world.round().decision.entries[0]
+    assert entry.status == LOST and entry.charged and entry.reason == "anti-recitation index is unusable"
+    log = capsys.readouterr().err
+    assert "unusable index (no active pool is loaded; active=0, resolved=0, skipped=0)" in log
+    assert "failed open" not in log
+
+
+@pytest.mark.parametrize(("active", "resolved"), [(20, 0), (20, 1)])
+def test_unusable_index_fails_confirmation_unpaid(tmp_path, capsys, active, resolved):
+    world = catalog_world(tmp_path, pool_tasks(20))
+    first, _ = crowned(world)
+    capsys.readouterr()
+    active_ids = ([f"t{i}" for i in range(resolved)]) + [f"gen:{i}" for i in range(active - resolved)]
+    world.controller.prompt_pool = CatalogOnlyPool(pool_tasks(resolved), active_ids)
+    world.register(2, 0.0)
+    world.trainer.fail_hotkeys = {"hk2"}
+    record = world.round()
+    assert record.confirmation is not None and not record.confirmation.confirmed
+    assert record.confirmation.reason == "failed: anti-recitation index is unusable"
+    assert world.controller.state.kings == []
+    log = capsys.readouterr().err
+    assert f"anti-recitation: unusable index (active={active}, resolved={resolved}, skipped={active - resolved})" in log
+    assert "failed open" not in log
 
 
 def crowned(world):

@@ -24,7 +24,7 @@ python v2/miner/live_pool.py --out tasks.jsonl
 
 2. **Fetch the live helper's current pool.** Run `python v2/miner/live_pool.py --out tasks.jsonl`. It refreshes mutable pointers, verifies the active bytes, and reuses only verified immutable reserve-shard bytes. Refetch for the next round even if your task selection does not change.
 
-3. **Generate rollouts and build batch JSON.** The reference rollout generator [`miner/kit/generate.py`](../miner/kit/generate.py) defaults to the live pool. Its output is rollout JSONL, not an upload file: transform it into the official batch JSON below. **Do not assume legacy `make_batch.py` supports the live-pool/current-v2 contract.**
+3. **Generate rollouts and build batch JSON.** The reference rollout generator [`miner/kit/generate.py`](../miner/kit/generate.py) defaults to the live pool. It picks a random seed and prints it unless `--seed` is set. Its output is rollout JSONL, not an upload file: transform it into the official batch JSON below. **Do not assume legacy `make_batch.py` supports the live-pool/current-v2 contract.**
 
    ```bash
    python miner/kit/generate.py --head /path/to/current-head --url http://127.0.0.1:8000 --tasks 'gen:42,math:9' --out rollouts.jsonl
@@ -52,9 +52,9 @@ python v2/miner/live_pool.py --out tasks.jsonl
 
 6. **Read file verdicts with the round phase.** Waiting-file checks happen while **IDLE means no round is open**, and files are checked again when a round takes entries. The validator does **not** check waiting files while a round is **RUNNING**. Mid-round verdicts describe the previous snapshot: identify it with `queue.files_checked_at`, each row's `checked_at` and `batch_sha256`, rather than assuming your latest PUT was checked.
 
-7. **Crown only above the live threshold.** The eligible candidate with the highest delta wins, subject to the live symmetric crown gate: delta above the published tie tolerance and strict **`z > z_bar`**. The currently live **`z_bar = 0.5`**, but it can change. Read it from live params using the snippet below.
+7. **Crown only above the live crown bar.** The eligible candidate with the highest delta wins, subject to the live symmetric crown gate: delta above the published tie tolerance and strict **`z > crown bar`**. The crown bar is `params.z_crown` when present and not null (currently live: **1.5**), otherwise `params.z_bar`; `z_bar` is the confirmation bar only. Both are live parameters and can change, so derive them from live params using the snippet below.
 
-8. **Require next-round paired confirmation for payment.** The crown is applied and served immediately, but payout waits. The next round compares parent and new head with fresh paired rollouts on a shared draw. Only a successful fresh comparison, with both the recorded crown-round and fresh paired z requirements satisfied, is confirmed and paid. Crown-round winner outcomes do not replace the fresh comparison.
+8. **Require next-round paired confirmation before merging and payment.** The crown is not merged or served as the new head until the next round confirms it. Miners train on and are judged against the unchanged head until then. The next round compares parent and candidate with fresh paired rollouts on a shared draw. Only a successful fresh comparison, with both the recorded crown-round and fresh paired strict `z > z_bar` requirements satisfied, is confirmed, merged and paid. Crown-round winner outcomes do not replace the fresh comparison.
 
 9. **Track confirmed kings and weights.** Only confirmed kings whose winning hotkeys remain registered split weight equally. Confirmation pays no backpay. One writer attempts weights on the hourly cadence in `params.weights_cadence_s`; a failed chain/state read preserves the last valid weights. There is no burn or owner-only fallback. Canonical winner statistics are [`https://affine.io/public/winner-stats.json`](https://affine.io/public/winner-stats.json); [`https://affine.io/winner-stats.json`](https://affine.io/winner-stats.json) serves the same bytes.
 
@@ -65,7 +65,7 @@ Use the `v2` source, Python 3.12 and a clean virtual environment. From the repos
 ```bash
 git clone https://github.com/AffineFoundation/affine
 cd affine
-git checkout v2
+git switch v2
 python3.12 -m venv .venv
 source .venv/bin/activate
 python -m pip install -e './v2[miner,envs,links,chain]'
