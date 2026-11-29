@@ -14,14 +14,14 @@ from sn120_v2.journal import JOURNAL_FILE, read_journal
 from sn120_v2.params import Params, load_params
 from sn120_v2.payout import paid_set
 from sn120_v2.public import confirmation_stats, snapshot, winner_stats
-from sn120_v2.publisher import MERGE_AFTER_CONFIRM_CHANGELOG, StorePublisher, check_pair, contract, head_now_preview, render
+from sn120_v2.publisher import MERGE_AFTER_CONFIRM_CHANGELOG, StorePublisher, check_pair, contract, head_now_preview, render, show
 from sn120_v2.sim import SimWorld, sim_params
 from sn120_v2.state import CONFIRMATION_RESOLVED, CROWN_DEFERRED, HEAD_APPLIED, HEAD_FOLDED, HEAD_REVERTED, load
 from sn120_v2.types import PendingKing
 
 LIVE = Path(__file__).parent / "fixtures" / "live_params_92676f30.json"
 CHANGELOG = ("A crown (z > z_crown) is not merged into the head until its LoRA passes a fresh paired re-test in the next round "
-             "(z >= z_bar). Until then miners train on and are judged against the unchanged head. A crown that fails confirmation "
+             "(z > z_bar). Until then miners train on and are judged against the unchanged head. A crown that fails confirmation "
              "is discarded and never touches the head; a legacy unconfirmed fold that fails is reverted. Only confirmed crowns are merged and paid.")
 
 
@@ -248,10 +248,35 @@ def test_contract_llms_and_changelog_state_the_rule_only_when_on(tmp_path):
     text = " ".join(llms.decode().split())
     assert " ".join(MERGE_AFTER_CONFIRM_CHANGELOG[0].split()) in text and "| `merge_after_confirm` | yes |" in text
     assert "is not merged into the head" in text
+    assert "The winner becomes a pending crown and is not merged into the head" in text
+    assert f"The crown is not merged until next round's fresh paired confirmation passes with strict `z > {show(on.z_bar)}`" in text
+    assert "only a confirmed crown is merged and paid" in text
+    assert "crown at most one winner as pending; merge it only after next-round confirmation" in text
+    assert "looks drop no one on this gate" not in text  # the simulation uses the field-median gate, which keeps early drops
+    assert "An early look can only drop" in text
+    assert "It picks a random seed and prints it unless `--seed` is set" in text
+    assert "cd affine && git switch v2" in text
+    assert "git checkout v2" not in text and "(z >= z_bar)" not in text
     assert json.loads(mining)["contract"]["crown_confirmation"]["merge_rule"] == "after_confirmation"
     plain = SimWorld(tmp_path / "off", off)
     mining_off, llms_off = render(snapshot(plain.controller.state, off, plain.clock()), "https://example.org")
+    off_text = " ".join(llms_off.decode().split())
     assert MERGE_AFTER_CONFIRM_CHANGELOG[0] not in llms_off.decode() and "merge_after_confirm" not in llms_off.decode()
+    assert "The winner is applied to the head now and payout waits" in off_text
+    assert "The crown is applied now but paid only after next round's fresh paired confirmation" in off_text
+    assert "(5) apply at most one winner" in off_text
+    assert "The crown is not merged until" not in off_text
+
+
+def test_no_confirmation_says_applied_and_paid_now(tmp_path):
+    params = sim_params()
+    world = SimWorld(tmp_path, params)
+    _, llms = render(snapshot(world.controller.state, params, world.clock()), "https://example.org")
+    text = " ".join(llms.decode().split())
+    assert "The winner is applied to the head and its miner becomes a king" in text
+    assert "The current params apply and pay a crown without a separate next-round confirmation" in text
+    assert "payout waits for the next round" not in text
+    assert "The crown is not merged until" not in text
 
 
 def test_head_now_preview_drops_rows_after_a_revert_target():
