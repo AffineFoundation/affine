@@ -255,7 +255,7 @@ ANCHOR_RULE_CHANGELOG = (
 RULE_CHANGELOG += ANCHOR_RULE_CHANGELOG
 
 MERGE_AFTER_CONFIRM_CHANGELOG = (
-    "- 2026-11-28 / `merge_after_confirm` / A crown (z > z_crown) is not merged into the head until its LoRA passes a fresh paired re-test in the next round (z >= z_bar). Until then miners train on and are judged against the unchanged head. A crown that fails confirmation is discarded and never touches the head; a legacy unconfirmed fold that fails is reverted. Only confirmed crowns are merged and paid.",
+    "- 2026-11-28 / `merge_after_confirm` / A crown (z > z_crown) is not merged into the head until its LoRA passes a fresh paired re-test in the next round (z > z_bar). Until then miners train on and are judged against the unchanged head. A crown that fails confirmation is discarded and never touches the head; a legacy unconfirmed fold that fails is reverted. Only confirmed crowns are merged and paid.",
 )
 MERGE_AFTER_CONFIRM_EXPLANATION = (
     "A crown (z > z_crown) is not merged into the head until its LoRA passes a fresh paired re-test in the next round. "
@@ -1114,7 +1114,8 @@ def _state_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         ] if params.null_samples_per_task is not None else [
             "  null M and every LoRA use the same tasks and seeds;",
         ]),
-        "  (5) apply at most one winner; (6) publish; (7) start again. Batches cannot use advance knowledge of",
+        "  (5) " + ("crown at most one winner as pending; merge it only after next-round confirmation"
+                   if params.merge_after_confirm else "apply at most one winner") + "; (6) publish; (7) start again. Batches cannot use advance knowledge of",
         "  the entropy, round seed or training seeds to target a particular draw or initialization.",
         "",
         *_round_time_lines(params),
@@ -1420,6 +1421,7 @@ def _rollout_lines(params: Params) -> list[str]:
         "- Live pool: sample from the official-active set shown in the start-here section, not the stale bundled active-list approximation.",
         "  `python v2/miner/live_pool.py --out tasks.jsonl` resolves verified base and reserve bodies and official stored prompts.",
         "  The reference `miner/kit/generate.py` defaults to that live pool; local mode requires explicit `--pool local`.",
+        "  It picks a random seed and prints it unless `--seed` is set.",
         "- Reward of a pool task: the official grade, 1.0 for a pass and 0.0 for every other result. Take it from the",
         "  grader itself, `sn120_v2.envs.math_grader.grade(task, output, capped).reward`, with `capped` true only for an",
         "  output that reached `params.max_output_tokens`. `task` is a `Task` or a mapping with string `task_id`, `slice`,",
@@ -1500,8 +1502,13 @@ def _onboarding_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
     else:
         crown = (f"strict `z > z_crown` (this snapshot: `z_crown={show(params.z_crown)}`, so `z > {show(params.z_crown)}`; "
                  "always reread the live value rather than treating it as permanent; confirmation uses `z_bar`)")
-    confirmation = (f"The crown is applied now but paid only after next round's fresh paired confirmation with `z > {show(params.z_bar)}`."
-                    if params.confirm_next_round else "The current params apply and pay a crown without a separate next-round confirmation.")
+    if params.merge_after_confirm:
+        confirmation = (f"The crown is not merged until next round's fresh paired confirmation passes with strict `z > {show(params.z_bar)}`. "
+                        "Miners train on and are judged against the unchanged head until then; only a confirmed crown is merged and paid.")
+    elif params.confirm_next_round:
+        confirmation = f"The crown is applied now but paid only after next round's fresh paired confirmation with `z > {show(params.z_bar)}`."
+    else:
+        confirmation = "The current params apply and pay a crown without a separate next-round confirmation."
     return [
         "## Start here: live-pool mining in nine steps",
         "",
@@ -1525,7 +1532,7 @@ def _onboarding_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         "   A mid-round verdict belongs to the previous snapshot: `queue.files_checked_at` and each row's `checked_at` identify it.",
         "6. **One entry per hotkey per round; no coldkey seat limit.** A charged hotkey needs a new hotkey/registration for another turn.",
         f"7. **Crown gate.** The eligible highest-delta candidate needs the published tie tolerance and {crown}.",
-        f"8. **Confirm before payment.** {confirmation} Only a confirmed crown is paid under the live confirmation rule.",
+        f"8. **Confirm before payment.** {confirmation}",
         "9. **Weights and public results.** Only confirmed, still-registered kings split weight equally; confirmation adds no backpay.",
         "   The sole writer follows the cadence in live params and preserves the last valid weights across chain/state failures.",
         f"   Canonical stats: `{base}/{layout.WINNER_STATS}`; byte-identical root alias: `{base}/{layout.WINNER_STATS_ALIAS}`.",
@@ -2060,10 +2067,14 @@ def _judging_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
             "  payout_status (paid for a confirmed king, otherwise unpaid) in round.json and mining.json's round/history confirmation",
             "  block, including unavailable or failed parent cases. parent_outcomes is public too; parent rollout archives are optional.",
         ] if params.confirm_next_round else []),
-        f"- Looks: scores are checked after {show(looks)} tasks. The win rule runs only at the last look. An early",
-        "  look can only drop a LoRA that can no longer reach the win bar: after a share t of the tasks, it is",
-        f"  dropped when (z + c) / sqrt(t) <= {show(params.z_bar)}. c comes from a Pocock-type alpha-spending function with",
-        f"  total level {show(params.drop_alpha)}. For this draw, a LoRA is dropped when z is at or below: {show(drops)}.",
+        *(["- Looks: scores are checked after " + show(looks) + " tasks. The win rule runs only at the last look. Argmax-symmetric has",
+           "  no early drops: looks drop no one on this gate."]
+          if params.crown_gate == "argmax_symmetric" else [
+              f"- Looks: scores are checked after {show(looks)} tasks. The win rule runs only at the last look. An early",
+              "  look can only drop a LoRA that can no longer reach the win bar: after a share t of the tasks, it is",
+              f"  dropped when (z + c) / sqrt(t) <= {show(params.z_bar)}. c comes from a Pocock-type alpha-spending function with",
+              f"  total level {show(params.drop_alpha)}. For this draw, a LoRA is dropped when z is at or below: {show(drops)}.",
+          ]),
         "- When the time limit of the round stops the scoring, the win rule runs on the tasks scored by then, with no",
         f"  further look. With fewer tasks than the first look, there is no decision: `{NOT_SCORED}` (section 3).",
         f"- If fewer than {show(params.min_cover)} of the rollouts of a LoRA resolve without an infrastructure error, its entry is",
@@ -2182,7 +2193,7 @@ def _replicate_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         "every argument, the fields of the report, and the complete list of what differs from the box.",
         "",
         "- Fresh clone, from the repository root: `git clone https://github.com/AffineFoundation/affine`, then",
-        "  `cd affine && git checkout v2`. " + LOCAL_INSTALL,
+        "  `cd affine && git switch v2`. " + LOCAL_INSTALL,
         "  Run each command below at that repository root; the editable install makes `sn120_v2` importable.",
         "  No secrets are needed for these public reads. N is the number of your GPUs.",
         f"- `{tool} compare --mining-json {mining} --gpus <N>` prints what differs between your machine and the box.",
@@ -2308,6 +2319,13 @@ def llms_text(doc: Mapping[str, Any]) -> str:
     numbers = [(f"`{f.name}`", getattr(params, f.name)) for f in dataclasses.fields(params)
                if not f.name.startswith("_") and f.name != "recipe" and not (f.name in Params.LEFT_OUT_AT_DEFAULT and (f.name == "null_samples_per_task" or f.name == "min_kl_tok" or f.name.startswith("rotation_") or f.name == "confirm_next_round" or f.name == "merge_after_confirm" or f.name == "z_crown" or f.name in ("recite_max_share", "max_kl_tok")) and getattr(params, f.name) == f.default) and not (f.name.startswith("anchor_") and params.anchor_n == 0)]
     url = doc["contract"]["public_url"]
+    if params.merge_after_confirm:
+        winner_action = ("The winner becomes a pending crown and is not merged into the head until next round's fresh paired confirmation passes. "
+                         "Only confirmed crowns are merged and paid.")
+    elif params.confirm_next_round:
+        winner_action = "The winner is applied to the head now and payout waits for the next round's fresh paired sample-mean confirmation. Only confirmed kings earn."
+    else:
+        winner_action = "The winner is applied to the head and its miner becomes a king. Only kings earn."
     where, pair = url or "<the public address>", [key.rsplit("/", 1)[-1] for key in (layout.LLMS_TXT, layout.MINING_JSON)]
     lines = [
         "# Affine (Bittensor SN120) v2: the miner contract",
@@ -2325,11 +2343,10 @@ def llms_text(doc: Mapping[str, Any]) -> str:
         ] if params.null_samples_per_task is not None else [
             "round and a null copy of M are scored on the same public tasks with the same seeds. At most one LoRA wins,",
         ]),
-        f"and only if it beats M by more than the tie tolerance" + (f" and has z strictly above {show(params.crown_bar)}. " if params.crown_gate == "argmax_symmetric" and params.crown_bar > 0 else ". ") + "The winner is applied to the head and"
+        f"and only if it beats M by more than the tie tolerance" + (f" and has z strictly above {show(params.crown_bar)}." if params.crown_gate == "argmax_symmetric" and params.crown_bar > 0 else ".")
         if params.crown_gate == "argmax_symmetric" else
-        f"and only if it beats M by more than {show(params.z_bar)} standard error. The winner is applied to the head and",
-        "its miner becomes a king. Only kings earn." if not params.confirm_next_round else
-        "payout waits for the next round's fresh paired sample-mean confirmation. Only confirmed kings earn.",
+        f"and only if it beats M by more than {show(params.z_bar)} standard error.",
+        winner_action,
         "",
         *_onboarding_lines(doc, params),
         "## 1. Network and head",

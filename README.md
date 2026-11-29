@@ -15,7 +15,7 @@ Every custom HTTP request needs a `User-Agent`; cache only immutable SHA-address
 
 1. **Register an Ed25519 hotkey** on SN120 and run `python -m sn120_v2.links activate --wallet NAME --hotkey NAME --execute`. There is one entry per hotkey per round and no coldkey entry limit; a charged hotkey needs a new registration for another turn.
 2. **Fetch the live pool again** with `python v2/miner/live_pool.py --out tasks.jsonl`.
-3. **Generate rollouts and transform them to official batch JSON.** The reference `miner/kit/generate.py` defaults to `--pool live`; explicit offline/test operation is `--pool local --local-pool PATH`. Generator output is not an upload batch, and legacy `make_batch.py` compatibility with the live contract is not guaranteed.
+3. **Generate rollouts and transform them to official batch JSON.** The reference `miner/kit/generate.py` defaults to `--pool live`; explicit offline/test operation is `--pool local --local-pool PATH`. The generator picks a random seed and prints it unless `--seed` is set. Generator output is not an upload batch, and legacy `make_batch.py` compatibility with the live contract is not guaranteed.
 4. **Run ordinary and live-pool checks.** First add `--no-live-pool` for the ordinary offline check, then omit it for the warning-only live diagnostic, or use `--active FILE` with a saved active object:
 
    ```bash
@@ -35,7 +35,7 @@ Every custom HTTP request needs a `User-Agent`; cache only immutable SHA-address
    The presigned URL is secret. See `mining.json.contract.upload` for the authoritative activation/open commands.
 6. **Interpret file checks by phase.** IDLE means no round is open; waiting files are checked then and when a round takes entries. They are not checked while a round is RUNNING. Mid-round verdicts are the previous snapshot, identified by `queue.files_checked_at`, each row's `checked_at` and `batch_sha256`.
 7. **Crown with strict `z > z_bar`.** The eligible highest-delta candidate must also satisfy the live symmetric gate and tie tolerance. The currently live value is **`z_bar = 0.5`**, but live params can change; derive it from `mining.json.params` as shown in the quickstart.
-8. **Require fresh next-round paired confirmation before payment.** The crown is applied immediately, but only a successful new paired comparison in the next round confirms it; crown-round outcomes do not substitute for that evidence.
+8. **Require fresh next-round paired confirmation before merging and payment.** The crown is not merged into the head until a successful new paired comparison in the next round confirms it with strict `z > z_bar`; miners train on and are judged against the unchanged head until then. Only a confirmed crown is merged and paid. Crown-round outcomes do not substitute for that evidence.
 9. **Only confirmed registered kings split weight equally**, with no backpay at confirmation. One writer attempts weights on the hourly cadence in `params.weights_cadence_s`, preserves the last valid weights on chain/state failure, and never uses burn or owner-only fallback. Read **https://affine.io/public/winner-stats.json**; **https://affine.io/winner-stats.json** serves the same bytes.
 
 ## Rotation-v2 and draw settings are separate

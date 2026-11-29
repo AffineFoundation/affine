@@ -286,7 +286,7 @@ class Params(Record):
     calibration_tol: float = 0.003  # multi-box guard on the null-M rate
     confirm_next_round: bool = False  # apply a crown now; pay it only after a fresh paired win in the next round
     # With confirm_next_round: a crown is not merged into the head until its LoRA passes the next round's fresh paired
-    # re-test on the unchanged head (z >= z_bar). A crown that fails is discarded. Omitted from JSON while false.
+    # re-test on the unchanged head (z > z_bar). A crown that fails is discarded. Omitted from JSON while false.
     merge_after_confirm: bool = False
     min_kl_seq: float = 0.0  # minimum mean KL(new||head) per sampled rollout; 0 = off
     min_kl_tok: float = 0.0  # minimum summed KL divided by measured completion tokens; 0 = off

@@ -122,6 +122,8 @@ def test_publisher_renders_argmax_rule(tmp_path):
     assert "There are no minimum-signal or update-norm floors" in text
     assert "Merged evaluation is unchanged." in text
     assert "Early drops are disabled" in text
+    assert "looks drop no one on this gate" in text
+    assert "An early look can only drop" not in text and "For this draw, a LoRA is dropped when" not in text
     assert "anti-gaming pre-filters, not z gates" in " ".join(text.split())
     assert "mean pass rate is the HT-weighted mean of per-task pass rates" in " ".join(text.split())
     assert "each king task rate is the mean of its null runs" in " ".join(text.split())

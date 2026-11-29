@@ -30,7 +30,7 @@ Install from a fresh clone of the branch `v2`, at the **repository root**, in a 
 ```bash
 git clone https://github.com/AffineFoundation/affine
 cd affine
-git checkout v2
+git switch v2
 python3.12 -m venv .venv
 source .venv/bin/activate
 python -m pip install -e './v2[gpu,envs,r2]'
