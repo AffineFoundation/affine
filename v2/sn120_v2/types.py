@@ -233,9 +233,14 @@ class Draw(Record):
     # Anchors (``sn120_v2.anchors``): retired easy tasks interleaved into ``task_ids`` with weight 1.0. They are
     # evaluated like any task but never enter delta, IRT, rotation or confirmation. ``anchor_p`` is the measured
     # head record pass rate of each anchor at open. Omitted while empty: every earlier draw keeps its JSON and digest.
-    LEFT_OUT_AT_DEFAULT = ("anchor_ids", "anchor_p")
+    # King prior (``sn120_v2.king_prior``): the same king's earlier sealed null-M outcomes per task, aligned with
+    # ``task_ids`` (0/0 where there is none; anchors are always 0/0). Pinned at open, before any fresh sample.
+    # Crown scoring pools them into the king's per-task rate. Omitted while empty, like the anchors.
+    LEFT_OUT_AT_DEFAULT = ("anchor_ids", "anchor_p", "king_prior_passes", "king_prior_rollouts")
     anchor_ids: tuple[str, ...] = ()
     anchor_p: tuple[float, ...] = ()
+    king_prior_passes: tuple[int, ...] = ()
+    king_prior_rollouts: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
         _need(len(self.task_ids) >= 1, "a draw needs at least one task")
@@ -247,6 +252,18 @@ class Draw(Record):
               "anchors must be distinct tasks of the draw")
         _need(len(self.anchor_ids) < len(self.task_ids), "a draw needs at least one gate task besides its anchors")
         _need(all(math.isfinite(p) and 0.0 <= p <= 1.0 for p in self.anchor_p), "anchor record pass rates must be in [0, 1]")
+        passes, rollouts = self.king_prior_passes, self.king_prior_rollouts
+        _need((not passes and not rollouts) or (len(passes) == len(rollouts) == len(self.task_ids)),
+              "a king prior needs one pass count and one rollout count per task")
+        _need(all(type(n) is int for n in passes + rollouts), "king prior counts must be integers")
+        _need(all(0 <= a <= b for a, b in zip(passes, rollouts)), "king prior passes must be between 0 and its rollouts")
+        if rollouts and self.anchor_ids:
+            anchors = set(self.anchor_ids)
+            _need(all(r == 0 for t, r in zip(self.task_ids, rollouts) if t in anchors), "anchors carry no king prior")
+
+    @property
+    def has_king_prior(self) -> bool:
+        return any(self.king_prior_rollouts)
 
 
 @dataclass(frozen=True)
@@ -570,7 +587,8 @@ class Score(Record):
     """One LoRA against the king, with optional field-relative final-look measurements."""
 
     LEFT_OUT_AT_DEFAULT = ("field_delta", "field_se", "field_z", "anchor_delta", "anchor_se", "anchor_z",
-                           "anchor_n_scored", "anchor_king_pass", "anchor_entry_pass", "anchor_check")
+                           "anchor_n_scored", "anchor_king_pass", "anchor_entry_pass", "anchor_check",
+                           "null_pooled_pass_rate")
 
     n_tasks: int  # tasks this LoRA was scored on
     delta: float  # weighted mean of (LoRA pass rate - null M pass rate) per task
@@ -594,6 +612,9 @@ class Score(Record):
     anchor_king_pass: float | None = None
     anchor_entry_pass: float | None = None
     anchor_check: str = ""  # "passed", "vetoed" or "not evaluated: ..." (fail-open)
+    # With a king prior pinned in the draw: the weighted king rate the delta used (fresh samples pooled with the
+    # prior). ``null_pass_rate`` stays the fresh-only mean. None when the draw has no prior.
+    null_pooled_pass_rate: float | None = None
 
 
 @dataclass(frozen=True)
@@ -641,8 +662,11 @@ class RoundDecision(Record):
     null_cap_rate: float
     reason: str = ""
     # Public evidence only: keeper/dropped identities, SHA, stage, similarity and first_seen; never batch content.
-    LEFT_OUT_AT_DEFAULT = ("duplicate_clusters",)
+    LEFT_OUT_AT_DEFAULT = ("duplicate_clusters", "king_luck_z")
     duplicate_clusters: tuple[dict[str, Any], ...] = ()
+    # Diagnostic only (never changes a decision): how far the fresh king samples sit from the pinned king prior on
+    # the gate tasks that have one, in standard errors. None when the draw has no prior.
+    king_luck_z: float | None = None
 
     def __post_init__(self) -> None:
         winners = [entry.queue_pos for entry in self.entries if entry.status == WINNER]

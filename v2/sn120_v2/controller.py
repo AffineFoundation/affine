@@ -46,6 +46,7 @@ from .dedup import cluster_entries, cluster_past_kings, normalized_rollouts, sta
 from .errors import BatchRejected, ConfigError, HeadMismatchError, InfraError, LeaseError, V2Error, VerifyError
 from .headlog import apply_lora, fold_due, fold_head, genesis_head, lora_ref
 from .journal import JOURNAL_FILE, Journal, pull
+from .king_prior import eligible_prior_rounds, king_prior, with_king_prior
 from .judging import check_result, decide, duplicate_decision, legacy_parent_one_sample, score_confirmation
 from .params import GenesisSpec, Params
 from .payout import payees
@@ -735,6 +736,8 @@ class Controller:
                 else self.sampler.draw(head, round_seed, params.n_tasks))
         # The gate draw above is unchanged. Anchors are additional tasks, chosen from the same round seed.
         draw = self._with_anchors(draw, excluded)
+        # The king prior is pinned here, before any ticket exists and so before any fresh sample of this round.
+        draw = self._with_king_prior(draw, head.version_id)
         self._store_snapshot(draw.snapshot_id)
         tickets, leases = [], []
         for index, block in enumerate(split_among_boxes(picked.entries, len(boxes))):
@@ -755,6 +758,38 @@ class Controller:
         log_time(f"open: round {round_id} is open, {len(picked.entries)} seats. From the file check to here", started)
         self._after(f"open: the public files of round {round_id}", self._publish, now, PUBLISH)
         return tickets
+
+    def _with_king_prior(self, draw: Draw, head_version_id: str) -> Draw:
+        """Pin the king's earlier sealed null-M outcomes on this draw's gate tasks (``sn120_v2.king_prior``).
+
+        Off, or nothing eligible: the draw itself. Any read failure opens the round with an empty prior, as when off.
+        """
+        params = self.params
+        if params.king_pool_max <= 0:
+            return draw
+        try:
+            sources = []
+            identity = params.pool_identity_hash()
+            for record in eligible_prior_rounds(self.state.rounds, head_version_id, params.king_pool_from_round):
+                for lease in record.leases:
+                    key = layout.sealed_result(record.round_id, lease.lease_id)
+                    if lease.status != "done" or not self.store.exists(key):
+                        continue
+                    ticket = self._ticket(record, lease)
+                    result = get_record(self.store, key, BoxResult)
+                    if lease.result_digest and result.digest() != lease.result_digest:
+                        raise VerifyError(f"the sealed result of lease {lease.lease_id} does not match the journal")
+                    if (ticket.head.version_id, ticket.params.pool_identity_hash(), result.head_version_id, result.ticket_digest) != \
+                            (head_version_id, identity, head_version_id, ticket.digest()):
+                        continue
+                    if result.null_outcomes:
+                        sources.append((ticket.draw, result.null_outcomes))
+            passes, rollouts = king_prior(draw.task_ids, draw.anchor_ids, sources, params.king_pool_max)
+        except Exception as exc:  # noqa: BLE001 - fail-open: never block a round on the prior
+            print(f"round open: king prior unavailable, opening without it ({type(exc).__name__}: {exc})",
+                  file=sys.stderr, flush=True)
+            return draw
+        return with_king_prior(draw, passes, rollouts)
 
     def _with_anchors(self, draw: Draw, excluded: frozenset[str]) -> Draw:
         """Add the round's anchors (``sn120_v2.anchors``) to the gate draw. Off, or without a pool: the draw itself."""

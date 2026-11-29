@@ -145,7 +145,12 @@ def gate_draw(draw: Draw) -> Draw:
     if not draw.anchor_ids:
         return draw
     keep = gate_positions(draw)
-    return Draw(draw.snapshot_id, draw.round_seed, tuple(draw.task_ids[i] for i in keep), tuple(draw.weights[i] for i in keep))
+    prior = {}
+    if draw.king_prior_rollouts:
+        prior = dict(king_prior_passes=tuple(draw.king_prior_passes[i] for i in keep),
+                     king_prior_rollouts=tuple(draw.king_prior_rollouts[i] for i in keep))
+    return Draw(draw.snapshot_id, draw.round_seed, tuple(draw.task_ids[i] for i in keep), tuple(draw.weights[i] for i in keep),
+                **prior)
 
 
 def gate_outcomes(draw: Draw, texts: Sequence[str]) -> tuple[str, ...]:

@@ -23,6 +23,17 @@ therefore remains correct with the averaged king. It has no
 finite-population term, so it is slightly on the safe side. With equal
 weights it is the paired standard error: sd(d) / sqrt(n).
 
+King prior (``king_pool_max`` > 0, crown scoring only). The draw may pin,
+at open and before any fresh sample exists, the same king's earlier sealed
+null-M outcomes per gate task (same head version, same params apart from the pool settings; see
+``sn120_v2.king_prior``): a_t passes in m_t rollouts. Crown scoring then
+uses the pooled king rate (fresh passes_t + a_t) / (k + m_t) in d_t. The
+prior is fixed before the round and independent of every fresh sample, so
+it only lowers Var(king_t); the design-based se of the realised d_t above
+stays valid. Everything else stays fresh-only: the reported null pass rate,
+the cap-hit and cover checks, the anchor check, the field gate, IRT and
+rotation updates, calibration across boxes and ``score_confirmation``.
+
 Win rule. A LoRA is eligible when it was scored on every task, z is strictly
 above the crown bar (``params.crown_bar``: ``z_crown`` when set, else ``z_bar``),
 and its cap-hit rate is not above
@@ -75,6 +86,7 @@ from .types import (
     SKIP,
     WINNER,
     BoxResult,
+    Draw,
     KL_FIELDS,
     EntryDecision,
     EntryResult,
@@ -240,23 +252,66 @@ def _with_field_gate(
     )
 
 
+def king_prior_of(draw: Draw) -> tuple[Sequence[int], Sequence[int]] | None:
+    """The draw's pinned king prior as (passes, rollouts) aligned with ``task_ids``; None without one."""
+    return (draw.king_prior_passes, draw.king_prior_rollouts) if draw.has_king_prior else None
+
+
+def pooled_king_rates(null_outcomes: Sequence[str], n: int,
+                      king_prior: tuple[Sequence[int], Sequence[int]] | None) -> list[float]:
+    """Per-task king rate: fresh passes pooled with the pinned prior, (passes + a_t) / (k + m_t)."""
+    if king_prior is None:
+        return pass_rates(null_outcomes, n)
+    prior_passes, prior_rollouts = king_prior
+    _need(len(prior_passes) >= n and len(prior_rollouts) >= n, "the king prior must cover every scored task")
+    k = len(null_outcomes)
+    return [(sum(text[t] == PASS for text in null_outcomes) + prior_passes[t]) / (k + prior_rollouts[t]) for t in range(n)]
+
+
+def king_luck_z(weights: Sequence[float], null_outcomes: Sequence[str],
+                king_prior: tuple[Sequence[int], Sequence[int]] | None) -> float | None:
+    """Diagnostic: (fresh king mean - prior mean) / se over the scored tasks that have a prior.
+
+    With p_t the prior rate, se = sqrt(sum w_t^2 p_t (1 - p_t) (1/k + 1/m_t)) / sum w_t. None without a prior
+    task in the scored prefix; 0.0 when that se is 0 (the module's z convention).
+    """
+    if king_prior is None or not null_outcomes:
+        return None
+    n, k = scored_prefix(null_outcomes), len(null_outcomes)
+    prior_passes, prior_rollouts = king_prior
+    tasks = [t for t in range(n) if prior_rollouts[t] > 0]
+    if not tasks:
+        return None
+    fresh = pass_rates(null_outcomes, n)
+    w = [weights[t] for t in tasks]
+    p = [prior_passes[t] / prior_rollouts[t] for t in tasks]
+    diff = weighted_mean(w, [fresh[t] for t in tasks]) - weighted_mean(w, p)
+    var = math.fsum(wt * wt * pt * (1.0 - pt) * (1.0 / k + 1.0 / prior_rollouts[t]) for wt, pt, t in zip(w, p, tasks))
+    se = math.sqrt(var) / math.fsum(w)
+    return diff / se if se > 0 else 0.0
+
+
 def score_entry(
     weights: Sequence[float],
     null_outcomes: Sequence[str],
     lora_outcomes: Sequence[str],
     params: Params,
     n_total: int | None = None,
+    king_prior: tuple[Sequence[int], Sequence[int]] | None = None,
 ) -> Score:
     """Score one LoRA against null M on the tasks the LoRA was run on.
 
     ``n_total`` is the size of the full draw. Leave it out to score a part
     of the draw at an early look: then the entry is never eligible.
+    ``king_prior`` (passes, rollouts), aligned with ``weights``, pools the
+    king's pinned earlier samples into its per-task rate for delta only.
     """
     n = scored_prefix(lora_outcomes)
     _need(n >= 1, "a scored entry needs at least one scored task")
     w = weights[:n]
     lora, null = pass_rates(lora_outcomes, n), pass_rates(null_outcomes, n)
-    delta, se = estimate(w, [a - b for a, b in zip(lora, null)])
+    king = pooled_king_rates(null_outcomes, n, king_prior)
+    delta, se = estimate(w, [a - b for a, b in zip(lora, king)])
     z = delta / se if se > 0 else 0.0
     cap_rate, null_cap_rate = code_share(lora_outcomes, CAP, n), code_share(null_outcomes, CAP, n)
     reasons = []
@@ -286,6 +341,7 @@ def score_entry(
         cover=1.0 - code_share(lora_outcomes, ERROR, n),
         eligible=not reasons,
         reasons=tuple(reasons),
+        null_pooled_pass_rate=None if king_prior is None else weighted_mean(w, king),
     )
 
 
@@ -400,6 +456,8 @@ def check_result(ticket: RoundTicket, result: BoxResult) -> None:
             _need(scored_prefix(result.parent_outcomes) == n and len(result.null_outcomes) == params.null_samples
                   and scored_prefix(result.null_outcomes) == n,
                   "parent and new-head null must complete the same full fresh draw")
+    _need(not draw.king_prior_rollouts or (params.king_pool_max > 0 and max(draw.king_prior_rollouts) <= params.king_pool_max),
+          "a king prior needs king_pool_max and at most king_pool_max prior rollouts per task")
     look_sizes = params.look_sizes(n)
     for seat, entry in zip(ticket.entries, result.entries):
         what = f"entry {entry.queue_pos}"
@@ -440,7 +498,7 @@ def check_result(ticket: RoundTicket, result: BoxResult) -> None:
               f"{what}: argmax_symmetric has no early drops" if params.crown_gate == "argmax_symmetric"
               else f"{what}: can only be dropped at an early look")
         _need(scored == look_sizes[look], f"{what}: dropped at look {look} but scored on {scored} tasks")
-        partial = score_entry(draw.weights, result.null_outcomes, entry.outcomes, params)
+        partial = score_entry(draw.weights, result.null_outcomes, entry.outcomes, params, king_prior=king_prior_of(draw))
         _need(drop_at_look(partial, look, n, params), f"{what}: the drop rule does not hold at look {look}")
 
 
@@ -502,6 +560,10 @@ def decide(
             problems.append(f"null M on {ticket.box_id}: only {cover:.3f} of rollouts resolved")
     if len(null_rates) > 1 and max(null_rates) - min(null_rates) > params.calibration_tol:
         problems.append("null-M pass rates differ between boxes by more than calibration_tol")
+    # Diagnostic only: the first box that scored null M, against the pinned prior.
+    luck = next((king_luck_z(draw.weights, null_view, king_prior_of(draw))
+                 for (_, result), null_view in zip(leases, null_views)
+                 if any(e.status == SCORED for e in result.entries)), None)
 
     rows: list[tuple[object, EntryResult, str, str, Score | None]] = []
     field_scores: list[tuple[int, Score, Sequence[str]]] = []
@@ -553,7 +615,7 @@ def decide(
             # At the round's time limit the box stops early. What it scored is then the whole test, by the same final rule.
             outcomes = gate_outcomes(first.draw, entry.outcomes)
             full = scored_prefix(null_view) if result.stopped_at_limit else n
-            score = score_entry(draw.weights, null_view, outcomes, params, n_total=full)
+            score = score_entry(draw.weights, null_view, outcomes, params, n_total=full, king_prior=king_prior_of(draw))
             first_look = params.look_sizes(n)[0]
             if params.anchor_n > 0:
                 anchor_inputs[seat.queue_pos] = (result.null_outcomes, entry.outcomes)
@@ -633,6 +695,7 @@ def decide(
         null_cap_rate=math.fsum(null_caps) / len(null_caps) if null_caps else 0.0,
         reason=why,
         duplicate_clusters=tuple(duplicate_clusters),
+        king_luck_z=luck,
     )
 
 
