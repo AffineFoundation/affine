@@ -432,7 +432,24 @@ def the_round(contract: Contract, *, round_id: str | None = None, round_file: st
     snapshot = read_json(irt_snapshot or contract.url(layout.irt_snapshot(view["irt_snapshot_id"])), "the IRT snapshot")
     if view.get("irt_snapshot_id") not in (None, snapshot.get("snapshot_id")):
         raise ConfigError(f"the round names snapshot {view['irt_snapshot_id']}; the snapshot given is {snapshot.get('snapshot_id')}")
-    draw = draw_from_snapshot(snapshot, str(view["round_seed"]), int(view.get("n_tasks") or contract.params.n_tasks))
+    published = view.get("draw")
+    if published is None and box_file is None and view.get("round_id"):
+        try:
+            published = read_json(contract.url(layout.round_file(str(view["round_id"]))), "the public round file").get("draw")
+        except InfraError:
+            # Older saved mining.json snapshots may not carry their public round file.
+            published = None
+    if published is not None:
+        try:
+            draw = Draw.from_dict(published)
+        except (KeyError, TypeError, ValueError, V2Error) as exc:
+            raise ConfigError(f"the published official draw is invalid: {type(exc).__name__}") from exc
+        if draw.snapshot_id != snapshot.get("snapshot_id") or draw.round_seed != str(view["round_seed"]):
+            raise ConfigError("the published official draw does not match the round seed and snapshot")
+    else:
+        if int(view.get("excluded_training_prompts") or 0) > 0:
+            raise ConfigError("this round excluded training questions; its official draw is required, not a seed-only reconstruction")
+        draw = draw_from_snapshot(snapshot, str(view["round_seed"]), int(view.get("n_tasks") or contract.params.n_tasks))
     n_draw = len(draw.task_ids)
     if first_tasks is not None:
         if not 1 <= first_tasks <= n_draw:

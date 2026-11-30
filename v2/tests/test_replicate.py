@@ -372,6 +372,19 @@ def test_the_draw_is_the_one_of_the_round(world):
         replicate.the_round(replicate.Contract.load(world.write(round=None)))
 
 
+def test_a_decontaminated_round_uses_its_published_draw_or_fails_closed(world):
+    official = dataclasses.replace(draw_from_snapshot(world.snapshot, "another-seed", 8), round_seed="seed-7")
+    view = world.view | {"excluded_training_prompts": 2}
+    world.write(round=view)
+    world.store = LocalStore(world.public)
+    world.store.put(layout.round_file(view["round_id"])[len("public/"):], json.dumps(view | {"draw": official.to_dict()}).encode())
+    the = replicate.the_round(replicate.Contract.load(str(world.tmp / "mining.json")))
+    assert the.draw == official and the.view["excluded_training_prompts"] == 2
+    (world.public / layout.round_file(view["round_id"])[len("public/"):]).unlink()
+    with pytest.raises(ConfigError, match="official draw is required"):
+        replicate.the_round(replicate.Contract.load(str(world.tmp / "mining.json")))
+
+
 def test_a_draw_with_a_removed_task_uses_the_archived_pool(world, monkeypatch):
     old = load_pool(POOL_V2_0_FILE, POOL_V2_0_SHA256)
     removed = next(task_id for task_id in old.task_ids if task_id not in POOL.task_ids)

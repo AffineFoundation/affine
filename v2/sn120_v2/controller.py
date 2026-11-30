@@ -623,6 +623,28 @@ class Controller:
                 continue
         return frozenset(excluded)
 
+    def _decontam_exclusions(self, entries: Sequence[Entry], parent: ParentEval | None) -> frozenset[str]:
+        """Union of per-entry capped, content-matched public ids after pool publication."""
+        from .decontam import CatalogIndex, batch_exclusions
+
+        pool = self.prompt_pool or self.pool
+        if pool is None:
+            return frozenset()
+        index = CatalogIndex(pool)
+        batches = [(entry.batch.uri, entry.batch.batch_sha256, entry.batch.n_prompts) for entry in entries]
+        if parent is not None:
+            batches.append((layout.winner_batch(parent.pending.crown_round_id), parent.pending.batch_sha256, None))
+        excluded = set()
+        for uri, expected, n_prompts in batches:
+            try:
+                raw = self.store.get(uri)
+                if sha256_hex(raw) != expected:
+                    raise VerifyError("a frozen training batch differs from its recorded sha256")
+                excluded.update(batch_exclusions(index, json.loads(raw), self.params.decontam_max_per_entry, n_prompts))
+            except Exception as exc:  # best-effort exclusion never prevents a round from opening
+                print(f"round open: training-prompt exclusion unavailable ({type(exc).__name__})", file=sys.stderr, flush=True)
+        return frozenset(excluded)
+
     def _freeze(self, reg: Registration, round_id: str) -> FrozenBatch | None:
         batch = self.admission.freeze(reg, round_id)
         if batch is None:
@@ -729,9 +751,11 @@ class Controller:
             self._rotation, self.sampler, rotation = self.pool.open_and_publish(round_id, snapshot, state, retagged_source=retagged_source)
             if snapshot.get("snapshot_id"):
                 self.store.put(layout.irt_snapshot(snapshot["snapshot_id"]), canonical_json(to_jsonable(snapshot)))
+        if params.decontam_max_per_entry > 0:
+            excluded = self._decontam_exclusions(picked.entries, parent)
         round_seed = make_round_seed(round_id, head.version_id, entropy)
         # No pending crown: retain the original three-argument call and byte-for-byte draw behavior.
-        draw = (self.sampler.draw(head, round_seed, params.n_tasks, excluded) if parent is not None
+        draw = (self.sampler.draw(head, round_seed, params.n_tasks, excluded) if parent is not None or params.decontam_max_per_entry > 0
                 else self.sampler.draw(head, round_seed, params.n_tasks))
         # The gate draw above is unchanged. Anchors are additional tasks, chosen from the same round seed.
         draw = self._with_anchors(draw, excluded)
