@@ -1,10 +1,10 @@
-# SN120 held-out gate: variance levers 1-3 (Jacob 2026-10-31 14:07 CR) - live from the first round opened after 2026-10-31 14:27 CR
+# SN120 held-out gate: variance levers 1-3 (Jacob 2026-10-31 20:07 UTC) - live from the first round opened after 2026-10-31 20:27 UTC
 
 Approved: "Go live with pooled sigma_run", "Go live with 8 candidate rollouts per task", "Go live with 2,000 tasks per round".
 Not done (not approved): lever 4 (mixed-difficulty draw), the solo-vs-parallel load-bias test. Bar unchanged: GREEN iff gain > 0,
 weighted z > 1.00 (strict), estimated cap-hit < 0.20, >= 100 kept tasks. Evidence: RA/20261031-variance-audit (README.md, summary.json).
 
-| | before | rounds opened after 14:27 CR |
+| | before | rounds opened after 20:27 UTC |
 |---|---|---|
 | tasks per round (n) | 1000 (~136 kept) | 2000 (~270 kept) |
 | candidate rollouts per kept task (k_cand) | 4 | 8 (j < 4 share block-1 request seeds, CRN) |
@@ -36,7 +36,7 @@ Revert: bash RA/20261031-variance-levers/revert.sh (closes a still-open new-rule
 Dry run of the revert path (copies only): MODE=dryrun bash revert.sh.
 
 ## 2026-11-01: watchdog auto-revert and re-arm
-- 14:06 CR: the watchdog reverted (new round r20261101T193112Z-32fa9510, block 0 = 2,000 tasks, not done 35 min after open);
+- 20:06 UTC: the watchdog reverted (new round r20261101T193112Z-32fa9510, block 0 = 2,000 tasks, not done 35 min after open);
   the round was closed unjudged (e483 -> RED not judged; that hotkey got a K1-GRANTS fresh turn).
 - Cause: not capacity. Block 0 generated all 8,000 samples in ~7 min and graded 1,999/2,000 tasks; one grade pool worker
   process died (math_verify's SIGALRM TimeoutException escaped inside sympy and killed the spawn pool worker), so
@@ -44,8 +44,8 @@ Dry run of the revert path (copies only): MODE=dryrun bash revert.sh.
   salvages (podctl finalize-run) a run that is not "running", so it never did. More tasks per block = more exposure.
   Possible fixes (not applied): gate-side finalize-run once a block has all samples generated and no grade progress for
   N min (partial salvage already passes min_cover); or a per-grade wall timeout on the pool futures in probe_worker.
-- 14:19 CR (Jacob 14:13 CR "Yes, re-arm the 2,000-task gate settings with the watchdog on"): activate_levers.sh
+- 20:19 UTC (Jacob 20:13 UTC "Yes, re-arm the 2,000-task gate settings with the watchdog on"): activate_levers.sh
   WAIT_EPOCH=484 installed at the e484 DECISION gap; the open round r20261101T200634Z-deb95f24 keeps n 1000 / k_cand 4 /
-  per-round sigma_run; rounds opened after 2026-11-01 14:19 CR use n 2000 / k_cand 8 / pooled sigma_run. Watchdog restarted (24 h).
+  per-round sigma_run; rounds opened after 2026-11-01 20:19 UTC use n 2000 / k_cand 8 / pooled sigma_run. Watchdog restarted (24 h).
 - Re-arm gotcha: activate_levers.sh does not clear state/REVERTED, and watchdog.py exits at start while it exists; move it
   aside before re-arming.

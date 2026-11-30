@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""SN120 K=1 per-UID service (affinevalidator, systemd --user affine-k1.service). Jacob t712u 2026-10-27 11:52 CR.
+"""SN120 K=1 per-UID service (affinevalidator, systemd --user affine-k1.service). Jacob t712u 2026-10-27 17:52 UTC.
 Every TICK seconds:
   1. chain snapshot (read-only Finney query: Keys + BlockAtRegistration for netuid 120) -> state/K1-CHAIN.json
      (the v8.2.9l lifecycle reads it at the seal to pick the turn; no chain call inside the lifecycle).
-  2. queue (v8.2.9q, Jacob t758u 2026-10-28 12:39 CR, teutonic.ai-style "register to submit"): a registration = (uid, hotkey,
+  2. queue (v8.2.9q, Jacob t758u 2026-10-28 18:39 UTC, teutonic.ai-style "register to submit"): a registration = (uid, hotkey,
      BlockAtRegistration); each registration gets ONE turn ever. Queue = unserved registrations (UID 0 excluded) by
      (registration block, uid). Published line (next QUEUE_N) = unserved registrations that had a ready batch (>= min_tasks
      distinct admitted tasks) at the LAST seal, in that order (a predictor; the seal decides). staged/K1.json
@@ -35,7 +35,7 @@ GRANTS = Path('/home/const/subnet120-rewrite/state/root-audits/20261023-toploc-c
 
 
 def open_grants(chain, ts):
-    """K1-GRANTS (Jacob 2026-10-30 19:30 CR), same rule as ff_lifecycle.open_grants/grant_rows: one fresh free-file turn per granted
+    """K1-GRANTS (Jacob 2026-10-31 01:30 UTC), same rule as ff_lifecycle.open_grants/grant_rows: one fresh free-file turn per granted
     hotkey, ahead of the queue, oldest RED epoch first; used only by a real turn (not by a skip); hotkey must be registered now."""
     g = rj(GRANTS) or {}
     if g.get('enabled') is not True: return []
@@ -59,17 +59,39 @@ def ff_state():
 B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
 
 
-def cr(ts=None):
+def utc(ts=None):
     ts = time.time() if ts is None else ts
-    return time.strftime('%Y-%m-%d %H:%M:%S CR (UTC-6)', time.gmtime(ts - 6 * 3600))
+    return time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(ts))
 
 
 def log(**kw):
-    kw['at'] = round(time.time(), 1); kw['at_cr'] = cr(kw['at']); print(json.dumps(kw, default=str), flush=True)
+    kw['at'] = round(time.time(), 1); kw['at_utc'] = utc(kw['at']); print(json.dumps(kw, default=str), flush=True)
+
+
+def public_json(value):
+    if isinstance(value, dict):
+        out = {k: public_json(v) for k, v in value.items() if not str(k).endswith(('_cr', '_at_utc'))}
+        for k, v in value.items():
+            if str(k).endswith(('_at_cr', '_at_utc')):
+                base = str(k).rsplit('_', 1)[0]
+                if base not in value:
+                    out[base] = public_json(v)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [public_json(v) for v in value]
+    if isinstance(value, str):
+        import re
+        from datetime import datetime, timedelta, timezone
+        m = re.fullmatch(r'(\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?::\d{2})?)(?: CR(?: \(UTC-6\))?| UTC)', value)
+        if m:
+            return int(datetime.fromisoformat(m[1]).replace(tzinfo=timezone(timedelta(hours=-6)) if value.endswith(' CR') or ' CR ' in value else timezone.utc).timestamp())
+    return value
 
 
 def wj(path, obj, mode=0o600):
-    path = Path(path); path.parent.mkdir(parents=True, exist_ok=True)
+    path = Path(path)
+    if mode == 0o644: obj = public_json(obj)
+    path.parent.mkdir(parents=True, exist_ok=True)
     t = path.with_name('.' + path.name + '.tmp'); fd = os.open(t, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
     with os.fdopen(fd, 'w') as f: f.write(json.dumps(obj, indent=1, sort_keys=True) + '\n')
     os.chmod(t, mode); os.replace(t, path)
@@ -103,7 +125,7 @@ def chain_snapshot():
     uids = {}
     for u, hk in keys.items():
         uids[str(int(u))] = dict(hotkey=str(hk), miner_hex=ss58_pub(str(hk)), reg_block=int(reg.get(u, 0)))
-    return dict(version='sn120-k1-chain-v1', netuid=NETUID, block=int(blk), taken_at=time.time(), taken_at_cr=cr(), n=n, uids=uids)
+    return dict(version='sn120-k1-chain-v1', netuid=NETUID, block=int(blk), taken_at=time.time(), taken_at_utc=utc(), n=n, uids=uids)
 
 
 def turns():
@@ -243,7 +265,7 @@ def verdicts(chain):
                 rec['signed_verdict'] = v; rec['regate'] = rg.get('note', 'operator re-gate'); v = rg['decision']; ev = rg.get('evaluated') or ev
             rec.update(verdict=v or ('timeout-promote' if pg.get('decision') == 'timeout-promote' else 'pending'),
                        candidate=dec.get('candidate'), z=ev.get('z'), n=ev.get('n'), cap=ev.get('c_cap_rate'),
-                       h_pass=ev.get('h_pass'), c_pass=ev.get('c_pass'), decided_at_cr=dec.get('decided_at_cr'))
+                       h_pass=ev.get('h_pass'), c_pass=ev.get('c_pass'), decided_at=dec.get('decided_at'))
             rec.update(pass_rates(e, dec, ev))   # 20261031 pt904u: pass rates for the held-out gate format too
             # t764u transparency: the trained task indices (filtered signed dispatch) + post-decision public artifacts
             kd = rj(d / 'TRAIN-DISPATCH-K1.json') or {}
@@ -290,7 +312,7 @@ def scores_doc(recs, chain, q):
         floor_info = dict(floor_applied=True, reason='no_k1_green_yet_last_good_pre_k1_scores', n=len(miners),
                           source=str(FLOOR), source_score_sha256=fl.get('score_sha256'))
     body = dict(version='sn120-k1-per-uid-live-v1', mode='live', live_weights=True, enabled=True,
-                generated_at=now, generated_at_cr=cr(now), netuid=NETUID,
+                generated_at=now, netuid=NETUID,
                 formula=dict(version='k1-last10-green-equal-v1',
                              text=('K=1 per-UID turns (Jacob t712u 2026-10-27). Each epoch trains one UID\'s batch. A turn whose candidate '
                                    'passes the promotion gate (GREEN: held-out gate (live from E271): GREEN only if the weighted per-task gain over the head is positive and weighted_z > 1.00 (strict), estimated cap-hit < 0.20 and >= 100 kept tasks; head and candidate scored on the same tasks of a private held-out probe set (4 seeded samples per task, shared seeds); from E296 the turn batch is not excluded; baseline revealed only after a GREEN or when the round closes (https://affine.io/gate.json rule)) earns. Weight = 1/N to each of '
@@ -325,7 +347,7 @@ def tick(state):
                 rollouts_per_task=[f.get('min_rollouts_per_task', 2), f.get('max_rollouts_per_task', 64)])
     recs = verdicts(chain)
     if rule == 'fewest-turns':
-        qpub = dict(version='sn120-k1-queue-v1', generated_at=now, generated_at_cr=cr(now), chain_block=chain['block'],
+        qpub = dict(version='sn120-k1-queue-v1', generated_at=now, chain_block=chain['block'],
                     enabled=f.get('enabled') is True, from_epoch=f.get('from_epoch'), next=q[:QUEUE_N], queue_length=len(q),
                     queue_rule=rule,
                     order_rule='(turns taken by this uid+hotkey, registration block, uid) ascending; UID 0 excluded; a turn counts when '
@@ -338,13 +360,13 @@ def tick(state):
         fs, lg = served(ts)
         shk = sorted({t.get('hotkey') for t in ts if t.get('hotkey')})
         hot = rule in ('hotkey-once', 'hotkey-registration-once')
-        qpub = dict(version='sn120-k1-queue-v2', generated_at=now, generated_at_cr=cr(now), chain_block=chain['block'],
+        qpub = dict(version='sn120-k1-queue-v2', generated_at=now, chain_block=chain['block'],
                     enabled=f.get('enabled') is True, from_epoch=f.get('from_epoch'), queue_rule=rule,
                     queue_rule_from_epoch=f.get('queue_rule_from_epoch'),
                     next=line[:QUEUE_N], queue_length=len(line), readiness_epoch=se,
                     registrations_unserved=len([r for r in q if not r.get('grant')]), registrations_served=len(fs) + len(lg),
                     grants=[r for r in q if r.get('grant')],
-                    grants_rule='Jacob 2026-10-30 19:30 CR: each hotkey whose turn since the held-out gate went live (e275) was RED with 0 < weighted_z <= 1.00 '
+                    grants_rule='Jacob 2026-10-31 01:30 UTC: each hotkey whose turn since the held-out gate went live (e275) was RED with 0 < weighted_z <= 1.00 '
                                 'gets ONE fresh free-file turn, ahead of the queue (oldest RED epoch first). It is used only by a real turn: a missing or '
                                 'invalid file is a skip and the grant stays open. The hotkey must still be registered. next lists granted hotkeys only '
                                 'while their file is valid.',
@@ -374,7 +396,7 @@ def tick(state):
         doc = scores_doc(recs, chain, q)
         wj(SCORES, doc, 0o644)
         allp, valid = payees(recs, chain)
-        wj(K1PUB, dict(version='sn120-k1-public-v1', generated_at=now, generated_at_cr=cr(now), queue=qpub,
+        wj(K1PUB, dict(version='sn120-k1-public-v1', generated_at=now, queue=qpub,
                        payees=doc['k1']['payees'], turns=recs[-200:], floor=doc['formula']['nonzero_weight_floor'],
                        score_sha256=doc['score_sha256']), 0o644)
         key = (doc['score_sha256'], len(recs))

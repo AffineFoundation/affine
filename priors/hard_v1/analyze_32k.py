@@ -34,10 +34,10 @@ if mode == 'stageB':
 # final
 rows = []; hist = collections.Counter(); kept = []; reasons = collections.Counter(); by_src = collections.Counter(); cap_hist = collections.Counter()
 for t, a in A.items():
-    p = a['c'] / a['n'] if a['n'] else 0.0; cr = a['b'] / a['n'] if a['n'] else 1.0
-    rows.append(dict(id=t, src=cands[t]['src'], n=a['n'], c=a['c'], b=a['b'], u=a['u'], p=round(p, 4), cap=round(cr, 4), tok=a['tok']))
-    hist[min(int(p * 10), 9)] += 1; cap_hist[min(int(cr * 10), 9)] += 1
-    if cr >= CAPMAX: reasons['cap_hit>=0.33'] += 1
+    p = a['c'] / a['n'] if a['n'] else 0.0; utc = a['b'] / a['n'] if a['n'] else 1.0
+    rows.append(dict(id=t, src=cands[t]['src'], n=a['n'], c=a['c'], b=a['b'], u=a['u'], p=round(p, 4), cap=round(utc, 4), tok=a['tok']))
+    hist[min(int(p * 10), 9)] += 1; cap_hist[min(int(utc * 10), 9)] += 1
+    if utc >= CAPMAX: reasons['cap_hit>=0.33'] += 1
     elif p < LO: reasons['p<0.05'] += 1
     elif p > HI: reasons['p>0.6'] += 1
     else: kept.append(t); by_src[cands[t]['src']] += 1

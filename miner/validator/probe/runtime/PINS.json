@@ -60,7 +60,7 @@
   "uncompressed_sha256": "3bb8f028f7ca144abd9bd47a5382cbd986ecdd65513b09bdd4b2d2ba92eebe39"
  },
  "status": "parallel-eval-validation-not-live",
- "verified_at_cr": "2026-11-06 16:51:24 CR",
+ "verified_at_utc": "2026-11-06 22:51:24 UTC",
  "version": "sn120-eval-runtime-pins-v1",
  "worker_runtime": {
   "torch": "2.14.0",

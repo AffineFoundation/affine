@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Variance levers (Jacob 2026-10-31 14:07 CR): public gate-math text. usage: patch_texts.py apply|revert "<switch time CR>" [file ...]
-Anchored, idempotent; revert = exact reverse with the same switch-time string (kept in state/SWITCH_CR).
+"""Variance levers (Jacob 2026-10-31 20:07 UTC): public gate-math text. usage: patch_texts.py apply|revert "<switch time UTC>" [file ...]
+Anchored, idempotent; revert = exact reverse with the same switch-time string (kept in state/SWITCH_UTC).
 Files: training_params.py (mining.json / training.json heldout), gate_ledger.py (gate.json rule), k1_transparency.py (green.json note),
 llms.txt (section 6/7)."""
 import os, sys

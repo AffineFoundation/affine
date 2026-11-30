@@ -3,7 +3,7 @@
 Changed host files: mimo_host_trainer_v83.py (engine sgd_direction / support_renorm wiring + normgrad step), v8211_batched.py,
 v83_fast_kernels.py, v83_dp.py (Allan patch/support_renorm.diff as written). Engine: + sgd_direction 'normgrad',
 + support_renorm {top_k 20, top_p 0.95, temperature 1.0}; everything else (lr 5e-7, 2e-5 rel cap, global cap 1.0, fp32 master) unchanged.
-Source root and original-method pins unchanged. Authorized by Jacob 2026-10-31 07:00 CR. ROOT seed read from the live lifecycle
+Source root and original-method pins unchanged. Authorized by Jacob 2026-10-31 13:00 UTC. ROOT seed read from the live lifecycle
 config path, never printed. O_EXCL output."""
 import argparse, hashlib, json, os, shutil, subprocess, sys, tempfile, importlib.util
 from pathlib import Path
@@ -59,7 +59,7 @@ def main():
         trainer_host=dict(sha256=hf(p), configuration_sha256=sha(canonical(prop))), changed_host_files=list(CHANGED),
         host_file_sha256={n: files[n] for n in CHANGED}, engine_added=ENGINE_ADD, engine_changed=True, services_changed=False,
         allan_patch="support_renorm.diff sha256 138323858108b58869c2d0a38ac4ec7ad8d26dbfc799948f828a60e3cdc5145e (catoneone/sn120-k1-fixes@230b111)",
-        authorized="Jacob 2026-10-31 07:00 CR via parent agent (ship all three once Allan confirms the formula; confirmed)"), indent=1, sort_keys=True) + "\n").encode())
+        authorized="Jacob 2026-10-31 13:00 UTC via parent agent (ship all three once Allan confirms the formula; confirmed)"), indent=1, sort_keys=True) + "\n").encode())
     if not a.dry_run:
         subprocess.run("find . -type f ! -name SIGNED-MANIFEST.sha256 -print0 | sort -z | xargs -0 sha256sum > SIGNED-MANIFEST.sha256 && chmod 600 SIGNED-MANIFEST.sha256", shell=True, cwd=OUT, check=True)
     print(json.dumps(dict(done=True, dry_run=a.dry_run, out=str(OUT), config_sha256=hf(p))))

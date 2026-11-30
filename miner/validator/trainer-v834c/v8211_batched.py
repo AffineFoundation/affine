@@ -59,7 +59,7 @@ from subnet.mimo_grpo.upstream import reference
 import numpy as np
 
 
-# v8.3.3m (RA/20261102-12k-everywhere, Jacob 2026-11-02 18:48 CR "12 k should be everywhere"): the 32,768-token output cap in training (v8.3.3o).
+# v8.3.3m (RA/20261102-12k-everywhere, Jacob 2026-11-03 00:48 UTC "12 k should be everywhere"): the 32,768-token output cap in training (v8.3.3o).
 TRAIN_MAX_CONTEXT = 36864          # prompt + output tokens (32,768 output + 4,096 headroom; caps.json)
 FF_OVERLONG = (26923, 32768)       # free-file overlong window (soft_start, max_tokens) = caps.json (https://affine.io/caps.json); None = the signed job settings
 

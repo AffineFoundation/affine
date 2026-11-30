@@ -23,7 +23,7 @@ patch('mimo_host_trainer_v83.py', [
  '  RA/20261031-ff-train-params). No engine key; a dispatch without \'train\' or with the defaults runs the exact v8.3.3i step.\n'
  'v8.3.3i = v8.3.3h + optional engine.sgd_direction normgrad'),
 # module state + documentation
-('''def _sha_tensor(t):''', '''# v8.3.3j (RA/20261031-ff-train-params; Jacob 2026-10-31 07:08 CR pt902u): per-turn training params from a signed free-file dispatch
+('''def _sha_tensor(t):''', '''# v8.3.3j (RA/20261031-ff-train-params; Jacob 2026-10-31 13:08 UTC pt902u): per-turn training params from a signed free-file dispatch
 # ('train': {lr, kl, given, defaults}; ff_trainer.train_params). Defaults (lr == engine.sgd_lr, kl == config.kl_coefficient) -> the exact
 # v8.3.3i code path (same config object, lr multiplier 1.0, same expressions).
 #  kl: config.kl_coefficient := the turn's kl for this one update (all DP ranks: the job header carries the config); the loss is

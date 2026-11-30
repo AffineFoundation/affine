@@ -1,6 +1,6 @@
 # Affine (Bittensor SN120): how mining works and how to win
 
-Last updated: 2026-11-07 08:00 CR (UTC-6): parallel evaluation live from epoch 843 (fresh GREENs applied; see section 6). Training 32K (host-v834c); gate 64K; probe deadline from run_start 4800s.
+Last updated: 2026-11-07 14:00 UTC: parallel evaluation live from epoch 843 (fresh GREENs applied; see section 6). Training 32K (host-v834c); gate 64K; probe deadline from run_start 4800s.
 
 The live contract is https://affine.io/mining.json (`batch_file`, `training`). If this text and mining.json disagree, mining.json wins.
 Training caps: https://affine.io/caps.json is the canonical training source (repo: caps.json, loader caps.py). Today it says
@@ -36,7 +36,7 @@ can reproduce a turn locally before you spend one.
   **no present+valid batch file** and your age exceeds **2x** that expected wait, your registration is moved to the
   **back of the queue** (you keep eligibility; demoted keys stay ordered by registration block among themselves).
   Any key with a valid file is **never** demoted. This is recomputed each turn. See k1.json `expired_back_of_queue`,
-  `expected_wait_seconds` / `deadline_cr` on queue members.
+  `expected_wait_seconds` / `deadline_utc` on queue members.
 - At each turn the queue is walked in the (possibly demoted) order, and the first member with a **valid stored file**
   takes the turn. If your file is **missing or broken** at that moment, you're **skipped**: you aren't charged and
   you keep your place. If nobody is ready, the epoch is a no-update epoch. There is one turn per epoch.
@@ -141,7 +141,7 @@ structural check, and it needs no tokenizer.
 
 Every turn starts from the published head and its fp32 master, with no continuous training. The code is
 miner/validator/trainer-v834c (+ engine/) and the live settings are in miner/validator/trainer-v834c/trainer-config.public.json.
-v8.3.4c (host-v834c, restored 2026-11-06 18:05 CR) = 32K training caps (rollouts up to 36,864 tokens of prompt + output trained
+v8.3.4c (host-v834c, restored 2026-11-07 00:05 UTC) = 32K training caps (rollouts up to 36,864 tokens of prompt + output trained
 in full; free-file overlong window 53846..65536; BUDGET 65536, LOGIT_CHUNK 4096) + KL removed: train.kl still accepted/parsed in [0.005, 0.1] so old
 files validate, but kl_applied=0 and no Genesis / initial-checkpoint reference model is loaded.
 
@@ -203,8 +203,8 @@ files validate, but kl_applied=0 and no Genesis / initial-checkpoint reference m
 
 ## 5. The task pool, prompt, sampling and grader
 
-- Gate pool (prior-v1): **gate-pool-v2, 21,574 public tasks**, from the flag change of 2026-11-05 13:43 CR (epoch 767): the first round opened on the next new head
-  (before: gate-pool-v1, 19,305 tasks, from epoch 497 / 2026-11-01 17:14 CR; v2 = v1 byte-for-byte + the hard-v1 slice appended).
+- Gate pool (prior-v1): **gate-pool-v2, 21,574 public tasks**, from the flag change of 2026-11-05 19:43 UTC (epoch 767): the first round opened on the next new head
+  (before: gate-pool-v1, 19,305 tasks, from epoch 497 / 2026-11-01 23:14 UTC; v2 = v1 byte-for-byte + the hard-v1 slice appended).
   The pool is public; only each round's draw (which tasks, committed in advance) is secret until it is revealed. Two envs:
   - affine_math: 7,492 MATH train problems (the 7,496-task pool minus 4 that are near-duplicates of the private
     performance holdout, see below), id math:<index in original-math7496.tasks.json>;
@@ -278,7 +278,7 @@ files validate, but kl_applied=0 and no Genesis / initial-checkpoint reference m
   token cap (before E507: affine_math
   cap-hit < 0.20). With N = 500 and k_cand = 8 the bar (= SE) is expected near +0.8 to +1.2 points.
 - GREEN: the candidate becomes the next head (bf16 + fp32 master), the turn is published and the round closes. RED: the head is kept.
-- **Parallel evaluation (from epoch 843, 2026-11-07 08:00 CR, Jacob):** <!-- parallel-eval-20261107 --> the trainer no longer waits for the
+- **Parallel evaluation (from epoch 843, 2026-11-07 14:00 UTC, Jacob):** <!-- parallel-eval-20261107 --> the trainer no longer waits for the
   gate. Each turn is trained from the current head as before, then its candidate is judged on its own eval node while the trainer
   goes on to the next turn in the queue. Only the hardware changes: the same pinned public serve/probe code and config as the
   gate probe (bf16, no fp8, --max-model-len 69632, --max-num-seqs 512, 65,536 output tokens), the epoch's own committed round draw,
@@ -293,11 +293,11 @@ files validate, but kl_applied=0 and no Genesis / initial-checkpoint reference m
   (probe fail-closed timeout, hung checkpoint fetch, or the held-out round closes before the candidate is decided),
   the turn is recorded as no_decision: not a served turn, the hotkey stays queued (fresh turn via K1 grant), no credit,
   no promotion. The candidate-probe deadline is timed from probe start (TIMELINE.run_start), not from TRAINING-RESULT,
-  so checkpoint fetch time does not count; default allowance 4800 s of probe run at 64K (fetch hung-cap 900 s; raised 2026-11-06 23:57 CR after E828–830 completed in ~2926–3017s).
+  so checkpoint fetch time does not count; default allowance 4800 s of probe run at 64K (fetch hung-cap 900 s; raised 2026-11-07 05:57 UTC after E828–830 completed in ~2926–3017s).
   A real scored RED or GREEN still consumes the turn as before.
 - Settings and their history: https://affine.io/mining.json (`heldout`), miner/validator/gate-config.public.json. The code:
   priors/baseline_v1.py (draw, seed, estimator, rule) and priors/gate/prior_gate.py (the gate's round logic).
-- Up to epoch 496 (decided 2026-11-01 17:14 CR) the gate used the ivw-v2 rule (uniform draw of 1000/2000 MATH tasks, selection block 0 with 0 < c < 4,
+- Up to epoch 496 (decided 2026-11-01 23:14 UTC) the gate used the ivw-v2 rule (uniform draw of 1000/2000 MATH tasks, selection block 0 with 0 < c < 4,
   inverse-variance weights); its rounds and reveals stay published unchanged.
 
 ## 7. What is published, and when <!-- green-publish-20261031 --> <!-- prior-v1-publish -->

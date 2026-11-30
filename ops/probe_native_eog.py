@@ -38,7 +38,7 @@ def public_helios_policy(session, wrong_date=False):
     Neither verifier definitions nor seed state are policy inputs.
     """
     created=payload(session.call('create_calendar',{'summary':'Helios Innovation Roadmap',
-        'description':'Strategy and roadmap milestones.','timeZone':'America/New_York'}))
+        'description':'Strategy and roadmap milestones.','timeZone':'UTC'}))
     identifier=created['id']
     session.call('patch_calendar',{'calendarId':identifier,'location':'New York HQ'})
     # Original server's public error asks for colorRgbFormat even for colorId.
@@ -47,9 +47,9 @@ def public_helios_policy(session, wrong_date=False):
         session.call('add_calendar_to_list',{'id':identifier,'colorId':'7','colorRgbFormat':True})
     date='2026-01-16' if wrong_date else '2026-01-15'
     session.call('create_event',{'calendarId':identifier,'summary':'Helios Kickoff',
-         # 11 AM EST is 16:00 UTC; supply canonical UTC RFC3339 inputs.
-         'start':{'dateTime':date+'T16:00:00Z','timeZone':'America/New_York'},
-         'end':{'dateTime':date+'T17:00:00Z','timeZone':'America/New_York'},
+         # 16:00 UTC; supply canonical UTC RFC3339 inputs.
+         'start':{'dateTime':date+'T16:00:00Z','timeZone':'UTC'},
+         'end':{'dateTime':date+'T17:00:00Z','timeZone':'UTC'},
          'attendees':[{'email':'alice.manager@techcorp.com'},{'email':'dave.brown@techcorp.com'}]})
 
 def run_control(task, root, name, policy=None,runtime=None):

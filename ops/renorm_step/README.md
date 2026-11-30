@@ -1,6 +1,6 @@
 # SN120 trainer host v8.3.3i: direction step + support renorm (live from epoch 354)
 
-Approved by Jacob 2026-10-31 07:00 CR after Allan confirmed the formula. One change on top of v8.3.3h (fp32 head master, kept on):
+Approved by Jacob 2026-10-31 13:00 UTC after Allan confirmed the formula. One change on top of v8.3.3h (fp32 head master, kept on):
 
 - **Direction step** (`sgd_direction: normgrad`): every tensor keeps the norm of the capped fresh-AdamW step
   (lr 5e-7, 2e-5 per-tensor relative cap, global cap unchanged, computed from the fp32 master), direction g_t/||g_t||:

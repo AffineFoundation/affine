@@ -1,7 +1,7 @@
 #!/bin/bash
 # RA/20261103-caps-canonical activation (Jacob t1148u/pt1148u: one canonical, easy-to-change token cap; the 8192 prior pod must not recur).
 #   MODE=switch (default): in an idle decision gap (activate_12k.sh rule), lifecycle + mining-discovery stopped, both lifecycle locks held:
-#     back up, install the staged code (training_params / site_metrics read caps.py; watchdog CR stamps; replace_pod {CAPS:..} + roles.json),
+#     back up, install the staged code (training_params / site_metrics read caps.py; watchdog UTC stamps; replace_pod {CAPS:..} + roles.json),
 #     render the host consumers from caps.json (caps_apply --locks-held: probe config defaults, prior serve.sh/README), restart the
 #     publishers + watchdogs, start the lifecycle, release the locks, verify (caps_check host,pods + published JSON) - all values unchanged.
 #   MODE=revert: restore every backed-up file, restart the same units, remove state/caps/ACTIVE.json.
@@ -10,9 +10,9 @@ set -uo pipefail
 MODE=${MODE:-switch}
 REPO=/home/const/subnet120-rewrite; RA=$REPO/state/root-audits; D=$RA/20261103-caps-canonical; STG=$D/stage
 STATE=$REPO/state/mimo-mainnet-v1; PY=$REPO/.venv/bin/python; CAPSD=$REPO/state/caps
-LOG=$D/activate.log; cr(){ TZ=America/Costa_Rica date "+%H:%M:%S CR"; }
-log(){ echo "$(date -u +%FT%TZ) $(cr) [$MODE] $*" | tee -a "$LOG"; }
-prog(){ echo "- $(TZ=America/Costa_Rica date '+%Y-%m-%d %H:%M CR'): activate_caps $MODE: $*" >> "$D/PROGRESS.md"; }
+LOG=$D/activate.log; utc(){ TZ=UTC date "+%H:%M:%S UTC"; }
+log(){ echo "$(date -u +%FT%TZ) $(utc) [$MODE] $*" | tee -a "$LOG"; }
+prog(){ echo "- $(TZ=UTC date '+%Y-%m-%d %H:%M UTC'): activate_caps $MODE: $*" >> "$D/PROGRESS.md"; }
 die(){ log "ABORT: $*"; prog "ABORT: $*"; exit 1; }
 # live path <- staged file
 declare -A INST=(
@@ -52,10 +52,10 @@ switch)
   $PY -B $REPO/tools/caps/caps_apply.py --apply --locks-held --no-pods 2>&1 | tail -12 | tee -a $LOG
   systemctl --user start affine-mimo-lifecycle.service; exec 8>&- 9>&-; log "lifecycle started, locks released"
   for u in $UNITS; do systemctl --user restart $u.service && log "$u restarted"; done
-  for u in $WATCHDOGS; do systemctl --user is-active --quiet $u.service && systemctl --user restart $u.service && log "$u restarted (CR stamp fix)"; done
+  for u in $WATCHDOGS; do systemctl --user is-active --quiet $u.service && systemctl --user restart $u.service && log "$u restarted (UTC stamp fix)"; done
   systemctl --user start affine-site-metrics.service && log "site-metrics run"
   for f in $RA/20261102-12k-everywhere/activation/watchdog.log $RA/20261102-step-mult/activation/watchdog.log; do
-    echo "{\"event\": \"note\", \"msg\": \"at_cr on earlier lines is UTC (host clock) mislabeled CR; fixed by RA/20261103-caps-canonical\", \"at_cr\": \"$(TZ=America/Costa_Rica date '+%F %T') CR\"}" >> $f; done
+    echo "{\"event\": \"note\", \"msg\": \"Earlier timestamp fields used a local-zone label; subsequent UTC stamps preserve the clock instant.\", \"at_utc\": \"$(TZ=UTC date '+%F %T') UTC\"}" >> $f; done
   prog "LIVE: caps.json is the token-cap source (training_params + site_metrics read caps.py; roles.json {CAPS:..}; probe/prior rendered); backup $B"
   log done ;;
 revert)

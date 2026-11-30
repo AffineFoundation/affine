@@ -5,7 +5,7 @@ node, collect finished benchmarks into state/bench-results/, publish affine.io/b
 a result file per (model, benchmark, version) is the only "done" marker; a crashed run is resumed in place
 (vf-eval --resume keeps finished rollouts); nothing is published per task.
 
-Queue (Jacob 2026-11-02 10:08 CR: bench only kings going forward, no backlog): manual requests (`affine-bench run`) first, then
+Queue (Jacob 2026-11-02 16:08 UTC: bench only kings going forward, no backlog): manual requests (`affine-bench run`) first, then
 every GREEN king with epoch >= MIN_EPOCH (544 = the first king after the last benched one, E540), newest first, then backfill
 requests (`affine-bench run --backfill`, e.g. a new benchmark on older kings / Genesis / references; Jacob pt1159u arxivmath). Older kings,
 Genesis and the reference models are never queued automatically (their existing results stay published).
@@ -30,14 +30,14 @@ NODE = Node()
 
 
 def now(): return time.time()
-def cr(t): return time.strftime("%Y-%m-%d %H:%M CR", time.gmtime(t - 6 * 3600)) if t else None
+def utc(t): return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(t)) if t else None
 def rj(p, d=None):
     try: return json.load(open(p))
     except Exception: return d
 def wj(p, o, mode=0o644):
     t = p + ".tmp"; json.dump(o, open(t, "w"), indent=1); os.chmod(t, mode); os.replace(t, p)
 def log(**k):
-    k["at_cr"] = cr(now()); print(json.dumps(k), flush=True)
+    k["at_utc"] = utc(now()); print(json.dumps(k), flush=True)
 
 
 S = rj(SF, {}) or {}
@@ -74,7 +74,7 @@ def model_rows():
         if gen and k["king"] == gen.get("king"):
             continue
         rows.append(dict(model_id="king-" + k["king"][:16], king=k["king"], label="E%s %s" % (k.get("epoch"), k["king"][:8]), kind="king",
-                         epoch=k.get("epoch"), crowned_at=k.get("crowned_at"), crowned_at_cr=k.get("crowned_at_cr"), era=k.get("era"),
+                         epoch=k.get("epoch"), crowned_at=k.get("crowned_at"), crowned_at_utc=k.get("crowned_at_utc"), era=k.get("era"),
                          green=k.get("era") == "gate", reasoning_parser=(gen or {}).get("reasoning_parser", "qwen3")))
     return rows
 
@@ -241,14 +241,14 @@ POD_CHECK_AFTER_S = 600; POD_CHECK_EVERY_S = 600
 
 def node_down(run):
     """Unreachable node: decide nothing about the run (an overloaded node is not a dead runner), but after 10 min ask Lium
-    whether the pod still exists. A reclaimed pod never comes back (2026-11-02: noble-comet-40 was reclaimed at 06:00 CR and
+    whether the pod still exists. A reclaimed pod never comes back (2026-11-02: noble-comet-40 was reclaimed at 12:00 UTC and
     the old daemon polled it for 3.5 h), so drop it: the run is requeued without a failure and the next step rents a new pod."""
     d = S.setdefault("node_down", dict(since=now(), checked=0, state=None))
     if now() - d["since"] < POD_CHECK_AFTER_S or now() - d["checked"] < POD_CHECK_EVERY_S:
         log(event="node-unreachable", model=run["run_key"]); return
     d["checked"] = now(); st = P.state(C_POD.get("id")); d["state"] = st
     if st == "gone":
-        log(event="node-gone", model=run["run_key"], pod=C_POD.get("huid"), lium_id=C_POD.get("id"), down_since_cr=cr(d["since"]))
+        log(event="node-gone", model=run["run_key"], pod=C_POD.get("huid"), lium_id=C_POD.get("id"), down_since_utc=utc(d["since"]))
         P.save(dict(gone=now(), last=dict(C_POD))); C_POD.clear(); S["running"] = None; S.pop("node_down", None)
     else:
         log(event="node-unreachable", model=run["run_key"], lium=st, down_min=round((now() - d["since"]) / 60))
@@ -351,7 +351,7 @@ def cli(cmd, argv):
         from . import publish; publish.publish(model_rows(), S); print("published"); return
     if cmd == "status":
         q = queue(); r = S.get("running")
-        print(json.dumps(dict(running=r and dict(model=r["run_key"], bids=r["bids"], started_cr=cr(r["started"]), progress=r.get("progress")),
+        print(json.dumps(dict(running=r and dict(model=r["run_key"], bids=r["bids"], started_utc=utc(r["started"]), progress=r.get("progress")),
                               queue_len=len(q), next=[(m["model_id"], m.get("why")) for m in q[:12]], fails=S["fail"], unavailable=S["unavailable"],
                               last=S["history"][-5:]), indent=1)); return
     if cmd == "run":

@@ -20,7 +20,7 @@ HARD_SLICE = Path('/home/const/subnet120-rewrite/state/task-slices/hard-v1')
 SLICE = HARD_SLICE / 'private/slice.jsonl'
 PASSRATES = HARD_SLICE / 'private/passrates.private.jsonl'
 OUT = Path('/home/const/subnet120/affine/website/baseline/irt-curves.json')
-LIVE_SINCE = RA / '20261102-irt-live/state/SWITCH_CR'
+LIVE_SINCE = RA / '20261102-irt-live/state/SWITCH_UTC'
 BINS = 160
 sys.path.insert(0, str(LIVE_CODE))
 import baseline_v1 as BV   # noqa: E402
@@ -63,9 +63,9 @@ def hard_interim_pass() -> dict:
 
 def fitted_label(P: dict) -> str:
     """Honest last-fit string: MAP fit time, plus hard-v1 init time when params were extended without a full refit."""
-    base = P.get('fitted_at_cr') or P.get('exported_at_cr')
+    base = P.get('fitted_at_utc') or P.get('exported_at_utc')
     hv = P.get('hard_v1_init') or {}
-    at = hv.get('at_cr') if isinstance(hv, dict) else None
+    at = hv.get('at_utc') if isinstance(hv, dict) else None
     n_hv = hv.get('tasks') if isinstance(hv, dict) else None
     if base and at and n_hv:
         return '%s MAP; hard-v1 init %s (%s tasks, next daily refit)' % (base, at, n_hv)

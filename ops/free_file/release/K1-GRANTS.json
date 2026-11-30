@@ -1,7 +1,7 @@
 {
  "version": "sn120-k1-grants-v1",
  "enabled": true,
- "authorized": "Jacob 2026-10-30 19:30 CR (via parent agent): one fresh turn for each hotkey whose turn since the held-out gate went live was RED with 0 < weighted_z <= 1.00",
+ "authorized": "Jacob 2026-10-31 01:30 UTC (via parent agent): one fresh turn for each hotkey whose turn since the held-out gate went live was RED with 0 < weighted_z <= 1.00",
  "rule": "One fresh free-file turn per granted hotkey, ahead of the K1 queue (oldest RED epoch first). Used only by a real turn (a K1-TURNS row for the hotkey after red_epoch); a missing or invalid file is a skip and the grant stays open (no expiry). Hotkey must still be registered (any UID != 0). Old-format batches never use a grant.",
  "excluded": [
   {

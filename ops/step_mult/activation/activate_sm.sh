@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # RA/20261102-step-mult activation: trainer v8.3.3l = optional train.step_mult (integer in SM_ALLOWED, default 1) + the optional step / loss knobs
-# in affine-batch-v2 free files, all defaulting to today's trainer (duongna's #120 proposal; Jacob 2026-11-02 10:19 CR "lets do this exactly
-# like dou suggests and add a new hparam to the submission format"; 11:19 CR "ship all of these as optional knobs that start with the defaults").
-# SM_ALLOWED (accepted step_mult values, e.g. 1,2,4; Jacob 11:48 CR) is read from $D/SM_ALLOWED (missing -> 1).
+# in affine-batch-v2 free files, all defaulting to today's trainer (duongna's #120 proposal; Jacob 2026-11-02 16:19 UTC "lets do this exactly
+# like dou suggests and add a new hparam to the submission format"; 17:19 UTC "ship all of these as optional knobs that start with the defaults").
+# SM_ALLOWED (accepted step_mult values, e.g. 1,2,4; Jacob 17:48 UTC) is read from $D/SM_ALLOWED (missing -> 1).
 #   MODE=stage   verify + stage host-v833l and owned-worker-v833l.json on the trainer pod (+ --check); build host files in activation/next. Inert.
 #   MODE=switch  at a ROUND BOUNDARY (the last decided turn is GREEN, i.e. a new held-out round just opened), in an idle decision gap no
 #                other activation used, with the lifecycle stopped and both locks held: trainer v833j -> v833l, FF-PINS re-pinned, then
@@ -30,9 +30,9 @@ NEED_GB=192; POD=/workspace/affine-mimo-trainer-prod; OW="$POD/runtime-exact/ven
 TKH=/home/const/.lium/known_hosts/ef2b6085-adae-43e2-8a13-39182a3b3f7a
 SSHO=(-T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -o ServerAliveInterval=20 -o ServerAliveCountMax=6)
 N(){ local i rc; for i in 1 2 3 4 5 6; do ssh "${SSHO[@]}" -o UserKnownHostsFile=$TKH -p 40022 root@8.28.35.244 "$@" && return 0; rc=$?; [[ $rc == 255 ]] || return $rc; sleep 5; done; return 255; }
-cr(){ TZ=America/Costa_Rica date "+%H:%M:%S CR"; }
-LOG=$AV/activate.log; log(){ echo "$(date -u +%FT%TZ) $(cr) [$MODE] $*" | tee -a "$LOG"; }
-prog(){ echo "- $(TZ=America/Costa_Rica date '+%H:%M CR'): activate_sm $MODE: $*" >> "$D/PROGRESS.md"; }
+utc(){ TZ=UTC date "+%H:%M:%S UTC"; }
+LOG=$AV/activate.log; log(){ echo "$(date -u +%FT%TZ) $(utc) [$MODE] $*" | tee -a "$LOG"; }
+prog(){ echo "- $(TZ=UTC date '+%H:%M UTC'): activate_sm $MODE: $*" >> "$D/PROGRESS.md"; }
 die(){ log "ABORT: $*"; prog "ABORT: $*"; exit 1; }
 sh256(){ sha256sum "$1" | cut -d' ' -f1; }
 put(){ install -m "${3:-644}" "$1" "$2.sm-new"; mv -f "$2.sm-new" "$2"; }   # atomic replace
@@ -70,8 +70,8 @@ switch_trainer(){ # FROM_J FROM_S TO_J TO_S install|remove
   if [[ $act == install ]]; then
     local line new; line=$(grep '^ExecStart="/usr/bin/ssh"' "$TD/$J_TC"); new=${line//$J_J --sha256 $J_S/$K_J --sha256 $K_S}
     [[ "$new" != "$line" && "$new" == *"$K_J --sha256 $K_S"* ]] || return 15
-    printf '%s\n%s\n%s\n%s\n%s\n' "# MiMo trainer v8.3.3l (= v8.3.3j + per-turn free-file train.step_mult + optional knobs, defaults = v8.3.3j). Jacob 2026-11-02 10:19 / 11:19 CR (duongna #120)." \
-      "# Installed by $AV/activate_sm.sh $(cr). Revert: MODE=revert bash $AV/activate_sm.sh" "[Service]" "ExecStart=" "$new" > "$AV/$K_TC"
+    printf '%s\n%s\n%s\n%s\n%s\n' "# MiMo trainer v8.3.3l (= v8.3.3j + per-turn free-file train.step_mult + optional knobs, defaults = v8.3.3j). Jacob 2026-11-02 16:19 / 17:19 UTC (duongna #120)." \
+      "# Installed by $AV/activate_sm.sh $(utc). Revert: MODE=revert bash $AV/activate_sm.sh" "[Service]" "ExecStart=" "$new" > "$AV/$K_TC"
     install -m 600 "$AV/$K_TC" "$TD/$K_TC"
   else rm -f "$TD/$K_TC"; fi
   systemctl --user daemon-reload
@@ -147,7 +147,7 @@ switch)
   put $AV/next/training_params.py $TPC 644
   systemctl --user start affine-mimo-lifecycle.service; exec 8>&- 9>&-; log "lifecycle started (step_mult {$SM_ALLOWED} + knobs accepted), locks released"
   for u in affine-ff affine-mining-discovery affine-training-params affine-k1-transparency; do systemctl --user restart $u.service && log "$u restarted"; done
-  echo "{\"from_epoch\": $W, \"trainer\": \"v833l\", \"sha256\": \"$K_S\", \"sm_allowed\": \"$SM_ALLOWED\", \"at\": \"$(cr)\", \"backup\": \"$B\", \"last_v833j_decided_epoch\": $X}" > $AV/ACTIVE.json
+  echo "{\"from_epoch\": $W, \"trainer\": \"v833l\", \"sha256\": \"$K_S\", \"sm_allowed\": \"$SM_ALLOWED\", \"at\": \"$(utc)\", \"backup\": \"$B\", \"last_v833j_decided_epoch\": $X}" > $AV/ACTIVE.json
   systemctl --user reset-failed sm-watchdog.service 2>/dev/null || true
   systemd-run --user --unit sm-watchdog -p Restart=on-failure --setenv=FROM=$W --setenv=UNTIL=$(( $(date +%s) + 7*86400 )) $PY -u -B $AV/watchdog_sm.py >/dev/null
   log "sm-watchdog armed FROM=e$W (7 d)"

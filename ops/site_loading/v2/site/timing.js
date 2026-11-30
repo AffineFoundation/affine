@@ -9,7 +9,7 @@
  const NS='http://www.w3.org/2000/svg',fin=n=>typeof n==='number'&&Number.isFinite(n);
  const S=(t,a)=>{const e=document.createElementNS(NS,t);for(const k in a)e.setAttribute(k,a[k]);return e;};
  const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
- const hm=t=>fin(t)?new Date(t*1000).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit',timeZone:'America/Costa_Rica',hour12:false}):'—';
+ const hm=t=>fin(t)?new Date(t*1000).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit',timeZone:'UTC',hour12:false}):'—';
  const mfmt=v=>v<10?v.toFixed(1):String(Math.round(v));
  const PH=[['Open → seal','--incentive','epoch opened (previous epoch finalized) until the turn batch was sealed; under immediate seal this is the wait for the first ready K=1 batch'],['Prepare','--unchecked','seal until training started (an operator stall shows here)'],
   ['Train','--performance','training run'],['Wait for probe','--muted','training finished until the gate started probing the candidate (probe pod busy, e.g. the new head\'s re-probe)'],['Candidate probe','--accepted','gate probe of the candidate'],['Finalize','--axis','decision and publication']];
@@ -25,7 +25,7 @@
    const ge=g[e.index],post=ge?.timestamps?.post_probe,pre=ge?.timestamps?.pre_probe;
    const marks=[fin(e.sealed_at)?e.sealed_at:e.deadline,e.training_started_at,e.training_completed_at,post?.start,post?.end,e.finalized_at];
    let prev=e.start;const seg=marks.map(m=>{const v=fin(m)?Math.min(e.finalized_at,Math.max(prev,m)):prev;const d=(v-prev)/60;prev=v;return d;});
-   let head=null;if(pre){head=pre.reused?'Head probe: reused ('+String(pre.checkpoint||ge.head||'').slice(0,8)+')':fin(pre.started_at)&&fin(pre.finished_at)?'Head probe: '+mfmt((pre.finished_at-pre.started_at)/60)+' min, '+hm(pre.started_at)+'–'+hm(pre.finished_at)+' CR (parallel)':null;}
+   let head=null;if(pre){head=pre.reused?'Head probe: reused ('+String(pre.checkpoint||ge.head||'').slice(0,8)+')':fin(pre.started_at)&&fin(pre.finished_at)?'Head probe: '+mfmt((pre.finished_at-pre.started_at)/60)+' min, '+hm(pre.started_at)+'–'+hm(pre.finished_at)+' UTC (parallel)':null;}
    const early=fin(e.sealed_at)&&fin(e.deadline)&&e.deadline-e.sealed_at>30;
    return {i:e.index,early,seg,total:(e.finalized_at-e.start)/60,start:e.start,end:e.finalized_at,verdict:ge?.verdict,head};});
  }
@@ -49,7 +49,7 @@
     const t=S('text',{x:Math.min(Math.max(x+w/2,P.l+14),W-P.r-14),y:P.t-3,'text-anchor':'middle'});t.textContent=Math.round(r.total)+'m';t.style.fill='var(--ink)';svg.append(t);}
    const hit=S('rect',{x:P.l+i*bw,y:P.t,width:bw,height:H-P.t-P.b,fill:'transparent'});
    hit.addEventListener('mouseenter',()=>{tp.innerHTML=`<strong>E${r.i} · ${Math.round(r.total)} min${r.verdict?' · '+(r.verdict==='promoted'?'GREEN':'RED'):''}</strong>`+
-     PH.map((p,k)=>r.seg[k]>=.05?`\n<span>${esc(p[0])}</span> ${mfmt(r.seg[k])} min${k===0&&r.early?' (immediate seal at first ready batch)':''}`:'').join('')+(r.head?`\n${esc(r.head)}`:'')+`\n<span>${hm(r.start)}–${hm(r.end)} CR</span>`;
+     PH.map((p,k)=>r.seg[k]>=.05?`\n<span>${esc(p[0])}</span> ${mfmt(r.seg[k])} min${k===0&&r.early?' (immediate seal at first ready batch)':''}`:'').join('')+(r.head?`\n${esc(r.head)}`:'')+`\n<span>${hm(r.start)}–${hm(r.end)} UTC</span>`;
     tp.hidden=false;tp.style.left=Math.max(0,Math.min(P.l+i*bw-60,W-230))+'px';tp.style.top='4px';});
    hit.addEventListener('mouseleave',()=>{tp.hidden=true;});svg.append(hit);});
   const lab=(i,a,x)=>{const t=S('text',{x,y:H-6,'text-anchor':a});t.textContent='E'+R[i].i;svg.append(t);};

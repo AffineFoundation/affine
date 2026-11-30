@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SN120 fp32 head master publisher v2 (RA/20261104-fp32-master-publish; Jacob 2026-11-04 05:42 CR "Publish the fp32 master
+"""SN120 fp32 head master publisher v2 (RA/20261104-fp32-master-publish; Jacob 2026-11-04 11:42 UTC "Publish the fp32 master
 tensors per GREEN head"). Replaces the transient fp32-publisher unit (v1 = RA/20261030-fp32-verifier/release/fp32_publish.py).
 
 Every GREEN in the gate ledger (applied == decision == green) -> the GREEN candidate's fp32 master (trainer-pod store entry
@@ -29,13 +29,34 @@ POD_DIR = '/workspace/affine-mimo-trainer-prod/fp32-publish'; POD_UP = POD_DIR +
 LOCAL_UP = RA / 'code' / 'pod_upload.py'
 STORE = '/workspace/affine-mimo-trainer-prod/fp32-master'
 PREFIX = 'mimo/affine-mimo9b-grpo-20261013/checkpoints/%s/fp32-master/'
-PUBLIC_HEADS = int(os.environ.get('FP32_PUBLIC_HEADS', '3'))     # newest N published heads get live download links
+PUBLIC_HEADS = max(0, int(os.environ.get('FP32_PUBLIC_HEADS', '3')))  # newest N published heads get live download links
 URL_SECONDS = 7 * 24 * 3600; URL_REFRESH_BELOW = 3 * 24 * 3600   # presigned GET lifetime / refresh when less is left
 MAX_ATTEMPTS = 12; RETRY_SECONDS = 300
 sys.path.insert(0, '/home/const/subnet120-rewrite/state/root-audits/20261026-promotion-gate/code')
-def cr(t=None): return time.strftime('%Y-%m-%d %H:%M:%S CR', time.gmtime((t or time.time()) - 6 * 3600))
+def utc(t=None):
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() if t is None else t))
+def public_json(value):
+    if isinstance(value, dict):
+        out = {k: public_json(v) for k, v in value.items() if not str(k).endswith(('_cr', '_at_utc'))}
+        for k, v in value.items():
+            if str(k).endswith(('_at_cr', '_at_utc')):
+                base = str(k).rsplit('_', 1)[0]
+                if base not in value:
+                    out[base] = public_json(v)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [public_json(v) for v in value]
+    if isinstance(value, str):
+        import re
+        from datetime import datetime, timedelta, timezone
+        m = re.fullmatch(r'(\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?::\d{2})?)(?: CR(?: \(UTC-6\))?| UTC)', value)
+        if m:
+            return int(datetime.fromisoformat(m[1]).replace(tzinfo=timezone(timedelta(hours=-6)) if value.endswith(' CR') or ' CR ' in value else timezone.utc).timestamp())
+    return value
+def wj_public(path, doc):
+    wj(path, public_json(doc))
 def log(**k):
-    k['at_cr'] = cr(); LOG.parent.mkdir(parents=True, exist_ok=True)
+    k['at'] = time.time(); LOG.parent.mkdir(parents=True, exist_ok=True)
     with open(LOG, 'a') as f: f.write(json.dumps(k, sort_keys=True) + '\n')
 def rj(p, d=None):
     try: return json.loads(Path(p).read_text())
@@ -44,7 +65,7 @@ def wj(p, d, mode=0o644):
     p = Path(p); p.parent.mkdir(parents=True, exist_ok=True); t = p.with_suffix(p.suffix + '.tmp')
     t.write_text(json.dumps(d, indent=1, sort_keys=True) + '\n'); os.chmod(t, mode); os.replace(t, p)
 def alert(kind, **k):
-    k.update(kind=kind, at_cr=cr()); log(event='ALERT', **k); wj(ALERT, k, 0o600)
+    k.update(kind=kind, at_utc=utc()); log(event='ALERT', **k); wj(ALERT, k, 0o600)
 def pod(cmd, inp=None, timeout=3600):
     r = subprocess.run([RSSH, cmd], input=inp, capture_output=True, text=True, timeout=timeout)
     if r.returncode: raise RuntimeError('pod rc %d: %s' % (r.returncode, r.stderr[-300:]))
@@ -131,33 +152,34 @@ def publish(e, C, fm):
                meta_json=dict(r2_key=PREFIX % C + 'meta.json'), tensor_sha256=meta['tensor_sha256'], tensor_file=meta['tensor_file'],
                produced_from=dict(head_bf16_sha256=meta['input_bf16_sha256'], head_master_digest=meta['input_master_digest'],
                                   head_master_source=meta['source'], optimizer_step=meta['optimizer_step']),
-               turn='/k1/turns/%d/turn.json' % e, published_at=old.get('published_at') or time.time(),
-               published_at_cr=old.get('published_at_cr') or cr(), upload_seconds=res['seconds'] if res['files'] else old.get('upload_seconds', 0.0), publish_seconds=round(time.time() - t0, 1),
+               turn='/k1/turns/%d/turn.json' % e, published_at=old.get('published_at') or public_json(old.get('published_at_utc')) or time.time(),
+               upload_seconds=res['seconds'] if res['files'] else old.get('upload_seconds', 0.0), publish_seconds=round(time.time() - t0, 1),
                bytes=sum(v['bytes'] for v in meta['files'].values()), tensors=len(meta['tensor_sha256']),
                contents='fp32 master weights only (no optimizer state: the step is stateless, fresh zero moments every turn)',
                access='public: presigned R2 GET links in `download` (same bucket and mechanism as the bf16 head read_urls); '
                       'miner/kit/fetch_fp32_master.py downloads and verifies them',
                fetch='python3 miner/kit/fetch_fp32_master.py --head %s --out ./head-fp32-master' % C)
-    wj(OUTD / ('%s.json' % C), man)
+    wj_public(OUTD / ('%s.json' % C), man)
     idx = rj(OUTD / 'index.json', {}) or {}
     idx.setdefault('version', 'sn120-fp32-head-master-index-v1'); idx.setdefault('heads', [])
     idx['heads'] = [h for h in idx['heads'] if h.get('checkpoint') != C] + [dict(epoch=e, checkpoint=C, master_digest=meta['master_digest'],
-                     manifest='/k1/fp32-master/%s.json' % C, r2_prefix=PREFIX % C, published_at_cr=man['published_at_cr'])]
+                     manifest='/k1/fp32-master/%s.json' % C, r2_prefix=PREFIX % C, published_at=man['published_at'])]
     idx['heads'].sort(key=lambda h: h['epoch'])
-    idx['updated_at_cr'] = cr(); wj(OUTD / 'index.json', idx)
+    idx['updated_at'] = time.time(); wj_public(OUTD / 'index.json', idx)
     if pinned: pod('rm -f %s/%s/PIN' % (STORE, entry), timeout=60)
     log(event='published', epoch=e, checkpoint=C[:12], digest=meta['master_digest'][:16], upload_s=res['seconds'],
         uploaded=sorted(res['files']), total_s=man['publish_seconds'], gb=round(man['bytes'] / 1e9, 2))
 def refresh_links(force=False):
     """Live download links for the newest PUBLIC_HEADS published heads; older heads keep their manifest (sha256s), no links."""
     idx = rj(OUTD / 'index.json', {}) or {}; heads = sorted(idx.get('heads') or [], key=lambda h: h['epoch'])
-    live = heads[-PUBLIC_HEADS:]; live_c = {h['checkpoint'] for h in live}; b = None; now = time.time()
+    live = heads[-PUBLIC_HEADS:] if PUBLIC_HEADS > 0 else []
+    live_c = {h['checkpoint'] for h in live}; b = None; now = time.time()
     for h in heads:
         p = OUTD / ('%s.json' % h['checkpoint']); man = rj(p)
         if not man: continue
         if h['checkpoint'] not in live_c:
             if man.get('download'):
-                man.pop('download'); wj(p, man)
+                man.pop('download'); wj_public(p, man)
             continue
         dl = man.get('download') or {}
         if not force and dl.get('expires_at', 0) - now > URL_REFRESH_BELOW: continue
@@ -166,16 +188,16 @@ def refresh_links(force=False):
             for f in man['files']: b.client.head_object(Bucket=b.name, Key=man['files'][f]['r2_key'])
         except Exception as x:
             alert('link_error', checkpoint=C[:12], error=repr(x)[:200]); continue
-        man['download'] = dict(expires_at=exp, expires_at_cr=cr(exp), signed_at_cr=cr(now),
+        man['download'] = dict(expires_at=exp, signed_at=now,
                                files={f: b.presign(man['files'][f]['r2_key'], 'get_object', URL_SECONDS) for f in sorted(man['files'])},
                                meta_json=b.presign(man['meta_json']['r2_key'], 'get_object', URL_SECONDS),
                                note='presigned R2 GET links, valid 7 days, re-signed when fewer than 3 days are left; '
                                     'check every file against files.<name>.sha256')
-        wj(p, man); log(event='links_signed', checkpoint=C[:12], expires_at_cr=cr(exp))
-    if heads:
+        wj_public(p, man); log(event='links_signed', checkpoint=C[:12], expires_at=exp)
+    if heads and PUBLIC_HEADS > 0:
         k = heads[-1]
-        wj(OUTD / 'current.json', dict(version='sn120-fp32-head-master-current-v1', epoch=k['epoch'], checkpoint=k['checkpoint'],
-                                         manifest=k['manifest'], master_digest=k['master_digest'], updated_at_cr=cr(),
+        wj_public(OUTD / 'current.json', dict(version='sn120-fp32-head-master-current-v1', epoch=k['epoch'], checkpoint=k['checkpoint'],
+                                         manifest=k['manifest'], master_digest=k['master_digest'], updated_at=time.time(),
                                          note='newest GREEN head with a published fp32 master; compare checkpoint with mining.json checkpoint'))
 def tick():
     st = rj(STATE, {}) or {}; done = st.setdefault('done', {}); fail = st.setdefault('fail', {}); nxt = st.setdefault('next_try', {})
@@ -188,19 +210,19 @@ def tick():
         if not fm:
             done[str(e)] = dict(status='no-fp32-master (pre-v8.3.3f turn)'); wj(STATE, st); continue
         try:
-            publish(e, C, fm); done[str(e)] = dict(status='published', checkpoint=C, at_cr=cr()); fail.pop(str(e), None)
+            publish(e, C, fm); done[str(e)] = dict(status='published', checkpoint=C, at_utc=utc()); fail.pop(str(e), None)
             refresh_links(force=True)
         except Exception as x:
             n = fail.get(str(e), 0) + 1; fail[str(e)] = n; nxt[str(e)] = time.time() + RETRY_SECONDS
             gone = 'No such file' in repr(x) and 'meta.json' in repr(x)
             log(event='publish_error', epoch=e, checkpoint=C[:12], error=repr(x)[:300], attempt=n)
             if gone or n >= MAX_ATTEMPTS:
-                done[str(e)] = dict(status='store-entry-gone' if gone else 'failed', checkpoint=C, error=repr(x)[:300], at_cr=cr())
+                done[str(e)] = dict(status='store-entry-gone' if gone else 'failed', checkpoint=C, error=repr(x)[:300], at_utc=utc())
                 alert('publish_failed', epoch=e, checkpoint=C[:12], error=repr(x)[:300], attempts=n)
         wj(STATE, st)
     try: refresh_links()
     except Exception as x: alert('refresh_error', error=repr(x)[:300])
-    st['last_tick_cr'] = cr(); wj(STATE, st)
+    st['last_tick_utc'] = utc(); wj(STATE, st)
 if __name__ == '__main__':
     ap = argparse.ArgumentParser(); ap.add_argument('--once', action='store_true'); ap.add_argument('--epoch', type=int)
     ap.add_argument('--force', action='store_true'); a = ap.parse_args()

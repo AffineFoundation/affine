@@ -11,7 +11,7 @@ RA=/home/const/subnet120-rewrite/state/root-audits; D=$RA/20261031-legacy-remova
 PUB=$RA/20261023-toploc-credit-train-gate/observer-v829/publish_mimo_public_discovery.py
 FFP=$RA/20261030-free-file/release/FF-PUBLIC.json; LL=/home/const/subnet120/affine/website/llms.txt
 PY=/home/const/subnet120-rewrite/.venv/bin/python
-cr(){ TZ=America/Costa_Rica date "+%H:%M CR"; }; log(){ echo "- $(cr): public $MODE: $*" >> $D/PROGRESS.md; echo "$*"; }
+utc(){ TZ=UTC date "+%H:%M UTC"; }; log(){ echo "- $(utc): public $MODE: $*" >> $D/PROGRESS.md; echo "$*"; }
 restart(){ systemctl --user restart affine-mining-discovery.service; sleep 20; systemctl --user is-active --quiet affine-mining-discovery.service; }
 verify(){ $PY - <<'PY'
 import json, time, sys

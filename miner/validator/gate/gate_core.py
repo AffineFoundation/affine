@@ -1,6 +1,6 @@
 """SN120 checkpoint promotion gate: sample draw + paired decision (pure functions, no I/O).
 
-Jacob pt682u 2026-10-26 14:25 CR. Epoch N mines on head H and trains candidate C.
+Jacob pt682u 2026-10-26 20:25 UTC. Epoch N mines on head H and trains candidate C.
   S  = fresh private uniform sample of `sample_size` task indices from the env-probe pool (secret seed).
   T  = S minus every task index in epoch N's training batch (dropped from BOTH sides).
   GREEN iff paired z(C vs H on T) > z_min (>= when z_inclusive) AND cap-hit rate of C on T < cap_max. Else RED.
@@ -69,7 +69,7 @@ def decide(h_pt: dict, c_pt: dict, sample: list[int], batch_tasks, *, z_min=-1.0
     reasons = []
     if p["n"] < min_tasks:
         reasons.append("insufficient_paired_tasks(%d<%d)" % (p["n"], min_tasks))
-    # Jacob pt692u (2026-10-26 17:26 CR): pass unless clearly worse -> z >= z_min (inclusive) with z_min -1.5 from e154
+    # Jacob pt692u (2026-10-26 23:26 UTC): pass unless clearly worse -> z >= z_min (inclusive) with z_min -1.5 from e154
     z_ok = (p["z"] >= z_min) if z_inclusive else (p["z"] > z_min)
     if not z_ok:
         reasons.append("paired_z %.3f %s %.2f" % (p["z"], "<" if z_inclusive else "<=", z_min))

@@ -20,7 +20,7 @@
 "gz.querySelector(\"h2\").title='z = gain/SE of candidate vs head on the held-out round (prior-v1 baseline). GREEN needs gain > 0, z > 1 and cap-hit < 33%.';\n"
 ],
 [
-"const pg=(mining.training&&mining.training.promotion_gate)||{},ho=pg.heldout||{};const zbar=Number((zbj&&zbj.current)??(ho.current_round&&ho.current_round.bar_z)??ho.bar_z??1);\n   const zbE=new Map(((zbj&&zbj.turns)||[]).map(r=>[r.epoch,r.z_bar]));const zsteps=done.map(t=>{const v=zbE.get(t.epoch_index);return v==null?((t.verdict==='green'||t.verdict==='red')?null:zbar):Number(v);});\n   {const fa=zbj&&(zbj.floor_at_cr||(zbj.next_step&&zbj.next_step.at_cr));gz.querySelector('.reading').title='z bar now '+zbar.toFixed(3)+(zbj&&zbj.formula?' \u00b7 '+zbj.formula:'')+(fa?' \u00b7 floor '+(zbj.floor??0.25)+' at '+String(fa).replace(' (UTC-6)',''):'');}\n",
+"const pg=(mining.training&&mining.training.promotion_gate)||{},ho=pg.heldout||{};const zbar=Number((zbj&&zbj.current)??(ho.current_round&&ho.current_round.bar_z)??ho.bar_z??1);\n   const zbE=new Map(((zbj&&zbj.turns)||[]).map(r=>[r.epoch,r.z_bar]));const zsteps=done.map(t=>{const v=zbE.get(t.epoch_index);return v==null?((t.verdict==='green'||t.verdict==='red')?null:zbar):Number(v);});\n   {const fa=zbj&&(zbj.floor_at_utc||(zbj.next_step&&zbj.next_step.at_utc));gz.querySelector('.reading').title='z bar now '+zbar.toFixed(3)+(zbj&&zbj.formula?' \u00b7 '+zbj.formula:'')+(fa?' \u00b7 floor '+(zbj.floor??0.25)+' at '+String(fa).replace(' (UTC-6)',''):'');}\n",
 "const zbar=1;\n"
 ],
 [

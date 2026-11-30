@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Green-only reveal cleanup (Jacob 2026-10-31 13:07 CR). Back up then delete RED epoch reveals, non-GREEN round reveals,
+"""Green-only reveal cleanup (Jacob 2026-10-31 19:07 UTC). Back up then delete RED epoch reveals, non-GREEN round reveals,
 strip RED rows from GREEN round reveals, null gate_reveal links in RED turn.json, drop the two indexes for a rebuild.
 Backups: <D>/backup/<TS>/deleted/<relpath> (0600). Writes <D>/backup/<TS>/DELETED.txt and MODIFIED.txt."""
 import json, os, pathlib, shutil, sys

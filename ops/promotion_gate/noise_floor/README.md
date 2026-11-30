@@ -1,6 +1,6 @@
 # SN120 held-out gate: SE uses the measured run noise (no fixed floor), live from E354
 
-Approved by Jacob (pt900u, 2026-10-31 07:03 CR).
+Approved by Jacob (pt900u, 2026-10-31 13:03 UTC).
 
 ## What changed
 The GREEN rule is unchanged: gain > 0, weighted_z > 1.00 (strict), estimated cap-hit < 0.20, at least 100 kept tasks.
@@ -37,7 +37,7 @@ All are applied by `patch_texts.py`, an anchored, reversible patch.
     MODE=revert bash RA/20261031-gate-noise-floor/activate_noise_floor.sh              # floor back to 0.022 + reverse text patches
 
 ## Live
-Installed 2026-10-31 07:26:42 CR (13:26:42 UTC), after the e353 DECISION and in its own gap. First decision on the new SE: e354 GREEN.
+Installed 2026-10-31 13:26:42 UTC (13:26:42 UTC), after the e353 DECISION and in its own gap. First decision on the new SE: e354 GREEN.
 - gain +8.36 points, se_task 2.13, sigma_run 0.26 points (measured), SE 2.15, z 3.88
 - under the old floor: SE 3.32, z 2.52, so GREEN either way
 - the round reveal recompute matches

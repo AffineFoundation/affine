@@ -59,7 +59,7 @@ Nothing serves the bucket to the public. The public pull on AffineValidator copi
 
 ## The state of v1 (14 Nov 2026)
 
-**v1 still takes turns, and it goes on until its units are stopped.** v1's evaluation was reported as torn down on 13 Nov 2026 at 4:55 PM Costa Rica time (22:55 UTC). The public `k1.json` does not show that: v1's lifecycle still makes an epoch about every 15 minutes. It starts a new turn when a seat has a valid file, and with no valid file it writes a skip. On 14 Nov 2026: epoch 1320 a skip at 00:34:41 UTC, epoch 1321 a turn for UID 893 at 00:38:49 (verdict `pending`), epoch 1322 a skip at 00:54:11, epoch 1323 a skip at 01:09:29. So the part "stop v1's rounds" is not done. What also runs: v1's hourly weight writer, `affine-ff.service` (upload links) and the publishers of the v1 site. Jacob stops each of them at its step of the list "AffineValidator".
+**v1 still takes turns, and it goes on until its units are stopped.** v1's evaluation was reported as torn down on 13 Nov 2026 at 22:55 UTC. The public `k1.json` does not show that: v1's lifecycle still makes an epoch about every 15 minutes. It starts a new turn when a seat has a valid file, and with no valid file it writes a skip. On 14 Nov 2026: epoch 1320 a skip at 00:34:41 UTC, epoch 1321 a turn for UID 893 at 00:38:49 (verdict `pending`), epoch 1322 a skip at 00:54:11, epoch 1323 a skip at 01:09:29. So the part "stop v1's rounds" is not done. What also runs: v1's hourly weight writer, `affine-ff.service` (upload links) and the publishers of the v1 site. Jacob stops each of them at its step of the list "AffineValidator".
 
 **The sign that anybody can read:** a new row in `turns` of `https://affine.io/k1.json` about every 15 minutes means that v1's lifecycle runs. The sign works only while `affine-k1.service` runs: that unit writes `k1.json` (point 2 below). This line prints the last four rows (epoch, `turn` or `skip`, UID, time in UTC):
 
@@ -2028,7 +2028,7 @@ The names come from documents in this repository. The repository does not show w
 
 1. The watchdogs: `tp-watchdog`, `ff-watchdog`, and any other unit that `systemctl --user list-units '*watchdog*'` shows. A watchdog reverts v1 or starts it again when the lifecycle is down for 90 seconds (`ops/free_file/README.md`, `ops/ff_train_params/README.md`). The points below are from v1's code in this repository, not from the host.
    - **The result to expect: the list shows no watchdog that reverts v1.** Each watchdog is started for a fixed time or for a fixed count of epochs. Then it ends by itself with exit code 0, and nothing starts it again (its unit has `Restart=on-failure` or no `Restart=`).
-     - `ff-watchdog`: until 31 Oct 2026, 9:00 AM Costa Rica time (`WATCH_UNTIL=1793458800` in `activate_ff.sh` and `activate_tp.sh`). Its last log line is `watch window over; exiting`.
+     - `ff-watchdog`: until 31 Oct 2026, 15:00 UTC (`WATCH_UNTIL=1793458800` in `activate_ff.sh` and `activate_tp.sh`). Its last log line is `watch window over; exiting`.
      - `tp-watchdog`: 24 hours. `12k-watchdog`: 3 days. `sm-watchdog`: 7 days.
      - The watchdogs of the gate (`affine-vl-watchdog`, `affine-cap-watchdog`, `affine-zflat-watchdog`, `affine-prior-watchdog`, `affine-irt-watchdog`): 24 to 72 hours.
      - `ts-watchdog`, `ts-watchdog-f` and `legacy-watchdog`: 2 or 3 trainings or epochs.

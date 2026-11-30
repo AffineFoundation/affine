@@ -25,9 +25,9 @@ DEFAULTS = dict(enabled=False, from_epoch=None, n=1000, blocks=4, k_block=4, k_c
                 max_round_age_s=None, max_round_turns=8, min_cover=0.95,
                 min_kept=100, scoring='ivw-v2', sigma_run=0.022,
                 sigma_run_policy='per-round', sigma_pool_rounds=20, sigma_pool_min_rounds=5)
-# 20261106-e815-timeout (Jacob 12:36 CR): fail_closed_s = seconds of candidate PROBE RUN from TIMELINE.run_start
+# 20261106-e815-timeout (Jacob 18:36 UTC): fail_closed_s = seconds of candidate PROBE RUN from TIMELINE.run_start
 # (excludes checkpoint fetch). fetch_fail_closed_s caps hung fetch/serve before run_start. Both -> no_decision.
-# variance levers (Jacob 2026-10-31 14:07 CR): sigma_run_policy 'pooled' = sigma_run of a round is the pooled run-level sd of the
+# variance levers (Jacob 2026-10-31 20:07 UTC): sigma_run_policy 'pooled' = sigma_run of a round is the pooled run-level sd of the
 # last sigma_pool_rounds finished baselines (pooled_sigma_run), frozen in ROUND.private.json when the round opens (max with the
 # floor sigma_run); 'per-round' (old) = max(floor, this round's own 2-df estimate run_sigma). k_cand is also read from the round.
 # sigma_run (Jacob t820u quick test, 2026-10-30): head runs on the kept tasks differ run-to-run by more than per-task sampling noise
@@ -252,8 +252,8 @@ def redact_decision(dec: dict) -> tuple[dict, dict]:
 
 class Rounds:
     """Private round state under <gate state>/heldout (0700). CURRENT.private.json = the open round (or absent)."""
-    def __init__(self, root: Path, wj, rj, log, cr):
-        self.root = Path(root); self.wj, self.rj, self.log, self.cr = wj, rj, log, cr
+    def __init__(self, root: Path, wj, rj, log, utc):
+        self.root = Path(root); self.wj, self.rj, self.log, self.utc = wj, rj, log, utc
 
     def d(self, rid): return self.root / rid
     def current(self):
@@ -267,7 +267,7 @@ class Rounds:
         idx = G.draw_sample(seed, int(f['pool']), int(c['n']))
         rid = round_id(seed, now)
         r = dict(schema=SCHEMA, id=rid, seed=seed, indices=idx, n=len(idx), head=head, pool=int(f['pool']), env=f['env'],
-                 commitment=G.sample_commitment(seed, idx), gate_version=G.VERSION, opened_at=now, opened_at_cr=self.cr(now),
+                 commitment=G.sample_commitment(seed, idx), gate_version=G.VERSION, opened_at=now, opened_at_utc=self.utc(now),
                  opened_epoch=epoch, reason=reason, previous=(prev or {}).get('id'),
                  blocks=int(c['blocks']), k_block=int(c['k_block']), k_cand=int(c['k_cand']), bar_z=float(c['bar_z']),
                  z_inclusive=bool(c['z_inclusive']),
@@ -283,7 +283,7 @@ class Rounds:
     @staticmethod
     def public_commit(r):
         return dict(schema=SCHEMA, round_id=r['id'], head=r['head'], set_size=r['n'], pool=r['pool'], env=r['env'],
-                    commitment=r['commitment'], opened_at=r['opened_at'], opened_at_cr=r['opened_at_cr'], opened_epoch=r['opened_epoch'],
+                    commitment=r['commitment'], opened_at=r['opened_at'], opened_epoch=r['opened_epoch'],
                     baseline=dict(blocks=r['blocks'], k_block=r['k_block'], selection='block 0: k_block on all of S; keep 0 < c < k_block',
                                   rollouts_per_task_p=(r['blocks'] - 1) * r['k_block'], candidate_seeds='block 1 request seeds (CRN)'),
                     k_cand=r['k_cand'], bar_z=r['bar_z'], z_inclusive=r['z_inclusive'], sigma_run=public_sigma(r),
@@ -297,7 +297,7 @@ class Rounds:
     def close(self, rid, reason, epoch=None):
         p = self.d(rid) / 'CLOSED.json'
         if p.exists(): return False
-        self.wj(p, dict(round_id=rid, closed_at=time.time(), closed_at_cr=self.cr(), reason=reason, closing_epoch=epoch), 0o644)
+        self.wj(p, dict(round_id=rid, closed_at=time.time(), closed_at_utc=self.utc(), reason=reason, closing_epoch=epoch), 0o644)
         cur = self.rj(self.root / 'CURRENT.private.json') or {}
         if cur.get('id') == rid:
             try: (self.root / 'CURRENT.private.json').unlink()

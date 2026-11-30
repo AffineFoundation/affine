@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# RA/20261031-ff-train-params activation: optional per-turn lr / kl in free-file affine-batch-v2 files (Jacob 2026-10-31 07:08 CR, pt902u).
+# RA/20261031-ff-train-params activation: optional per-turn lr / kl in free-file affine-batch-v2 files (Jacob 2026-10-31 13:08 UTC, pt902u).
 #   MODE=stage   verify + stage host-v833j and owned-worker-v833j.json on the trainer pod (+ --check); build the sidecar files. Inert.
-#   MODE=switch  waits until v8.3.3i (RA/20261031-renorm-step-live) is live and stable for 2 turns, after 09:00 CR (ff-watchdog window),
+#   MODE=switch  waits until v8.3.3i (RA/20261031-renorm-step-live) is live and stable for 2 turns, after 15:00 UTC (ff-watchdog window),
 #                for a gate DECISION gap no other activation used, and an idle trainer; then with the lifecycle stopped and both locks held:
 #                trainer v833i -> v833j, FF-PINS re-pinned then ff_format / ff_lifecycle / ff_service / affine_batch installed,
 #                FF-PUBLIC.json (mining.json batch_file), training_params.py and k1_transparency.py patched, FF-TRAIN.json enabled,
@@ -29,13 +29,13 @@ NEED_GB=192; POD=/workspace/affine-mimo-trainer-prod; OW="$POD/runtime-exact/ven
 TKH=/home/const/.lium/known_hosts/ef2b6085-adae-43e2-8a13-39182a3b3f7a
 SSHO=(-T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -o ServerAliveInterval=20 -o ServerAliveCountMax=6)
 N(){ local i rc; for i in 1 2 3 4 5 6; do ssh "${SSHO[@]}" -o UserKnownHostsFile=$TKH -p 40022 root@8.28.35.244 "$@" && return 0; rc=$?; [[ $rc == 255 ]] || return $rc; sleep 5; done; return 255; }
-cr(){ TZ=America/Costa_Rica date "+%H:%M:%S CR"; }
-LOG=$AV/activate.log; log(){ echo "$(date -u +%FT%TZ) $(cr) [$MODE] $*" | tee -a "$LOG"; }
-prog(){ echo "- $(TZ=America/Costa_Rica date '+%H:%M CR'): activate_tp $MODE: $*" >> "$D/PROGRESS.md"; }
+utc(){ TZ=UTC date "+%H:%M:%S UTC"; }
+LOG=$AV/activate.log; log(){ echo "$(date -u +%FT%TZ) $(utc) [$MODE] $*" | tee -a "$LOG"; }
+prog(){ echo "- $(TZ=UTC date '+%H:%M UTC'): activate_tp $MODE: $*" >> "$D/PROGRESS.md"; }
 die(){ log "ABORT: $*"; prog "ABORT: $*"; exit 1; }
 sh256(){ sha256sum "$1" | cut -d' ' -f1; }
 put(){ install -m "${3:-644}" "$1" "$2.tp-new"; mv -f "$2.tp-new" "$2"; }   # atomic replace
-setflag(){ printf '{"enabled": %s, "from_epoch": %s, "at": "%s", "by": "RA/20261031-ff-train-params activate_tp.sh %s"}\n' "$1" "$2" "$(cr)" "$MODE" > $FLAG.tmp; chmod 644 $FLAG.tmp; mv -f $FLAG.tmp $FLAG; }
+setflag(){ printf '{"enabled": %s, "from_epoch": %s, "at": "%s", "by": "RA/20261031-ff-train-params activate_tp.sh %s"}\n' "$1" "$2" "$(utc)" "$MODE" > $FLAG.tmp; chmod 644 $FLAG.tmp; mv -f $FLAG.tmp $FLAG; }
 trainbusy(){ timeout 12 $PY -c "
 import sqlite3;c=sqlite3.connect('file:$STATE/roles.sqlite3?mode=ro',uri=True,timeout=5)
 print(c.execute(\"select count(*) from jobs where role='train' and status not in ('complete','failed','expired')\").fetchone()[0])" 2>/dev/null || echo err; }
@@ -69,8 +69,8 @@ switch_trainer(){ # FROM_J FROM_S TO_J TO_S install|remove
   if [[ $act == install ]]; then
     local line new; line=$(grep '^ExecStart="/usr/bin/ssh"' "$TD/$I_TC"); new=${line//$I_J --sha256 $I_S/$J_J --sha256 $J_S}
     [[ "$new" != "$line" && "$new" == *"$J_J --sha256 $J_S"* ]] || return 15
-    printf '%s\n%s\n%s\n%s\n%s\n' "# MiMo trainer v8.3.3j (= v8.3.3i + per-turn free-file lr / kl). Jacob 2026-10-31 07:08 CR (pt902u)." \
-      "# Installed by $AV/activate_tp.sh $(cr). Revert: MODE=revert bash $AV/activate_tp.sh" "[Service]" "ExecStart=" "$new" > "$AV/$J_TC"
+    printf '%s\n%s\n%s\n%s\n%s\n' "# MiMo trainer v8.3.3j (= v8.3.3i + per-turn free-file lr / kl). Jacob 2026-10-31 13:08 UTC (pt902u)." \
+      "# Installed by $AV/activate_tp.sh $(utc). Revert: MODE=revert bash $AV/activate_tp.sh" "[Service]" "ExecStart=" "$new" > "$AV/$J_TC"
     install -m 600 "$AV/$J_TC" "$TD/$J_TC"
   else rm -f "$TD/$J_TC"; fi
   systemctl --user daemon-reload
@@ -137,7 +137,7 @@ case $MODE in
 stage) stage; prog "staged (trainer v833j on pod, --check OK, worker config $(cat $AV/J_S); host files in activation/next)"; log done ;;
 switch)
   [[ -f $TD/$J_TC ]] && die "v833j drop-in already installed"
-  log "waiting: v8.3.3i live + 2 stable turns, and after 09:00 CR (ff-watchdog window)"
+  log "waiting: v8.3.3i live + 2 stable turns, and after 15:00 UTC (ff-watchdog window)"
   for i in $(seq 1 ${SWAIT:-2160}); do
     if (( $(date +%s) >= FF_WATCH_UNTIL )) && stable2 > $AV/stable.out 2>&1; then break; fi; sleep 10; done
   stable2 > $AV/stable.out 2>&1 || die "v8.3.3i not stable: $(cat $AV/stable.out)"
@@ -188,7 +188,7 @@ switch)
   put $AV/next/training_params.py $TPC 644; put $AV/next/k1_transparency.py $K1T 644
   systemctl --user start affine-mimo-lifecycle.service; exec 8>&- 9>&-; log "lifecycle started (ff_lifecycle v2), locks released"
   for u in affine-ff affine-mining-discovery affine-training-params affine-k1-transparency; do systemctl --user restart $u.service && log "$u restarted"; done
-  echo "{\"from_epoch\": $W, \"trainer\": \"v833j\", \"sha256\": \"$J_S\", \"at\": \"$(cr)\", \"backup\": \"$B\", \"last_v833i_decided_epoch\": $X}" > $AV/ACTIVE.json
+  echo "{\"from_epoch\": $W, \"trainer\": \"v833j\", \"sha256\": \"$J_S\", \"at\": \"$(utc)\", \"backup\": \"$B\", \"last_v833i_decided_epoch\": $X}" > $AV/ACTIVE.json
   if systemctl --user is-active --quiet ff-watchdog.service; then systemctl --user stop ff-watchdog.service; log "ff-watchdog stopped (only v8.3.3i checks were left; tp-watchdog covers them)"; fi
   systemctl --user reset-failed tp-watchdog.service 2>/dev/null || true
   systemd-run --user --unit tp-watchdog -p Restart=on-failure --setenv=FROM=$W --setenv=UNTIL=$(( $(date +%s) + 86400 )) $PY -u -B $AV/watchdog_tp.py >/dev/null

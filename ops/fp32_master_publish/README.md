@@ -1,4 +1,4 @@
-# fp32 head master publisher (Jacob 2026-11-04 05:42 CR: "Publish the fp32 master tensors per GREEN head")
+# fp32 head master publisher (Jacob 2026-11-04 11:42 UTC: "Publish the fp32 master tensors per GREEN head")
 
 Every GREEN head is published twice: the bf16 checkpoint (lifecycle, signed current.json -> opening.json read_urls) and the fp32
 master M_C the trainer stepped (bf16 head = round-to-nearest-even(M_C)). This sidecar does the second part.

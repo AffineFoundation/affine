@@ -32,9 +32,9 @@ NEED_GB=192; POD=/workspace/affine-mimo-trainer-prod; OW="$POD/runtime-exact/ven
 TKH=/home/const/.lium/known_hosts/ef2b6085-adae-43e2-8a13-39182a3b3f7a
 SSHO=(-T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -o ServerAliveInterval=20 -o ServerAliveCountMax=6)
 N(){ local i rc; for i in 1 2 3 4 5 6; do ssh "${SSHO[@]}" -o UserKnownHostsFile=$TKH -p 40022 root@8.28.35.244 "$@" && return 0; rc=$?; [[ $rc == 255 ]] || return $rc; sleep 5; done; return 255; }
-cr(){ TZ=America/Costa_Rica date "+%H:%M:%S CR"; }
-LOG=$AV/activate.log; log(){ echo "$(date -u +%FT%TZ) $(cr) [$MODE] $*" | tee -a "$LOG"; }
-prog(){ echo "- $(TZ=America/Costa_Rica date '+%H:%M CR'): activate_ff $MODE: $*" >> "$D/PROGRESS.md"; }
+utc(){ TZ=UTC date "+%H:%M:%S UTC"; }
+LOG=$AV/activate.log; log(){ echo "$(date -u +%FT%TZ) $(utc) [$MODE] $*" | tee -a "$LOG"; }
+prog(){ echo "- $(TZ=UTC date '+%H:%M UTC'): activate_ff $MODE: $*" >> "$D/PROGRESS.md"; }
 die(){ log "ABORT: $*"; prog "ABORT: $*"; exit 1; }
 trainbusy(){ timeout 12 $PY -c "
 import sqlite3;c=sqlite3.connect('file:$STATE/roles.sqlite3?mode=ro',uri=True,timeout=5)
@@ -70,7 +70,7 @@ switch_trainer(){ # FROM_J FROM_S TO_J TO_S install|remove
     local line new; line=$(grep '^ExecStart="/usr/bin/ssh"' "$TD/$G_TC"); new=${line//$G_J --sha256 $G_S/$H_J --sha256 $H_S}
     [[ "$new" != "$line" && "$new" == *"$H_J --sha256 $H_S"* ]] || return 15
     printf '%s\n%s\n%s\n%s\n%s\n' "# MiMo trainer v8.3.3h (= v8.3.3g + free-file batches: miner rewards as given). Jacob pt898u 2026-10-30." \
-      "# Installed by $AV/activate_ff.sh $(cr). Revert: MODE=revert bash $AV/activate_ff.sh" "[Service]" "ExecStart=" "$new" > "$AV/$H_TC"
+      "# Installed by $AV/activate_ff.sh $(utc). Revert: MODE=revert bash $AV/activate_ff.sh" "[Service]" "ExecStart=" "$new" > "$AV/$H_TC"
     install -m 600 "$AV/$H_TC" "$TD/$H_TC"
   else rm -f "$TD/$H_TC"; fi
   systemctl --user daemon-reload
@@ -182,16 +182,16 @@ switch)
   if [[ $rc != 0 ]]; then log "v833h switch failed rc=$rc - restoring v833g"; rm -f $TD/$H_TC; systemctl --user daemon-reload
     switch_trainer $H_J $H_S $G_J $G_S remove || log "WARNING restore rc=$?"; systemctl --user start affine-mimo-lifecycle.service; die "trainer switch failed rc=$rc (v833g restored)"; fi
   W=$(cur); while [[ -e $E/$W/TRAINING-JOB.json ]]; do W=$((W+1)); done      # first epoch whose turn is selected by ff_launcher
-  jset $FF enabled=true from_epoch=$W "switched_at_cr=\"$(cr)\""
+  jset $FF enabled=true from_epoch=$W "switched_at_utc=\"$(utc)\""
   jset $PG turn_batch_counted_from_epoch=$W
   services install
   printf '%s\n%s\n%s\n%s\n%s\n' "# SN120 free-file lifecycle (v8.2.9x launcher + release/ff_launcher.py). Jacob pt898u 2026-10-30." \
-    "# Installed by $AV/activate_ff.sh $(cr). Revert: MODE=revert bash $AV/activate_ff.sh" "[Service]" "ExecStart=" \
+    "# Installed by $AV/activate_ff.sh $(utc). Revert: MODE=revert bash $AV/activate_ff.sh" "[Service]" "ExecStart=" \
     "ExecStart=$PY -B $R/ff_launcher.py $L_ARGS" > $AV/$L_TC
   install -m 600 $AV/$L_TC "$LD/$L_TC"; systemctl --user daemon-reload
   systemctl --user show affine-mimo-lifecycle.service -p ExecStart --value | grep -q "$R/ff_launcher.py" || die "lifecycle ExecStart not ff_launcher (run MODE=revert)"
   systemctl --user start affine-mimo-lifecycle.service; exec 8>&- 9>&-; log "lifecycle started on ff_launcher, locks released"
-  echo "{\"from_epoch\": $W, \"trainer\": \"v833h\", \"sha256\": \"$H_S\", \"at\": \"$(cr)\", \"backup\": \"$B\"}" > $AV/ACTIVE.json
+  echo "{\"from_epoch\": $W, \"trainer\": \"v833h\", \"sha256\": \"$H_S\", \"at\": \"$(utc)\", \"backup\": \"$B\"}" > $AV/ACTIVE.json
   systemctl --user reset-failed ff-watchdog.service 2>/dev/null || true
   systemd-run --user --unit=ff-watchdog --collect -p Restart=on-failure --setenv=FROM=$W --setenv=WATCH_UNTIL=$((CUTOFF+6*3600)) $PY -u -B $AV/watchdog_ff.py
   prog "LIVE free-file from epoch $W (trainer v833h $H_S); ff-watchdog started"; log done ;;
@@ -209,7 +209,7 @@ restart)   # reload release/*.py into the lifecycle (same ExecStart): waits for 
 revert)
   B=$(cat $AV/LAST-BACKUP); [[ -d $B ]] || die "no backup dir"
   [[ ${FROM_WATCHDOG:-0} == 1 ]] || systemctl --user stop ff-watchdog.service 2>/dev/null || true
-  jset $FF enabled=false "reverted_at_cr=\"$(cr)\"" "revert_reason=\"${REASON:-manual}\""     # ff_lifecycle inert from here on
+  jset $FF enabled=false "reverted_at_utc=\"$(utc)\"" "revert_reason=\"${REASON:-manual}\""     # ff_lifecycle inert from here on
   if [[ ${FORCE:-0} != 1 ]]; then for i in $(seq 1 ${IWAIT:-720}); do idle && break; sleep 5; done; fi
   exec 9>$RA/LIFECYCLE-ACTIVATION.lock; flock -w 120 9 || true; exec 8<>$STATE/lifecycle.lock; flock -w 60 8 || true
   systemctl --user stop affine-mimo-lifecycle.service

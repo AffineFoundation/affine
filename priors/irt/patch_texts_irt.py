@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""usage: patch_texts_irt.py apply|revert LLMS_TXT "<switch time CR>" - llms.txt section 6/8 text for the irt-info draw. Exact, reversible
+"""usage: patch_texts_irt.py apply|revert LLMS_TXT "<switch time UTC>" - llms.txt section 6/8 text for the irt-info draw. Exact, reversible
 string replacements (apply asserts every old string is present once; revert swaps back whatever is present)."""
 import sys, os
 mode, path = sys.argv[1], sys.argv[2]; T = sys.argv[3] if len(sys.argv) > 3 else ''

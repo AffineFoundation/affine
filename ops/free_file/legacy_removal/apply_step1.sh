@@ -5,8 +5,8 @@
 set -uo pipefail
 RA=/home/const/subnet120-rewrite/state/root-audits; D=$RA/20261031-legacy-removal; OFF=$RA/20261030-free-file/activation/legacy_off.sh
 E=/home/const/subnet120-rewrite/state/mimo-mainnet-v1/epochs; PY=/home/const/subnet120-rewrite/.venv/bin/python
-n=${WAIT_FIN:?}; cr(){ TZ=America/Costa_Rica date "+%H:%M:%S CR"; }
-log(){ echo "- $(cr | cut -c1-5) CR: step1: $*" >> $D/PROGRESS.md; echo "$(cr) $*" >> $D/step1.log; }
+n=${WAIT_FIN:?}; utc(){ TZ=UTC date "+%H:%M:%S UTC"; }
+log(){ echo "- $(utc | cut -c1-5) UTC: step1: $*" >> $D/PROGRESS.md; echo "$(utc) $*" >> $D/step1.log; }
 log "waiting for e$n FINALIZED (DECISION gap)"
 while true; do
   while [ ! -e $E/$n/FINALIZED.json ]; do sleep 2; done

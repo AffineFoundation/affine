@@ -51,7 +51,7 @@ UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 
 def X(p): return os.path.expanduser(str(p).replace("{RA}", RA))
 def now(): return time.time()
-def cr(t=None): return time.strftime("%Y-%m-%d %H:%M CR", time.gmtime((t or now()) - 6 * 3600))
+def utc(t=None): return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(t or now()))
 def scrub(s): return re.sub(r"sk_[A-Za-z0-9_\-…\.]{4,}", "sk_<redacted>", s or "")
 def say(*a): print(*a, flush=True)
 
@@ -130,19 +130,19 @@ class Pod:
     def wrapper(s, role):
         return ("#!/bin/bash\n# SN120 %s pod %s (%s, lium %s), written by ops/pods/replace_pod.py %s\n"
                 "exec ssh -T -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=60 -o ServerAliveInterval=30 "
-                "-o UserKnownHostsFile=$HOME/.lium/known_hosts/%s -p %d root@%s \"$@\"\n") % (role, s.name, s.huid, s.id, cr(), s.id, s.port, s.ip)
+                "-o UserKnownHostsFile=$HOME/.lium/known_hosts/%s -p %d root@%s \"$@\"\n") % (role, s.name, s.huid, s.id, utc(), s.id, s.port, s.ip)
 
 
 # ---------------- status ----------------
 def assess(role, ps, prev, probes=1):
     R = ROLES[role]; ref = current_ref(role) or {}
     listed = next((p for p in ps if ref.get("id") and p["id"] == ref["id"]), None)
-    rec = dict(role=role, id=ref.get("id"), config=ref.get("file"), checked_at=now(), checked_cr=cr())
+    rec = dict(role=role, id=ref.get("id"), config=ref.get("file"), checked_at=now(), checked_utc=utc())
     if listed:
         rec.update(huid=listed["huid"], name=listed.get("name"), lium_status=listed.get("status"), price_h=listed.get("price_per_hour"),
                    gpu=listed.get("config"), ip=listed.get("ip") or ref.get("ip"), port=(listed.get("ports") or {}).get("22") or ref.get("port"))
     else: rec.update(ip=ref.get("ip"), port=ref.get("port"), huid=ref.get("huid"))
-    if not ref.get("id") and ref.get("released"): rec.update(state="released", released_cr=cr(ref["released"])); return rec  # owner daemon let it go on purpose
+    if not ref.get("id") and ref.get("released"): rec.update(state="released", released_utc=utc(ref["released"])); return rec  # owner daemon let it go on purpose
     if not ref.get("id"): rec["state"] = "no-config"; return rec
     if excluded(listed): rec["state"] = "excluded"; return rec
     if not listed: rec["state"] = "gone"; return rec
@@ -163,7 +163,7 @@ def assess(role, ps, prev, probes=1):
 
 def cmd_status(a):
     ps = lium_ps(); old = rjson(ST / "status.json", {}) or {}
-    out = dict(at=now(), at_cr=cr(), roles={}, unmapped=[])
+    out = dict(at=now(), at_utc=utc(), roles={}, unmapped=[])
     for role in ROLES:
         rec = assess(role, ps, (old.get("roles") or {}).get(role))
         R = ROLES[role]
@@ -175,13 +175,13 @@ def cmd_status(a):
         out["roles"][role] = rec
         prev = (old.get("roles") or {}).get(role) or {}
         if prev.get("state") != rec["state"]:
-            append(ST / "events.jsonl", dict(at=now(), at_cr=cr(), role=role, id=rec.get("id"), huid=rec.get("huid"), state=rec["state"], was=prev.get("state")))
+            append(ST / "events.jsonl", dict(at=now(), at_utc=utc(), role=role, id=rec.get("id"), huid=rec.get("huid"), state=rec["state"], was=prev.get("state")))
     known = {r.get("id") for r in out["roles"].values()}
     for p in ps:
         if p["id"] not in known and not excluded(p) and (p.get("name") or "").startswith("affine-"):
             out["unmapped"].append(dict(huid=p["huid"], name=p.get("name"), id=p["id"], status=p.get("status"), price_h=p.get("price_per_hour")))
     wjson(ST / "status.json", out)
-    lines = ["# SN120 pods %s" % out["at_cr"], "", "| role | pod | state | $/h | action |", "|---|---|---|---|---|"]
+    lines = ["# SN120 pods %s" % out["at_utc"], "", "| role | pod | state | $/h | action |", "|---|---|---|---|---|"]
     for role, r in out["roles"].items():
         lines.append("| %s | %s %s | %s | %s | %s |" % (role, r.get("huid") or "-", (r.get("id") or "-")[:8], r["state"], r.get("price_h") or "-", r.get("action") or ""))
     if out["unmapped"]: lines += ["", "Unmapped affine-* pods: " + ", ".join("%s (%s)" % (u["huid"], u["name"]) for u in out["unmapped"])]
@@ -273,7 +273,7 @@ def cmd_snapshot(a):
     h = hashlib.sha256()
     with open(out, "rb") as f:
         for b in iter(lambda: f.read(1 << 22), b""): h.update(b)
-    man = dict(role=role, pod=live["huid"], pod_id=ref["id"], at=now(), at_cr=cr(), tar=out.name, sha256=h.hexdigest(), bytes=out.stat().st_size,
+    man = dict(role=role, pod=live["huid"], pod_id=ref["id"], at=now(), at_utc=utc(), tar=out.name, sha256=h.hexdigest(), bytes=out.stat().st_size,
                paths=g["paths"], exclude=ex, entries=len(files), listing="listing-%s.tsv" % ts)
     (D / man["listing"]).write_text("".join("%s\t%s\n" % (s, f) for s, f in files))
     wjson(D / "LATEST.json", man)
@@ -327,7 +327,7 @@ def step(pod, role, s, ctx, dry):
         if not man: raise RuntimeError("no golden copy for %s: run replace_pod.py snapshot %s while the pod is alive" % (role, role))
         g = gspec(role); links = g.get("links", {})
         lk = "; ".join("mkdir -p $(dirname %s); [ -L %s ] || [ ! -e %s ] && ln -sfn %s %s" % (k, k, k, v, k) for k, v in links.items())
-        if dry: return ("host->pod", "zstd -dc %s | tar -C / -xpf -  (%.1f GB, from %s %s); links: %s" % (man["tar"], man["bytes"] / 1e9, man["pod"], man["at_cr"], lk or "-"))
+        if dry: return ("host->pod", "zstd -dc %s | tar -C / -xpf -  (%.1f GB, from %s %s); links: %s" % (man["tar"], man["bytes"] / 1e9, man["pod"], man["at_utc"], lk or "-"))
         p1 = subprocess.Popen(["zstd", "-dc", str(gdir(role) / man["tar"])], stdout=subprocess.PIPE)
         p2 = subprocess.run(ssh_argv(pod.ip, pod.port, pod.id) + ["tar -C / -xpf - && echo restored"], stdin=p1.stdout, capture_output=True, timeout=7200); p1.wait()
         if p2.returncode != 0: raise RuntimeError("golden restore failed: %s" % p2.stderr.decode()[-300:])
@@ -391,7 +391,7 @@ def do_repoint(role, old, new, dry, run_dir):
         if not dry:
             b = Path(run_dir) / "backup" / f.lstrip("/"); b.parent.mkdir(parents=True, exist_ok=True)
             if os.path.exists(f): b.write_bytes(Path(f).read_bytes())
-            cur.update(r["set"]); cur["reset_by"] = "replace_pod %s" % cr(); wjson(f, cur, 0o600); changed.append(f)
+            cur.update(r["set"]); cur["reset_by"] = "replace_pod %s" % utc(); wjson(f, cur, 0o600); changed.append(f)
     return changed
 
 
@@ -517,13 +517,13 @@ def cmd_replace(a):
         return 0
     if verdict: say("refuse: " + "; ".join(verdict)); return 2
     run_dir = ST / "runs" / ("%s-%s" % (time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()), role)); run_dir.mkdir(parents=True, exist_ok=True)
-    append(ST / "rents.jsonl", dict(at=now(), at_cr=cr(), role=role, event="start", old=cur.get("id"), old_state=cur["state"]))
+    append(ST / "rents.jsonl", dict(at=now(), at_utc=utc(), role=role, event="start", old=cur.get("id"), old_state=cur["state"]))
     if resume: new = resume
     else:
         new = None
         for c in cands[:3]:
             say(" renting %s %dx%s $%s/h as %s" % (c["huid"], c["count"], c["gpu"], c["price_h"], R["name"]))
-            append(ST / "rents.jsonl", dict(at=now(), at_cr=cr(), role=role, event="rent", node=c["huid"], price_h=c["price_h"], gpu="%dx%s" % (c["count"], c["gpu"])))
+            append(ST / "rents.jsonl", dict(at=now(), at_utc=utc(), role=role, event="rent", node=c["huid"], price_h=c["price_h"], gpu="%dx%s" % (c["count"], c["gpu"])))
             rc, o, e = lium("up", c["huid"], "-c", str(c["count"]), "--name", R["name"], "--verify-gpus", "--strict-gpus", "--no-volume-encryption",
                             "-y", "--json", "--timeout", "900", timeout=1000)
             if rc == 0:
@@ -532,7 +532,7 @@ def cmd_replace(a):
             say("  rent failed rc=%d %s" % (rc, (e or o)[-300:]))
         if not new: say("no rent succeeded"); return 1
     pod = Pod(new["id"], new["ip"], (new.get("ports") or {}).get("22"), new.get("huid"), new.get("name"))
-    append(ST / "rents.jsonl", dict(at=now(), at_cr=cr(), role=role, event="pod", id=pod.id, huid=pod.huid, ip=pod.ip, port=pod.port))
+    append(ST / "rents.jsonl", dict(at=now(), at_utc=utc(), role=role, event="pod", id=pod.id, huid=pod.huid, ip=pod.ip, port=pod.port))
     w = ST / "ssh" / ("%s.sh" % role); w.parent.mkdir(parents=True, exist_ok=True); w.write_text(pod.wrapper(role)); os.chmod(w, 0o755)
     say(" new pod %s %s:%s (wrapper %s)" % (pod.huid, pod.ip, pod.port, w))
     for _ in range(40):
@@ -551,17 +551,17 @@ def cmd_replace(a):
         say("  health: %s" % h.strip()[-200:])
         if h.startswith("FAIL"): raise RuntimeError("health check failed")
     except Exception as e:
-        append(ST / "rents.jsonl", dict(at=now(), at_cr=cr(), role=role, event="provision-failed", id=pod.id, err=str(e)[-300:]))
+        append(ST / "rents.jsonl", dict(at=now(), at_utc=utc(), role=role, event="provision-failed", id=pod.id, err=str(e)[-300:]))
         say("PROVISION FAILED (%s). Pod %s kept for inspection; rerun with --resume %s (idempotent)." % (str(e)[-300:], pod.huid, pod.huid)); return 1
     if R.get("needs_secrets"):
         say(" STOP: public runtime restored on %s. ROOT must stage the private files (README), then: replace_pod.py repoint %s --to %s" % (pod.huid, role, pod.huid))
-        append(ST / "rents.jsonl", dict(at=now(), at_cr=cr(), role=role, event="awaiting-root", id=pod.id)); return 0
+        append(ST / "rents.jsonl", dict(at=now(), at_utc=utc(), role=role, event="awaiting-root", id=pod.id)); return 0
     old = dict(id=cur.get("id"), ip=cur.get("ip"), port=cur.get("port"), huid=cur.get("huid"))
     a.dry_run = False
     gp = next((p for p in lium_ps() if p["id"] == pod.id), {})
     cmd_repoint(a, old, dict(id=pod.id, ip=pod.ip, port=pod.port, huid=pod.huid, gpu=gpu_label(gp) if gp else None, price_h=gp.get("price_per_hour")), run_dir)
     if old["id"] != pod.id: rm_old(role, old)
-    append(ST / "rents.jsonl", dict(at=now(), at_cr=cr(), role=role, event="done", id=pod.id, huid=pod.huid, run_dir=str(run_dir)))
+    append(ST / "rents.jsonl", dict(at=now(), at_utc=utc(), role=role, event="done", id=pod.id, huid=pod.huid, run_dir=str(run_dir)))
     say("done: %s -> %s; revert host config: bash %s/revert.sh" % (role, pod.huid, run_dir)); return 0
 
 
@@ -594,7 +594,7 @@ def cmd_verify(a):
             exc = [x.rstrip("/") for x in gspec(role).get("exclude", [])]  # an exclude added after the snapshot is not drift
             then = {k: v for k, v in then.items() if not any(k == x or k.startswith(x + "/") for x in exc)}
             add = sorted(set(now_) - set(then)); gone = sorted(set(then) - set(now_)); chg = sorted(k for k in set(now_) & set(then) if now_[k] != then[k])
-            say(" golden %s (%s, %s): live has %d new, %d removed, %d size-changed files %s" % (man["tar"], man["pod"], man["at_cr"], len(add), len(gone), len(chg), (add + chg)[:6]))
+            say(" golden %s (%s, %s): live has %d new, %d removed, %d size-changed files %s" % (man["tar"], man["pod"], man["at_utc"], len(add), len(gone), len(chg), (add + chg)[:6]))
             if add or chg or gone: rc = 1
     try: say(" health: %s" % pod.run(R["health"], timeout=300).strip()[-200:])
     except Exception as e: say(" health FAIL %s" % str(e)[-200:]); rc = 1

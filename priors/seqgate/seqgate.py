@@ -1,4 +1,4 @@
-"""SN120 anytime-valid sequential gate (SHADOW ONLY, Jacob Steeves approved 2026-11-02 11:14 CR).
+"""SN120 anytime-valid sequential gate (SHADOW ONLY, Jacob Steeves approved 2026-11-02 17:14 UTC).
 
 Nothing here is imported by the live gate. Pure functions, no I/O, no private data.
 

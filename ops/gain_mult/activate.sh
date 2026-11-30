@@ -14,9 +14,9 @@ for p in E.iterdir():
         if d.get('decision'): best=max(best or 0,int(p.name))
 print(best)")
 [ -n "$A" ] && [ "$A" != None ] || { echo "no activation epoch"; exit 1; }
-NOW=$(TZ=America/Costa_Rica date "+%Y-%m-%d %H:%M CR (UTC-6)")
+NOW=$(TZ=UTC date "+%Y-%m-%d %H:%M UTC")
 python3 - "$A" "$NOW" <<PY
-import json,sys; p="$G/code/config.json"; c=json.load(open(p)); c["activation_epoch"]=int(sys.argv[1]); c["activated_at_cr"]=sys.argv[2]; c["enabled"]=True
+import json,sys; p="$G/code/config.json"; c=json.load(open(p)); c["activation_epoch"]=int(sys.argv[1]); c["activated_at_utc"]=sys.argv[2]; c["enabled"]=True
 json.dump(c,open(p,"w"),indent=1)
 PY
 python3 -B $G/code/gain_mult.py

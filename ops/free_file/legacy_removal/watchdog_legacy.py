@@ -14,14 +14,14 @@ D = Path("/home/const/subnet120-rewrite/state/root-audits/20261031-legacy-remova
 OFF = Path("/home/const/subnet120-rewrite/state/root-audits/20261030-free-file/activation/legacy_off.sh")
 E = Path("/home/const/subnet120-rewrite/state/mimo-mainnet-v1/epochs")
 FROM = int(os.environ["FROM"]); N = int(os.environ.get("N", 3)); LIMIT = int(os.environ.get("EPOCH_LIMIT", 1800))
-ARMED = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
-cr = lambda: time.strftime("%H:%M:%S CR", time.gmtime(time.time() - 21600))
+ARMED = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
+utc = lambda: time.strftime("%H:%M:%S UTC", time.gmtime(time.time()))
 
 
 def log(m, prog=True):
-    open(D / "watchdog.log", "a").write(f"{cr()} {m}\n")
+    open(D / "watchdog.log", "a").write(f"{utc()} {m}\n")
     if prog:
-        open(D / "PROGRESS.md", "a").write(f"- {cr()[:5]} CR: legacy-watchdog: {m}\n")
+        open(D / "PROGRESS.md", "a").write(f"- {utc()[:5]} UTC: legacy-watchdog: {m}\n")
 
 
 def mt(p):

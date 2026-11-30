@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""RA/20261102-step-mult: trainer host v8.3.3k -> v8.3.3l (optional per-turn knobs, all defaulting to today's step; Jacob 2026-11-02 11:19 CR).
+"""RA/20261102-step-mult: trainer host v8.3.3k -> v8.3.3l (optional per-turn knobs, all defaulting to today's step; Jacob 2026-11-02 17:19 UTC).
 usage: patch_v833l.py SRC_DIR(host-v833k stage) OUT_DIR KNOBSPEC.py"""
 import shutil, sys
 from pathlib import Path
@@ -16,7 +16,7 @@ def edit(n, pairs):
 SPEC = KS.split('KNOB_SPEC = {', 1)[1]; SPEC = 'KNOB_SPEC = {' + SPEC
 # ---------------------------------------------------------------- mimo_host_trainer_v83.py
 H_DOC_O = "  per-tensor cap are scaled together; one gradient, one step, same trainer time. k = 1 (or no step_mult) runs the exact v8.3.3j step.\n"
-H_DOC_N = H_DOC_O + ("v8.3.3l = v8.3.3k + optional per-turn knobs from the dispatch's train.knobs (RA/20261102-step-mult, Jacob 2026-11-02 11:19 CR):\n"
+H_DOC_N = H_DOC_O + ("v8.3.3l = v8.3.3k + optional per-turn knobs from the dispatch's train.knobs (RA/20261102-step-mult, Jacob 2026-11-02 17:19 UTC):\n"
   "  per-group lr scales (attn, mlp, embed, lm_head, early / late layers), adam_eps, weight_decay, clamp_mode + global_norm_cap (step),\n"
   "  loss_agg, adv_center, adv_clip (loss). Every knob defaults to today's value; a turn whose knobs are all default runs the exact\n"
   "  v8.3.3k code path (TURN['opt'] is None and v8211_batched.KNOBS is None).\n")

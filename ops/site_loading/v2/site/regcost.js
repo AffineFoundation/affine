@@ -10,12 +10,12 @@
  const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
  const af=v=>v>=1000?+(v/1000).toPrecision(3)+'k':String(+v.toPrecision(3));
  const tf=v=>!fin(v)?'—':v>=100?v.toFixed(1):v>=10?v.toFixed(2):v>=1?v.toFixed(3):v>=.01?v.toFixed(4):v.toPrecision(2);
- const dt=(t,y)=>new Date(t*1000).toLocaleDateString('en-GB',{day:'numeric',month:'short',...(y?{year:'2-digit'}:{}),timeZone:'America/Costa_Rica'});
- const dtt=t=>new Date(t*1000).toLocaleString('en-GB',{day:'numeric',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit',hour12:false,timeZone:'America/Costa_Rica'})+' CR';
+ const dt=(t,y)=>new Date(t*1000).toLocaleDateString('en-GB',{day:'numeric',month:'short',...(y?{year:'2-digit'}:{}),timeZone:'UTC'});
+ const dtt=t=>new Date(t*1000).toLocaleString('en-GB',{day:'numeric',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit',hour12:false,timeZone:'UTC'})+' UTC';
  const SPANS=[['7D',7],['30D',30],['1Y',365],['All',0]];
  const DEF=[
   {id:'panel-regcost',key:'sn120',title:'SN120 registration cost',color:'--incentive',span:7,band:true,
-   tip:'Burn in TAO to register one UID (hotkey) on subnet 120, over time. Line: value at the end of each hour; faint band: the hourly high-low range (the burn steps up after registrations and decays back toward the floor). Source: TaoMarketCap public API (subnet burn chart + current subnet snapshot), refreshed hourly into /reg-cost.json. Times in Costa Rica time.'}];
+   tip:'Burn in TAO to register one UID (hotkey) on subnet 120, over time. Line: value at the end of each hour; faint band: the hourly high-low range (the burn steps up after registrations and decays back toward the floor). Source: TaoMarketCap public API (subnet burn chart + current subnet snapshot), refreshed hourly into /reg-cost.json. Times in UTC time.'}];
  let doc=null;
  const tiles=DEF.map(d=>{const s=document.getElementById(d.id)||document.createElement('section');/* pt1070u: adopt the shell in index.html */s.id=d.id;s.className='site-panel k1-tile rc-tile';s.setAttribute('aria-labelledby',d.id+'-t');
   s.innerHTML=`<div class="section-heading"><h2 id="${d.id}-t" title="${esc(d.tip)}">${esc(d.title)}</h2><div class="measurement-reading"><span class="reading">—</span></div></div><div class="chart-wrap k1-chart"></div><div class="legend chart-legend rc-legend"></div>`;
