@@ -112,10 +112,10 @@ Which round is repeated:
 |---|---|
 | none | The round that mining.json shows as open. If none is open, the last closed round in `history`. |
 | `--round ROUND_ID` | That round of mining.json (`round` or `history`). |
-| `--round-file FILE_OR_URL` | The public file of a closed round, `public/rounds/ROUND_ID/round.json`. Its seed and snapshot are used, and the report gets `box_round` (section 4). |
+| `--round-file FILE_OR_URL` | The public file of a closed round, `public/rounds/ROUND_ID/round.json`. Its official draw, seed and snapshot are used, and the report gets `box_round` (section 4). |
 | `--round-seed SEED --irt-snapshot FILE_OR_URL` | A seed of your choice with a snapshot you name. No real round. |
 
-The IRT snapshot comes from the public address `public/irt/SNAPSHOT_ID.json`, or from `--irt-snapshot`. The tool checks that the id of the snapshot is the hash of its content, and that it is the snapshot the round names.
+The IRT snapshot comes from the public address `public/irt/SNAPSHOT_ID.json`, or from `--irt-snapshot`. The tool checks that the id of the snapshot is the hash of its content, and that it is the snapshot the round names. The published official draw takes precedence over a seed-only reconstruction. When a round reports `excluded_training_prompts` above zero, the official draw from its public round file is required: seed plus snapshot alone cannot reproduce the exclusions. Training prompts, answers, content hashes and per-entry exclusion counts are never public.
 
 Other arguments:
 

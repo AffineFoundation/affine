@@ -395,7 +395,7 @@ Date (UTC) / field / old → new. Dates identify shipped commits; the parameter 
     assert text.count("- 2026-11-24 /") == 4 and "UTC-6" not in text
     assert "min_kl_seq=10" in text and "squat_min_wait_s=10800" in text and "old-parent samples / inherited `1`" in text
     running = next(snap for snap in world.publisher.snapshots if snap["phase"] == "RUNNING")
-    assert [key for key, value in running["round"].items() if not isinstance(value, (dict, list))] == list(publisher.ROUND_FIELDS[:12])
+    assert [key for key, value in running["round"].items() if not isinstance(value, (dict, list))] == list(publisher.ROUND_FIELDS[:13])
     assert publisher.in_order({"z": 1, "uid": 2, "a": 3}, publisher.KING_COLUMNS) == ["uid", "z", "a"]
 
 

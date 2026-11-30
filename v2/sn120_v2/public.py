@@ -179,6 +179,7 @@ def round_view(record: RoundRecord) -> dict[str, Any]:
         "round_seed": record.round_seed,
         "irt_snapshot_id": record.snapshot_id,
         "n_tasks": record.n_tasks,
+        "excluded_training_prompts": record.excluded_training_prompts,
         "opened_at": record.opened_at,
         "closed_at": record.closed_at,
         "outcome": record.outcome,

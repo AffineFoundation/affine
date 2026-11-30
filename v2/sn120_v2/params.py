@@ -216,7 +216,7 @@ class Params(Record):
         "eval_merged", "null_prune_from_round", "min_kl_seq", "min_kl_tok", "kl_rollouts",
         "kl_max_tokens", "kl_time_limit_s", "confirm_next_round", "max_stages", "train_tokens_per_s_floor",
         "z_crown", "recite_max_share", "max_kl_tok", "anchor_n", "anchor_min_p", "anchor_min_rollouts", "anchor_hi_p",
-        "anchor_hi_share", "anchor_z_veto", "anchor_min_scored", "merge_after_confirm",
+        "anchor_hi_share", "anchor_z_veto", "anchor_min_scored", "merge_after_confirm", "decontam_max_per_entry",
     )
 
     netuid: int = 120
@@ -255,6 +255,9 @@ class Params(Record):
     irt_middle_band: tuple[float, float] = (0.2, 0.8)  # placeholder: favoured band of the head's pass rate under "band"
     # Under "fisher"/"sqrt_fisher", share of the draw spread uniformly over every task; under "band", share for barely seen tasks.
     irt_explore_frac: float = 0.1
+    # Content-hash exclusion from the shared draw and anchors, capped separately per entry.
+    # 0 preserves the legacy pending-winner-only mapping; live enables this with 256.
+    decontam_max_per_entry: int = 0
 
     # Public reserve -> active pool. Disabled by default; no reserve read or
     # write happens while disabled. These defaults are omitted from JSON.
@@ -481,6 +484,7 @@ class Params(Record):
         low, high = self.irt_middle_band
         _need(_unit(low) and _unit(high) and low < high, "irt_middle_band must be two rising shares")
         _need(_unit(self.irt_explore_frac), "irt_explore_frac must be in [0, 1]")
+        _need(type(self.decontam_max_per_entry) is int and self.decontam_max_per_entry >= 0, "decontam_max_per_entry must be a nonnegative integer")
         _need(self.rotation_k >= 0 and self.rotation_n_min >= 0 and self.rotation_n_min_low >= 0, "rotation counts must be >= 0")
         _need(self.rotation_active_size >= 0, "rotation_active_size must be >= 0")
         _need(self.rotation_rule in ("v1", "info", "info-guard"), "rotation_rule must be 'v1', 'info' or 'info-guard'")

@@ -145,7 +145,7 @@ ENTRY_COLUMNS = ("queue_pos", "uid", "hotkey", "batch_sha256", "status", "delta"
 # The order of ``public.snapshot``. mining.json is written with sorted keys, and llms.txt must be the same text from
 # the snapshot and from the mining.json that was read back (``check_pair``). A key that is not named here comes
 # after these, in sorted order.
-ROUND_FIELDS = ("round_id", "head_version_id", "params_hash", "recipe_id", "round_seed", "irt_snapshot_id", "n_tasks", "opened_at", "closed_at")
+ROUND_FIELDS = ("round_id", "head_version_id", "params_hash", "recipe_id", "round_seed", "irt_snapshot_id", "n_tasks", "excluded_training_prompts", "opened_at", "closed_at")
 ROUND_FIELDS += ("outcome", "seats", "skipped", "winner_uid", "reason", "null_pass_rate", "null_cap_rate")
 QUEUE_COLUMNS = ("position", "uid", "hotkey", "registration_block", "file_valid", "file_verdict", "batch_sha256", "checked_at",
                  "front", "demoted", "held", "valid_ahead", "eta_rounds")
@@ -264,9 +264,14 @@ MERGE_AFTER_CONFIRM_EXPLANATION = (
 )
 
 
+DECONTAM_CHANGELOG = (
+    "- 2026-11-30 / `decontam_max_per_entry` / when nonzero, the shared draw and anchors exclude content-matched seated training questions and the pending winner's questions, capped per entry by digest order; only the excluded count is public; `0` preserves legacy exclusion.",
+)
+
+
 def rule_changelog(params: Params) -> tuple[str, ...]:
-    """The rule changelog; the merge-after-confirmation entry is listed only while that rule is on."""
-    return RULE_CHANGELOG + (MERGE_AFTER_CONFIRM_CHANGELOG if params.merge_after_confirm else ())
+    """The rule changelog; opt-in rules are listed only while they are on."""
+    return RULE_CHANGELOG + (MERGE_AFTER_CONFIRM_CHANGELOG if params.merge_after_confirm else ()) + (DECONTAM_CHANGELOG if params.decontam_max_per_entry > 0 else ())
 
 RECIPE_NOTES = {
     "method": "GRPO on the LoRA weights only; the base weights are frozen",
@@ -515,7 +520,7 @@ def contract(params: Params, public_url: str, links_url: str = "") -> dict[str, 
             "prior_winner_outcomes_used": False,
             "deferred_payout": True,
             "no_decision_unpaid": True,
-            "training_prompt_exclusion": "map the pending crown's winner-batch prompts through task.batch_prompt(); skip unmapped prompts; exclude mapped task ids before the shared draw",
+            "training_prompt_exclusion": "legacy: map the pending crown's winner-batch prompts through task.batch_prompt(); skip unmapped prompts. With decontam_max_per_entry > 0: content-hash matched seated and pending-winner training questions are excluded from the shared draw and anchors, capped independently per entry by digest order; only the excluded count is public",
             "public_round_fields": ["parent_outcomes", "parent_error", "confirmation"],
             "confirmation_fields": ["parent_version_id", "pending_round_id", "pending_uid", "new_version_id", "delta", "se", "z", "new_pass_rate", "old_pass_rate", "new_head_pass_rate", "old_head_pass_rate", "n_tasks", "excluded_training_prompts", "confirmed", "paid", "payout_status", "reason"]
                 + (["merged"] if params.merge_after_confirm else []),
@@ -1999,9 +2004,14 @@ def _judging_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         ] if separate_king else [
             f"- Draw: {params.n_tasks} tasks from the public pool of `{params.env}`, {params.samples_per_task} sample(s) per task.",
         ]),
-        "  The draw is a fixed function of the public sampler snapshot and the public round seed. Both are frozen at",
-        f"  round start. Rebuild a draw with `{draw_from_snapshot.__module__}.{draw_from_snapshot.__name__}(snapshot,",
-        "  round_seed, n_tasks)`.",
+        "  The draw is a fixed function of the public sampler snapshot, round seed and exclusion set. The official task ids and",
+        f"  weights are published in `{layout.round_file('ROUND_ID')}`. Without exclusions, rebuild with `{draw_from_snapshot.__module__}.{draw_from_snapshot.__name__}(snapshot, round_seed, n_tasks)`.",
+        *([
+            "- Shared-draw decontamination: seated training questions are excluded on regular eval and confirm rounds; a pending",
+            "  winner's questions are also excluded on confirm. Matching uses normalized question and answer hashes over the full",
+            "  catalog. Each entry's cap is min(batch size, decontam_max_per_entry) hashes in digest order; overflow stays in the draw.",
+            "  All seats, null M and a confirming new head receive the identical draw and anchors. Only the excluded count is published.",
+        ] if params.decontam_max_per_entry > 0 else []),
         *mass,
         *([
             "- Pairing: null M sample 0 and every LoRA run the same tasks with the same seeds. Later null M samples are king-only.",
@@ -2061,8 +2071,16 @@ def _judging_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
                 "  The previous pending crown resolves before a new winner applies; every new crown becomes the next pending crown.",
             ]),
             "  Only a confirmed king joins the paid set, at its confirmation; the confirming round pays it no back-payment.",
-            "  The pending crown's winner-batch prompts are mapped with task.batch_prompt() and their task ids are excluded before the shared draw.",
-            "  Unmapped prompts are skipped without blocking round open. With no pending crown the draw is unchanged; disabled mode is immediate apply-and-pay.",
+            *([
+                "  With decontam_max_per_entry > 0, the shared gate draw and anchors exclude the union of seated training questions",
+                "  and the pending winner's training questions, matched by normalized question and answer content hash against the live",
+                "  catalog. Each entry contributes at most min(batch size, decontam_max_per_entry) unique hashes in digest order; overflow",
+                "  stays in the draw. Every model sees the same remaining tasks. Only the excluded count is published, never the questions,",
+                "  answers, hashes or per-entry counts. At the default 0, the legacy winner-only task.batch_prompt() mapping is unchanged.",
+            ] if params.decontam_max_per_entry > 0 else [
+                "  The pending crown's winner-batch prompts are mapped with task.batch_prompt() and their task ids are excluded before the shared draw.",
+            ]),
+            "  Unmapped prompts are skipped without blocking round open. With no pending crown the legacy draw is unchanged; disabled mode is immediate apply-and-pay.",
             "  Every confirming round publishes new_head_pass_rate, old_head_pass_rate, n_tasks, delta, se, diagnostic z, paid and",
             "  payout_status (paid for a confirmed king, otherwise unpaid) in round.json and mining.json's round/history confirmation",
             "  block, including unavailable or failed parent cases. parent_outcomes is public too; parent rollout archives are optional.",
@@ -2317,7 +2335,7 @@ def llms_text(doc: Mapping[str, Any]) -> str:
     params, head = Params.from_dict(doc["params"]), HeadManifest.from_dict(doc["head"]).head
     loras = [(ref.lora_hash, ref.round_id, ref.miner_uid, ref.batch_sha256) for ref in head.loras]
     numbers = [(f"`{f.name}`", getattr(params, f.name)) for f in dataclasses.fields(params)
-               if not f.name.startswith("_") and f.name != "recipe" and not (f.name in Params.LEFT_OUT_AT_DEFAULT and (f.name == "null_samples_per_task" or f.name == "min_kl_tok" or f.name.startswith("rotation_") or f.name == "confirm_next_round" or f.name == "merge_after_confirm" or f.name == "z_crown" or f.name in ("recite_max_share", "max_kl_tok")) and getattr(params, f.name) == f.default) and not (f.name.startswith("anchor_") and params.anchor_n == 0)]
+               if not f.name.startswith("_") and f.name != "recipe" and not (f.name in Params.LEFT_OUT_AT_DEFAULT and (f.name == "null_samples_per_task" or f.name == "min_kl_tok" or f.name.startswith("rotation_") or f.name == "confirm_next_round" or f.name == "merge_after_confirm" or f.name == "decontam_max_per_entry" or f.name == "z_crown" or f.name in ("recite_max_share", "max_kl_tok")) and getattr(params, f.name) == f.default) and not (f.name.startswith("anchor_") and params.anchor_n == 0)]
     url = doc["contract"]["public_url"]
     if params.merge_after_confirm:
         winner_action = ("The winner becomes a pending crown and is not merged into the head until next round's fresh paired confirmation passes. "
@@ -2447,7 +2465,7 @@ def check_pair(mining: bytes, llms: bytes, live: Params | None = None, whole_tex
         problems.append(f"llms.txt and mining.json are not a pair: llms.txt names snapshot {found and found.group(1)}, mining.json {doc['snapshot_digest']}")
     stated = stated_params(text)
     values = {f.name: show(getattr(params, f.name)) for f in dataclasses.fields(params)
-              if not f.name.startswith("_") and f.name != "recipe" and not (f.name in Params.LEFT_OUT_AT_DEFAULT and (f.name == "null_samples_per_task" or f.name == "min_kl_tok" or f.name.startswith("rotation_") or f.name == "confirm_next_round" or f.name == "merge_after_confirm" or f.name == "z_crown" or f.name in ("recite_max_share", "max_kl_tok")) and getattr(params, f.name) == f.default) and not (f.name.startswith("anchor_") and params.anchor_n == 0)}
+              if not f.name.startswith("_") and f.name != "recipe" and not (f.name in Params.LEFT_OUT_AT_DEFAULT and (f.name == "null_samples_per_task" or f.name == "min_kl_tok" or f.name.startswith("rotation_") or f.name == "confirm_next_round" or f.name == "merge_after_confirm" or f.name == "decontam_max_per_entry" or f.name == "z_crown" or f.name in ("recite_max_share", "max_kl_tok")) and getattr(params, f.name) == f.default) and not (f.name.startswith("anchor_") and params.anchor_n == 0)}
     for name in sorted(values.keys() | stated.keys()):
         if stated.get(name) != values.get(name):
             problems.append(f"`{name}`: llms.txt states {stated.get(name, 'no value')}, mining.json has {values.get(name, 'no such parameter')}")
