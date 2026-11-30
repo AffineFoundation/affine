@@ -219,9 +219,20 @@ def publish(rows, S, max_fail=3):
     # A row of a kind that this service does not make (a reference model that an operator put in the table) always stays.
     seen = {m["model_id"] for m in models}
     for pm in (prev.get("models") or []):
-        if pm.get("model_id") not in seen and (pm.get("model_id") in have or pm.get("kind") not in OWN_KINDS):
-            models.append(dict(pm, status="queued" if pm.get("status") == "evaluating" else pm.get("status")))
-            seen.add(pm["model_id"])
+        mid = pm.get("model_id")
+        if mid in seen and mid is not None:
+            continue
+        if mid in have and pm.get("kind") in OWN_KINDS:
+            fails = (S or {}).get("fail", {}).get(mid, 0)
+            n_done = sum((mid, b["id"], R.bench_version(b)) in done for b in runnable)
+            status = "scored" if n_done == len(runnable) else (
+                "failed" if mid in (S or {}).get("unavailable", []) or fails >= max_fail else "queued")
+            models.append(dict(pm, status=status, benchmarks_done=n_done, benchmarks_total=len(runnable), fails=fails,
+                               progress=None, pod=None))
+            seen.add(mid)
+        elif mid and pm.get("kind") not in OWN_KINDS:
+            models.append(dict(pm))  # a reference row is not run here: preserve its supplied state
+            seen.add(mid)
 
     hist = [h for h in (S or {}).get("history", []) if not h["model"].count(".")]
     per = sorted(h["wall_s"] for h in hist[-20:]) if hist else []
