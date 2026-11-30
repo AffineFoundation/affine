@@ -229,7 +229,7 @@ OLD_CAP_SCAN = dict(
 # Reviewed hits that are NOT a token cap (path glob, line regex, why). A hit listed here is reported INFO, never silently.
 OLD_CAP_ALLOW = [
     ('*trainer-config.public.json', r'^\.trainer_config\.settings\.loss_scale_factor = ', 'GRPO loss normalisation constant of the signed trainer config (trainer math, not a token cap)'),
-    # NARROW, TEMPORARY exemption (Jacob 2026-11-04 08:38 CR): the root-signed MiMo release policy carried in every epoch's
+    # NARROW, TEMPORARY exemption (Jacob 2026-11-04 14:38:00 UTC): the root-signed MiMo release policy carried in every epoch's
     # PLAN.json pins the old complete-group harness (max_output_tokens/max_context_tokens). Free-file turns, the gate and
     # weights do not read it (they use caps.json). It can only change with a new signed source release; see
     # state/root-audits/20261104-drop-8k-legacy/SCOPE-mimo-removal.md. Only the harness token fields are exempt; any other
@@ -249,7 +249,7 @@ OLD_CAP_ALLOW = [
      'unit-test fixture of the signed MiMo parallel-mining bound (goes with the source release in SCOPE-mimo-removal.md)'),
 ]
 
-# Jacob 2026-11-06 18:05 CR: training is 32K; gate/probe/prior remain 64K.
+# Jacob 2026-11-07 00:05:00 UTC: training is 32K; gate/probe/prior remain 64K.
 _GATE_64K_CONSUMERS = {
     "kit_gate_eval", "kit_simulate_turn", "gate_flag", "gate_config_public",
     "gate_cap_switch", "gate_baseline_doc", "gate_rule_text", "gate_baseline_record",

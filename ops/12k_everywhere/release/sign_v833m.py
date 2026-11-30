@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SN120 trainer host v8.3.3m = v8.3.3l + the 12,288-token output cap in training (RA/20261102-12k-everywhere; Jacob 2026-11-02 18:48 CR
+"""SN120 trainer host v8.3.3m = v8.3.3l + the 12,288-token output cap in training (RA/20261102-12k-everywhere; Jacob 2026-11-03 00:48:00 UTC
 "12 k should be everywhere"): prompt+output limit 16,384 in the host checks, free-file overlong window 10096..12288 (was 6000..8192).
 Changed host files vs v8.3.3l: v8211_batched.py, v83_dp.py, v83_fast_kernels.py (release/patch_v833m.py). Launcher, engine, source root
 and original-method pins unchanged. ROOT seed read from the live lifecycle config path, never printed. O_EXCL output.
@@ -54,7 +54,7 @@ def main():
         trainer_host=dict(sha256=hf(p), configuration_sha256=sha(canonical(prop))), changed_host_files=list(CHANGED),
         host_file_sha256={n: files[n] for n in CHANGED}, engine_changed=False, services_changed=False,
         patch="RA/20261102-12k-everywhere/release/patch_v833m.py sha256 " + hf(D/"release/patch_v833m.py"),
-        authorized="Jacob 2026-11-02 18:48 CR via parent agent (pt1143u): 12 k should be everywhere (generation, validation, training, grading)"), indent=1, sort_keys=True) + "\n").encode())
+        authorized="Jacob 2026-11-03 00:48:00 UTC via parent agent (pt1143u): 12 k should be everywhere (generation, validation, training, grading)"), indent=1, sort_keys=True) + "\n").encode())
     if not a.dry_run:
         subprocess.run("find . -type f ! -name SIGNED-MANIFEST.sha256 -print0 | sort -z | xargs -0 sha256sum > SIGNED-MANIFEST.sha256 && chmod 600 SIGNED-MANIFEST.sha256", shell=True, cwd=OUT, check=True)
     print(json.dumps(dict(done=True, dry_run=a.dry_run, out=str(OUT), config_sha256=hf(p))))

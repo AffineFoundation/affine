@@ -3,7 +3,7 @@
 Sanity checks before replacing: all pool tasks present, finite a > 0 and b, a median in [0.5, 6]; if OUT exists, Spearman(a_new, a_old) > 0.5."""
 import json, os, sys, time, hashlib
 import numpy as np
-os.environ['TZ'] = 'America/Costa_Rica'; time.tzset()
+os.environ['TZ'] = 'UTC'; time.tzset()
 src, out = sys.argv[1], sys.argv[2]; tag = sys.argv[3] if len(sys.argv) > 3 else os.path.basename(src)
 F = np.load(src, allow_pickle=False)
 tasks = [str(t) for t in F['tasks']]; a = F['a'].astype(float); b = F['b'].astype(float); th = F['theta'].astype(float); cks = [str(c) for c in F['cks']]
@@ -17,8 +17,8 @@ if os.path.exists(out):
     print('spearman a vs previous params: %.3f' % rho); assert rho > 0.5, 'refit a disagrees with previous params (rho %.3f)' % rho
 # fallback theta: the most recent head known to the gate that is in the fit, else the top checkpoint
 fb = float(th.max())
-doc = dict(version='sn120-irt-params-v1', fit=tag, fitted_at=os.path.getmtime(src), fitted_at_cr=time.strftime('%Y-%m-%d %H:%M CR', time.localtime(os.path.getmtime(src))),
-           exported_at_cr=time.strftime('%Y-%m-%d %H:%M CR'), ckpts=len(cks), a_median=med, theta_fallback=fb,
+doc = dict(version='sn120-irt-params-v1', fit=tag, fitted_at=os.path.getmtime(src), fitted_at_utc=time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(os.path.getmtime(src))),
+           exported_at_utc=time.strftime('%Y-%m-%d %H:%M UTC'), ckpts=len(cks), a_median=med, theta_fallback=fb,
            ckpt_theta={c: round(float(t), 5) for c, t in zip(cks, th)},
            tasks={t: [round(float(x), 5), round(float(y), 5)] for t, x, y in zip(tasks, a, b)})
 os.makedirs(os.path.dirname(out), mode=0o700, exist_ok=True)

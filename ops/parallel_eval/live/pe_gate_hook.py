@@ -167,7 +167,7 @@ def decide_one(S, e, pend, f):
     _cok, _csum = PEG.should_judge(cpt_i, side="candidate", epoch_dir=d, attempt=_cattempt)
     if not _cok:
         if _cattempt < REPROBE_MAX_PE:
-            S.wj(jd / "RERUN.json", dict(why="candidate probe errors", rate=_csum.get("rate"), at=time.time(), at_cr=S.cr()), 0o600)
+            S.wj(jd / "RERUN.json", dict(why="candidate probe errors", rate=_csum.get("rate"), at=time.time(), at_utc=S.utc()), 0o600)
             return "held-candidate-probe-errors(rerun)"
         return S.heldout_fail_closed(e, s, cand, f, "PE candidate probe error rate %.3f after rerun" % float(_csum.get("rate") or 0))
     PI = S.rj(R.d(rid) / "PI.private.json")
@@ -182,9 +182,9 @@ def decide_one(S, e, pend, f):
                                           plan_seed=pseed, k=int(pv["k_cand"]), heldout_round=rid, prior_v1=True, parallel_eval=True))
     S.wj(d / "H-PROBE.private.json", dict(head=H, per_task={str(BV.probe_index(t, pv)): v for t, v in bl.items()}, k=b.get("rollouts_per_task"),
                                           seeded=True, source="prior-v1-head-baseline", heldout_round=rid, plan_seeds=b.get("plan_seeds"),
-                                          tasks=len(bl), baseline_done_at_cr=b.get("done_at_cr"), prior_v1=True))
+                                          tasks=len(bl), baseline_done_at_utc=b.get("done_at_utc"), prior_v1=True))
     now = time.time(); t_res = float(pend.get("at") or now)
-    dec.update(version=S.G.VERSION, epoch=e, head=H, candidate=C, mode=S.mode(f), decided_at=now, decided_at_cr=S.cr(),
+    dec.update(version=S.G.VERSION, epoch=e, head=H, candidate=C, mode=S.mode(f), decided_at=now, decided_at_utc=S.utc(),
                batch_tasks=None, early_staged=False, delta_rc=None,
                timing=dict(result_to_decision_s=round(now - t_res, 1), h_wait_s=0.0, fetch_s=st.get("fetch_s"), serve_s=st.get("serve_s"),
                            run_s=meta.get("wall_s")),
@@ -194,7 +194,7 @@ def decide_one(S, e, pend, f):
                           h_side="prior-v1 head baseline (%s rollouts/task on every drawn task, once per round)" % b.get("rollouts_per_task")),
                heldout=dict(round_id=rid, baseline="prior-v1", max_tokens=PG._mt(pv), set_size=r["n"], bar_z=zbar, z_inclusive=bool(pv["z_inclusive"]),
                             k_cand=int(pv["k_cand"]), head_rollouts=b.get("rollouts_per_task"), scoring_mode=pv["scoring_mode"], tau_run=tau,
-                            sigma_run_floor=float(pv["sigma_run_floor"]), baseline_done_at_cr=b.get("done_at_cr"), scoring=BV.VERSION,
+                            sigma_run_floor=float(pv["sigma_run_floor"]), baseline_done_at_utc=b.get("done_at_utc"), scoring=BV.VERSION,
                             settings_hash=b.get("settings_hash")),
                parallel_eval=dict(job="live-e%d" % e, attempts=len(ctl.get("attempts") or []), gpu=(st.get("pod") or {}).get("gpu"),
                                   max_num_seqs=st.get("max_num_seqs"), samples=res.get("samples"), planned_samples=len(r["indices"]) * int(pv["k_cand"]),

@@ -11,9 +11,9 @@
  const fnum=v=>{if(typeof v!=='number'||!isFinite(v))return esc(v);if(v!==0&&(Math.abs(v)<1e-3||Math.abs(v)>=1e5)){const e=Math.floor(Math.log10(Math.abs(v))),m=v/Math.pow(10,e);return(Math.abs(m-Math.round(m))<1e-9?Math.round(m):+m.toFixed(2))+'e'+e;}return String(+v.toPrecision(4));};
  const dur=s=>{if(s==null||!isFinite(s))return'—';s=Math.max(0,s);const m=Math.round(s/60);if(m<1)return'<1m';if(m<60)return m+'m';const h=Math.floor(m/60);if(h<48)return h+'h'+(m%60?' '+(m%60)+'m':'');const d=Math.floor(h/24);return d+'d'+(h%24?' '+(h%24)+'h':'');};
  const ago=t=>t?dur(Date.now()/1000-t)+' ago':'—';
- const crf=new Intl.DateTimeFormat('en-CA',{timeZone:'America/Costa_Rica',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
- const cr=t=>t?crf.format(new Date(t*1000)).replace(',','')+' CR (UTC-6)':'';
- const crParse=s=>{const m=/^(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d)/.exec(s||'');return m?Date.parse(m[1]+'T'+m[2]+'-06:00')/1000:null;};
+ const utcf=new Intl.DateTimeFormat('en-CA',{timeZone:'UTC',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
+ const utc=t=>t?utcf.format(new Date(t*1000)).replace(',','')+' UTC':'';
+ const utcParse=s=>{const m=/^(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d)/.exec(s||'');return m?Date.parse(m[1]+'T'+m[2]+'Z')/1000:null;};
  const pill=v=>{const c=v==='green'?'green':v==='red'?'red':v==='skip'?'skip':'pending';return '<span class="k1-pill '+c+'">'+esc(v==='green'?'GREEN':v==='red'?'RED':v||'pending')+'</span>';};
  const key=(v,a,b)=>v?`<button type="button" class="k1t-key" data-copy="${esc(v)}" title="${esc(v)} (click to copy)">${esc(clip(v,a,b))}</button>`:'<span class="k1t-mute">—</span>';
  const priv=(t,red)=>`<span class="k1t-private${red?' red':''}" title="${esc(t)}">private</span>`;
@@ -45,7 +45,7 @@
   batch:{h:'Batch',w:84,c:'num',r:batch,t:'Tasks × mean rollouts per task (totals in the tooltip).'},
   hp:{h:'Hparams',w:150,r:(r,D)=>hparams(r,D),t:'Train params that differ from the validator defaults (all of them in the tooltip). Public for GREEN turns only; RED, pending and queued files stay private.'},
   file:{h:'File',w:86,r:file,t:'The trained batch file, published for GREEN turns only.'},
-  greenAt:{h:'GREEN at',w:132,c:'num',r:r=>`<span title="${esc(cr(r.decided_at))}">E${esc(r.green_epoch)} <span class="k1t-mute">${ago(r.decided_at)}</span></span>`},
+  greenAt:{h:'GREEN at',w:132,c:'num',r:r=>`<span title="${esc(utc(r.decided_at))}">E${esc(r.green_epoch)} <span class="k1t-mute">${ago(r.decided_at)}</span></span>`},
   z:{h:'z',w:60,c:'num',r:r=>r.z==null?mute('—'):`<span title="z = gain / SE = ${esc(r.z.toFixed(4))}">${sgn(r.z)}</span>`},
   gain:{h:'Gain',w:76,c:'num',r:r=>r.gain==null?mute('—'):`<span class="${r.gain>0?'k1t-up':'k1t-dn'}" title="Held-out pass-rate gain vs the head: ${esc(r.gain.toFixed(5))}${r.se!=null?' ± SE '+esc(r.se.toFixed(5)):''}">${sgn(100*r.gain)} pp</span>`,t:'Candidate minus head pass rate on the held-out round, in percentage points.'},
   weight:{h:'Weight',w:104,r:r=>`<span class="k1-bar" style="width:${Math.round(44*(r.share||0))}px"></span>${pct(r.share)}`,t:'Weight on chain now (scores.json): 1/N to each of the last up to 10 distinct GREEN UIDs.'},
@@ -53,11 +53,11 @@
   reg:{h:'Reg block',w:88,c:'num',r:r=>`<span title="${r.regAgo?'registered ~'+esc(r.regAgo)+' ago':''}">${esc(r.registration_block??'—')}</span>`},
   order:{h:'Order',w:60,c:'num',r:r=>esc(r.position??'—'),t:'Position among all unserved hotkeys/registrations (oldest registration block first).'},
   eta:{h:'Est. eval',w:84,c:'num',r:r=>r.eta==null?mute('—'):`<span title="${esc(r.etaWhy)}">~${dur(r.eta)}</span>`,t:'Estimated time until this turn is evaluated: rest of the current epoch plus one median epoch per place ahead. A forecast; a file that turns invalid or a skip changes it.'},
-  sub:{h:'Submitted',w:92,c:'num',r:r=>r.checked_at?`<span title="${esc('file checked '+cr(r.checked_at)+(r.format?' · '+r.format:''))}">${ago(r.checked_at)}</span>`:mute('—'),t:'Time since the current batch file was uploaded (first checked).'},
+  sub:{h:'Submitted',w:92,c:'num',r:r=>r.checked_at?`<span title="${esc('file checked '+utc(r.checked_at)+(r.format?' · '+r.format:''))}">${ago(r.checked_at)}</span>`:mute('—'),t:'Time since the current batch file was uploaded (first checked).'},
   result:{h:'Result',w:84,r:r=>pill(r.status==='turn'?r.verdict:'skip')},
   margin:{h:'vs bar',w:96,c:'num',r:r=>{if(r.z==null)return mute('—');const m=r.z-1,w=Math.round(Math.min(1,Math.abs(m)/3)*22);return `<span class="k1t-m ${m>0?'k1t-up':'k1t-dn'}" title="z ${esc(r.z.toFixed(3))} vs the bar z > 1.00: ${m>0?'cleared by':'short by'} ${esc(Math.abs(m).toFixed(3))}"><i style="width:${w}px"></i>${sgn(m)}</span>`;},t:'How close the turn came to the GREEN bar: z − 1 (positive = cleared). GREEN also needs gain > 0 and cap-hit < 33%.'},
   cap:{h:'Cap-hit',w:68,c:'num',r:r=>r.cap==null?mute('—'):`<span class="${r.cap>=0.33?'k1t-dn':''}" title="Share of the candidate's held-out answers that hit the token cap (RED at ≥ 33%)">${pct(r.cap)}</span>`},
-  evald:{h:'Evaluated',w:92,c:'num',r:r=>r.decided_at?`<span title="${esc(cr(r.decided_at))}">${ago(r.decided_at)}</span>`:mute(r.status==='turn'?'pending':'—')},
+  evald:{h:'Evaluated',w:92,c:'num',r:r=>r.decided_at?`<span title="${esc(utc(r.decided_at))}">${ago(r.decided_at)}</span>`:mute(r.status==='turn'?'pending':'—')},
  };
  const SHARED=['uid','hot','cold','batch','hp','file'];
  const T={
@@ -84,7 +84,7 @@
   const byE=new Map(turns.map(t=>[t.epoch_index,t]));
   const headCk=((mining.training||{}).head||{}).checkpoint;
   const turnRow=t=>{const p=PT[t.epoch_index]||{},v=t.verdict,g=v==='green';
-   const r={...t,epoch:t.epoch_index,coldkey:CK[t.hotkey],gain:p.gain,se:p.se,decided_at:p.decided_at||crParse(t.decided_at_cr),
+   const r={...t,epoch:t.epoch_index,coldkey:CK[t.hotkey],gain:p.gain,se:p.se,decided_at:p.decided_at||utcParse(t.decided_at_utc),
     turnUrl:(v==='green'||v==='red')?'/k1/turns/'+t.epoch_index+'/turn.json':null,file:g?p.file:null,file_bytes:p.file_bytes,
     fileState:g?(p.file?'public':'none'):'private',fileWhy:v==='red'?'RED: the miner file stays private':'Pending: published only if the turn is GREEN'};
    r.hp=g?(p.train?{state:'public',train:p.train}:{state:'defaults'}):{state:'private',red:v==='red',why:v==='red'?'RED: train params stay private':'Pending: train params are published only if the turn is GREEN'};

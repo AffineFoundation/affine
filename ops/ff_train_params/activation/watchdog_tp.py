@@ -24,12 +24,12 @@ DEF = dict(lr=5e-07, kl=0.02); CAP = 1.0
 POD = '/workspace/affine-mimo-trainer-prod'
 SSH = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=10', '-o',
        'UserKnownHostsFile=/home/const/.lium/known_hosts/ef2b6085-adae-43e2-8a13-39182a3b3f7a', '-p', '40022', 'root@8.28.35.244']
-cr = lambda: time.strftime('%H:%M:%S CR', time.gmtime(time.time() - 6 * 3600))
+utc = lambda: time.strftime('%H:%M:%S UTC', time.gmtime(time.time()))
 
 
 def log(m, prog=False):
-    open(AV / 'watchdog.log', 'a').write(f'{cr()} {m}\n')
-    if prog: open(D / 'PROGRESS.md', 'a').write(f'- {cr()[:5]} CR: tp-watchdog: {m}\n')
+    open(AV / 'watchdog.log', 'a').write(f'{utc()} {m}\n')
+    if prog: open(D / 'PROGRESS.md', 'a').write(f'- {utc()[:5]} UTC: tp-watchdog: {m}\n')
 
 
 def rj(p):
@@ -114,7 +114,7 @@ def check_result(e, d):
     return None
 
 
-log(f'armed FROM=e{FROM} until {time.strftime("%H:%M CR", time.gmtime(UNTIL - 6 * 3600))}', True)
+log(f'armed FROM=e{FROM} until {time.strftime("%H:%M UTC", time.gmtime(UNTIL))}', True)
 down, sel_err, seen = 0, set(), set()
 while time.time() < UNTIL:
     time.sleep(30)

@@ -10,7 +10,7 @@ def rep(old, new, n=1):
     s = s.replace(old, new)
 
 # A. settings block after fp32_settings()
-rep("""def _sha_tensor(t):""", '''# v8.3.3i (RA/20261031-renorm-step-live; Jacob 2026-10-31 07:00 CR; Allan catoneone/sn120-k1-fixes@230b111). OPTIONAL engine keys;
+rep("""def _sha_tensor(t):""", '''# v8.3.3i (RA/20261031-renorm-step-live; Jacob 2026-10-31 13:00:00 UTC; Allan catoneone/sn120-k1-fixes@230b111). OPTIONAL engine keys;
 # absent = exact v8.3.3h behaviour.
 #  sgd_direction 'normgrad' (fresh-adam + sgd_fp32_master only): every tensor keeps the norm of today's capped fresh-AdamW step
 #     (d_t, r_t, s exactly as fresh-adam, computed from the fp32 head master M_H), only the direction changes from ~sign(g_t) to g_t/||g_t||:
@@ -147,5 +147,5 @@ rep("""sgd_tensor_rel_cap=sgd_trc, fp32_master=sgd_fp32, on=sgd_lr is not None),
     """sgd_tensor_rel_cap=sgd_trc, fp32_master=sgd_fp32, direction=sgd_dir, on=sgd_lr is not None),
                 support_renorm=support,""")
 # H. header note
-rep('v8.3.3f = v8.3.3 + optional engine.sgd_fp32_master', 'v8.3.3i = v8.3.3h + optional engine.sgd_direction normgrad + engine.support_renorm (Allan; Jacob 2026-10-31 07:00 CR).\nv8.3.3f = v8.3.3 + optional engine.sgd_fp32_master')
+rep('v8.3.3f = v8.3.3 + optional engine.sgd_fp32_master', 'v8.3.3i = v8.3.3h + optional engine.sgd_direction normgrad + engine.support_renorm (Allan; Jacob 2026-10-31 13:00:00 UTC).\nv8.3.3f = v8.3.3 + optional engine.sgd_fp32_master')
 p.write_text(s); print('patched', p)

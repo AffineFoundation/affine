@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# RA/20261030-trainer-speed: re-activate trainer v8.3.3f (Allan fp32-master) after the 14:13 CR false-positive fp32v revert (parent 14:16 CR).
+# RA/20261030-trainer-speed: re-activate trainer v8.3.3f (Allan fp32-master) after the 20:13:00 UTC false-positive fp32v revert (parent 20:16:00 UTC).
 #   MODE=switch   v8.3.3u -> v8.3.3f at the first safe boundary (fixed idle logic + lifecycle & activation locks + pod disk precheck);
 #                 installs the sanctioned fp32v drop-in (RA/20261030-fp32-verifier/activation/zzzz~~~~~~~~~~~~~~~v833f-owned-worker.conf)
 #                 and starts ts-watchdog-f (trainer-caused faults only; disk-check failures never counted).
@@ -19,9 +19,9 @@ POD=/workspace/affine-mimo-trainer-prod; OW="$POD/runtime-exact/venv/bin/python 
 TKH=/home/const/.lium/known_hosts/ef2b6085-adae-43e2-8a13-39182a3b3f7a
 SSHO=(-T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -o ServerAliveInterval=20 -o ServerAliveCountMax=6)
 N(){ local i rc; for i in 1 2 3 4 5 6; do ssh "${SSHO[@]}" -o UserKnownHostsFile=$TKH -p 40022 root@8.28.35.244 "$@" && return 0; rc=$?; [[ $rc == 255 ]] || return $rc; sleep 5; done; return 255; }
-cr(){ TZ=America/Costa_Rica date "+%H:%M:%S CR"; }
-LOG=$AV/activate_f.log; log(){ echo "$(date -u +%FT%TZ) $(cr) [$MODE] $*" | tee -a "$LOG"; }
-prog(){ echo "- $(TZ=America/Costa_Rica date '+%H:%M CR'): activate_f $MODE: $*" >> "$D/PROGRESS.md"; }
+utc() { TZ=UTC date "+%H:%M:%S UTC"; }
+LOG=$AV/activate_f.log; log(){ echo "$(date -u +%FT%TZ) $(utc) [$MODE] $*" | tee -a "$LOG"; }
+prog(){ echo "- $(TZ=UTC date '+%H:%M UTC'): activate_f $MODE: $*" >> "$D/PROGRESS.md"; }
 die(){ log "ABORT: $*"; prog "ABORT: $*"; exit 1; }
 trainbusy(){ timeout 12 $PY -c "
 import sqlite3;c=sqlite3.connect('file:$STATE/roles.sqlite3?mode=ro',uri=True,timeout=5)
@@ -33,7 +33,7 @@ openjob(){ # CURRENT lags: the lifecycle pre-opens/dispatches e(C+1) while CURRE
     [[ -e $E/$x/TRAINING-JOB.json && ! -e $E/$x/TRAINING-RESULT.json ]] && return 0; done; return 1; }
 idle(){ # 0 = trainer provably idle: lifecycle active (no other operator), current epoch has no open TRAINING-JOB / RECOVERY-REQUIRED,
   # no train row outside complete/failed/expired, no gate restore, no fp32 master save in flight.
-  # (13:21 CR incident: e276 was dispatched while CURRENT=275 and I only looked at CURRENT -> check C..C+2 + DB.)
+  # (19:21:00 UTC incident: e276 was dispatched while CURRENT=275 and I only looked at CURRENT -> check C..C+2 + DB.)
   local c; c=$(cur)
   systemctl --user is-active --quiet affine-mimo-lifecycle.service || return 1
   openjob $c && return 1
@@ -83,7 +83,7 @@ switch)
   if [[ $rc != 0 ]]; then log "v833f switch failed rc=$rc - restoring v833u"; rm -f $TD/$F_TC; systemctl --user daemon-reload; switch $F_J $F_S $U_J $U_S remove || log "WARNING restore rc=$?"; systemctl --user start affine-mimo-lifecycle.service; die "switch failed rc=$rc (v833u restored)"; fi
   systemctl --user start affine-mimo-lifecycle.service; exec 8>&- 9>&-; log "lifecycle started, locks released"
   W=$(cur); while [[ -e $E/$W/TRAINING-JOB.json ]]; do W=$((W+1)); done
-  echo "{\"trainer\": \"v833f\", \"from_epoch\": $W, \"at\": \"$(cr)\", \"by\": \"trainer-speed activate_f\"}" > $AV/TRAINER-f.json
+  echo "{\"trainer\": \"v833f\", \"from_epoch\": $W, \"at\": \"$(utc)\", \"by\": \"trainer-speed activate_f\"}" > $AV/TRAINER-f.json
   systemctl --user reset-failed ts-watchdog-f.service 2>/dev/null || true
   systemd-run --user --unit=ts-watchdog-f --collect -p Restart=on-failure --setenv=FROM=$W --setenv=CFG=$F_J --setenv=CFG_S=$F_S --setenv=REVERT=$AV/activate_f.sh --setenv=WATCH=${WATCH:-2} $PY -u -B $D/release/watchdog_ts.py
   prog "LIVE v8.3.3f (re-activated after the false-positive fp32v revert) from e$W; ts-watchdog-f armed"; log done ;;

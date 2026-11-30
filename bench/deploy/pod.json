@@ -14,6 +14,6 @@
  "template": "Pytorch (Cuda + DinD)",
  "price_per_hour": 30.0,
  "rented_at": "2026-11-02T15:38:00Z",
- "why": "Replaces noble-comet-40 (8xB200, $40/h), which Lium reclaimed (executor_reclaimed) at 2026-11-02 06:00 CR. Spend cap for bench pods is ~$15-30/h (stop above $35/h): no 4-8x B200/B300 under $35/h was on offer, so the cheapest full secure 8xH200 node ($30/h) was taken. Root disk is 2.3 TB (overlay), enough for ~120 king checkpoints with prune off.",
+ "why": "Replaces noble-comet-40 (8xB200, $40/h), which Lium reclaimed (executor_reclaimed) at 2026-11-02 12:00:00 UTC. Spend cap for bench pods is ~$15-30/h (stop above $35/h): no 4-8x B200/B300 under $35/h was on offer, so the cheapest full secure 8xH200 node ($30/h) was taken. Root disk is 2.3 TB (overlay), enough for ~120 king checkpoints with prune off.",
  "previous": {"huid": "noble-comet-40", "lium_id": "443ad421-c493-4177-bf74-06d2930829e5", "gpu": "8xB200", "price_per_hour": 40.0, "gone": "2026-11-02T12:00:05Z executor_reclaimed"}
 }

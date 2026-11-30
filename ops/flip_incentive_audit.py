@@ -40,7 +40,7 @@ def summarize_shadow(document):
         live_weights=document.get('live_weights'),
         mode=document.get('mode'),
         formula_version=formula.get('version'),
-        generated_at_cr=document.get('generated_at_cr'),
+        generated_at_utc=document.get('generated_at_utc'),
         compare_to_live=document.get('compare_to_live'),
         miner_count=len(miners),
         top=[dict(uid=row.get('uid'), hotkey=row.get('hotkey'),

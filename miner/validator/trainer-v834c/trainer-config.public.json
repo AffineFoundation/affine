@@ -1,5 +1,5 @@
 {
- "about": "Public copy of the live trainer v8.3.4d (host-v834d) settings (no secrets). Universal 64K training (Jacob 2026-11-06 ~14:42 CR t1358s5766): TRAIN_MAX_CONTEXT 69632, FF_OVERLONG 53846..65536, engine token_budget=dp_token_budget=69632, LOGIT_CHUNK 4096. KL term still ignored as of v8.3.4: train.kl accepted/parsed in [0.005,0.1] but kl_applied=0 and no Genesis ref loaded. engine = live host engine block; Live step = v8211_batched.train_update_batched (packed, 8-GPU DP) + mimo_host_trainer_v83.sgd_step(fresh-adam, fp32 master, normgrad).",
+ "about": "Public copy of the live trainer v8.3.4d (host-v834d) settings (no secrets). Universal 64K training (Jacob 2026-11-06 ~20:42:00 UTC t1358s5766): TRAIN_MAX_CONTEXT 69632, FF_OVERLONG 53846..65536, engine token_budget=dp_token_budget=69632, LOGIT_CHUNK 4096. KL term still ignored as of v8.3.4: train.kl accepted/parsed in [0.005,0.1] but kl_applied=0 and no Genesis ref loaded. engine = live host engine block; Live step = v8211_batched.train_update_batched (packed, 8-GPU DP) + mimo_host_trainer_v83.sgd_step(fresh-adam, fp32 master, normgrad).",
  "configuration_sha256": "b31640a15624cac23d4bccdf84b2f6fd88f87ac087d3d8040f17ff5235d41d75",
  "engine": {
   "batched_engine": "packed",
@@ -62,7 +62,7 @@
   "v83_kernels_policy.py": "ea27bab149c57227291ff0a920a69e6a0aee2e2e78e45a561420135d02fe1bb2"
  },
  "host_version": "host-v834d",
- "host_version_note": "v8.3.4 / host-v834c (LIVE since 2026-11-05 ~13:01 CR): KL ignored (kl_applied=0), no Genesis ref forward, dp_token_budget=36864. Built on v8.3.3r (32K training caps) + v834/v834b/v834c KL-removal. Repo directory: miner/validator/trainer-v834c. Training caps.json stays 32,768; promotion gate is 65,536.",
+ "host_version_note": "v8.3.4 / host-v834c (LIVE since 2026-11-05 ~19:01:00 UTC): KL ignored (kl_applied=0), no Genesis ref forward, dp_token_budget=36864. Built on v8.3.3r (32K training caps) + v834/v834b/v834c KL-removal. Repo directory: miner/validator/trainer-v834c. Training caps.json stays 32,768; promotion gate is 65,536.",
  "model_class": "transformers 5.14.1 Qwen3_5ForConditionalGeneration",
  "runtime_versions": {
   "toploc": "0.1.6",

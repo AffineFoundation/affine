@@ -25,7 +25,7 @@ import ff_format
 
 FF_FLAG = Path('/home/const/subnet120-rewrite/state/root-audits/20261023-toploc-credit-train-gate/staged/FF.json')
 BATCH_CAP = FF_FLAG.parent / 'BATCH-CAP.json'
-GRANTS = FF_FLAG.parent / 'K1-GRANTS.json'      # Jacob 2026-10-30 19:30 CR: one fresh turn for near-miss REDs (0 < weighted_z <= 1)
+GRANTS = FF_FLAG.parent / 'K1-GRANTS.json'      # Jacob 2026-10-31 01:30:00 UTC: one fresh turn for near-miss REDs (0 < weighted_z <= 1)
 FF_STATE = Path('/home/const/subnet120-rewrite/state/root-audits/20261030-free-file/state')
 FF_READY = FF_STATE / 'FF-READY.json'
 L_K1_CHAIN = Path('/home/const/subnet120-rewrite/state/root-audits/20261027-k1-per-uid/state/K1-CHAIN.json')

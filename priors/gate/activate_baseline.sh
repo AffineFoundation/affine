@@ -1,5 +1,5 @@
 #!/usr/bin/bash
-# SN120 prior-v1 BASELINE SWITCH (RA/20261101-baseline-switch; Jacob 2026-11-01 14:23-14:26 CR, pt1019u). Gate hooks (patch_gate.py:
+# SN120 prior-v1 BASELINE SWITCH (RA/20261101-baseline-switch; Jacob 2026-11-01 20:23:00-20:26:00 UTC, pt1019u). Gate hooks (patch_gate.py:
 # gate_service / training_params / gate_ledger / k1_transparency) + baseline_v1.py / prior_gate.py in the gate code dir + probe gate pool
 # (probe-kit/install_gatepool.sh: envs.json 'affine_gatepool', probe_worker per-env gold) + PROMOTION-GATE.json heldout.baseline=prior-v1
 # + llms.txt sections 5-7. The open ivw-v2 round is closed by the hook at the next tick (never revealed: it has no GREEN).
@@ -10,15 +10,15 @@
 #                texts back, restart. PROBE_REVERT=1 also restores the probe's envs.json/probe_worker.py (changes the probe fingerprint
 #                again; the ivw-v2 path does not use affine_gatepool, so the default leaves it). WHY="..." for the log.
 #   MODE=dryrun  : apply + revert on copies only (no live file touched), compared byte-exact with the live files.
-set -u; export XDG_RUNTIME_DIR=/run/user/$(id -u) TZ=America/Costa_Rica
+set -u; export XDG_RUNTIME_DIR=/run/user/$(id -u) TZ=UTC
 RA=/home/const/subnet120-rewrite/state/root-audits; B=$RA/20261101-baseline-switch; C=$B/code
 GS=$RA/20261026-promotion-gate/state; FLAG=$RA/20261023-toploc-credit-train-gate/staged/PROMOTION-GATE.json
 CODE=$RA/20261026-promotion-gate/code; K1=$RA/20261027-k1-per-uid/code/k1_transparency.py; WEB=/home/const/subnet120/affine/website
 PY=/home/const/subnet120-rewrite/.venv/bin/python
 LOGF=$B/state/activate.log; mkdir -p $B/state $B/backups; chmod 700 $B/backups
-say(){ echo "$(date -u +%FT%TZ) $(date '+%T CR') $*" | tee -a $LOGF; }
-prog(){ echo "- $(date '+%H:%M CR'): activate_baseline: $*" >> $B/PROGRESS.md; }
-dec(){ printf '%s\t%s\t%s\t%s\n' "$(date '+%F %H:%M CR')" "$1" "$2" "$3" >> $B/DECISIONS.tsv; }
+say(){ echo "$(date -u +%FT%TZ) $(date '+%T UTC') $*" | tee -a $LOGF; }
+prog(){ echo "- $(date '+%H:%M UTC'): activate_baseline: $*" >> $B/PROGRESS.md; }
+dec(){ printf '%s\t%s\t%s\t%s\n' "$(date '+%F %H:%M UTC')" "$1" "$2" "$3" >> $B/DECISIONS.tsv; }
 restart_all(){ systemctl --user restart affine-promotion-gate; systemctl --user restart affine-training-params affine-gate-ledger affine-k1-transparency; sleep 5; }
 close_prior_round(){ $PY - "$1" <<'PY'
 import json, os, sys, time
@@ -30,7 +30,7 @@ r = json.load(open(H / cur['id'] / 'ROUND.private.json'))
 if r.get('baseline') != 'prior-v1': print('open round %s is an ivw-v2 round: kept' % cur['id']); raise SystemExit
 p = H / cur['id'] / 'CLOSED.json'
 if not p.exists():
-    t = p.with_name('.CLOSED.json.tmp'); t.write_text(json.dumps(dict(round_id=cur['id'], closed_at=time.time(), closed_at_cr=time.strftime('%Y-%m-%d %H:%M:%S CR (UTC-6)'),
+    t = p.with_name('.CLOSED.json.tmp'); t.write_text(json.dumps(dict(round_id=cur['id'], closed_at=time.time(), closed_at_utc=time.strftime('%Y-%m-%d %H:%M:%S UTC'),
         reason='prior-v1 revert: %s' % sys.argv[1], closing_epoch=None), indent=1, sort_keys=True) + '\n'); os.chmod(t, 0o644); os.replace(t, p)
 (H / 'CURRENT.private.json').unlink(missing_ok=True)
 print('closed prior-v1 round %s' % cur['id'])
@@ -57,7 +57,7 @@ if [[ ${MODE:-} == dryrun ]]; then
   cp $K1 $D/k1_transparency.py; cp $WEB/llms.txt $D/llms.txt; cp $FLAG $D/PROMOTION-GATE.json
   cp $C/baseline_v1.py $C/prior_gate.py $D/code/
   $PY $C/patch_gate.py apply $D/code $D/k1_transparency.py >/dev/null && $PY $C/patch_gate.py apply $D/code $D/k1_transparency.py >/dev/null \
-    && python3 $C/patch_texts_prior.py apply "$(date '+%Y-%m-%d %H:%M') CR" $D/llms.txt $D/st >/dev/null && python3 $C/setflag_prior.py $D/PROMOTION-GATE.json on dry >/dev/null \
+    && python3 $C/patch_texts_prior.py apply "$(date '+%Y-%m-%d %H:%M') UTC" $D/llms.txt $D/st >/dev/null && python3 $C/setflag_prior.py $D/PROMOTION-GATE.json on dry >/dev/null \
     || { say "DRYRUN apply failed"; exit 1; }
   (cd $D/code && $PY -B -c "import sys; sys.path.insert(0, '.'); import ast; [ast.parse(open(f).read()) for f in ('gate_service.py', 'training_params.py', 'gate_ledger.py', '../k1_transparency.py')]; import baseline_v1, prior_gate; print('import ok')") || { say "DRYRUN import failed"; exit 1; }
   $PY $C/patch_gate.py revert $D/code $D/k1_transparency.py >/dev/null && python3 $C/patch_texts_prior.py revert x $D/llms.txt $D/st >/dev/null \
@@ -100,7 +100,7 @@ while :; do
   if flock -n 9; then break; fi
   exec 9>&-; say "LIFECYCLE-ACTIVATION.lock held by another job after e$W; waiting for the next gap"; W=$((W + 1))
 done
-TS=$(date -u +%Y%m%dT%H%M%SZ); BK=$B/backups/pv-$TS; mkdir -m 700 -p $BK; T="$(date '+%Y-%m-%d %H:%M') CR"
+TS=$(date -u +%Y%m%dT%H%M%SZ); BK=$B/backups/pv-$TS; mkdir -m 700 -p $BK; T="$(date '+%Y-%m-%d %H:%M') UTC"
 cp -a $FLAG $CODE/heldout.py $CODE/gate_service.py $CODE/gate_core.py $CODE/training_params.py $CODE/gate_ledger.py $K1 $WEB/llms.txt $WEB/mining.json $WEB/gate.json $BK/ \
   && echo $BK > $B/state/LAST-BACKUP || { say "ABORT backup"; exit 1; }
 echo "$T" > $B/state/SWITCH_CR; echo $((W + 1)) > $B/state/SWITCH_EPOCH

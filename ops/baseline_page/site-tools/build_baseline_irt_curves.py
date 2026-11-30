@@ -63,9 +63,9 @@ def hard_interim_pass() -> dict:
 
 def fitted_label(P: dict) -> str:
     """Honest last-fit string: MAP fit time, plus hard-v1 init time when params were extended without a full refit."""
-    base = P.get('fitted_at_cr') or P.get('exported_at_cr')
+    base = P.get('fitted_at_utc') or P.get('exported_at_utc')
     hv = P.get('hard_v1_init') or {}
-    at = hv.get('at_cr') if isinstance(hv, dict) else None
+    at = hv.get('at_utc') if isinstance(hv, dict) else None
     n_hv = hv.get('tasks') if isinstance(hv, dict) else None
     if base and at and n_hv:
         return '%s MAP; hard-v1 init %s (%s tasks, next daily refit)' % (base, at, n_hv)

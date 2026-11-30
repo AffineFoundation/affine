@@ -1,6 +1,6 @@
 # Task-level cap rule (from E507, 2026-11-01)
 
-Jacob 2026-11-01 19:42-19:43 CR: one flat cap rule over the whole baseline, no env-specific rules.
+Jacob 2026-11-02 01:42:00-01:43:00 UTC: one flat cap rule over the whole baseline, no env-specific rules.
 
 - **Rule:** RED if >= 33% of the candidate's baseline answers hit the token cap (the round's max_tokens = caps.json max_output_tokens, no EOS).
   cap-hit = capped / all candidate rollouts on the scored baseline tasks, every task counted alike (`CAP_HIT_MAX = 0.33`

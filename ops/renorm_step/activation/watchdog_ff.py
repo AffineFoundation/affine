@@ -8,7 +8,7 @@ breaks the lifecycle. Checked every 30 s from epoch FROM until WATCH_UNTIL (unix
   (d) building the FF job took > 300 s after the seal, or an FF epoch took > 30 min from its seal to FINALIZED,
   (e) no new FINALIZED epoch for STALL s while the lifecycle is active.
 Logs to activation/watchdog.log + PROGRESS.md.
-v8.3.3i (RA/20261031-renorm-step-live, Jacob 2026-10-31 07:00 CR): while RA/20261031-renorm-step-live/activation/ACTIVE.json names trainer
+v8.3.3i (RA/20261031-renorm-step-live, Jacob 2026-10-31 13:00:00 UTC): while RA/20261031-renorm-step-live/activation/ACTIVE.json names trainer
 v833i (until RS_UNTIL), every epoch >= its from_epoch is also checked and the TRAINER ONLY is reverted v833i -> v833h
 (MODE=revert activate_rs.sh FORCE=1; lifecycle/free-file untouched) on: training job failure (RECOVERY-REQUIRED) or a job running > JOB_LIMIT s,
 a non-finite loss / gradient norm / update norm, an update norm outside [RS_LO, RS_HI] x the v8.3.3h baseline (or update_norm_master off
@@ -23,7 +23,7 @@ JOB_LIMIT = int(os.environ.get('JOB_LIMIT', 1500)); STALL = int(os.environ.get('
 POD = '/workspace/affine-mimo-trainer-prod'
 SSH = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=10', '-o',
        'UserKnownHostsFile=/home/const/.lium/known_hosts/ef2b6085-adae-43e2-8a13-39182a3b3f7a', '-p', '40022', 'root@8.28.35.244']
-cr = lambda: time.strftime('%H:%M:%S CR', time.gmtime(time.time() - 6 * 3600))
+utc = lambda: time.strftime('%H:%M:%S UTC', time.gmtime(time.time()))
 RS = RA / '20261031-renorm-step-live'; RSA = RS / 'activation'
 RS_UNTIL = float(os.environ.get('RS_UNTIL', 0)); RS_BASE = float(os.environ.get('RS_BASE', 0.0224))   # v833h e330-e352: 0.02234-0.02257
 RS_LO, RS_HI = 0.5, 2.0
@@ -31,8 +31,8 @@ rs_seen = set()
 
 
 def rs_log(m):
-    open(RSA / 'watchdog.log', 'a').write(f'{cr()} {m}\n')
-    open(RS / 'PROGRESS.md', 'a').write(f'- {cr()[:5]} CR: rs-watchdog: {m}\n')
+    open(RSA / 'watchdog.log', 'a').write(f'{utc()} {m}\n')
+    open(RS / 'PROGRESS.md', 'a').write(f'- {utc()[:5]} UTC: rs-watchdog: {m}\n')
 
 
 def rs_active():
@@ -89,9 +89,9 @@ def rs_check(d, e):
 
 
 def log(m, prog=False):
-    open(AV / 'watchdog.log', 'a').write(f'{cr()} {m}\n')
+    open(AV / 'watchdog.log', 'a').write(f'{utc()} {m}\n')
     if prog:
-        open(D / 'PROGRESS.md', 'a').write(f'- {cr()[:5]} CR: ff-watchdog: {m}\n')
+        open(D / 'PROGRESS.md', 'a').write(f'- {utc()[:5]} UTC: ff-watchdog: {m}\n')
 
 
 def rj(p):
@@ -132,7 +132,7 @@ def active():
     return subprocess.run(['systemctl', '--user', 'is-active', '--quiet', 'affine-mimo-lifecycle.service']).returncode == 0
 
 
-log(f'armed FROM=e{FROM} until {time.strftime("%H:%M CR", time.gmtime(UNTIL - 6 * 3600))}; v833i checks until {time.strftime("%H:%M CR", time.gmtime(RS_UNTIL - 6 * 3600))}', True)
+log(f'armed FROM=e{FROM} until {time.strftime("%H:%M UTC", time.gmtime(UNTIL))}; v833i checks until {time.strftime("%H:%M UTC", time.gmtime(RS_UNTIL))}', True)
 down, sel_err, seen = 0, set(), set()
 last_fin = max([mt(p) or 0 for p in E.glob('*/FINALIZED.json')] + [time.time()])
 while time.time() < max(UNTIL, RS_UNTIL):

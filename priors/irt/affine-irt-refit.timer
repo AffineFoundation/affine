@@ -1,5 +1,5 @@
 [Unit]
-Description=SN120 irt-info draw: daily 2PL refit at 03:30 CR
+Description=SN120 irt-info draw: daily 2PL refit at 09:30:00 UTC
 [Timer]
 OnCalendar=*-*-* 09:30:00 UTC
 Persistent=false

@@ -7,7 +7,7 @@ G = '/home/const/subnet120-rewrite/state/root-audits/20261026-promotion-gate/sta
 FROM, TO = int(os.environ.get('FROM', 275)), int(os.environ.get('TO', 277))
 PP = ['ssh', '-T', '-n', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=15', '-o',
       'UserKnownHostsFile=<PROBE_POD_KNOWN_HOSTS>', '-p', '<PROBE_POD_SSH_PORT>', 'root@<PROBE_POD_HOST>']   # [published copy: pod address redacted]
-def prog(m): open(D + '/PROGRESS.md', 'a').write('- %s: watchdog_ps2: %s\n' % (time.strftime('%H:%M CR', time.gmtime(time.time() - 6 * 3600)), m))
+def prog(m): open(D + '/PROGRESS.md', 'a').write('- %s: watchdog_ps2: %s\n' % (time.strftime('%H:%M UTC', time.gmtime(time.time())), m))
 rev = set()
 def revert(which, why):
     if which in rev: return

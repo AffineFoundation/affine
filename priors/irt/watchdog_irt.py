@@ -10,12 +10,12 @@ from pathlib import Path
 I = Path('/home/const/subnet120-rewrite/state/root-audits/20261102-irt-live'); GS = Path('/home/const/subnet120-rewrite/state/root-audits/20261026-promotion-gate/state')
 H = GS / 'heldout'; STALL = 1800
 T0 = float(sys.argv[1]) if len(sys.argv) > 1 else time.time(); END = T0 + 3600 * float(os.environ.get('WD_HOURS', '72'))
-os.environ['XDG_RUNTIME_DIR'] = '/run/user/%d' % os.getuid(); os.environ['TZ'] = 'America/Costa_Rica'; time.tzset()
+os.environ['XDG_RUNTIME_DIR'] = '/run/user/%d' % os.getuid(); os.environ['TZ'] = 'UTC'; time.tzset()
 def rj(p):
     try: return json.load(open(p))
     except Exception: return None
 def log(msg):
-    with open(I / 'state' / 'watchdog.log', 'a') as f: f.write('%s %s\n' % (time.strftime('%Y-%m-%d %H:%M:%S CR'), msg))
+    with open(I / 'state' / 'watchdog.log', 'a') as f: f.write('%s %s\n' % (time.strftime('%Y-%m-%d %H:%M:%S UTC'), msg))
 def revert(why):
     log('TRIGGER%s: %s' % (' (WD_DRY, no revert)' if os.environ.get('WD_DRY') == '1' else '', why))
     if os.environ.get('WD_DRY') == '1': print('WOULD REVERT:', why); sys.exit(2)
@@ -24,7 +24,7 @@ def revert(why):
 log('start T0=%d' % T0)
 while time.time() < END:
     if (I / 'state' / 'REVERTED').exists(): log('REVERTED marker present: exit'); break
-    now = time.time(); st = dict(at_cr=time.strftime('%Y-%m-%d %H:%M:%S CR'), t0=T0)
+    now = time.time(); st = dict(at_utc=time.strftime('%Y-%m-%d %H:%M:%S UTC'), t0=T0)
     try: lines = open(GS / 'gate.log', errors='replace').readlines()[-4000:]
     except Exception: lines = []
     errs = []; last_at = 0; fb = []; fails = []
@@ -48,10 +48,10 @@ while time.time() < END:
         turns = []
         try: turns = [json.loads(l) for l in open(p / 'TURNS.private.jsonl') if l.strip()]
         except Exception: pass
-        row = dict(id=r['id'], head=r['head'][:12], opened_cr=r.get('opened_at_cr'), opened_epoch=r.get('opened_epoch'), expected_n=r.get('expected_n'),
-                   drawn=r.get('n'), per_env_drawn=r.get('per_env_drawn'), drawn_at_cr=r.get('drawn_at_cr'), target_block=r.get('target_block'),
+        row = dict(id=r['id'], head=r['head'][:12], opened_utc=r.get('opened_at_utc'), opened_epoch=r.get('opened_epoch'), expected_n=r.get('expected_n'),
+                   drawn=r.get('n'), per_env_drawn=r.get('per_env_drawn'), drawn_at_utc=r.get('drawn_at_utc'), target_block=r.get('target_block'),
                    theta_source=(r.get('irt') or {}).get('theta_source'), theta_rollouts=(r.get('irt') or {}).get('theta_rollouts'),
-                   baseline_done=bool(b), baseline_done_at_cr=(b or {}).get('done_at_cr'), closed=(closed or {}).get('reason'),
+                   baseline_done=bool(b), baseline_done_at_utc=(b or {}).get('done_at_utc'), closed=(closed or {}).get('reason'),
                    turns=[dict(epoch=t.get('epoch'), decision=t.get('decision'), z=t.get('z'), gain=(t.get('evaluated') or {}).get('gain'),
                                n=(t.get('evaluated') or {}).get('n'), cap=(t.get('evaluated') or {}).get('c_cap_rate'), reasons=t.get('reasons')) for t in turns])
         rounds.append(row)
@@ -68,7 +68,7 @@ while time.time() < END:
             if s.get('round_id') == r['id']: revert('fail-closed e%s in irt round %s: %s' % (d.get('epoch'), r['id'], str(d.get('why'))[:150]))
     st['irt_rounds'] = rounds
     if rounds and not (I / 'state' / 'FIRST-ROUND.json').exists() and rounds[0]['baseline_done'] and any(t['decision'] in ('red', 'green') for t in rounds[0]['turns']):
-        (I / 'state' / 'FIRST-ROUND.json').write_text(json.dumps(dict(rounds[0], recorded_at_cr=st['at_cr']), indent=1)); log('first irt round verified: %s' % rounds[0]['id'])
+        (I / 'state' / 'FIRST-ROUND.json').write_text(json.dumps(dict(rounds[0], recorded_at_utc=st['at_utc']), indent=1)); log('first irt round verified: %s' % rounds[0]['id'])
     t = I / 'state' / '.WATCHDOG-STATUS.json.tmp'; t.write_text(json.dumps(st, indent=1)); os.replace(t, I / 'state' / 'WATCHDOG-STATUS.json')
     if os.environ.get('WD_DRY') == '1': print(json.dumps(st, indent=1)[:3000]); break
     time.sleep(30)

@@ -1,4 +1,4 @@
-"""SN120 sequential-gate LIVE SHADOW (Jacob Steeves approved 2026-11-02 11:14 CR). Never affects live decisions.
+"""SN120 sequential-gate LIVE SHADOW (Jacob Steeves approved 2026-11-02 17:14:00 UTC). Never affects live decisions.
 
 Read-only on the live gate state (rounds, epochs, lifecycle). Writes only under RA/20261102-seqgate-shadow/.
 Two record kinds in shadow.jsonl (no task ids, no per-task values, no prior values, no selection probabilities):
@@ -25,7 +25,7 @@ DEF = dict(budget=2000, chunk=500, inflight=2, max_hours=12.0, release=False, pa
 
 
 def now(): return time.time()
-def cr(t=None): return time.strftime('%Y-%m-%d %H:%M:%S CR (UTC-6)', time.gmtime((t or now()) - 6 * 3600))
+def utc(t=None): return time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(t or now()))
 def rj(p, d=None):
     try: return json.load(open(p))
     except Exception: return d
@@ -34,10 +34,10 @@ def wj(p, o, mode=0o600):
     with open(t, 'w') as f: json.dump(o, f, sort_keys=True)
     os.chmod(t, mode); os.replace(t, p)
 def append(o):
-    o = dict(o, at=now(), at_cr=cr())
+    o = dict(o, at=now(), at_utc=utc())
     with open(LOG, 'a') as f: f.write(json.dumps(o, sort_keys=True) + '\n')
 def ev(**k):
-    with open(STD / 'events.jsonl', 'a') as f: f.write(json.dumps(dict(k, at=now(), at_cr=cr()), sort_keys=True, default=str) + '\n')
+    with open(STD / 'events.jsonl', 'a') as f: f.write(json.dumps(dict(k, at=now(), at_utc=utc()), sort_keys=True, default=str) + '\n')
 def conf(): return dict(DEF, **(rj(CONF, {}) or {}))
 def seqcfg(c): return dict(SG.DEFAULTS, **(c.get('seq') or {}), paired_seeds=bool(c['paired_seeds']), budget=int(c['budget']))
 
@@ -341,8 +341,8 @@ def main():
             flush_logs(S)
         except Exception as x:
             stage = 'error'; ev(event='error', err=str(x)[-400:], tb=traceback.format_exc()[-1200:])
-        S['stage'] = stage; S['tick'] = now(); S['tick_cr'] = cr(); wj(STD / 'state.json', S, 0o600)
-        wj(STD / 'STATUS.json', dict(stage=stage, at_cr=cr(), active=(S.get('active') or {}).get('epoch'), prefix=(S.get('active') or {}).get('prefix'),
+        S['stage'] = stage; S['tick'] = now(); S['tick_utc'] = utc(); wj(STD / 'state.json', S, 0o600)
+        wj(STD / 'STATUS.json', dict(stage=stage, at_utc=utc(), active=(S.get('active') or {}).get('epoch'), prefix=(S.get('active') or {}).get('prefix'),
                                      baselines={k: dict(done=bool(v.get('done')), n=v.get('n')) for k, v in (S.get('baselines') or {}).items()}, pod_state=S.get('pod_state')), 0o644)
         if once: print(stage); return
         time.sleep(20)

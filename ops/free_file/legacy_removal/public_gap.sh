@@ -5,7 +5,7 @@ n=${WAIT_FIN:?}
 while true; do
   while [ ! -e $E/$n/FINALIZED.json ]; do sleep 2; done
   exec 9>$RA/LIFECYCLE-ACTIVATION.lock
-  if flock -n 9; then echo "- $(TZ=America/Costa_Rica date +%H:%M) CR: public: installing in the e$n -> e$((n+1)) gap" >> $D/PROGRESS.md
+  if flock -n 9; then echo "- $(TZ=UTC date +%H:%M) UTC: public: installing in the e$n -> e$((n+1)) gap" >> $D/PROGRESS.md
     MODE=apply bash $D/install_public.sh; rc=$?; exec 9>&-; exit $rc; fi
-  exec 9>&-; echo "- $(TZ=America/Costa_Rica date +%H:%M) CR: public: lock held after e$n, next gap" >> $D/PROGRESS.md; n=$((n+1))
+  exec 9>&-; echo "- $(TZ=UTC date +%H:%M) UTC: public: lock held after e$n, next gap" >> $D/PROGRESS.md; n=$((n+1))
 done

@@ -1,4 +1,4 @@
-# RA/20261102-step-mult v8.3.3l: optional per-turn trainer knobs (Jacob 2026-11-02 11:19 CR). Shared text; pasted verbatim into
+# RA/20261102-step-mult v8.3.3l: optional per-turn trainer knobs (Jacob 2026-11-02 17:19:00 UTC). Shared text; pasted verbatim into
 # ff_format.py, affine_batch.py and ff_trainer.py by patch scripts. kind, bounds/choices (inclusive), default (= today's trainer).
 KNOB_SPEC = {
     'lr_scale_attn':    ('number', (0.0, 2.0), 1.0),     # self_attn.* and linear_attn.* tensors

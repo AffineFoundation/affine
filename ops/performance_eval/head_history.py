@@ -23,7 +23,7 @@ for l in open(LED):
     try: x = json.loads(l)
     except Exception: continue
     if x.get("decision") == "green" and x.get("applied") == "green":
-        green[x["candidate"]] = dict(epoch=x["epoch"], at=(x.get("timestamps") or {}).get("decided_at"), at_cr=x.get("decided_at_cr"))
+        green[x["candidate"]] = dict(epoch=x["epoch"], at=(x.get("timestamps") or {}).get("decided_at"), at_utc=x.get("decided_at_utc"))
 seen = {}; order = []
 for e, ck in heads:
     if ck not in seen:
@@ -39,9 +39,9 @@ for ck in order:
                     era="gate" if g else ("pre-gate" if m else "initial"), in_r2=ck in r2, r2_model_bytes=(r2.get(ck) or {}).get("model_bytes")))
 json.dump(out, open(HERE + "/head_history.json", "w"), indent=1)
 import time
-cr = lambda t: time.strftime("%Y-%m-%d %H:%M CR", time.gmtime(t - 21600)) if t else "?"
+utc = lambda t: time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(t)) if t else "?"
 rec = [k for k in out if k["in_r2"]]
 print("distinct heads:", len(out), "recoverable from R2:", len(rec), "| gate-era:", sum(k["era"] == "gate" for k in out), "pre-gate:", sum(k["era"] == "pre-gate" for k in out), "initial:", sum(k["era"] == "initial" for k in out))
-print("first:", out[0]["king"][:12], out[0]["first_head_epoch"], cr(out[0]["crowned_at"]), "| first recoverable:", rec[0]["king"][:12], rec[0]["first_head_epoch"], cr(rec[0]["crowned_at"]))
+print("first:", out[0]["king"][:12], out[0]["first_head_epoch"], utc(out[0]["crowned_at"]), "| first recoverable:", rec[0]["king"][:12], rec[0]["first_head_epoch"], utc(rec[0]["crowned_at"]))
 print("missing from R2:", [(k["king"][:8], k["first_head_epoch"]) for k in out if not k["in_r2"]][:20])
 print("R2 checkpoints that were never a head:", len(set(r2) - {k["king"] for k in out}))

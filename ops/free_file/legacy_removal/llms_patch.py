@@ -9,7 +9,7 @@ REPS = [
 ("(`batch_file`, `old_format_cutoff`, `training`)", "(`batch_file`, `training`)"),
 ("There is no mining client, no epochs or commitments, no TOPLOC, no log-probs, no proofs and no\nregrading. When your turn comes the validator copies your file, checks its format only, trains\n",
  "No mining software is needed and your rewards are used as given. When your turn comes the\nvalidator copies your file, checks its format only, trains\n"),
-("## Old-format cutoff\n\nOld-format (client) batches are still trained until 2026-10-31 03:00 CR (UTC-6) = 2026-10-31\n09:00 UTC (unix 1793437200; mining.json `old_format_cutoff`). Until then, a queue member without\na valid batch file but with a ready old-format batch is trained the old way. After it only batch\nfiles are trained; old-format batches are ignored. The old client was removed from GitHub.\n\n", ""),
+("## Old-format cutoff\n\nOld-format (client) batches are still trained until 2026-10-31\n09:00 UTC (unix 1793437200; mining.json `old_format_cutoff`). Until then, a queue member without\na valid batch file but with a ready old-format batch is trained the old way. After it only batch\nfiles are trained; old-format batches are ignored. The old client was removed from GitHub.\n\n", ""),
 ("mode 0600 (the same file the\n  old client used). Never share it", "mode 0600. Never share it"),
 ("takes it (until the cutoff also a member with\n  a ready old-format batch). Members", "takes it. Members"),
 (" (also k1.json -> queue.grants). Old-format batches never use it.", " (also k1.json -> queue.grants)."),

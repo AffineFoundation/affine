@@ -15,5 +15,5 @@ new = old + """- King gain multiplier """ + MARK + """ (from E581, 2026-11-02): 
   k1.json `payees[].gain_m` / `gain_settled`. Per-task data stays private.
 """
 s = s.replace(old, new)
-s = s.replace("Last updated: 2026-11-02 14:51 CR (UTC-6).", "Last updated: 2026-11-02 16:50 CR (UTC-6).")
+s = s.replace("Last updated: 2026-11-02 20:51:00 UTC.", "Last updated: 2026-11-02 22:50:00 UTC.")
 open(p, "w").write(s); print("patched")

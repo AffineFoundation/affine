@@ -18,13 +18,13 @@ through a symlink at the **same path**, so code, configs and fingerprints are un
 | `pod.sh`, `podin.sh` | ssh helpers (strict host keys from the lium known_hosts) |
 
 Safety: ckpt (`*/ckpt`) switches refuse while `gate_delta.py`/`gate_fetch.py` run; do not switch serving caches/ckpt while the gate is
-fetching, serving or running a candidate (see 13:10 CR incident in the run log). Revert one item: `MODE=revert bash activate_pd.sh <pod> <item>`.
+fetching, serving or running a candidate (see 19:10:00 UTC incident in the run log). Revert one item: `MODE=revert bash activate_pd.sh <pod> <item>`.
 
-After the e276..e278 watchdog window closed clean (14:49 CR 2026-10-30) every `*.gocryptfs-orig` on the probe and trainer was deleted
+After the e276..e278 watchdog window closed clean (20:49:00 UTC 2026-10-30) every `*.gocryptfs-orig` on the probe and trainer was deleted
 (log: `state/root-audits/20261030-disk-cleanup/DELETED.tsv`), so `MODE=revert` no longer works for those items: a rollback now means a
 fresh copy back, not a rename. Items moved after that (pd6..pd8) keep their `*.gocryptfs-orig` until it is unheld and deleted.
 
-2026-10-30 15:46-15:57 CR: trainer `~/.cache` (uv cache), `~/.local`, `~/.nv` (pt2/pt3) and the evaluator qualification folders (pe3a/pe3b,
+2026-10-30 21:46:00-21:57:00 UTC: trainer `~/.cache` (uv cache), `~/.local`, `~/.nv` (pt2/pt3) and the evaluator qualification folders (pe3a/pe3b,
 deduplicated with `pd_dedupe.py`), `k1replay`, `~/.local`, `~/.cache`, `affine-evaluator-setup`, `~/.nv` (pe4) moved, origs deleted. Still on the
 evaluator's encrypted disk: `affine-mimo-public-evaluator-20261013` (cwd/workspace of the live distributed_worker, which rejects a symlinked
 workspace through `path.resolve()` checks, so it needs a restart with a real plain-disk `--workspace`), `affine-mimo-20261013` (venv shell) and

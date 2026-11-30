@@ -1,6 +1,6 @@
 # z bar fixed at 1.00 (from E553, 2026-11-02)
 
-Jacob 2026-11-02 08:20 CR (pt1055u): remove the z bar reduction, keep it flat at 1 going forward.
+Jacob 2026-11-02 14:20:00 UTC (pt1055u): remove the z bar reduction, keep it flat at 1 going forward.
 
 - **Rule:** GREEN iff gain > 0 AND z > 1.00 (strict) AND cap-hit < 0.33 (task-level) AND >= 100 tasks scored.
 - **Removed:** the time-relaxed bar (E513 steps, E514-E552 linear drop by hours since the last GREEN): `Z_BAR_SCHEDULE`,

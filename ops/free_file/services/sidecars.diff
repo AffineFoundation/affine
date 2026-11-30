@@ -1,5 +1,5 @@
---- gate_service.py	2026-10-30 18:51:01.543830366 -0600
-+++ gate_service.py	2026-10-30 18:51:01.555830330 -0600
+--- gate_service.py	2026-10-31 00:51:01.543830 +0000
++++ gate_service.py	2026-10-31 00:51:01.555830 +0000
 @@ -129,6 +129,10 @@
  
  
@@ -11,8 +11,8 @@
      # t712u K=1: the trained batch is the turn UID filtered dispatch when present (else the sealed pooled DISPATCH)
      d = rj(LIFE / 'epochs' / str(e) / 'TRAIN-DISPATCH-K1.json') or rj(LIFE / 'epochs' / str(e) / 'coordinator' / 'DISPATCH.json') or {}
      return sorted({int(s['index']) for s in ((d.get('payload') or d).get('selected') or []) if 'index' in s})
---- training_params.py	2026-10-30 18:59:48.474492957 -0600
-+++ training_params.py	2026-10-30 18:53:55.515346737 -0600
+--- training_params.py	2026-10-31 00:59:48.474492 +0000
++++ training_params.py	2026-10-31 00:53:55.515346 +0000
 @@ -178,6 +178,10 @@
  
  
@@ -99,8 +99,8 @@
  def write():
      d = build()
      s = json.dumps(d, sort_keys=True)
---- k1_service.py	2026-10-30 18:53:19.511442544 -0600
-+++ k1_service.py	2026-10-30 18:53:28.275419042 -0600
+--- k1_service.py	2026-10-31 00:53:19.511442 +0000
++++ k1_service.py	2026-10-31 00:53:28.275419 +0000
 @@ -28,7 +28,19 @@
  K1PUB = WEB / 'k1.json'
  FLOOR = ST / 'K1-FLOOR-SCORES.json'
@@ -168,8 +168,8 @@
                      caps=caps)
      wj(ST / 'K1-QUEUE.public.json', qpub, 0o644)
      if f.get('enabled') is True:
---- k1_transparency.py	2026-10-30 18:51:46.355700467 -0600
-+++ k1_transparency.py	2026-10-30 18:51:46.371700421 -0600
+--- k1_transparency.py	2026-10-31 00:51:46.355700 +0000
++++ k1_transparency.py	2026-10-31 00:51:46.371700 +0000
 @@ -99,6 +99,7 @@
      ed = LIFE / 'epochs' / str(e)
      turn = rj(ed / 'K1-TURN.json')
@@ -205,7 +205,7 @@
 +    doc = dict(
 +        schema=SCHEMA, epoch=e, published_at=round(time.time(), 1), format=turn['format'],
 +        decision={k: dec.get(k) for k in ('decision', 'reasons', 'head', 'candidate', 'evaluated', 'batch_tasks', 'sample_size',
-+                                           'z_min', 'z_inclusive', 'cap_max', 'min_tasks', 'commitment', 'decided_at', 'decided_at_cr', 'mode')},
++                                           'z_min', 'z_inclusive', 'cap_max', 'min_tasks', 'commitment', 'decided_at', 'decided_at_utc', 'mode')},
 +        promoted=green,
 +        turn={k: turn.get(k) for k in ('uid', 'hotkey', 'reg_block', 'queue_rule', 'queue_position', 'tasks', 'rollouts', 'dropped_groups',
 +                                       'capped_rollouts', 'file_sha256', 'file_bytes', 'head', 'at', 'skipped_not_ready_count')},
@@ -238,8 +238,8 @@
      hpt = {int(k): v for k, v in (h.get('per_task') or {}).items()}
      cpt = {int(k): v for k, v in (cp.get('per_task') or {}).items()}
      if s.get('heldout'):   # v2 held-out scoring (weighted gain on the round's kept tasks), recomputed from the round baseline
---- publish_mimo_public_discovery.py	2026-10-30 18:52:54.959509042 -0600
-+++ publish_mimo_public_discovery.py	2026-10-30 19:03:50.425967785 -0600
+--- publish_mimo_public_discovery.py	2026-10-31 00:52:54.959509 +0000
++++ publish_mimo_public_discovery.py	2026-10-31 01:03:50.425967 +0000
 @@ -262,8 +262,28 @@
      if not host_v828_execution(observer, parent_argv, entry, config_path):
          raise ValueError('v8.2.9 parent v8.2.8 lifecycle binding differs')

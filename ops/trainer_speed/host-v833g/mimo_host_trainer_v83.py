@@ -14,7 +14,7 @@ v8211_batched._reference_pass/_gradient_pass. FP32 gradients are SUM-reduced to 
 CPUAdamW step (unchanged). Loss, normalization, rewards, cap policy, group budget, KL, lr: unchanged.
 The fast training kernels (fla chunk_gated_delta_rule / causal_conv1d varlen, torch varlen flash attention) are
 declared in engine.training_kernels and installed per layer instance for training forwards only (v83_kernels_policy).
-Authorized by Jacob (owner) 2026-10-25 (pt619u; parity gate "at least as close to fp32 truth as prod" approved 15:13 CR).
+Authorized by Jacob (owner) 2026-10-25 (pt619u; parity gate "at least as close to fp32 truth as prod" approved 21:13:00 UTC).
 
 v8.2.11 notes:
 
@@ -67,7 +67,7 @@ ENGINE_KEYS = {'batched_engine', 'token_budget', 'max_rows', 'fast_stage', 'stag
                'part_concurrency', 'shard_concurrency', 'optimizer_step_threads', 'drop_unresolved',
                'optimizer_persistence', 'loss_agg_mode', 'loss_scale',
                'dp_world', 'dp_port', 'dp_token_budget', 'dp_max_rows', 'training_kernels'}
-# v8.3.2 optimizer drift control (Jacob 2026-10-26 13:06 CR). OPTIONAL engine keys; absent / None / 0 / 1.0 = OFF (v8.3.1 behaviour).
+# v8.3.2 optimizer drift control (Jacob 2026-10-26 19:06:00 UTC). OPTIONAL engine keys; absent / None / 0 / 1.0 = OFF (v8.3.1 behaviour).
 DRIFT_KEYS = {'drift_cap_rel', 'restart_lr_warm_steps', 'restart_lr_scale'}
 DRIFT_FP32_MARGIN = 1e-3
 DRIFT_OFF = dict(drift_cap_rel=None, restart_lr_warm_steps=0, restart_lr_scale=1.0)
@@ -208,7 +208,7 @@ def _drift_cap(opt, result, info, old, cap):
                     projected_changed_elements_precap=result.get('projected_changed_elements'))
         result = dict(result, projected_changed_elements=changed)
     return result, info
-# v8.3.3 K=1 plain SGD (Jacob t712u 2026-10-27 11:52 CR). OPTIONAL engine keys; absent = OFF (exact v8.3.2 behaviour).
+# v8.3.3 K=1 plain SGD (Jacob t712u 2026-10-27 17:52:00 UTC). OPTIONAL engine keys; absent = OFF (exact v8.3.2 behaviour).
 # ON: ONE stateless SGD step per job, no Adam/momentum/weight decay, no drift cap, no restart LR. The update is computed from the
 # bf16 parameters themselves (never from carried fp32 masters), so anyone holding the published bf16 head and the same gradient
 # can replay it exactly:   g = clip(grad, max_gradient_norm)  (the unchanged trainer clip, fp32 all-reduced gradient)
@@ -216,7 +216,7 @@ def _drift_cap(opt, result, info, old, cap):
 #                          W_new = bf16_rne( fp32(W_bf16) - fp32(sgd_lr * s) * g )   (per tensor, fp32 arithmetic)
 SGD_KEYS = {'sgd_lr', 'sgd_update_norm_cap', 'sgd_mode', 'sgd_freeze', 'sgd_tensor_rel_cap'}
 SGD_MODES = ('plain', 'per-tensor-normalized', 'fresh-adam')
-# sgd_mode 'fresh-adam' (Jacob 2026-10-27 14:40 CR): ONE torch.optim.AdamW step from zero state (no carried moments).
+# sgd_mode 'fresh-adam' (Jacob 2026-10-27 20:40:00 UTC): ONE torch.optim.AdamW step from zero state (no carried moments).
 #   With m0 = v0 = 0 and bias correction, m_hat = g and v_hat = g^2 exactly, so (betas cancel)
 #   d_t = lr * ( g_t / (|g_t| + FRESH_ADAM_EPS) + FRESH_ADAM_WD * W_t * [decayed_t] )     elementwise, ~ lr * sign(g)
 #   decayed_t = tensor.dim() >= 2 and name does not end with 'bias'  (mcore-bias-and-1d-excluded-v1)

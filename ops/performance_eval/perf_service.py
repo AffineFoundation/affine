@@ -18,7 +18,7 @@ SITE = '/home/const/subnet120/affine/website'; OUTJ = SITE + '/performance.json'
 OUTP = ST + '/performance.private.json'
 LEDGER = '/home/const/subnet120-rewrite/state/root-audits/20261026-promotion-gate/state/LEDGER.public.jsonl'
 FFL = '/home/const/subnet120-rewrite/state/mimo-mainnet-v1/epochs'
-# Two eval pods (Jacob 11:10 CR): pod 1 = newest king first + history; pod 2 = history only, removed automatically when history is done.
+# Two eval pods (Jacob 17:10:00 UTC): pod 1 = newest king first + history; pod 2 = history only, removed automatically when history is done.
 PODS = {'calm-orbit-ef': dict(pp=RA + '/pp.sh', gpu='2xH200', cost=9.52, lium_id='3222a673-c449-4ef5-a2c0-5c3bdf950e64', role='primary'),
         'eager-wolf-98': dict(pp=RA + '/pp2.sh', gpu='1xB200', cost=6.10, lium_id='2ad91129-cb87-4070-aa9e-942ee07ac329', role='history',
                               teardown=True, xcheck='c03ad1395b0625490b6b213549ba6763b4d3b9a6ff46c07529e9e32c4474569f')}
@@ -29,13 +29,28 @@ SEED = 'sn120-perf-v1'; K = dict(full=1, holdout=1)
 STALL_S = 1200; MAX_FAIL = 3
 HOLD = json.load(open(RA + '/holdout.public.json'))
 def now(): return time.time()
-def cr(t): return time.strftime('%Y-%m-%d %H:%M:%S CR (UTC-6)', time.gmtime(t - 6 * 3600))
+def utc(t): return time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(t))
 def log(**k):
-    k['at_cr'] = cr(now()); print(json.dumps(k), flush=True)
+    k['at_utc'] = utc(now()); print(json.dumps(k), flush=True)
 def rj(p, d=None):
     try: return json.load(open(p))
     except Exception: return d
+def public_json(value):
+    if isinstance(value, dict):
+        out = {k: public_json(v) for k, v in value.items() if not str(k).endswith('_cr')}
+        for k, v in value.items():
+            if str(k).endswith('_at_cr') and str(k)[:-3] not in value:
+                out[str(k)[:-3]] = public_json(v)
+        return out
+    if isinstance(value, (list, tuple)): return [public_json(v) for v in value]
+    if isinstance(value, str):
+        m = re.fullmatch(r'(\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?::\d{2})?) CR \(UTC-6\)', value)
+        if m:
+            from datetime import datetime, timedelta, timezone
+            return int(datetime.fromisoformat(m[1]).replace(tzinfo=timezone(timedelta(hours=-6))).timestamp())
+    return value
 def wj(p, o, mode=0o644):
+    if p == OUTJ: o = public_json(o)
     t = p + '.tmp'; json.dump(o, open(t, 'w'), indent=1); os.chmod(t, mode); os.replace(t, p)
 def pod(cmd, timeout=120, inp=None):
     p = subprocess.run([PP, cmd], capture_output=True, text=True, timeout=timeout, input=inp)
@@ -48,13 +63,13 @@ def kings():
         if h['era'] == 'initial' and not h['in_r2']: continue
         out.append(dict(king=h['king'], epoch=h['crowned_epoch'] if h['crowned_epoch'] is not None else h['first_head_epoch'],
                         head_from_epoch=h['first_head_epoch'], parent=None, crowned_at=h['crowned_at'],
-                        crowned_at_cr=cr(h['crowned_at']) if h['crowned_at'] else None, era=h['era'], in_r2=h['in_r2']))
+                        crowned_at_utc=utc(h['crowned_at']) if h['crowned_at'] else None, era=h['era'], in_r2=h['in_r2']))
         seen.add(h['king'])
     for l in open(LEDGER):
         try: r = json.loads(l)
         except Exception: continue
         if r.get('decision') == 'green' and r.get('applied') == 'green':
-            g = dict(parent=r['head'], crowned_at=(r.get('timestamps') or {}).get('decided_at'), crowned_at_cr=r.get('decided_at_cr'), gate_z=r.get('z'), era='gate')
+            g = dict(parent=r['head'], crowned_at=(r.get('timestamps') or {}).get('decided_at'), crowned_at_utc=r.get('decided_at_utc'), gate_z=r.get('z'), era='gate')
             if r['candidate'] in seen:
                 for o in out:
                     if o['king'] == r['candidate']: o.update(g)
@@ -87,7 +102,7 @@ def claim_owner(k):
 def claim(k):
     try:
         fd = os.open(f'{CL}/{k}', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-        with os.fdopen(fd, 'w') as f: json.dump(dict(pod=POD, at=now(), at_cr=cr(now())), f)
+        with os.fdopen(fd, 'w') as f: json.dump(dict(pod=POD, at=now(), at_utc=utc(now())), f)
         return True
     except FileExistsError:
         return claim_owner(k) == POD
@@ -154,7 +169,7 @@ def abort(k):
 def collect(k, meta):
     rc, o, _ = pod(f'cat {wdir(k)}/result.json', timeout=60)
     r = json.loads(o); r['king_meta'] = meta; r['machine'] = dict(pod=POD, lium_id=CFG['lium_id'], gpu=GPU, cost_per_hour_usd=COST_H)
-    r['evaluated_at'] = now(); r['evaluated_at_cr'] = cr(now())
+    r['evaluated_at'] = now(); r['evaluated_at_utc'] = utc(now())
     rc, o2, _ = pod(f'cat {wdir(k)}/serving_at', timeout=30)
     try: r['serve_s'] = int(o2.strip()) - int(S['running']['started'])
     except Exception: pass
@@ -202,7 +217,7 @@ def holdout_guard():
                         if j > bj: bj, bi = j, i
                 if bj >= 0.9: hits.append(dict(epoch=e, kind='near', h=bi))
                 elif bj >= 0.8: similar.append(dict(epoch=e, h=bi))
-        _HG['res'] = dict(checked_at_cr=cr(now()), ff_files=eps, prompts=prompts, matches=len(hits),
+        _HG['res'] = dict(checked_at_utc=utc(now()), ff_files=eps, prompts=prompts, matches=len(hits),
                           match_epochs=sorted({h['epoch'] for h in hits}),
                           similar_prompts=len(similar), similar_holdout_tasks=len({x['h'] for x in similar}),
                           rule='miner training prompts (free files) vs holdout: match = exact normalised or token-3-gram Jaccard >= 0.9 '
@@ -223,9 +238,9 @@ def publish(ks, cur=None):
     rows = []
     for k in ks:
         r = rj(f"{RES}/{k['king']}.json")
-        row = dict(king=k['king'], epoch=k['epoch'], head_from_epoch=k.get('head_from_epoch'), era=k.get('era'), parent=k.get('parent'), crowned_at=k['crowned_at'], crowned_at_cr=k['crowned_at_cr'])
+        row = dict(king=k['king'], epoch=k['epoch'], head_from_epoch=k.get('head_from_epoch'), era=k.get('era'), parent=k.get('parent'), crowned_at=k['crowned_at'], crowned_at_utc=k['crowned_at_utc'])
         if r:
-            row.update(status='scored', evaluated_at_cr=r.get('evaluated_at_cr'), eval_wall_s=round(r['wall_seconds'], 1), seed=r['seed'], k=r['k'],
+            row.update(status='scored', evaluated_at_utc=r.get('evaluated_at_utc'), eval_wall_s=round(r['wall_seconds'], 1), seed=r['seed'], k=r['k'],
                        pod=(r.get('machine') or {}).get('pod', 'calm-orbit-ef'), pod_lium_id=(r.get('machine') or {}).get('lium_id', PODS['calm-orbit-ef']['lium_id']),
                        gpu=(r.get('machine') or {}).get('gpu', '2xH200'), max_tokens=int((r.get('harness') or {}).get('max_output_tokens', 8192)))
             for s in ('full', 'holdout'):
@@ -236,7 +251,7 @@ def publish(ks, cur=None):
             row['status'] = ('evaluating' if (cur and cur == k['king']) or claim_owner(k['king']) else 'unavailable' if (k['king'] in S['unavailable'] or not k.get('in_r2'))
                              else 'failed' if S['fail'].get(k['king'], 0) >= MAX_FAIL else 'queued')
         rows.append(row)
-    out = dict(version='sn120-performance-v1', updated_at=now(), updated_at_cr=cr(now()),
+    out = dict(version='sn120-performance-v1', updated_at=now(), updated_at_utc=utc(now()),
                about='Pass rate of each king (head) on the WHOLE public affine_math pool (7,496 MATH train problems the gate and miners draw from) '
                      'and on a private holdout (MATH test problems not in the pool; miners do not train on it and the gate never uses it). '
                      'Unlike the gate (a few hundred tasks chosen per round because the head solves them only sometimes), these are fixed sets, '
@@ -261,17 +276,17 @@ def publish(ks, cur=None):
                evaluating=(dict(king=cur, **({k: v for k, v in (S.get('running') or {}).items() if k in ('started',)})) if cur else None),
                kings=rows)
     wj(OUTP, out, 0o600)
-    wj(OUTJ, dict(version='sn120-kings-v1', updated_at=out['updated_at'], updated_at_cr=out['updated_at_cr'],
+    wj(OUTJ, dict(version='sn120-kings-v1', updated_at=out['updated_at'],
                   about='King (head) list in crowned order.',
-                  kings=[{f: r.get(f) for f in ('king', 'epoch', 'head_from_epoch', 'era', 'parent', 'crowned_at', 'crowned_at_cr')} for r in rows]))
+                  kings=[{f: r.get(f) for f in ('king', 'epoch', 'head_from_epoch', 'era', 'parent', 'crowned_at')} for r in rows]))
 def teardown():
     """History pod only: remove THIS pod (exact lium id) once no history king is left to claim. Logged; never touches other pods."""
     lid = CFG['lium_id']
     p = subprocess.run(['/home/const/.lium/bin/lium', 'rm', lid, '-y'], capture_output=True, text=True, timeout=300)
-    S['torn_down'] = dict(at=now(), at_cr=cr(now()), lium_id=lid, rc=p.returncode, out=(p.stdout + p.stderr)[-300:]); save()
+    S['torn_down'] = dict(at=now(), at_utc=utc(now()), lium_id=lid, rc=p.returncode, out=(p.stdout + p.stderr)[-300:]); save()
     log(event='teardown', pod=POD, lium_id=lid, rc=p.returncode, out=(p.stdout + p.stderr)[-300:])
     with open(RA + '/PROGRESS.md', 'a') as f:
-        f.write('- %s AUTO-TEARDOWN pod %s (lium %s) rc=%s: history queue empty\n' % (cr(now()), POD, lid, p.returncode))
+        f.write('- %s AUTO-TEARDOWN pod %s (lium %s) rc=%s: history queue empty\n' % (utc(now()), POD, lid, p.returncode))
 def main():
     log(event='start', pid=os.getpid(), pod=POD, role=ROLE)
     run0 = (S.get('running') or {}).get('king')

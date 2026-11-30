@@ -14,8 +14,8 @@ RA=/home/const/subnet120-rewrite/state/root-audits; NF=$RA/20261031-gate-noise-f
 GS=$RA/20261026-promotion-gate/state; FLAG=$RA/20261023-toploc-credit-train-gate/staged/PROMOTION-GATE.json
 CODE=$RA/20261026-promotion-gate/code; WEB=/home/const/subnet120/affine/website
 LOGF=$NF/state/activate.log; mkdir -p $NF/state $NF/backups
-say(){ echo "$(date -u +%FT%TZ) $(TZ=America/Costa_Rica date '+%T CR') $*" | tee -a $LOGF; }
-prog(){ echo "- $(TZ=America/Costa_Rica date '+%H:%M CR'): activate_noise_floor: $*" >> $NF/PROGRESS.md; }
+say(){ echo "$(date -u +%FT%TZ) $(TZ=UTC date '+%T UTC') $*" | tee -a $LOGF; }
+prog(){ echo "- $(TZ=UTC date '+%H:%M UTC'): activate_noise_floor: $*" >> $NF/PROGRESS.md; }
 setfloor(){ flock -w 60 $FLAG.lock python3 - "$FLAG" "$1" "$2" "$3" <<'PY'
 import json, os, sys, time
 p, val, frm, by = sys.argv[1], float(sys.argv[2]), int(sys.argv[3]), sys.argv[4]

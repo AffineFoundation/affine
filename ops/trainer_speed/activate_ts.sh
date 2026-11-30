@@ -17,9 +17,9 @@ NEED_GB=192; POD=/workspace/affine-mimo-trainer-prod; OW="$POD/runtime-exact/ven
 TKH=/home/const/.lium/known_hosts/ef2b6085-adae-43e2-8a13-39182a3b3f7a
 SSHO=(-T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -o ServerAliveInterval=20 -o ServerAliveCountMax=6)
 N(){ local i rc; for i in 1 2 3 4 5 6; do ssh "${SSHO[@]}" -o UserKnownHostsFile=$TKH -p 40022 root@8.28.35.244 "$@" && return 0; rc=$?; [[ $rc == 255 ]] || return $rc; sleep 5; done; return 255; }
-cr(){ TZ=America/Costa_Rica date "+%H:%M:%S CR"; }
-LOG=$AV/activate.log; log(){ echo "$(date -u +%FT%TZ) $(cr) [$MODE] $*" | tee -a "$LOG"; }
-prog(){ echo "- $(TZ=America/Costa_Rica date '+%H:%M CR'): activate_ts $MODE: $*" >> "$D/PROGRESS.md"; }
+utc() { TZ=UTC date "+%H:%M:%S UTC"; }
+LOG=$AV/activate.log; log(){ echo "$(date -u +%FT%TZ) $(utc) [$MODE] $*" | tee -a "$LOG"; }
+prog(){ echo "- $(TZ=UTC date '+%H:%M UTC'): activate_ts $MODE: $*" >> "$D/PROGRESS.md"; }
 die(){ log "ABORT: $*"; prog "ABORT: $*"; exit 1; }
 trainbusy(){ timeout 12 $PY -c "
 import sqlite3;c=sqlite3.connect('file:$STATE/roles.sqlite3?mode=ro',uri=True,timeout=5)
@@ -31,7 +31,7 @@ openjob(){ # CURRENT lags: the lifecycle pre-opens/dispatches e(C+1) while CURRE
     [[ -e $E/$x/TRAINING-JOB.json && ! -e $E/$x/TRAINING-RESULT.json ]] && return 0; done; return 1; }
 idle(){ # 0 = trainer provably idle: lifecycle active (no other operator), current epoch has no open TRAINING-JOB / RECOVERY-REQUIRED,
   # no train row outside complete/failed/expired, no gate restore, no fp32 master save in flight.
-  # (13:21 CR incident: e276 was dispatched while CURRENT=275 and I only looked at CURRENT -> check C..C+2 + DB.)
+  # (19:21:00 UTC incident: e276 was dispatched while CURRENT=275 and I only looked at CURRENT -> check C..C+2 + DB.)
   local c; c=$(cur)
   systemctl --user is-active --quiet affine-mimo-lifecycle.service || return 1
   openjob $c && return 1
@@ -55,7 +55,7 @@ switch(){ # FROM_J FROM_S TO_J TO_S install|remove
     local line new; line=$(grep '^ExecStart="/usr/bin/ssh"' "$TD/$F_TC"); new=${line//$F_J --sha256 $F_S/$G_J --sha256 $G_S}
     [[ "$new" != "$line" && "$new" == *"$G_J --sha256 $G_S"* ]] || return 15
     printf '%s\n%s\n%s\n%s\n%s\n' "# MiMo trainer v8.3.3g (= v8.3.3f + execution-only speedups) on golden-raven-7a. Jacob pt841u/t847u 2026-10-30." \
-      "# Installed by $AV/activate_ts.sh $(cr). Revert: MODE=revert bash $AV/activate_ts.sh" "[Service]" "ExecStart=" "$new" > "$AV/$G_TC"
+      "# Installed by $AV/activate_ts.sh $(utc). Revert: MODE=revert bash $AV/activate_ts.sh" "[Service]" "ExecStart=" "$new" > "$AV/$G_TC"
     install -m 600 "$AV/$G_TC" "$TD/$G_TC"
   else rm -f "$TD/$G_TC"; fi
   systemctl --user daemon-reload
@@ -100,7 +100,7 @@ switch)
   rc=0; switch $F_J $F_S $G_J $G_S install || rc=$?
   if [[ $rc != 0 ]]; then log "v833g switch failed rc=$rc - restoring v833f"; rm -f $TD/$G_TC; systemctl --user daemon-reload; switch $G_J $G_S $F_J $F_S remove || log "WARNING restore rc=$?"; systemctl --user start affine-mimo-lifecycle.service; die "switch failed rc=$rc (v833f restored)"; fi
   systemctl --user start affine-mimo-lifecycle.service; exec 8>&- 9>&-; log "lifecycle started, locks released"
-  echo "{\"trainer\": \"v833g\", \"sha256\": \"$G_S\", \"from_epoch\": $(cur), \"at\": \"$(cr)\"}" > $AV/TRAINER-g.json
+  echo "{\"trainer\": \"v833g\", \"sha256\": \"$G_S\", \"from_epoch\": $(cur), \"at\": \"$(utc)\"}" > $AV/TRAINER-g.json
   W=$(cur); while [[ -e $E/$W/TRAINING-JOB.json ]]; do W=$((W+1)); done   # first epoch trained by v833g
   systemctl --user reset-failed ts-watchdog.service 2>/dev/null || true
   systemd-run --user --unit=ts-watchdog --collect -p Restart=on-failure --setenv=FROM=$W --setenv=LIMIT=${LIMIT:-960} $PY -u -B $D/release/watchdog_ts.py

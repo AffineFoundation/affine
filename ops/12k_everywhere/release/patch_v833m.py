@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""RA/20261102-12k-everywhere: trainer host v8.3.3m = v8.3.3l + the 12,288-token output cap in training (Jacob 2026-11-02 18:48 CR:
+"""RA/20261102-12k-everywhere: trainer host v8.3.3m = v8.3.3l + the 12,288-token output cap in training (Jacob 2026-11-03 00:48:00 UTC:
 "12 k should be everywhere"). Host files only (no source / engine / pin change):
   * v8211_batched.py: TRAIN_MAX_CONTEXT = 16384 (= the gate: 12,288 output + prompt); context_limit(runtime) = max(signed runtime
     context 12,288, 16,384) replaces runtime.max_context_tokens in the host prompt+output checks. Free-file overlong window
@@ -23,7 +23,7 @@ OLD_RR = '''def rollout_reward(config, rollout):
         return config.reward(rollout.outcome, len(rollout.tokens))
     return reward + config.reward('wrong', len(rollout.tokens))
 '''
-NEW_RR = '''# v8.3.3m (RA/20261102-12k-everywhere, Jacob 2026-11-02 18:48 CR "12 k should be everywhere"): the 12,288-token output cap in training.
+NEW_RR = '''# v8.3.3m (RA/20261102-12k-everywhere, Jacob 2026-11-03 00:48:00 UTC "12 k should be everywhere"): the 12,288-token output cap in training.
 TRAIN_MAX_CONTEXT = 16384          # prompt + output tokens (12,288 output + prompt; the gate serves 16,384)
 FF_OVERLONG = (10096, 12288)       # free-file overlong window (soft_start, max_tokens); None = the signed job settings (v8.3.3l: 6000, 8192)
 

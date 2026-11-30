@@ -2,7 +2,7 @@
 
 hard-v1 = 2,269 harder math problems appended to the public gate pool as `dapo:11813..dapo:14081` (env `dapo`, field
 `slice: "hard-v1"`), giving `miner/data/gate-pool-v2.jsonl` (21,574 tasks; v1 rows byte-for-byte unchanged). Live from the flag
-change of 2026-11-05 13:43 CR (epoch 767): the first gate round opened on the next new head draws from v2.
+change of 2026-11-05 19:43:00 UTC (epoch 767): the first gate round opened on the next new head draws from v2.
 
 Sources: CrystalMath-rewritten (ycchen/Crystal-Math-Preview @03fc7714; per-row licences) and INTELLECT-3-RL math
 (PrimeIntellect/INTELLECT-3-RL @a9eb9183; no licence declared by the publisher).

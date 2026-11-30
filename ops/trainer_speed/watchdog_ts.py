@@ -5,7 +5,7 @@
   (d) gate decision reasons mentioning nonfinite/digest/fp32 (integrity, not quality).
 A fault is NOT counted (logged only) when the pod is short of disk (free < NEED_GB = 135.1 job check + 36 fp32 + 20 margin)
 or the job/recovery text mentions disk/space/capacity, or the train job was never leased/started by our worker (no pod workspace):
-e276 13:21 CR failed the 135.1 GB pod disk check and the fp32v watchdog wrongly reverted the trainer for it.
+e276 19:21:00 UTC failed the 135.1 GB pod disk check and the fp32v watchdog wrongly reverted the trainer for it.
 Watches WATCH (3) v833g trainings from FROM, then exits. Logs to activation/watchdog.log + PROGRESS.md."""
 import json, os, subprocess, time
 from pathlib import Path
@@ -17,10 +17,10 @@ CFG = os.environ.get('CFG', 'owned-worker-v833g.json'); G_S = os.environ.get('CF
 REVERT = os.environ.get('REVERT', str(AV / 'activate_ts.sh')); NEED_GB = int(os.environ.get('NEED_GB', 192)); TAG = CFG.split('-')[-1][:-5]
 SSH = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=10', '-o',
        'UserKnownHostsFile=/home/const/.lium/known_hosts/ef2b6085-adae-43e2-8a13-39182a3b3f7a', '-p', '40022', 'root@8.28.35.244']
-cr = lambda: time.strftime('%H:%M:%S CR', time.gmtime(time.time() - 6 * 3600))
+utc = lambda: time.strftime('%H:%M:%S UTC', time.gmtime(time.time()))
 def log(m, prog=False):
-    open(AV / f'watchdog-{TAG}.log', 'a').write(f'{cr()} {m}\n')
-    if prog: open(D / 'PROGRESS.md', 'a').write(f'- {cr()[:5]} CR: ts-watchdog-{TAG}: {m}\n')
+    open(AV / f'watchdog-{TAG}.log', 'a').write(f'{utc()} {m}\n')
+    if prog: open(D / 'PROGRESS.md', 'a').write(f'- {utc()[:5]} UTC: ts-watchdog-{TAG}: {m}\n')
 def rj(p):
     try: return json.loads(Path(p).read_text())
     except Exception: return None
@@ -71,7 +71,7 @@ while done < WATCH:
         dt = res.stat().st_mtime - job.stat().st_mtime
         if r.get('success') is not True: revert(f'e{e} TRAINING-RESULT success={r.get("success")}', False, e)
         log(f'e{e} {TAG} training job->RESULT {dt:.0f}s success={r.get("success")} (v833f baseline: 657-710 s cold, 319-334 s warm)', True)
-        if r.get('success') is True: (AV / f'OK-{TAG}-e{e}.json').write_text(json.dumps(dict(epoch=e, job_to_result_s=round(dt), at=cr())))
+        if r.get('success') is True: (AV / f'OK-{TAG}-e{e}.json').write_text(json.dumps(dict(epoch=e, job_to_result_s=round(dt), at=utc())))
         dec = GE / str(e) / 'DECISION.json'
         while not dec.exists():
             time.sleep(10)
@@ -83,4 +83,4 @@ while done < WATCH:
         last_alive = time.time(); a = alive()
         dead = 0 if (a is not False or restoring()) else dead + 1
         if dead >= 3 and revert('owned worker not alive 3x', True, e) is False: dead = 0
-log(f'finished: {done} {TAG} trainings watched', True); (AV / f'CLEAN-{TAG}.json').write_text(json.dumps(dict(epochs=list(range(FROM, e)), at=cr())))
+log(f'finished: {done} {TAG} trainings watched', True); (AV / f'CLEAN-{TAG}.json').write_text(json.dumps(dict(epochs=list(range(FROM, e)), at=utc())))

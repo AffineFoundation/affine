@@ -19,9 +19,9 @@ PODD = '/root/affine-env-probe'; EVPY = '/root/affine-mimo-20261013/venv/bin/pyt
 PROBE_SSH = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=15',
              '-o', 'UserKnownHostsFile=<PROBE_POD_KNOWN_HOSTS>', '-p', '<PROBE_POD_SSH_PORT>', 'root@<PROBE_POD_HOST>']   # [published copy: pod address redacted]
 SHA = json.load(open(SF / 'SHA256.json')); ST = SF / 'state'; ST.mkdir(exist_ok=True)
-os.environ['XDG_RUNTIME_DIR'] = '/run/user/%d' % os.getuid(); os.environ['TZ'] = 'America/Costa_Rica'; time.tzset()
+os.environ['XDG_RUNTIME_DIR'] = '/run/user/%d' % os.getuid(); os.environ['TZ'] = 'UTC'; time.tzset()
 def say(msg):
-    line = '%s %s %s' % (time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), time.strftime('%H:%M:%S CR'), msg)
+    line = '%s %s %s' % (time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), time.strftime('%H:%M:%S UTC'), msg)
     print(line, flush=True); open(ST / 'stallfix.log', 'a').write(line + '\n')
 def rj(p):
     try: return json.load(open(p))
@@ -89,11 +89,11 @@ def install():
     subprocess.run([sys.executable, '-m', 'py_compile', str(CODE / 'gate_service.py')], check=True)
     sysd('start', 'affine-promotion-gate'); time.sleep(6); a = sysd('is-active', 'affine-promotion-gate')
     ld = last_decision()
-    inst = dict(installed_at=t_inst, installed_cr=time.strftime('%Y-%m-%d %H:%M:%S CR'), backup=str(bk), ts=ts, after_decision_epoch=ld[0],
+    inst = dict(installed_at=t_inst, installed_utc=time.strftime('%Y-%m-%d %H:%M:%S UTC'), backup=str(bk), ts=ts, after_decision_epoch=ld[0],
                 open_rounds=open_rounds(), boundary=why_b, gate=a)
     json.dump(inst, open(ST / 'INSTALLED.json', 'w'), indent=1)
     say('INSTALLED after DECISION e%d (%s): pod probe_worker.py %s, gate_service.py %s, gate %s' % (ld[0], why_b, SHA['new_pw'][:12], SHA['new_gate'][:12], a))
-    open(SF / 'PROGRESS.md', 'a').write('- %s: installed after DECISION e%d, backup %s\n' % (time.strftime('%H:%M CR'), ld[0], bk))
+    open(SF / 'PROGRESS.md', 'a').write('- %s: installed after DECISION e%d, backup %s\n' % (time.strftime('%H:%M UTC'), ld[0], bk))
     fcntl.flock(lk, fcntl.LOCK_UN); lk.close()
     return True
 
@@ -106,7 +106,7 @@ def revert_files(bk, why):
 def close_round(rid, why):
     p = H / rid / 'CLOSED.json'
     if not p.exists():
-        t = p.with_name('.CLOSED.json.tmp'); t.write_text(json.dumps(dict(round_id=rid, closed_at=time.time(), closed_at_cr=time.strftime('%Y-%m-%d %H:%M:%S CR (UTC-6)'),
+        t = p.with_name('.CLOSED.json.tmp'); t.write_text(json.dumps(dict(round_id=rid, closed_at=time.time(), closed_at_utc=time.strftime('%Y-%m-%d %H:%M:%S UTC'),
             reason='grade-stall-fix revert: %s' % why, closing_epoch=None), indent=1, sort_keys=True) + '\n'); os.chmod(t, 0o644); os.replace(t, p)
     cur = rj(H / 'CURRENT.private.json') or {}
     if cur.get('id') == rid: (H / 'CURRENT.private.json').unlink(missing_ok=True)
@@ -123,7 +123,7 @@ def revert(why):
     revert_files(inst['backup'], why)
     sysd('start', 'affine-promotion-gate'); time.sleep(5)
     say('REVERTED: gate %s' % sysd('is-active', 'affine-promotion-gate'))
-    open(SF / 'PROGRESS.md', 'a').write('- %s: REVERT (%s)\n' % (time.strftime('%H:%M CR'), why))
+    open(SF / 'PROGRESS.md', 'a').write('- %s: REVERT (%s)\n' % (time.strftime('%H:%M UTC'), why))
     (ST / 'REVERTED').write_text(why + '\n')
 
 BENIGN = ('Connection timed out', 'banner exchange', 'Connection closed', 'Connection reset', 'kex_exchange_identification')
@@ -131,7 +131,7 @@ def guard():
     inst = rj(ST / 'INSTALLED.json'); t0 = inst['installed_at']; end = t0 + 8 * 3600; inactive = 0; seen = set()
     while time.time() < end:
         if (ST / 'REVERTED').exists(): say('REVERTED marker: guard exit'); return
-        now = time.time(); st = dict(at_cr=time.strftime('%Y-%m-%d %H:%M:%S CR'), installed_cr=inst['installed_cr'])
+        now = time.time(); st = dict(at_utc=time.strftime('%Y-%m-%d %H:%M:%S UTC'), installed_utc=inst['installed_utc'])
         inactive = 0 if sysd('is-active', 'affine-promotion-gate') == 'active' else inactive + 1
         if inactive >= 4: return revert('gate service inactive >= 60 s')
         errs = []; last_at = 0; ev = []
@@ -160,7 +160,7 @@ def guard():
             b = rj(p / 'BASELINE.private.json'); closed = (p / 'CLOSED.json').exists()
             try: turns = [json.loads(x) for x in open(p / 'TURNS.private.jsonl')]
             except Exception: turns = []
-            row = dict(id=r['id'], opened_cr=r.get('opened_at_cr'), baseline_s=((b or {}).get('timing') or {}).get('total_s'), closed=closed,
+            row = dict(id=r['id'], opened_utc=r.get('opened_at_utc'), baseline_s=((b or {}).get('timing') or {}).get('total_s'), closed=closed,
                        turns=[(t.get('epoch'), t.get('decision'), t.get('z'), t.get('fail_closed')) for t in turns])
             new.append(row)
             if not b and not closed and now - float(r['opened_at']) > 1500: return revert('round %s baseline not done %d min after open' % (r['id'], (now - float(r['opened_at'])) / 60))

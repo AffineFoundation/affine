@@ -1,17 +1,17 @@
 #!/usr/bin/bash
-# SN120 task-level cap rule (RA/20261101-cap-task-level; Jacob 2026-11-01 19:42-19:43 CR, pt1032u): RED if >= 33% of the candidate's
+# SN120 task-level cap rule (RA/20261101-cap-task-level; Jacob 2026-11-02 01:42:00-01:43:00 UTC, pt1032u): RED if >= 33% of the candidate's
 # baseline answers hit the token cap (capped / all candidate rollouts on the scored tasks; replaces the affine_math-only cap < 0.20).
 # Files: CODE/baseline_v1.py + prior_gate.py (and the public copies in WEB/gate/heldout), PROMOTION-GATE.json heldout.prior_v1, llms.txt.
 #   (default) AFTER_EPOCH=<e>: wait for DECISION e, then for a quiet gap (epoch e+1 without TRAINING-RESULT, gate not busy), back up,
 #             install, restart gate + 3 publishers, 60 s health check (else revert), start the watchdog (unit affine-cap-watchdog).
 #   MODE=revert WHY="...": restore the backed-up code files, flag cap rule off (0.20 affine_math), llms.txt text back, restart.
-set -u; export XDG_RUNTIME_DIR=/run/user/$(id -u) TZ=America/Costa_Rica
+set -u; export XDG_RUNTIME_DIR=/run/user/$(id -u) TZ=UTC
 RA=/home/const/subnet120-rewrite/state/root-audits; B=$RA/20261101-cap-task-level; C=$B/code
 GS=$RA/20261026-promotion-gate/state; FLAG=$RA/20261023-toploc-credit-train-gate/staged/PROMOTION-GATE.json
 CODE=$RA/20261026-promotion-gate/code; WEB=/home/const/subnet120/affine/website; LE=/home/const/subnet120-rewrite/state/mimo-mainnet-v1/epochs
 PY=/home/const/subnet120-rewrite/.venv/bin/python; LOGF=$B/state/activate.log
-say(){ echo "$(date -u +%FT%TZ) $(date '+%T CR') $*" | tee -a $LOGF; }
-prog(){ echo "- $(date '+%H:%M CR'): activate_cap: $*" >> $B/PROGRESS.md; }
+say(){ echo "$(date -u +%FT%TZ) $(date '+%T UTC') $*" | tee -a $LOGF; }
+prog(){ echo "- $(date '+%H:%M UTC'): activate_cap: $*" >> $B/PROGRESS.md; }
 restart_all(){ systemctl --user restart affine-promotion-gate; systemctl --user restart affine-training-params affine-gate-ledger affine-k1-transparency; sleep 5; }
 revert(){
   WHY=$1; BK=$(cat $B/state/LAST-BACKUP)
