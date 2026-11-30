@@ -57,8 +57,8 @@ def empty_host(monkeypatch):
         shutil.rmtree(path, ignore_errors=True) if os.path.isdir(path) else pathlib.Path(path).unlink(missing_ok=True)
     os.makedirs(D.RES); os.makedirs(D.PRIV)
     D.S.clear(); D.S.update(fail={}, unavailable=[], history=[], rollout_uploads={}, rollout_pending={}); D.C_POD.clear(); D.SYNCED.clear()
-    for cache in ("_manifests", "_rounds", "_served"):
-        monkeypatch.setattr(source, cache, {})
+    for cache in ("_manifests", "_absent", "_rounds", "_served"):
+        monkeypatch.setattr(source, cache, set() if cache == "_absent" else {})
 
 
 @pytest.fixture
@@ -103,11 +103,19 @@ def test_rows_are_the_launch_model_and_each_folded_king_read_from_public_files_o
     assert source.models() == rows and store.read == [layout.CURRENT]
 
     # a public file that is not there yet cuts the chain at that point; the newer rows are still listed
+    for m in v2.controller.state.manifests.values():
+        if not m.head.folded:
+            store.inner.put(layout.head_manifest(m.head.version_id), m.to_json())
     empty_host(monkeypatch)
+    for cache in ("_manifests", "_absent", "_rounds", "_served"):
+        monkeypatch.setattr(source, cache, set() if cache == "_absent" else {})
     store.hidden = {layout.round_file(second.round_id)}
-    assert [(r["model_id"], r["uid"]) for r in source.models()] == [(ids(second), None)]
+    assert [(r["model_id"], r["uid"]) for r in source.models()] == [
+        (ids(genesis), None), (ids(first), 2), (ids(second), None)]
     store.hidden = {layout.head_manifest(genesis.version_id)}
+    empty_host(monkeypatch)
     assert [r["model_id"] for r in source.models()] == [ids(first), ids(second)]
+    empty_host(monkeypatch)
     store.hidden = {layout.CURRENT}
     assert source.models() == []  # no head is published: no row
     store.hidden, store.down = set(), True
@@ -118,6 +126,33 @@ def test_rows_are_the_launch_model_and_each_folded_king_read_from_public_files_o
     stacked = sim.SimWorld(tmp_path / "k2", sim.sim_params(fold_every_k=2))
     empty_host(monkeypatch); monkeypatch.setattr(store, "inner", stacked.store); store.down = False
     assert green(stacked, 1).loras and [r["kind"] for r in source.models()] == ["genesis"]
+
+
+def test_lineage_retains_a_fold_confirmed_after_the_next_round_opened(world):
+    """Two deferred folds form parent links through their stacked heads, independently of the later round's open head."""
+    v2, store = world[:2]
+    genesis = v2.controller.state.head
+    first, second = green(v2, 11), green(v2, 12)
+    for m in (v2.controller.state.manifests[first.parent_version_id], v2.controller.state.manifests[second.parent_version_id]):
+        store.inner.put(layout.head_manifest(m.head.version_id), m.to_json())  # these crowns are public in the live store
+    stacked_first = v2.store.get(layout.head_manifest(first.parent_version_id))
+    stacked_second = v2.store.get(layout.head_manifest(second.parent_version_id))
+    assert json.loads(stacked_first)["head"]["parent_version_id"] == genesis.version_id
+    assert json.loads(stacked_second)["head"]["parent_version_id"] == first.version_id
+
+    # This closed round opened before the first crown's fold landed; its public report therefore still names genesis.
+    report = json.loads(store.get(layout.round_file(second.round_id)))
+    report["head_version_id"] = genesis.version_id
+    store.inner.put(layout.round_file(second.round_id), json.dumps(report).encode())
+    store.inner.put(layout.CURRENT, v2.store.get(layout.head_manifest(second.version_id)))
+    assert source._round(second.round_id)[0] == genesis.version_id != first.version_id
+
+    rows = source.models()
+    assert [(r["base_hash"], r["head_version_id"], r["round_id"], r["uid"], r["hotkey"]) for r in rows] == [
+        (h.base_hash, h.version_id, h.round_id, uid, None if uid is None else f"hk{uid}")
+        for h, uid in ((genesis, None), (first, 11), (second, 12))]
+    store.read.clear()
+    assert source.models() == rows and store.read == [layout.CURRENT]
 
 
 def test_genesis_is_benchmarked_once_and_each_new_king_once_each_on_a_pod_released_by_exact_id(world, capsys):
