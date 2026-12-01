@@ -118,6 +118,7 @@ def input_rows() -> list[dict]:
         {"problem": "Choose: \\textbf{(A)} 1 \\qquad \\textbf{(B)} 2", "answer": "1", "source_id": "d", "prior_p": .5},
         {"problem": "A row absent from prior", "answer": "1", "source_id": "e", "prior_p": .5},
         {"problem": "A restricted prior row", "answer": "1", "source_id": "f", "prior_p": .5},
+        {"problem": "Does this unique computation terminate?", "answer": "Yes", "source_id": "binary", "prior_p": .5},
     ]
 
 
@@ -149,9 +150,12 @@ def test_generator_epoch_ledger_filters_idempotence_and_atomic_write(tmp_path, m
     monkeypatch.setenv("SN120_RESERVE_DIR", str(root))
     args = generator_args(tmp_path, input_rows())
     report = ingest_generator(args)
-    assert report["rows"] == 6 and report["ingested"] == 1
-    assert report["rejected"] == {"duplicate_same_file": 1, "proof": 1, "not_in_prior": 1, "mc": 1, "license": 1}
+    assert report["rows"] == 7 and report["ingested"] == 1
+    assert report["rejected"] == {"duplicate_same_file": 1, "proof": 1, "not_in_prior": 1, "mc": 1, "license": 1,
+                                  "guard:binary_answer": 1}
     assert report["shards"][0].endswith("-mit.jsonl")
+    rejected = json.loads((root / "shards" / (report["shards"][0] + ".rejected.json")).read_text())["rejected"]
+    assert {"row": 6, "source_id": "binary", "reason": "guard:binary_answer"} in rejected
     row = json.loads((root / "shards" / report["shards"][0]).read_text())
     assert row["id"] == "gen:0" and row["prior_p"] == .5
     assert row["audit"]["verdict"] == "keep" and "prior_source=dataset@rev" in row["source"]

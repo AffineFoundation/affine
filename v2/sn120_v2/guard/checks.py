@@ -29,7 +29,7 @@ SHINGLE = 5
 MINHASH_PERMS = 32
 MINHASH_BANDS = 16  # rows per band = MINHASH_PERMS // MINHASH_BANDS
 
-HARD_REJECTS = ("empty", "oversized", "mc_letter_key", "key_unparseable", "self_grade_fail", "duplicate", "partial_key")
+HARD_REJECTS = ("empty", "oversized", "mc_letter_key", "binary_answer", "key_unparseable", "self_grade_fail", "duplicate", "partial_key")
 SOFT_FLAGS = ("key_prose", "key_multivalue", "key_long", "multipart", "figure_ref", "possible_truncation",
               "unbalanced_math", "near_duplicate")
 
@@ -122,6 +122,23 @@ def key_components(key: str) -> list[str]:
                 seen.add(part)
                 out.append(part)
     return out
+
+
+def normalise_binary_answer_key(answer: str) -> str:
+    """Return an exact binary answer key, or an empty string for other keys."""
+    key = unicodedata.normalize("NFKC", answer).strip()
+    changed = True
+    while changed:
+        changed = False
+        if len(key) >= 2 and key.startswith("$") and key.endswith("$"):
+            key = key[1:-1].strip()
+            changed = True
+        wrapped = re.fullmatch(r"\\(?:text|textbf|mathrm|boxed)\s*\{([^{}]*)\}\s*\.?", key)
+        if wrapped is not None:
+            key = wrapped.group(1).strip()
+            changed = True
+    key = key.removesuffix(".").strip().casefold()
+    return key if key in {"yes", "no", "true", "false"} else ""
 
 
 def _boxed(answer: str) -> str:
@@ -275,6 +292,8 @@ def check_task(task: Task, universe: Universe, near: NearIndex | None = None) ->
         return done(["oversized"])
     if _MC_LETTER.fullmatch(answer):
         return done(["mc_letter_key"])
+    if normalise_binary_answer_key(answer):
+        return done(["binary_answer"])
     if not _reference_parses(answer):
         return done(["key_unparseable"])
     if not _graded_pass(answer, problem, answer):

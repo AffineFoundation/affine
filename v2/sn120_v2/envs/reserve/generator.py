@@ -18,6 +18,7 @@ from typing import Any
 
 from ...canonical import canonical_json, sha256_hex
 from ...errors import V2Error
+from ...guard.checks import normalise_binary_answer_key
 from ..math_grader import _options, grade_answer
 from ..math_pool import MANDATE, POOL_V2_0_FILE, POOL_V2_0_SHA256, load_pool
 from . import (
@@ -279,6 +280,8 @@ def _recover_epoch(root: Path, rows: list[dict[str, Any]], listed: list[Any], re
                     reason = "mandate"
                 elif _options(problem):
                     reason = "mc"
+                elif normalise_binary_answer_key(answer):
+                    reason = "guard:binary_answer"
                 elif grade_answer(answer, problem, "<think>x</think> \\boxed{" + answer + "}", False).code != "P":
                     reason = "grader"
             if reason:
@@ -467,6 +470,8 @@ def ingest_generator(args: Any) -> dict[str, Any]:
                 reason = "mandate"
             elif _options(problem):
                 reason = "mc"
+            elif normalise_binary_answer_key(answer):
+                reason = "guard:binary_answer"
             elif grade_answer(answer, problem, "<think>x</think> \\boxed{" + answer + "}", False).code != "P":
                 reason = "grader"
             if reason:

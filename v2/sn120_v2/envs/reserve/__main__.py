@@ -134,6 +134,10 @@ def _ingest_locked(args: argparse.Namespace, root: Path) -> dict[str, Any]:
         if not reason and args.reject_mc and _options(problem):
             reason = "multiple_choice"
         if not reason:
+            from ...guard.checks import normalise_binary_answer_key
+            if normalise_binary_answer_key(answer):
+                reason = "guard:binary_answer"
+        if not reason:
             from ..math_grader import grade_answer
             grade = grade_answer(answer, problem, "<think>x</think> \\boxed{" + answer + "}", False)
             if grade.code != "P":
