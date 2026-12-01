@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from sn120_v2.envs.math_pool import Task
 from sn120_v2.guard.checks import (MAX_PROBLEM_CHARS, NearIndex, Universe, check_task, content_hash,
-                                   key_components, normalise, soft_flags)
+                                   key_components, normalise, normalise_binary_answer_key, soft_flags)
 
 PROBLEM = "Let $X$ be a random variable. Compute its mean and variance."
 
@@ -54,6 +54,18 @@ def test_a_plain_key_is_not_a_partial_key():
 def test_multiple_choice_letter_keys_are_rejected():
     for answer in ("C", "(B)", r"\textbf{D}"):
         assert check_task(task(answer=answer), empty_universe()).category == "mc_letter_key"
+
+
+def test_binary_answer_keys_are_rejected_after_normalisation():
+    for answer in ("Yes", r"\text{True}", r"$\boxed{no}$", "False.", r" $ \mathrm{YES}. $ "):
+        assert normalise_binary_answer_key(answer)
+        assert check_task(task(answer=answer), empty_universe()).category == "binary_answer"
+
+
+def test_longer_expressions_and_numeric_keys_are_not_binary_answers():
+    for answer in ("yes and no", "x=1 or no solution", "1", r"\frac{1}{2}"):
+        assert not normalise_binary_answer_key(answer)
+        assert check_task(task(answer=answer), empty_universe()).category != "binary_answer"
 
 
 def test_empty_and_oversized_are_rejected_before_anything_else():

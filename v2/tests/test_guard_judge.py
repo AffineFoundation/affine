@@ -111,7 +111,7 @@ def test_the_guard_version_changes_with_the_model_the_prompt_and_the_checks():
     assert base.startswith("guard-v1:") and len(base) == len("guard-v1:") + 16
     assert judge.guard_version(model="other") != base
     assert judge.guard_version(prompt=judge.SYSTEM_PROMPT + " ") != base
-    assert judge.guard_version(checks="guard-checks-v2") != base
+    assert judge.guard_version(checks="guard-checks-v3") != base
     assert judge.guard_version() == base  # and it is stable
 
 
