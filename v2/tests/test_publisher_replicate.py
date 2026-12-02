@@ -82,7 +82,7 @@ def test_llms_txt_carries_the_screening_bias_and_confirmation_draw_guidance(tmp_
         "a no-pending-crown draw",
         "through every pool the draw can sample (the base math pool, every reserve pool and archived reserve tasks)",
         "The pending crown's winner-batch prompts are mapped, by exact problem text with or without the mandate prefix (task.batch_prompt()), to task ids in the base pool and in every reserve pool, including archived reserve tasks, and those task ids are excluded before the shared draw.",
-        "Confirmations from the all-pools fix on exclude every mapped pool; earlier ones (for example r000221, 7 ids) used the base pool only, and `confirmation.excluded_training_prompts` shows which.",
+        "Confirmations resolved in r000225 and later exclude every mapped pool; earlier ones (including r000221, 7 ids, and r000224) used the base pool only, and `confirmation.excluded_training_prompts` shows which.",
     ):
         assert phrase in text
 
