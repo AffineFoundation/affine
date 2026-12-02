@@ -311,25 +311,29 @@ On public r000221, using the right snapshot and seed but no exclusion gave a fir
 
 1. Read the target round's `confirmation.pending_round_id` from its public round file or mining.json history. For r000221 this is r000220.
 2. Download `https://affine.io/public/rounds/PENDING_ROUND_ID/batch.json`. Only crowned batches are public. If the pending round's public entry shows `batch_sha256`, check that it equals the SHA-256 of the downloaded bytes.
-3. Map the prompts with the **base math pool only**. `assembly.py` supplies this pool as `prompt_pool`; other active-pool ids are not mapped. `MathPool.task_for_prompt` removes the `MANDATE` prefix and blank line from the pinned `math_pool_v2_1.jsonl`, whose ids are `math:*` and `dapo:*`. Compare the number of distinct mapped ids with `confirmation.excluded_training_prompts`; if they differ, the mapping differs.
-4. Remove those ids from the published masses and call `draw_from_masses`. Get the snapshot from `https://affine.io/public/irt/IRT_SNAPSHOT_ID.json`.
+3. Choose the mapping by the round that **resolved** the confirmation:
+   - **r000225 and later:** map through the public catalog—the base math pool plus every reserve pool, including archived reserve tasks. The code below calls `sn120_v2.pool_catalog.public_catalog(contract, work, round_file, base)` with the target round's public round file. It reads the verified pool artifacts for that round; `contract` is the same `replicate.Contract` used by the commands above. Pass a persistent `work` directory so a later round reads a matching cached catalog rather than mixing pool versions.
+   - **r000224 and earlier:** map the prompts with the **base math pool only**. Before the fix, `assembly.py` supplied this pool as `prompt_pool`; other active-pool ids were not mapped. `MathPool.task_for_prompt` removes the `MANDATE` prefix and blank line from the pinned `math_pool_v2_1.jsonl`, whose ids are `math:*` and `dapo:*`. Use the historical example below.
+4. Compare the number of distinct mapped ids with `confirmation.excluded_training_prompts`; if they differ, the mapping differs. Remove those ids from the published masses and call `draw_from_masses`. Get the snapshot from `https://affine.io/public/irt/IRT_SNAPSHOT_ID.json`.
 
-**All-pools fix:** the base-pool-only example above reproduces earlier confirmations, including r000221. Confirmations after the all-pools fix exclude every mapped pool—the base pool, every reserve pool and archived reserve tasks—and the mapping code must map the same way. Check `confirmation.excluded_training_prompts` to distinguish them.
-
-This example supports both legacy `groups` and v4 `stages` batch files. Save the three public JSON files locally, then run it from the repository root with your v2 environment:
+Both examples support legacy `groups` and v4 `stages` batch files. Save the three public JSON files locally, then run from the repository root with your v2 environment. For a confirmation resolved in r000225 or later:
 
 ```python
 import json
 from pathlib import Path
 from sn120_v2.irt import draw_from_masses
 from sn120_v2.envs.math_pool import load_pool
+from sn120_v2.pool_catalog import public_catalog
+from sn120_v2.replicate import Contract
 
 round_file = json.loads(Path("round.json").read_text())
 batch = json.loads(Path("batch.json").read_text())
 snapshot = json.loads(Path("irt.json").read_text())
 rows = batch.get("groups") or [row for stage in batch["stages"]
     for key in ("groups", "sft") for row in stage.get(key, [])]
-pool = load_pool()
+contract = Contract.load("https://affine.io/mining.json")
+base = load_pool()
+pool, active = public_catalog(contract, Path("work"), round_file, base)
 excluded = {task.task_id for row in rows
     if (task := pool.task_for_prompt(row["prompt"])) is not None}
 assert len(excluded) == round_file["confirmation"]["excluded_training_prompts"]
@@ -339,7 +343,17 @@ draw = draw_from_masses(masses, snapshot["snapshot_id"],
     round_file["round_seed"], round_file["n_tasks"])
 ```
 
-This was tested against the public r000221 round file, its snapshot and the r000220 winner batch: all 2000 gate task ids, their order and their weights match the published values exactly. It was also tested on no-crown r000219 without an exclusion: all 2000 gate tasks match. `load_pool()` uses the current base pool; replaying a round after a base-pool replacement may require that round's pinned base-pool version.
+For r000224 and earlier, keep the base-pool-only mapping. The `rows`, `masses` and `draw` code is the same as above; the r000221 assertion is 7:
+
+```python
+pool = load_pool()
+excluded = {task.task_id for row in rows
+    if (task := pool.task_for_prompt(row["prompt"])) is not None}
+assert len(excluded) == round_file["confirmation"]["excluded_training_prompts"]
+assert round_file["round_id"] != "r000221" or len(excluded) == 7
+```
+
+This was tested against the public r000221 round file, its snapshot and the r000220 winner batch: all 2000 gate task ids, their order and their weights match the published values exactly. It was also tested on no-crown r000219 without an exclusion: all 2000 gate tasks match. Mapping that same historical r000220 winner batch through the catalog gives **43 ids** (7 dapo, 26 gen, 8 nmv2, 1 polaris, 1 dmath), not the actual pre-fix exclusion of 7; use the base-pool-only example for r000221. `load_pool()` uses the current base pool; replaying a round after a base-pool replacement may require that round's pinned base-pool version.
 
 ### Anchors are not gate tasks
 

@@ -76,7 +76,7 @@ def test_the_tool_that_llms_txt_names_is_in_the_code(tmp_path):
         'sha256("<round_seed>|train")', "screen-disjoint", "disjoint from training prompts", "next-round confirmation",
         "through every pool the draw can sample (the base math pool, every reserve pool and archived reserve tasks)",
         "The pending crown's winner-batch prompts are mapped, by exact problem text with or without the mandate prefix (task.batch_prompt()), to task ids in the base pool and in every reserve pool, including archived reserve tasks, and those task ids are excluded before the shared draw.",
-        "Confirmations from the all-pools fix on exclude every mapped pool; earlier ones (for example r000221, 7 ids) used the base pool only, and `confirmation.excluded_training_prompts` shows which.",
+        "Confirmations resolved in r000225 and later exclude every mapped pool; earlier ones (including r000221, 7 ids, and r000224) used the base pool only, and `confirmation.excluded_training_prompts` shows which.",
     ):
         assert warning in text
     check = next(argv for argv in commands(text) if argv[1:3] == ["v2/miner/affine_miner.py", "check"] and "--tokenizer" in argv)
