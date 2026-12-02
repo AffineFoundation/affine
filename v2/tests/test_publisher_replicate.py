@@ -27,7 +27,7 @@ COMMAND = re.compile(r"`(python [^`]+)`")
 
 def llms(tmp_path: Path) -> str:
     """llms.txt of a new world, on one line."""
-    params = sim.sim_params()
+    params = sim.sim_params(confirm_next_round=True)
     snap = public.snapshot(sim.SimWorld(tmp_path / "world", params).controller.state, params, 1_800_000_000)
     return " ".join(publisher.render(snap, SITE, LINKS)[1].decode().split())
 
@@ -80,6 +80,9 @@ def test_llms_txt_carries_the_screening_bias_and_confirmation_draw_guidance(tmp_
         "only 54 of the first 300 and 355 of 2000 tasks overlap", "draw.anchor_ids", "same_draw` is not anchor-aware",
         'sha256("<round_seed>|train")', "screen-disjoint", "disjoint from training prompts", "next-round confirmation",
         "a no-pending-crown draw",
+        "through every pool the draw can sample (the base math pool, every reserve pool and archived reserve tasks)",
+        "The pending crown's winner-batch prompts are mapped, by exact problem text with or without the mandate prefix (task.batch_prompt()), to task ids in the base pool and in every reserve pool, including archived reserve tasks, and those task ids are excluded before the shared draw.",
+        "Confirmations from the all-pools fix on exclude every mapped pool; earlier ones (for example r000221, 7 ids) used the base pool only, and `confirmation.excluded_training_prompts` shows which.",
     ):
         assert phrase in text
 
