@@ -314,6 +314,8 @@ On public r000221, using the right snapshot and seed but no exclusion gave a fir
 3. Map the prompts with the **base math pool only**. `assembly.py` supplies this pool as `prompt_pool`; other active-pool ids are not mapped. `MathPool.task_for_prompt` removes the `MANDATE` prefix and blank line from the pinned `math_pool_v2_1.jsonl`, whose ids are `math:*` and `dapo:*`. Compare the number of distinct mapped ids with `confirmation.excluded_training_prompts`; if they differ, the mapping differs.
 4. Remove those ids from the published masses and call `draw_from_masses`. Get the snapshot from `https://affine.io/public/irt/IRT_SNAPSHOT_ID.json`.
 
+**All-pools fix:** the base-pool-only example above reproduces earlier confirmations, including r000221. Confirmations after the all-pools fix exclude every mapped pool—the base pool, every reserve pool and archived reserve tasks—and the mapping code must map the same way. Check `confirmation.excluded_training_prompts` to distinguish them.
+
 This example supports both legacy `groups` and v4 `stages` batch files. Save the three public JSON files locally, then run it from the repository root with your v2 environment:
 
 ```python
