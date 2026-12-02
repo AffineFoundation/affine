@@ -535,6 +535,12 @@ def test_every_miner_bound_is_published_from_the_records(tmp_path):
     assert doc["contract"]["recipe_id"] == recipe.recipe_id and recipe.recipe_id in text
 
 
+def test_confirmation_exclusion_maps_every_pool(tmp_path):
+    text = published(world(tmp_path, confirm_next_round=True).publisher.snapshots[-1])[1]
+    flat = " ".join(text.split())
+    assert "The pending crown's winner-batch prompts are mapped, by exact problem text with or without the mandate prefix (task.batch_prompt()), to task ids in the base pool and in every reserve pool, including archived reserve tasks, and those task ids are excluded before the shared draw." in flat
+
+
 def test_stored_prompt_contract_and_recommendation_are_published(tmp_path):
     text = published(world(tmp_path).publisher.snapshots[-1])[1]
     flat = " ".join(text.split())
