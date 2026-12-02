@@ -70,6 +70,20 @@ def test_the_tool_that_llms_txt_names_is_in_the_code(tmp_path):
     assert all(f'"{word}"' in source for word in reproduce if word.startswith("--"))
 
 
+def test_llms_txt_carries_the_screening_bias_and_confirmation_draw_guidance(tmp_path):
+    text = llms(tmp_path)
+    for phrase in (
+        "Do not rank batches by a short-run z", "Use the first 300 only to drop clear losers",
+        "0.023 on 300 tasks versus 0.0086 on 2000", "delta about +0.055", "about +0.0025",
+        "N=10, 30, 50, 74 and 100", "next-round means were z about +0.23 and delta about +0.0021",
+        "A confirmation round needs an extra draw step", "excluded_training_prompts", "irt.draw_from_masses",
+        "only 54 of the first 300 and 355 of 2000 tasks overlap", "draw.anchor_ids", "same_draw` is not anchor-aware",
+        'sha256("<round_seed>|train")', "screen-disjoint", "disjoint from training prompts", "next-round confirmation",
+        "a no-pending-crown draw",
+    ):
+        assert phrase in text
+
+
 def reads_with_no_headers(path: Path) -> list[int]:
     """The lines of a module that open an address and give no headers: such a read has the default client name of urllib."""
     tree = ast.parse(path.read_text())
