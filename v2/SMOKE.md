@@ -198,6 +198,8 @@ Where the minutes come from (estimates, not measured): each `run` hashes the mod
 Six files are small: the four stages `1-tiny` to `4-multi` and the two limit files. They also set these values. (`limit-judged` has its own `z_bar` and `min_scored_tasks`; see its section.) All six are for the smoke test only:
 
 - `z_bar` 0 and `min_scored_tasks` 2: a LoRA wins when it is above null M on at least 2 tasks (z above 0). So a small round can have a winner.
+
+**These tiny rounds test plumbing, not mining quality.** Never rank candidates by a smoke-round z or delta: a short draw is noisy and selecting its best result is biased upward. Miners screening with `replicate --first-tasks` should use the fresh-draw and multiple-screen procedure in [REPLICATE.md](REPLICATE.md) sections 7–8.
 - `max_infra_attempts` 1000: no seat is put on hold while faults are fixed.
 - `apply_retry_s` 5: after a failed round, the next one starts 5 seconds later, not 5 minutes.
 
