@@ -68,6 +68,12 @@ def test_the_tool_that_llms_txt_names_is_in_the_code(tmp_path):
         "kl_seq_se", "kl_tokens", "cap_hit", "win_vs_null", "params.min_kl_seq",
         "passing file check is NOT a passing KL", "minibatches do NOT multiply",
         "22,130,000", "steps=16", "1,383,125", "decided", "vllm==0.32.0", "torch 2.13", "--first-tasks",
+        "Do not rank batches by a short-run z", "Use the first 300 only to drop clear losers",
+        "0.023 on 300 tasks versus 0.0086 on 2000", "delta about +0.055", "about +0.0025",
+        "N=10, 30, 50, 74 and 100", "next-round means were z about +0.23 and delta about +0.0021",
+        "A confirmation round needs an extra draw step", "excluded_training_prompts", "irt.draw_from_masses",
+        "only 54 of the first 300 and 355 of 2000 tasks overlap", "draw.anchor_ids", "same_draw` is not anchor-aware",
+        'sha256("<round_seed>|train")', "screen-disjoint", "disjoint from training prompts", "next-round confirmation",
     ):
         assert warning in text
     check = next(argv for argv in commands(text) if argv[1:3] == ["v2/miner/affine_miner.py", "check"] and "--tokenizer" in argv)

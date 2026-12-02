@@ -156,7 +156,7 @@ Other arguments:
 
 - `--gpus N`: use GPUs 0 to N-1. The default is `n_gpus` of the params, the count of the box. The command stops at once if `nvidia-smi` lists fewer.
 - `--pool auto|current|v2.0`: `auto` (the default) uses the archived v2.0 pool when the recorded draw names a task that is not in the current pool. `current` refuses such a draw; `v2.0` forces the archive. The archived pool is `sn120_v2/envs/archive/math_pool_v2.jsonl`, byte-for-byte the original pool. See [POOL_CHANGES.md](POOL_CHANGES.md).
-- `--first-tasks N`: score only the first N tasks of the draw. These are the tasks the box scores first, in the same order with the same weights. It is not a new draw of N tasks. The looks are shares of N. For a one-GPU smoke test, add `--first-tasks 8` (or another N at least `min_scored_tasks`) to the full `run` command above. Fewer than `min_scored_tasks` can exercise the pipeline but cannot produce a winner. KL still uses only the scored rollouts of this shortened run.
+- `--first-tasks N`: score only the first N tasks of the reconstructed draw. It is not a new draw of N tasks. The looks are shares of N. For a one-GPU smoke test, add `--first-tasks 8` (or another N at least `min_scored_tasks`) to the full `run` command above. Fewer than `min_scored_tasks` can exercise the pipeline but cannot produce a winner. KL still uses only the scored rollouts of this shortened run. **Use a short run to test the pipeline or drop clear losers, never to rank batches by z.** A confirmation round needs the extra exclusion step in section 7; without it, the reconstructed task list is usually not the official list.
 - `--round-clock`: keep the time limits of a round (section 5, `round-clock`).
 - `--strict`: stop unless your machine has the pinned install, the pinned code and the GPU count of the box.
 - `--out FILE`: also write the report to this file.
@@ -218,7 +218,9 @@ For direct grading, `sn120_v2.envs.math_grader.grade(task, output, capped)` acce
 | `stopped_at_limit` | `true` only with `--round-clock`, when the time limit of the round ended the scoring. |
 | `box_round` | Only with `--round-file`: `round_id`, `same_head` (the round ran on the head of this run), `same_draw` (the draw rebuilt here equals the draw in the file, over the tasks scored here), and `null_m`. |
 
-`box_round.null_m` is present when the head and the draw are the same and one box scored the round. It compares null M here with null M on the box, task by task: `rollouts_compared`, `same_outcome`, `passed_here`, `passed_on_box`. This is the measurement of how close your machine is to the box. It is the only one: the box publishes the outcomes of null M and of the winner, not of a LoRA that lost.
+`box_round.null_m` is present when the head and the draw are the same and one box scored the round. It compares null M here with null M on the box, task by task: `rollouts_compared`, `same_outcome`, `passed_here`, `passed_on_box`. This is the measurement of how close your machine is to the box. Public round files also contain `entry_outcomes`; use those with `null_outcomes` and `draw.weights` to recompute public score statistics as described in section 8.
+
+Check `box_round.same_draw`: it can be false in a confirmation round because `replicate` does not apply the training-task exclusion described in section 7.
 
 ## 5. What is the same as on the box, and what differs
 
@@ -229,7 +231,7 @@ For direct grading, `sn120_v2.envs.math_grader.grade(task, output, capped)` acce
 | Step | Code of the box |
 |---|---|
 | File check | `sn120_v2/admission.py` `check_batch`, with the tokenizer of the head, the public task pool and the official grader in worker processes: at most 8 workers and 20 seconds for one row, as on the validator. |
-| Training | `sn120_v2/gpu/trainer.py` `LoraTrainer` starts `python -m sn120_v2.gpu.train_job`. The recipe is the one of mining.json with your `train` values. The seed is `train_seed(round_seed, batch_sha256)`. |
+| Training | `sn120_v2/gpu/trainer.py` `LoraTrainer` starts `python -m sn120_v2.gpu.train_job`. The recipe is the one of mining.json with your `train` values. With live `train_seed_scope="round"`, the seed is `train_seed(round_seed, batch_sha256, "round")`. |
 | Scoring | `sn120_v2/gpu/evaluator.py` `VllmEvaluator`: vLLM servers with the arguments of the box, the request body of the box, the seed `rollout_seed(round_seed, task_id, sample)` for null M and for the LoRA, and the official grader. |
 | The round | `sn120_v2/worker.py` `LocalRunner` for ordinary runs; `sn120_v2/gpu/solo.py` `SoloRunner` for `eval_merged=true`, with training, merged-candidate scoring and the official KL handoff. |
 | The decision | `sn120_v2/judging.py` `decide`: delta, standard error, z, the cap-hit and cover rules, the status. |
@@ -257,7 +259,7 @@ Each entry of `differences` in a report has one of these names in `what`. The te
 | `one-batch` | Always. | The round has one batch: yours. The result says whether your LoRA beats null M by the win rule. In a real round the eligible LoRA with the highest delta wins, so `winner` here does not mean a win there. The training job has all GPUs of the run; on the box a job has floor(`n_gpus` / batches of the round) GPUs, at least 1. On the box all LoRAs of a round are loaded into the same servers and scored together, and the LoRA table of the servers (`--max-loras`) is the number of batches of the round; here it is 1. |
 | `master` | Always. | For `eval_merged=true`, `fetch` downloads and verifies the real fp32 master (tens of GB), and `run` uses it to construct the official fp32-master + LoRA merged candidate. It is optional for `eval_merged=false`. An unfolded head can require a checkpoint/head-chain rebuild; that is separate from candidate construction. |
 | `free-gpus` | Always. | Before the scoring starts, only GPUs 0 to N-1 must be free. The box waits for all of its GPUs. |
-| `first-tasks` | With `--first-tasks`. | Only the first N tasks of the draw are scored. |
+| `first-tasks` | With `--first-tasks`. | Only the first N tasks of the reconstructed draw are scored. Its z has much more noise than the official 2000-task z; see section 8. |
 | `round-head` | The round you repeat ran on another head than the head of mining.json. | The run uses the head of mining.json. Null M is then another model than in that round. |
 | `round-params` | The round you repeat ran with other params than the params of mining.json. | The run uses the params of mining.json. |
 
@@ -274,9 +276,9 @@ Two more facts that are not in the list, because they are about the machine and 
 
 **Exactly the same, on any machine:**
 
-- The draw of a round: the task ids, their order and their weights. It is a pure function of the public IRT snapshot and the public round seed. `--round-file` checks this against the draw that the box published (`same_draw`).
+- The draw of a round **with no pending crown**: the task ids, their order and their weights. It is a pure function of the public IRT snapshot and the public round seed when there is no `confirmation` block or `confirmation.excluded_training_prompts` is 0. In a confirmation round the pending crown's training tasks are first removed from the sampling masses; section 7 gives that extra step. `--round-file` checks the result against the draw that the box published (`same_draw`).
 - The seed of each rollout: `sha256("<round_seed>|<task_id>|<sample>")` as a 63-bit integer. Null M and every LoRA share the same seed for sample 0 on the same task. When the king has more samples, its later samples are king-only and use their own sample indices.
-- The seed of the training job: `sha256("<round_seed>|train|<batch_sha256>")` as a 63-bit integer. The A matrices of the LoRA start from this seed, so they start the same.
+- The seed of the training job under the live `train_seed_scope: "round"`: the first 63 bits of `sha256("<round_seed>|train")`, as an integer. The A matrices of the LoRA start from this seed, so they start the same for the same round. The legacy `batch` scope, still supported for old records, uses `sha256("<round_seed>|train|<batch_sha256>")` instead.
 - The prompt of each task and every request setting (`temperature`, `top_p`, `top_k`, `max_output_tokens`, thinking on).
 - The rows that train, their advantages, and the tokens of each row.
 - The grade of a given reply text. The grader refuses to start unless its packages have exactly the pinned versions. One exception: a grade that takes longer than the grader's time limit is an error, and a slower CPU reaches that limit sooner.
@@ -286,7 +288,7 @@ Two more facts that are not in the list, because they are about the machine and 
 
 - The text of a rollout, and so its outcome code. The seed is the same, but the sampled tokens depend on floating-point results, and these depend on the GPU type, the package versions, and which requests the server computes together in one batch. Do not expect the same text for the same seed, on your machine or on the box. Expect the same pass rate within sampling noise.
 - The values of the trained LoRA after the first step, and so `lora_hash`. The gradient depends on floating-point results in the same way.
-- So `delta` and `z` of your LoRA differ from run to run and from the box.
+- So `delta` and `z` of your LoRA differ from run to run and from the box. A new round also changes the task draw, every rollout seed and the round-scoped training seed. Even the same batch trains to a different LoRA: a screen and its scoring round are different draws of LoRA, tasks and rollouts, not repeated measurements of one fixed result.
 
 **Not known before the round opens:**
 
@@ -295,7 +297,92 @@ Two more facts that are not in the list, because they are about the machine and 
 
 **Not measured:** how often the same seed gives the same text on the box, and how far the pass rate of null M on another GPU type is from the box. `--round-file` gives you the second number for your machine.
 
-## 7. With `affine_miner.py reproduce`
+## 7. Reconstruct the official gate draw
+
+### A confirmation round removes training tasks first
+
+With no pending crown, `sn120_v2.irt.draw_from_snapshot(snapshot, round_seed, n_tasks)` reproduces the complete official gate draw. For example, after removing the ids in `draw.anchor_ids` from the public r000219 evaluation list, the remaining 2000 of 2000 tasks match in order and weight.
+
+A confirmation round is different. The controller takes `confirmation.pending_round_id`, maps that pending crown's training prompts to task ids, removes those ids from the sampling masses (`controller.py _training_task_exclusions`), and only then draws (`IRTSampler.draw`). `replicate.the_round` calls `draw_from_snapshot` **without this exclusion**. Systematic sampling places its points `total_mass / slots` apart, so removing even a few tasks shifts later points and can change almost the whole list.
+
+On public r000221, using the right snapshot and seed but no exclusion gave a first-300 gate list with only 54 tasks in common with the official first 300, no matches at the same positions, and 355 tasks in common among the 2000 overall. The round's `confirmation.excluded_training_prompts` is 7.
+
+### Rebuild the exclusion from public files
+
+1. Read the target round's `confirmation.pending_round_id` from its public round file or mining.json history. For r000221 this is r000220.
+2. Download `https://affine.io/public/rounds/PENDING_ROUND_ID/batch.json`. Only crowned batches are public. If the pending round's public entry shows `batch_sha256`, check that it equals the SHA-256 of the downloaded bytes.
+3. Map the prompts with the **base math pool only**. `assembly.py` supplies this pool as `prompt_pool`; other active-pool ids are not mapped. `MathPool.task_for_prompt` removes the `MANDATE` prefix and blank line from the pinned `math_pool_v2_1.jsonl`, whose ids are `math:*` and `dapo:*`. Compare the number of distinct mapped ids with `confirmation.excluded_training_prompts`; if they differ, the mapping differs.
+4. Remove those ids from the published masses and call `draw_from_masses`. Get the snapshot from `https://affine.io/public/irt/IRT_SNAPSHOT_ID.json`.
+
+This example supports both legacy `groups` and v4 `stages` batch files. Save the three public JSON files locally, then run it from the repository root with your v2 environment:
+
+```python
+import json
+from pathlib import Path
+from sn120_v2.irt import draw_from_masses
+from sn120_v2.envs.math_pool import load_pool
+
+round_file = json.loads(Path("round.json").read_text())
+batch = json.loads(Path("batch.json").read_text())
+snapshot = json.loads(Path("irt.json").read_text())
+rows = batch.get("groups") or [row for stage in batch["stages"]
+    for key in ("groups", "sft") for row in stage.get(key, [])]
+pool = load_pool()
+excluded = {task.task_id for row in rows
+    if (task := pool.task_for_prompt(row["prompt"])) is not None}
+assert len(excluded) == round_file["confirmation"]["excluded_training_prompts"]
+masses = {task: row[3] for task, row in snapshot["tasks"].items()
+    if task not in excluded}
+draw = draw_from_masses(masses, snapshot["snapshot_id"],
+    round_file["round_seed"], round_file["n_tasks"])
+```
+
+This was tested against the public r000221 round file, its snapshot and the r000220 winner batch: all 2000 gate task ids, their order and their weights match the published values exactly. It was also tested on no-crown r000219 without an exclusion: all 2000 gate tasks match. `load_pool()` uses the current base pool; replaying a round after a base-pool replacement may require that round's pinned base-pool version.
+
+### Anchors are not gate tasks
+
+A public round file's `draw.task_ids` is the evaluation order: the 2000 gate tasks plus `draw.anchor_ids` (300 on the live contract), interleaved. Filter out the anchor ids when comparing with the gate draw. The one-sided anchor veto can reject a crown; anchors never enter delta or z.
+
+`replicate` does not apply that veto and scores only its reconstructed gate draw. On this `v2` code, `against_box` also does not filter anchors when comparing with a round file. Consequently `same_draw` is not currently an anchor-aware check; use the filtered comparison above until replicate handles the published draw directly.
+
+Until `replicate` has an exclusion or published-draw option, the simplest accurate local screen is to evaluate the gate task ids listed by the public round file after filtering out `draw.anchor_ids`. Do not treat a no-exclusion reconstruction of a confirmation round as its official task list.
+
+## 8. Why a local z overstates the official result
+
+### A 300-task z is mostly noise
+
+The following measurements use public rounds r000205 through r000219, comprising 54 scored entries. They are descriptive estimates from those rounds, not protocol constants.
+
+- The mean standard error of weighted delta is about **0.0086** over the 2000 official gate tasks and about **0.023** over the first 300, a factor of about **2.65**.
+- The estimated true spread of LoRA effects is only about **0.005**. The mean delta over these entries is about **0**.
+- Thus z = **+2.4** on 300 tasks means measured delta about **+0.055**, more than ten times the true spread. A Bayesian shrinkage estimate is `measured_delta * tau^2 / (tau^2 + se^2)`. With `tau = 0.005` and `se = 0.023`, the factor is about **0.045** and the shrunk estimate is about **+0.0025**. For 2000 tasks the factor is about **0.25**.
+
+To recompute the standard errors and mean delta, use `entry_outcomes`, `null_outcomes` and `draw.weights` in the public round files. Filter anchors out of every outcome string and the weights, convert each task's outcomes to the LoRA pass rate minus the mean null pass rate, and call `sn120_v2.judging.estimate` on the paired differences. Estimate `tau` as `sqrt(max(0, mean(delta^2) - mean(se^2)))`; the spread and shrinkage factors will move over time and should be recomputed on current public rounds.
+
+Screening many batches and registering the best creates selection bias even when no batch has a real effect. For N independent standard-normal screen z values, the expected maximum is:
+
+| Number screened N | Expected best z with no real effect |
+|---:|---:|
+| 10 | about 1.5 |
+| 30 | about 2.0 |
+| 50 | about 2.25 |
+| 74 | about 2.4 |
+| 100 | about 2.5 |
+
+A best z of 2.4 from about 75 screens is therefore consistent with no effect at all; it is not independent confirmation.
+
+Public confirmation evidence shows the same regression. In mining.json `confirmations.rows`, among 29 crowned candidates with official z at least 1.5 and a measured next-round confirmation, the initial mean z is about **1.9** and mean delta about **+0.0205**. The next-round confirmation has mean delta about **+0.0021** and mean z about **+0.23**. Recompute these means from the rows' `z`, `delta`, `confirmation_delta` and `confirmation_z`; rows with no measured confirmation cannot contribute to the latter two means.
+
+### Recommended screening practice
+
+1. **Use the first 300 only to drop clear losers. Never rank by z300.**
+2. **Confirm the few finalists on fresh draws before registering.** Use `--round-seed <your own 64-hex seed> --irt-snapshot <current snapshot file>`, for example two draws of 600 tasks each (`--first-tasks 600`), with pooled z of at least **2.0** as your own bar. Keep screen tasks out of confirmation tasks: a fresh-seed draw should overlap the screen by only a few tasks; check and drop any overlap. A fresh seed also gives a fresh training seed, which is the realistic comparison.
+3. **Count your screens per round and in total.** Judge the best of N against the expected-maximum table, and keep the log.
+4. **Use the validator's estimator and baseline:** weighted delta, the paired null with `null_samples_per_task` samples (sample 0 shares the seed with the LoRA), the live params from mining.json (check `params_hash`), and `--round` for the head named in mining.json. Note that `--round` selects a historical round but `run` still trains from the current head; the report's `round-head` difference warns when they differ.
+5. **Keep screening tasks disjoint from training prompts.** Otherwise the screen can measure memorization rather than a general improvement.
+6. **Even confirmed z = 2 on 1200 tasks is noisy.** The official gate needs z strictly above `z_crown` (live: **1.5**) on 2000 tasks and then a next-round confirmation. Passing your own bar does not guarantee either official result.
+
+## 9. With `affine_miner.py reproduce`
 
 The miner tool takes a backend function. This module has one:
 
@@ -305,7 +392,7 @@ python v2/miner/affine_miner.py reproduce --mining-json mining.json --hotkey <ss
 
 That command runs with the params of mining.json as they are. So the box code refuses the run unless your machine has the pinned install, the pinned code and `n_gpus` GPUs. In practice that is the box only. Use `python -m sn120_v2.replicate run` on every other machine. The backend needs the base files in the cache of the work directory. So pass `--work DIR` to the miner tool, and run the `fetch` command above with the same `--work DIR` first. Without `--work` the miner tool uses a new temporary directory, which has no base files.
 
-## 8. What has been verified
+## 10. What has been verified
 
 On real GPUs:
 
@@ -328,7 +415,7 @@ Against the live public files, on a machine without a GPU, on 2026-11-14 (params
 - The draw of round `r000001` was rebuilt from the public snapshot and seed: 2000 tasks, all in the public pool. It could not be compared with the draw of the box, because the file of that round is public only after the round closes.
 - The file check ran with the real tokenizer of the head and the real grader on a small valid file.
 
-## 9. For the operator
+## 11. For the operator
 
 This miner-fix change was prepared and CPU-tested without a production host or a real GPU. It does **not** change `sn120_v2/gpu/*.py`, so it introduces no new GPU `code_digest`; the five prod-lineage commits already on the live host retain their existing qualified digest. Any later GPU-code change requires a new qualified deployment. The public-contract loader does not alter strict journal decoding or replay. Processor/tokenizer supplementation happens in a separate prepared fold-input directory; it never changes a sealed parent cache or manifest. This change is staging-only: it does not deploy the miner fixes, restart a box, change production params, or modify a checkpoint or optimizer lineage.
 

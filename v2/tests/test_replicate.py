@@ -883,6 +883,12 @@ def test_the_document_names_every_command_option_and_difference(world):
         "params.min_kl_seq", "kl_rollouts` (default **128**)", "kl_max_tokens` (**8192**", "sample-0",
         "win_vs_null", "cap_hit", "--first-tasks N", "one-GPU smoke test", "decided: true", "recipe_id",
         "vllm==0.32.0", "torch 2.13", "clean virtual environment", "eval_merged=false",
+        "Use the first 300 only to drop clear losers. Never rank by z300", "confirmation.excluded_training_prompts",
+        "from sn120_v2.irt import draw_from_masses", "all 2000 gate task ids, their order and their weights",
+        "only 54 tasks in common with the official first 300", "355 tasks in common among the 2000 overall",
+        'first 63 bits of `sha256("<round_seed>|train")`', "0.0086", "0.023", "0.0025",
+        "| 74 | about 2.4 |", "mean delta about **+0.0021**", "sn120_v2.judging.estimate",
+        "pooled z of at least **2.0**", "Count your screens per round and in total", "disjoint from training prompts",
     ):
         assert warning in text
     assert "no-master" not in text and "this tool never folds" not in text
