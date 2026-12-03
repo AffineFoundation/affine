@@ -113,6 +113,10 @@ from .types import (
 )
 
 Leases = list[tuple[RoundTicket, BoxResult]]
+# merge_after_confirm: automatic re-arms of one deferred crown after an infrastructure no_decision round. 0 is off.
+# Each one is an ordinary CROWN_REARMED record; the total per crown stays capped by state.REARM_MAX.
+AUTO_REARM_MAX = 0
+AUTO_REARM_REASON = "auto: infra no_decision"
 
 
 @dataclasses.dataclass
@@ -1378,6 +1382,7 @@ class Controller:
             self._rotation = opened_rotation
         data |= {"served": served, "front": front, "attempted": attempted, "held": held, "released": released}
         self._log(ROUND_CLOSED, data, now)
+        self._auto_rearm(record.round_id, outcome, now)
         if self.rollout_publisher is not None:
             # Side effect only: enqueue after the journal commit. The publisher
             # catches/retries all store failures and cannot delay round close.
@@ -1517,6 +1522,31 @@ class Controller:
         self._log(CROWN_REARMED, {"confirmation_round_id": round_id, "pending": pending.to_dict(), "reason": reason}, now)
         self._publish(now)
         return pending
+
+    def _auto_rearm(self, round_id: str, outcome: str, now: int) -> None:
+        """Off unless ``AUTO_REARM_MAX`` > 0: re-arm the crown that this just-closed no_decision round could not confirm.
+
+        Only for an unscored infrastructure no_decision of both the round and its confirmation, on the unchanged head,
+        with the crown's winner batch intact; never for ``failed:`` or scored results. The rules are ``rearm_refusal``'s.
+        """
+        from .state import CROWN_REARMED, rearm_batch_refusal, rearm_refusal
+
+        if AUTO_REARM_MAX <= 0 or outcome != NO_DECISION:
+            return
+        record = next((closed for closed in reversed(self.state.rounds) if closed.round_id == round_id), None)
+        if record is None or record.confirmation is None or record.parent is None or rearm_refusal(self.state, round_id):
+            return
+        pending = record.parent.pending
+        automatic = [entry for entry in self.state.rearmed
+                     if (entry["crown_round_id"], entry["new_version_id"]) == (pending.crown_round_id, pending.new_version_id)
+                     and entry["reason"].startswith("auto:")]
+        if len(automatic) >= AUTO_REARM_MAX:
+            return
+        refusal = rearm_batch_refusal(self.store, pending)
+        if refusal:
+            self.last_error = f"automatic re-arm skipped: {refusal}"
+            return
+        self._log(CROWN_REARMED, {"confirmation_round_id": round_id, "pending": pending.to_dict(), "reason": AUTO_REARM_REASON}, now)
 
     # ------------------------------------------------------------ publish
 
