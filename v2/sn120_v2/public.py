@@ -429,6 +429,8 @@ def confirmation_stats(state: State) -> dict[str, Any]:
         if winner is None or record.round_id not in under_rule:
             continue
         resolution = resolved.get(record.round_id)
+        if state.pending_king is not None and record.round_id == state.pending_king.crown_round_id:
+            resolution = None  # a re-armed crown: its earlier no_decision is superseded by the confirmation it awaits
         if resolution is None:
             # With the confirmation rule active, only the current crown can still be awaiting its next round.
             if state.pending_king is None or record.round_id != state.pending_king.crown_round_id:
@@ -533,8 +535,8 @@ def _winner_stats(records: Sequence[RoundRecord], kings_seq: Sequence[King], hea
                          if head.round_id == record.round_id and head.parent_version_id == record.head_version_id), None)
         if head is None:
             head = next((head for head in reversed(heads) if head.round_id == record.round_id), None)
-        confirmation = confirmations.get(record.round_id)
         pending_king = king is not None and not isinstance(king, King)
+        confirmation = None if pending_king else confirmations.get(record.round_id)  # a re-armed crown awaits its confirmation again
         if deferred:
             head = None
         applied_at = king.applied_at if king is not None and not deferred else (head.applied_at if head is not None else record.closed_at)

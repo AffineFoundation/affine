@@ -15,7 +15,8 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from .canonical import Record
+from . import layout
+from .canonical import Record, sha256_hex
 from .errors import JournalCorrupt, V2Error
 from .journal import LEADER, JournalRecord, pull, read_journal
 from .params import GenesisSpec, Params
@@ -44,6 +45,9 @@ HEAD_FOLDED = "head_folded"
 CROWN_DEFERRED = "crown_deferred"  # merge_after_confirm: a crown awaits its re-test; the head does not move
 ROUND_CLOSED = "round_closed"
 HEAD_REVERTED = "head_reverted"  # operator: an earlier folded head is the head again; history is kept
+CROWN_REARMED = "crown_rearmed"  # operator: a deferred crown whose confirmation had no decision awaits the next round again
+
+REARM_MAX = 2  # re-arms of one deferred crown, in total
 
 # How a round ended.
 APPLIED = "applied"  # a winner was applied to the head; under merge_after_confirm, crowned as the deferred pending
@@ -135,6 +139,9 @@ class State:
     # The reverted-away heads leave ``heads`` (the head is the target again) and are kept in ``reverted_heads``.
     reverts: list[dict[str, Any]] = field(default_factory=list)
     reverted_heads: list[HeadVersion] = field(default_factory=list)
+    # Deferred crowns put back after a no_decision confirmation, oldest first:
+    # {"at", "confirmation_round_id", "crown_round_id", "new_version_id", "reason"}. Nothing else changes.
+    rearmed: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def head(self) -> HeadVersion:
@@ -429,6 +436,76 @@ def _head_reverted(state: State, data: dict, at: int) -> None:
                           **({"round_id": data["round_id"]} if "round_id" in data else {})})
 
 
+def _closed_round(state: State, round_id: str) -> RoundRecord | None:
+    return next((record for record in reversed(state.rounds) if record.round_id == round_id), None)
+
+
+def rearm_refusal(state: State, round_id: str) -> str:
+    """Why the crown whose confirmation round ``round_id`` had no decision may not be re-armed now, or an empty text.
+
+    The crown is the one the confirmation round pinned (``record.parent.pending``), as the journal holds it.
+    """
+    if state.round is not None:
+        return f"round {state.round.round_id} is open; a re-arm needs an idle controller"
+    if state.pending_king is not None:
+        return "a pending crown already awaits confirmation"
+    if state.params is None or not (state.params.merge_after_confirm and state.params.confirm_next_round):
+        return "a re-arm needs merge_after_confirm and confirm_next_round"
+    record = _closed_round(state, round_id)
+    if record is None:
+        return f"round {round_id} is not a closed round in the journal"
+    confirmation = record.confirmation
+    if confirmation is None:
+        return f"round {round_id} resolved no confirmation"
+    if confirmation.confirmed or confirmation.merged:
+        return f"the confirmation of round {round_id} passed"
+    if confirmation.n_tasks != 0 or not confirmation.reason.startswith("no_decision:"):
+        return f"the confirmation of round {round_id} was decided, not a no_decision"
+    if record.parent is None:
+        return f"round {round_id} pinned no pending crown"
+    pending = record.parent.pending
+    if (confirmation.pending_round_id, confirmation.pending_uid, confirmation.parent_version_id, confirmation.new_version_id) != \
+            (pending.crown_round_id, pending.uid, pending.parent_version_id, pending.new_version_id):
+        return f"the confirmation of round {round_id} does not name the crown it pinned"
+    if not pending.deferred or pending.stacked is None or pending.candidate is None:
+        return f"the crown of {pending.crown_round_id} is not a deferred crown"
+    if pending.parent_version_id != state.head.version_id:
+        return f"the head moved since the crown of {pending.crown_round_id}"
+    if any(king.round_id == pending.crown_round_id or king.head_version_id == pending.new_version_id for king in state.kings):
+        return f"the crown of {pending.crown_round_id} is already a king"
+    same = [entry for entry in state.rearmed
+            if (entry["crown_round_id"], entry["new_version_id"]) == (pending.crown_round_id, pending.new_version_id)]
+    if any(entry["confirmation_round_id"] == round_id for entry in same):
+        return f"the crown of {pending.crown_round_id} was already re-armed after round {round_id}"
+    if len(same) >= REARM_MAX:
+        return f"the crown of {pending.crown_round_id} was already re-armed {len(same)} times"
+    return ""
+
+
+def rearm_batch_refusal(store: ObjectStore, pending: PendingKing) -> str:
+    """Why the store does not hold the crown's winner batch as its batch sha256 names it, or an empty text."""
+    try:
+        raw = store.get(layout.winner_batch(pending.crown_round_id))
+    except Exception as exc:  # noqa: BLE001 -- any read failure refuses the re-arm
+        return f"the winner batch of {pending.crown_round_id} could not be read ({type(exc).__name__})"
+    if sha256_hex(raw) != pending.batch_sha256:
+        return f"the winner batch of {pending.crown_round_id} does not match its batch sha256"
+    return ""
+
+
+def _crown_rearmed(state: State, data: dict, at: int) -> None:
+    """Operator: the deferred crown that a no_decision confirmation dropped is the pending crown again. Nothing is paid."""
+    round_id, reason = data["confirmation_round_id"], data["reason"]
+    refusal = rearm_refusal(state, round_id)
+    _need(not refusal, f"a crown re-arm is invalid: {refusal}")
+    _need(isinstance(reason, str) and reason.strip() != "", "a crown re-arm needs a reason")
+    pending = PendingKing.from_dict(data["pending"])
+    _need(pending == _closed_round(state, round_id).parent.pending, "a re-armed crown is not the crown its confirmation round pinned")
+    state.pending_king = pending
+    state.rearmed.append({"at": at, "confirmation_round_id": round_id, "crown_round_id": pending.crown_round_id,
+                          "new_version_id": pending.new_version_id, "reason": reason})
+
+
 def _round_closed(state: State, data: dict, at: int) -> None:
     record = _open_round(state, data)
     outcome = data["outcome"]
@@ -475,6 +552,7 @@ HANDLERS: dict[str, Callable[[State, dict, int], None]] = {
     HEAD_FOLDED: _head_folded,
     ROUND_CLOSED: _round_closed,
     HEAD_REVERTED: _head_reverted,
+    CROWN_REARMED: _crown_rearmed,
 }
 
 

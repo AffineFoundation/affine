@@ -1493,6 +1493,31 @@ class Controller:
         self._publish(now)
         return self.state.manifest
 
+    # ------------------------------------------------------------ operator: crown re-arm
+
+    def rearm_confirmation(self, round_id: str, reason: str, now: int) -> PendingKing:
+        """Journal CROWN_REARMED (idle only): the deferred crown that round ``round_id`` failed to decide is pending again.
+
+        The crown is read from the journal (that round's pinned parent), never from operator input. Its winner batch
+        in the store must still hash to the crown's batch sha256. The next round to open pins it and confirms it as usual.
+        """
+        from .state import CROWN_REARMED, rearm_batch_refusal, rearm_refusal
+
+        if self.state.round is not None:
+            raise V2Error(f"round {self.state.round.round_id} is open; a re-arm needs an idle controller")
+        if not reason.strip():
+            raise V2Error("a crown re-arm needs a reason")
+        refusal = rearm_refusal(self.state, round_id)
+        if refusal:
+            raise V2Error(refusal)
+        pending = next(record for record in reversed(self.state.rounds) if record.round_id == round_id).parent.pending
+        refusal = rearm_batch_refusal(self.store, pending)
+        if refusal:
+            raise V2Error(refusal)
+        self._log(CROWN_REARMED, {"confirmation_round_id": round_id, "pending": pending.to_dict(), "reason": reason}, now)
+        self._publish(now)
+        return pending
+
     # ------------------------------------------------------------ publish
 
     def stop_requested(self, asked: bool) -> None:

@@ -388,6 +388,43 @@ def cmd_revert_head(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_rearm_confirmation(args: argparse.Namespace) -> int:
+    """Operator: put back the deferred crown that a no_decision confirmation dropped. Idle only; nothing is paid here."""
+    from .state import rearm_batch_refusal, rearm_refusal
+
+    if not args.reason.strip():
+        raise V2Error("--reason must not be empty")
+    state, _, stack = read_state(args, "rearm-confirmation")  # the dry run and refusals never take over the journal
+    refusal = rearm_refusal(state, args.round)
+    record = next((record for record in reversed(state.rounds) if record.round_id == args.round), None)
+    pending = record.parent.pending if record is not None and record.parent is not None else None
+    batch = rearm_batch_refusal(stack.store, pending) if stack is not None and pending is not None else None
+    report: dict[str, Any] = {
+        "dry_run": bool(args.dry_run),
+        "confirmation_round_id": args.round,
+        "accepted": not refusal and not batch,
+        "refusal": refusal or batch or "",
+        "crown_round_id": pending.crown_round_id if pending is not None else None,
+        "new_version_id": pending.new_version_id[:12] if pending is not None else None,
+        "batch_sha256_check": None if batch is None else ("ok" if not batch else "failed"),
+        "head_version_id": state.head.version_id,
+    }
+    if args.dry_run:
+        print(json.dumps(report, indent=2))
+        return 0
+    if refusal:
+        raise V2Error(refusal)
+    controller, stack = open_controller(args, "rearm-confirmation")
+    rearmed = controller.rearm_confirmation(args.round, args.reason, now())
+    state = controller.state
+    report |= {"accepted": True, "refusal": "", "batch_sha256_check": "ok", "phase": phase(state),
+               "pending_king": {"crown_round_id": rearmed.crown_round_id, "new_version_id": rearmed.new_version_id[:12],
+                                "parent_version_id": rearmed.parent_version_id[:12]},
+               "head_version_id": state.head.version_id}
+    print(json.dumps(report, indent=2))
+    return 0
+
+
 def cmd_retag_irt(args: argparse.Namespace) -> int:
     """Operator: aim IRT at a known head. Idle only; replay needs no new record."""
     from .irt import IRTSampler
@@ -724,6 +761,10 @@ def main(argv: list[str] | None = None) -> int:
     back.add_argument("--to", required=True, help="version id of a folded ancestor head (64 hex, or a unique prefix of at least 12)")
     back.add_argument("--reason", required=True, help="why the head goes back; the journal record and the head chain keep this text")
     back.add_argument("--dry-run", "--dryrun", dest="dry_run", action="store_true", help="print what would change; write nothing")
+    rearm = command("rearm-confirmation", cmd_rearm_confirmation, stack=True)
+    rearm.add_argument("--round", required=True, help="the closed round whose confirmation of a deferred crown was a no_decision")
+    rearm.add_argument("--reason", required=True, help="why the crown is re-armed; the journal record keeps this text")
+    rearm.add_argument("--dry-run", "--dryrun", dest="dry_run", action="store_true", help="print whether it would be accepted; write nothing")
     retag = command("retag-irt", cmd_retag_irt, stack=True)
     retag.add_argument("--to", required=True, help="known head version id (64 hex, or a unique prefix of at least 12)")
     retag.add_argument("--dry-run", "--dryrun", dest="dry_run", action="store_true", help="print current and target IRT tags and the would-be snapshot id; write nothing")
