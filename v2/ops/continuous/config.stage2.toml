@@ -1,0 +1,22 @@
+[continuous]
+king_gpus = 2
+seat_gpus = 2
+cs_method = "mixbet"
+alpha_crown = 0.02
+crown_threshold = 0.0
+futility_rule = "fixed_z"
+futility_z = 0.5
+futility_margin = 0.005
+futility_min_draws = 1000
+min_draws_crown = 500
+task_cap = 8000
+decision_every = 50
+lag_window = 100
+anchor_rate = 0.02
+stream_seed = "continuous-stage2-local"
+inflight_per_gpu = 128
+poll_s = 120.0
+log_rotate_bytes = 67108864
+first_port = 8100
+request_timeout_s = 300.0
+repair_on_reset = false

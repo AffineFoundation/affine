@@ -146,7 +146,7 @@ class DecisionEngine:
         self.pending_king.setdefault(row["draw"], []).append(row)
 
     def pair_for(self, seat: Seat, draw: int) -> tuple[dict, dict] | None:
-        if seat.generation != self.generation or not seat.join <= draw < seat.join + self.config.lag_window:
+        if seat.generation != self.generation or draw < seat.join:
             return None
         king = self.pending_king.get(draw, [])
         rows = [row for row in king if row["model_version"] == self.head_version and row.get("generation") == self.generation]
@@ -209,6 +209,8 @@ class DecisionEngine:
         return sorted(out, key=lambda seat: (-seat.test.mean, seat.batch.queue_pos, seat.batch.batch_id))
 
     def remove(self, seat: Seat, reason: str, facts: dict) -> dict:
+        if self.backend is not None and hasattr(self.backend, "release"):
+            self.backend.release(seat.gpu)  # stop the seat's server before its GPU is reused
         self.gpus.release(seat.gpu)
         self.removed[reason] += 1
         data = seat.identity() | {"reason": reason, "draw_range": [seat.join, seat.cursor], **facts}

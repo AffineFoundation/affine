@@ -35,6 +35,8 @@ class ContinuousConfig:
     first_port: int = 8100
     request_timeout_s: float = 300.0
     decision_every: int = 50
+    inflight_per_gpu: int = 128
+    poll_s: float = 120.0
 
     def __post_init__(self) -> None:
         if self.king_gpus < 1 or self.seat_gpus < 1 or self.task_cap < 1 or self.min_draws_crown < 1 or self.lag_window < 1:

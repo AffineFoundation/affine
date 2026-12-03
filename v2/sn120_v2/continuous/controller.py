@@ -4,6 +4,8 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import collections
+import contextlib
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
@@ -68,6 +70,23 @@ class Controller:
         self.pending = []
         self.training = {}
         self.executor = ThreadPoolExecutor(max_workers=max(8, len(gpus) * 2), thread_name_prefix="continuous-gpu")
+        # Pipelined scoring: many draws in flight per GPU, committed strictly in draw order.
+        self.score_pool = ThreadPoolExecutor(max_workers=max(16, config.inflight_per_gpu * len(gpus) + 16),
+                                             thread_name_prefix="continuous-score")
+        self.next_alloc = 0
+        self.inflight: dict[int, dict] = {}
+        self.score_futures: dict = {}
+        self.gpu_inflight = {gpu: 0 for gpu in gpus}
+        self._exclusive_depth = 0
+        self.refresh = None
+        self._score_takes_model = None
+        self._closing = False
+        self._commit_times = collections.deque()
+        self.stop_file = self.state_dir / "STOP"
+        self._last_status = 0.0
+        self.committed_total = 0
+        self.started_at = clock()
+        self.backend.exclusive = self.exclusive
         self.backend.work_dir = self.state_dir
         if hasattr(self.backend, "gpus"):
             self.backend.gpus = list(gpus)
@@ -117,26 +136,34 @@ class Controller:
                     self.backend.release(gpu)
                     self.engine.gpus.release(gpu)
                     return None
-            self.engine.gpus.release(gpu)
+            # The GPU stays in its training role until the main thread turns it into a seat (no reassignment race).
             return batch, gpu, head_version, gate.get("recite_share", 0.0), merged, gate.get("kl"), gate
         except Exception as exc:
-            # Infrastructure is a local test failure; preserve its type in the local journal.
+            if self._closing:
+                return None  # stopped by shutdown: no terminal record, so the next segment retries this batch
+            # Infrastructure is a local test failure; preserve its type in the local journal, the traceback in a private log.
+            import traceback
+            (self.state_dir / "logs").mkdir(exist_ok=True)
+            with open(self.state_dir / "logs" / "infra.log", "a") as handle:
+                handle.write(f"--- {self.clock()} {batch.batch_id} gpu {gpu}\n{traceback.format_exc()}\n")
             self.journal.append("seat_removed", {"batch_id": batch.batch_id, "gpu": gpu, "reason": "infra", "error_type": type(exc).__name__}, self.clock())
             self.backend.release(gpu)
             self.engine.gpus.release(gpu)
             return None
 
     def _start_training(self):
-        while self.pending and self.engine.gpus.free:
+        while self.pending and self.engine.gpus.free and not self._exclusive_depth:
             gpu = self.engine.gpus.free[0]
             batch = self.pending.pop(0)
+            if hasattr(self.backend, "mark_started"):
+                self.backend.mark_started(batch.batch_id)
             self.engine.gpus.assign(gpu, "training", batch.batch_id)
             self.training[self.executor.submit(self._train, batch, gpu, self.engine.head_version)] = gpu
 
-    def _finish_training(self, wait_one=False):
+    def _finish_training(self, wait_one=False, timeout=None):
         if not self.training:
             return
-        done, _ = wait(self.training, timeout=None if wait_one else 0, return_when=FIRST_COMPLETED)
+        done, _ = wait(self.training, timeout=(timeout if wait_one else 0), return_when=FIRST_COMPLETED)
         for future in done:
             self.training.pop(future)
             result = future.result()
@@ -145,7 +172,8 @@ class Controller:
             batch, gpu, head, recite, merged, kl, gate = result
             if hasattr(self.backend, "mark_served"):
                 self.backend.mark_served(batch.batch_id)
-            seat = self.engine.add_seat(batch, gpu, cursor=self.engine.draw, recite_share=recite,
+            self.engine.gpus.release(gpu)
+            seat = self.engine.add_seat(batch, gpu, cursor=max(self.engine.draw, self.next_alloc - 1), recite_share=recite,
                                         lora_hash=batch.lora_hash, kl=kl, gates=gate)
             self.journal.append("seat_serving", seat.identity() | {"head_version": head, "join": seat.join, "merged": merged, "kl": kl, "gate": gate}, self.clock())
 
@@ -199,17 +227,211 @@ class Controller:
         # Completed generation draws are no longer needed for pairing; raw rows remain durable.
         return decisions
 
-    def run(self, *, max_draws=None, until_empty=True):
-        limit = self.config.task_cap if max_draws is None else max_draws
-        while (self.pending or self.training or self.engine.seats or not until_empty) and (max_draws is None or self.engine.draw + 1 < max_draws):
-            self._start_training()
-            self._finish_training(wait_one=not self.engine.seats)
-            if self.engine.seats:
-                self._one_draw()
-            self._finish_training()
-        self._start_training()
-        self._finish_training(wait_one=bool(self.training))
+    # ---------------- pipelined scoring ----------------
+    @contextlib.contextmanager
+    def exclusive(self):
+        """Quiesce: no new draws or trainings; wait for every in-flight request and training.
+
+        Used for crown handover and KL (which needs every card). Buffered results
+        stay buffered and are committed in order afterwards.
+        """
+        self._exclusive_depth += 1
+        try:
+            if self._exclusive_depth == 1:
+                while self.score_futures:
+                    done, _ = wait(list(self.score_futures), timeout=5, return_when=FIRST_COMPLETED)
+                    self._collect(done)
+                while self.training:
+                    self._finish_training(wait_one=True)
+            yield
+        finally:
+            self._exclusive_depth -= 1
+
+    def _participants(self):
+        jobs = []
+        for copy, gpu in enumerate(self.engine.gpus.king_gpus):
+            jobs.append((gpu, copy, self.engine.king_model, self.engine.head_version, self.engine.generation))
+        for seat in self.engine.seats.values():
+            jobs.append((seat.gpu, 0, seat.batch.batch_id, seat.model_version, seat.generation))
+        return jobs
+
+    def _allocate(self, max_draws=None):
+        if self._exclusive_depth or not self.engine.seats:
+            return 0
+        made = 0
+        while True:
+            if max_draws is not None and self.next_alloc >= max_draws:
+                return made
+            jobs = self._participants()
+            if any(self.gpu_inflight.get(job[0], 0) >= self.config.inflight_per_gpu for job in jobs):
+                return made
+            draw = self.next_alloc
+            self.next_alloc += 1
+            task_id, task, anchor = self.task_source.draw(draw, self.config.stream_seed, self.config.anchor_rate)
+            entry = {"task_id": task_id, "task": task, "anchor": anchor, "jobs": jobs, "results": {}}
+            self.inflight[draw] = entry
+            for job in jobs:
+                gpu, sample, model, version, generation = job
+                seed = rollout_seed(self.config.stream_seed, f"{task_id}#{draw}", sample)
+                future = self.score_pool.submit(self._score_job, gpu, task, seed, sample, model, draw)
+                self.score_futures[future] = (draw, job)
+                self.gpu_inflight[gpu] = self.gpu_inflight.get(gpu, 0) + 1
+            made += 1
+
+    def _score_job(self, gpu, task, seed, sample, model, draw):
+        try:
+            if self._score_takes_model is None:
+                import inspect
+                self._score_takes_model = "model" in inspect.signature(self.backend.score).parameters
+            if self._score_takes_model:
+                return self.backend.score(gpu, task, seed, sample, self.params, draw=draw, model=model)
+            return self.backend.score(gpu, task, seed, sample, self.params, draw=draw)
+        except Exception as exc:  # a local infra failure is an E outcome, never a crash
+            return {"code": "E", "pass": 0, "error": type(exc).__name__}
+
+    def _collect(self, done):
+        for future in done:
+            draw, job = self.score_futures.pop(future)
+            self.gpu_inflight[job[0]] = max(0, self.gpu_inflight.get(job[0], 1) - 1)
+            entry = self.inflight.get(draw)
+            if entry is not None:
+                entry["results"][job] = future.result()
+
+    def _commit_ready(self):
+        decisions = []
+        while True:
+            draw = self.engine.draw + 1
+            entry = self.inflight.get(draw)
+            if entry is None or len(entry["results"]) < len(entry["jobs"]):
+                return decisions
+            del self.inflight[draw]
+            decisions += self._commit(draw, entry)
+
+    def _commit(self, draw, entry):
+        self.engine.draw = draw
+        self.committed_total += 1
+        self._commit_times.append(time.time())
+        task_id, anchor = entry["task_id"], entry["anchor"]
+        results = [(job, entry["results"][job]) for job in entry["jobs"]]
+        if hasattr(self.backend, "grade_many"):
+            # Outcomes that are already a code (an E from infra or a reassigned GPU) are not graded again.
+            todo = [index for index, (_, outcome) in enumerate(results) if not isinstance(outcome, dict)]
+            graded = self.backend.grade_many([results[index][1] for index in todo]) if todo else []
+            for index, grade in zip(todo, graded):
+                results[index] = (results[index][0], {"code": grade.code, "pass": int(grade.code == "P")})
+        rows = {}
+        for job, outcome in results:
+            gpu, sample, model, version, generation = job
+            row = self._row(draw, task_id, sample, model, version, gpu, outcome, generation, anchor)
+            self.draw_log.append(row)
+            rows[job] = row
+            if model == self.engine.king_model:
+                self.engine.record_king(row)
+        decisions = []
+        for seat in list(self.engine.seats.values()):
+            if seat.batch.batch_id not in self.engine.seats:
+                continue
+            row = next((row for (gpu, sample, model, version, generation), row in rows.items()
+                        if model == seat.batch.batch_id and generation == seat.generation), None)
+            if row is None:
+                continue
+            pair = self.engine.pair_for(seat, draw)
+            if pair is not None:
+                decisions.append(self.engine.update(seat, row, *pair))
+        for seat in self.engine.signals():
+            with self.exclusive():
+                decisions.append(self.engine.crown(seat))
+            break
+        self.engine.pending_king.pop(draw, None)
+        return decisions
+
+    def status(self) -> dict:
+        while self._commit_times and self._commit_times[0] < time.time() - 900:
+            self._commit_times.popleft()
+        return {"draws_last_15m": len(self._commit_times), "pid": os.getpid(),"ts": self.clock(), "draw": self.engine.draw, "allocated": self.next_alloc,
+                "inflight_draws": len(self.inflight), "inflight_requests": len(self.score_futures),
+                "committed_this_run": self.committed_total, "started_at": self.started_at,
+                "seats": len(self.engine.seats), "training": len(self.training), "pending": len(self.pending),
+                "king_gpus": list(self.engine.gpus.king_gpus), "generation": self.engine.generation,
+                "roles": {str(gpu): role for gpu, (role, _) in self.engine.gpus.roles.items()},
+                "removed": dict(self.engine.removed), "gated_out": self.engine.gated_out,
+                "kings": len(self.engine.kings)}
+
+    def _start_intake(self, poll_s):
+        """Queue reads and batch checks run off the scoring loop; results are handed over through a queue."""
+        import queue as queue_module
+        out = queue_module.Queue()
+
+        def loop():
+            while not self.stop_file.exists() and not self._closing:
+                try:
+                    offered = 0
+                    for batch in self.refresh():  # hand each checked batch over at once
+                        out.put([batch])
+                        offered += 1
+                        if self._closing or self.stop_file.exists():
+                            break
+                    out.put(("polled", offered))
+                except Exception as exc:
+                    out.put(exc)
+                deadline = time.time() + poll_s
+                while time.time() < deadline and not self._closing and not self.stop_file.exists():
+                    time.sleep(1.0)
+
+        threading.Thread(target=loop, name="intake", daemon=True).start()
+        return out
+
+    def _heartbeat(self, force=False):
+        now = time.time()
+        if not force and now - self._last_status < 30:
+            return
+        self._last_status = now
+        tmp = self.state_dir / "status.json.tmp"
+        tmp.write_bytes(canonical_json(self.status()))
+        os.replace(tmp, self.state_dir / "status.json")
         self.write_summary()
+
+    def run(self, *, max_draws=None, until_empty=True, poll_s=None):
+        """Pipelined loop. ``max_draws`` bounds allocated draws (tests/smoke); None runs until STOP."""
+        intake = None
+        while True:
+            if self.stop_file.exists():
+                break
+            if self.refresh is not None and poll_s and intake is None:
+                intake = self._start_intake(poll_s)
+            while intake is not None and not intake.empty():
+                item = intake.get_nowait()
+                if isinstance(item, Exception):  # a bad snapshot read must not stop scoring
+                    self.journal.append("refresh_failed", {"error_type": type(item).__name__}, self.clock())
+                elif isinstance(item, tuple):
+                    self.journal.append("intake_poll", {"offered": item[1], "pending": len(self.pending),
+                                                        "rejects": dict(getattr(getattr(self.backend, "inputs", None), "intake_rejects", {}) or {})}, self.clock())
+                else:
+                    self.queue(item)
+            self._start_training()
+            self._finish_training()
+            self._allocate(max_draws)
+            if self.score_futures:
+                done, _ = wait(list(self.score_futures), timeout=1.0, return_when=FIRST_COMPLETED)
+                self._collect(done)
+            elif self.training and not self.engine.seats:
+                self._finish_training(wait_one=True, timeout=1.0)  # keep the heartbeat and intake moving
+            else:
+                time.sleep(0.2)
+            self._commit_ready()
+            self._heartbeat()
+            finished_allocating = max_draws is not None and self.next_alloc >= max_draws
+            idle = not (self.pending or self.training or self.engine.seats or self.score_futures)
+            if (finished_allocating and not self.score_futures and not self.inflight) or (until_empty and idle):
+                break
+        # drain what is in flight so the logs are complete
+        while self.score_futures:
+            done, _ = wait(list(self.score_futures), timeout=5, return_when=FIRST_COMPLETED)
+            self._collect(done)
+        self._commit_ready()
+        self._finish_training()  # running trainings are stopped by close(); a restart retries them
+        self._closing = True
+        self._heartbeat(force=True)
         self.close()
         return self.engine.public_summary()
 
@@ -218,8 +440,13 @@ class Controller:
         path.write_bytes(canonical_json(self.engine.public_summary()))
 
     def close(self):
-        self.executor.shutdown(wait=True)
-        self.backend.close()
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
+        self.score_pool.shutdown(wait=False, cancel_futures=True)
+        self.backend.close()  # stops servers and training children first, so the waits below are short
+        self.executor.shutdown(wait=True, cancel_futures=True)
+        self.score_pool.shutdown(wait=True)
         self.draw_log.close()
 
 

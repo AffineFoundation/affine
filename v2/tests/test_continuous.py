@@ -32,7 +32,7 @@ def config(**changes):
     defaults = dict(king_gpus=2, seat_gpus=6, min_draws_crown=12, task_cap=120,
                     alpha_crown=.05, alpha_futility=.05, futility_rule="fixed_z",
                     futility_min_draws=25, futility_margin=-.015, anchor_rate=0,
-                    log_rotate_bytes=300, decision_every=1, lag_window=1000)
+                    log_rotate_bytes=300, decision_every=1, lag_window=1000, inflight_per_gpu=4)
     return ContinuousConfig(**(defaults | changes))
 
 
@@ -124,7 +124,7 @@ def test_final_defaults_and_smoke_profile():
     assert (cfg.cs_method, cfg.alpha_crown, cfg.futility_z, cfg.futility_margin) == ("mixbet", .02, .5, .005)
     assert (cfg.futility_min_draws, cfg.task_cap, cfg.min_draws_crown, cfg.decision_every) == (1000, 8000, 500, 50)
     loaded = ContinuousConfig.load("ops/continuous/config.example.toml")
-    assert loaded.to_dict() == (cfg.to_dict() | {"king_gpus": 1, "seat_gpus": 1})
+    assert loaded.to_dict() == (cfg.to_dict() | {"king_gpus": 2, "seat_gpus": 6})
     smoke = ContinuousConfig.load("ops/continuous/config.smoke.toml")
     assert smoke.task_cap == 200 and smoke.min_draws_crown == 20
 

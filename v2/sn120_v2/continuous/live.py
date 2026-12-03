@@ -63,8 +63,11 @@ class LiveInputs:
     def __init__(self, prod_store, local_store, work_dir: Path):
         self.store, self.local_store, self.work_dir = ReadOnlyStore(prod_store), local_store, work_dir
         self.served, self.by_hotkey, self.served_rollouts = set(), {}, set()
+        self.intake_rejects = {}
+        self.regs = {}  # batch_id -> Registration (FrozenBatch carries no registration)
+        self.checked = {}  # batch_sha256 -> Batch or None (rejected); avoids re-grading on every refresh
 
-    def load(self, snapshot_key=layout.MINING_JSON):
+    def load(self, snapshot_key=layout.MINING_JSON, irt_snapshot_id=None):
         self.snapshot = json.loads(self.store.get(snapshot_key))
         if self.snapshot.get("schema") != "sn120-v2-public-1":
             raise ConfigError("the live public snapshot is not a v2 snapshot")
@@ -75,9 +78,13 @@ class LiveInputs:
         self.params = Params.from_dict(self.snapshot["params"])
         if self.params.params_hash != self.snapshot["params_hash"]:
             raise ConfigError("live params hash differs from public params")
-        irt = json.loads(self.store.get(layout.irt_snapshot(self.snapshot["irt_snapshot_id"])))
+        # The published task table is used when it is stored; ``irt_snapshot_id`` is only a fallback.
+        self.irt_snapshot_id = self.snapshot["irt_snapshot_id"]
+        if irt_snapshot_id and not self.store.exists(layout.irt_snapshot(self.irt_snapshot_id)):
+            self.irt_snapshot_id = irt_snapshot_id
+        irt = json.loads(self.store.get(layout.irt_snapshot(self.irt_snapshot_id)))
         verify_snapshot(irt)
-        self.pool = load_pool()
+        self.pool = self._catalog()
         anchors = tuple(self.snapshot["round"].get("anchors", {}).get("ids", ())) if self.snapshot.get("round") else ()
         tasks = {task_id: self.pool.task(task_id) for task_id in set(irt["tasks"]) | set(anchors)}
         self.task_source = TaskSource(irt, tasks, anchors)
@@ -88,48 +95,94 @@ class LiveInputs:
         self.grader = pool_grader(self.pool, self.grades, chunk=4)
         return self
 
+    def _catalog(self):
+        """The rotating task catalog (base + archive + public reserve + retired archive), mirrored read-only into local work."""
+        from ..envs.reserve import load_reserve
+        manifest = self.store.get(layout.RESERVE_MANIFEST)
+        root = self.work_dir / "public-pool" / sha256_hex(manifest) / "reserve"
+        (root / "shards").mkdir(parents=True, exist_ok=True)
+        (root / "MANIFEST.jsonl").write_bytes(manifest)
+        (root / "withdrawn.jsonl").write_bytes(self.store.get(layout.RESERVE_WITHDRAWN))
+        for line in manifest.splitlines()[:-1]:
+            row = json.loads(line)
+            path = root / "shards" / row["shard"]
+            if not path.is_file() or sha256_hex(path.read_bytes()) != row["sha256"]:
+                path.write_bytes(self.store.get(layout.reserve_shard(row["shard"], row["sha256"])))
+        (root / "retired.json").write_bytes(self.store.get(layout.RETIRED_POOL))
+        (root / "retired_tasks.json").write_bytes(self.store.get(layout.RETIRED_TASKS))
+        _, catalog = load_reserve(root, with_catalog=True, allow_retired=True)
+        return catalog
+
+    def refresh(self, snapshot_key=layout.MINING_JSON):
+        """Re-read only the public queue. Params and head stay pinned to the start of this run."""
+        snapshot = json.loads(self.store.get(snapshot_key))
+        if snapshot.get("schema") != "sn120-v2-public-1":
+            raise ConfigError("the live public snapshot is not a v2 snapshot")
+        self.snapshot = dict(self.snapshot, queue=snapshot["queue"])
+        return (batch for _, _, batch in self.iter_pending())
+
     def pending_batches(self):
+        return list(self.iter_pending())
+
+    def iter_pending(self):
+        """Yield each admitted batch as soon as it is checked (a check can take minutes)."""
         files = {row["hotkey"]: row for row in self.snapshot["queue"]["files"]["verdicts"]}
-        selected, hotkeys = [], set()
+        hotkeys = set()
         from ..types import Registration
-        for position, row in sorted(self.snapshot["queue"]["line"], key=lambda row: row["position"]):
-            if row["hotkey"] in hotkeys or row.get("held") or not files.get(row["hotkey"], {}).get("file_valid"):
+        for line_row in sorted(self.snapshot["queue"]["line"], key=lambda row: row["position"]):
+            position = line_row["position"]
+            verdict = files.get(line_row["hotkey"], {})
+            if line_row["hotkey"] in hotkeys or line_row.get("held") or not verdict.get("file_valid") or not verdict.get("batch_sha256"):
                 continue
+            row = dict(line_row, batch_sha256=verdict["batch_sha256"])
             hotkeys.add(row["hotkey"])
             if row["batch_sha256"] in self.served:
                 continue
+            if row["batch_sha256"] in self.checked:
+                cached = self.checked[row["batch_sha256"]]
+                if cached is not None and cached.batch_id not in self.served:
+                    yield position, None, cached
+                continue
+            self.checked[row["batch_sha256"]] = None
             raw = self.store.get(layout.miner_object(row["hotkey"]))
             if sha256_hex(raw) != row["batch_sha256"]:
                 continue
             try:
                 checked = check_batch(raw, row["hotkey"], self.params, tokens=self.tokens, grader=self.grader)
-            except Exception:
+            except Exception as exc:
+                self.intake_rejects[type(exc).__name__] = self.intake_rejects.get(type(exc).__name__, 0) + 1
                 continue
             key = f"local/frozen/{checked.sha256}.json"
             if not self.local_store.exists(key):
                 self.local_store.put(key, raw)
-            frozen = frozen_batch(checked, Registration(row["uid"], row["hotkey"], row["registration_block"]), key, self.params)
+            reg = Registration(row["uid"], row["hotkey"], row["registration_block"])
+            frozen = frozen_batch(checked, reg, key, self.params)
+            self.regs[checked.sha256] = reg
             batch = Batch(checked.sha256, row["hotkey"], row["uid"], position, "", batch_sha256=checked.sha256, frozen=frozen)
             normalized = normalized_rollouts(raw)
             if normalized is not None and normalized in self.served_rollouts:
                 self.served.add(batch.batch_id)
                 continue
-            selected.append((position, raw, batch))
+            self.checked[row["batch_sha256"]] = batch
             self.by_hotkey[batch.hotkey] = batch
-        return selected
+            yield position, raw, batch
 
     def restore(self, journal):
         """Restore completed intake identities; serving itself needs a fresh run."""
         for record in journal:
-            if record.kind == "seat_serving":
+            # Only concluded batches count as served; a seat still training or serving at a restart is retried.
+            if record.kind == "seat_gated_out" or (record.kind == "seat_removed" and "batch_id" in record.data):
                 self.served.add(record.data["batch_id"])
                 uri = f"local/frozen/{record.data['batch_id']}.json"
                 if self.local_store.exists(uri):
                     normalized = normalized_rollouts(self.local_store.get(uri))
                     if normalized is not None:
                         self.served_rollouts.add(normalized)
-            elif record.kind == "crown_continuous":
+            elif record.kind == "king_reset":
+                self.served.update(seat["batch_id"] for seat in record.data.get("seats", ()) if "batch_id" in seat)
+            if record.kind == "crown_continuous":
                 batch_id = record.data["batch_id"]
+                self.served.add(batch_id)
                 uri = f"local/frozen/{batch_id}.json"
                 if self.local_store.exists(uri):
                     raw = self.local_store.get(uri)
@@ -161,10 +214,11 @@ class ProductionBackend:
         self.fold_error = None
         self.store = LocalOutputStore(inputs.store, self.local_store)
         from ..gpu.folder import LoraFolder
-        self.folder = LoraFolder(self.local_store, config)
+        self.folder = LoraFolder(self.store, config)
         self.evaluator = VllmEvaluator(self.store, config, inputs.pool, inputs.grader)
         self.kl_runner = KLRunner(config, self.evaluator.resident)
-        self.trainer = LoraTrainer(self.local_store, config, self._read_groups)
+        # Public head files are read through the read-only production view; every write lands below local/.
+        self.trainer = LoraTrainer(self.store, config, self._read_groups)
         self.models, self.by_gpu = {}, {}
         self.king_model, self.stream_seed = "null", stream_seed
         self._king_codes = []
@@ -176,6 +230,23 @@ class ProductionBackend:
     def mark_served(self, batch_id):
         self.inputs.mark_served(batch_id)
 
+    def _seed_lora_cache(self, artifact):
+        """The folder reads a LoRA by its public key; a locally trained LoRA is put in the verified cache instead."""
+        try:
+            cache = Path(self.config.work_dir) / "cache" / artifact.lora_hash
+            if cache.is_dir():
+                return
+            part = cache.with_name(cache.name + ".part")
+            for name in artifact.files:
+                self.local_store.get_file(f"{artifact.prefix}/{name}", part / name)
+            part.rename(cache)
+        except Exception:  # the fold then fails closed and the run keeps the last folded head
+            pass
+
+    def mark_started(self, batch_id):
+        # A batch is served once: gated-out or failed batches are not retried on every queue refresh.
+        self.inputs.mark_served(batch_id)
+
     def restore_journal(self, journal):
         self.inputs.restore(journal)
 
@@ -183,7 +254,7 @@ class ProductionBackend:
         self._counter += 1
         task_ids = tuple(self.inputs.task_source.tasks)
         draw = Draw("continuous", self.stream_seed, task_ids, (1.0,) * len(task_ids))
-        entry = Entry(batch.queue_pos, batch.frozen.reg, batch.frozen)
+        entry = Entry(batch.queue_pos, self._reg(batch), batch.frozen)
         ticket = RoundTicket(f"cont-{self._counter}", f"cont-{self._counter}", "continuous-local", head,
                              self.params, draw, (entry,), int(time.time()), int(time.time()) + 10**9)
         return ticket
@@ -195,10 +266,15 @@ class ProductionBackend:
             raise ConfigError("continuous training requires a folded head")
         from ..types import TrainRequest
         seed = train_seed(self.stream_seed, batch.batch_sha256, self.params.train_seed_scope)
-        request = TrainRequest(f"cont-{batch.batch_id[:12]}", self.head, Entry(batch.queue_pos, batch.frozen.reg, batch.frozen),
+        request = TrainRequest(f"cont-{batch.batch_id[:12]}", self.head, Entry(batch.queue_pos, self._reg(batch), batch.frozen),
                                self.params, seed, (gpu,), f"local/loras/{batch.batch_id}")
         artifact = self.trainer.train(request)
         return dataclasses.replace(batch, lora_hash=artifact.lora_hash, trained_artifact=artifact), artifact
+
+    def _reg(self, batch):
+        from ..types import Registration
+        known = getattr(getattr(self, "inputs", None), "regs", None) or {}
+        return known.get(batch.batch_id) or getattr(batch.frozen, "reg", None) or Registration(batch.uid, batch.hotkey, 0)
 
     def _read_groups(self, raw, hotkey, params):
         return check_batch(raw, hotkey, params, tokens=self.inputs.tokens, grader=self.inputs.grader).frozen_stages()
@@ -213,6 +289,13 @@ class ProductionBackend:
 
     def _measure_kl(self, ticket, entry, null_outcomes, tested):
         """KL is exclusive: stop all local inference before using every card."""
+        exclusive = getattr(self, "exclusive", None)
+        if exclusive is not None:
+            with exclusive():
+                return self._measure_kl_now(ticket, entry, null_outcomes, tested)
+        return self._measure_kl_now(ticket, entry, null_outcomes, tested)
+
+    def _measure_kl_now(self, ticket, entry, null_outcomes, tested):
         servers = [(gpu, self.by_gpu[gpu]) for gpu in sorted(self.by_gpu)]
         for gpu, _ in servers:
             self.evaluator.close_one(gpu)
@@ -241,6 +324,7 @@ class ProductionBackend:
             f"continuous-{seat.generation}", entry, artifact), int(time.time()))
         stacked = self.head
         self.head_history[stacked.version_id] = stacked
+        self._seed_lora_cache(artifact)
         try:
             fold = self.folder.fold(stacked, self.params, f"local/folds/{stacked.version_id}", record["tested"])
             self.head = fold_head(stacked, fold, int(time.time()))
@@ -306,8 +390,10 @@ class ProductionBackend:
             return record.get("kl")
         return None
 
-    def score(self, gpu, task, seed, sample, params, draw):
+    def score(self, gpu, task, seed, sample, params, draw, model=None):
         from ..types import EvalRequest
+        if model is not None and self.by_gpu.get(gpu) != model:
+            return {"code": "E", "pass": 0}  # the GPU was reassigned while this request waited
         model = self.by_gpu[gpu]
         ticket = self.models[model]["ticket"] if model != "null" else self._king_ticket()
         if model == "null":
