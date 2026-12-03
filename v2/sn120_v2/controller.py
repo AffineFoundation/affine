@@ -808,6 +808,8 @@ class Controller:
         if record.head_version_id != self.state.head.version_id:
             raise HeadMismatchError("the round's head is no longer the current head")
         check_result(self._ticket(record, lease), result)
+        from .pertask import write_pertask
+        write_pertask(self.store, self._ticket(record, lease), result)
         put_record(self.store, key, result)
         self._settle(now)
 
