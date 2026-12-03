@@ -1,7 +1,7 @@
 """Incremental paired tests. Every observation is seat minus two-copy king mean.
 
-Only BettingTest is an exact finite-sample anytime test. The other two methods
-are comparison estimators and are not alternatives for a production crown.
+Only BettingTest and MixBetTest are exact finite-sample anytime tests. The
+normal-mixture method is a comparison estimator, not an exact crown test.
 """
 from __future__ import annotations
 
@@ -77,15 +77,81 @@ class BettingTest:
 
     @property
     def lower(self) -> float:
-        return next((t for t, k in zip(self.thetas, self.lower_capital) if k < 1 / self.alpha), self.thetas[-1])
+        return next((t for t, k in zip(reversed(self.thetas), reversed(self.lower_capital)) if k < 1 / self.alpha), self.thetas[-1])
 
     @property
     def upper(self) -> float:
-        return next((t for t, k in zip(reversed(self.thetas), reversed(self.upper_capital)) if k < 1 / self.alpha), self.thetas[0])
+        return next((t for t, k in zip(self.thetas, self.upper_capital) if k < 1 / self.alpha), self.thetas[-1])
 
     def snapshot(self) -> dict[str, float | int | bool]:
         return {"n": self.n, "mean": self.mean, "var": self.variance, "se": self.se,
                 "capital": self.crown_capital, "LB": self.lower, "UB": self.upper, "signal": self.signal}
+
+
+class MixBetTest:
+    """Uniform mixture of twelve fixed betting martingales.
+
+    The lambda grid is fixed before any observation, hence every component is
+    an exact nonnegative test martingale for bounded paired differences under
+    the boundary null. The uniform mixture preserves Ville validity. Products
+    are accumulated in log space and combined with logsumexp.
+    """
+
+    exact = True
+
+    def __init__(self, *, alpha: float = .05, theta: float = 0.0,
+                 grid_lo: float = -.2, grid_hi: float = .2, grid_points: int = 401,
+                 lambda_lo: float = .01, lambda_hi: float = .5, lambda_points: int = 12):
+        if not 0 < alpha < 1 or not -1 < theta < 1 or not 0 < lambda_lo <= lambda_hi:
+            raise ValueError("invalid mixbet configuration")
+        if lambda_points < 1 or lambda_hi > 1 / (1 + theta):
+            raise ValueError("mixbet bets must keep every factor nonnegative")
+        self.alpha, self.theta = alpha, theta
+        self.thetas = _grid(grid_lo, grid_hi, grid_points)
+        self.lambdas = [lambda_lo * (lambda_hi / lambda_lo) ** (i / max(1, lambda_points - 1)) for i in range(lambda_points)]
+        self.n, self.sum, self.sumsq = 0, 0.0, 0.0
+        self.log_lower = [[0.0] * lambda_points for _ in self.thetas]
+        self.log_crown = [0.0] * lambda_points
+
+    mean = BettingTest.mean
+    variance = BettingTest.variance
+    se = BettingTest.se
+
+    @staticmethod
+    def _mixture(log_capitals: list[float]) -> float:
+        top = max(log_capitals)
+        return top + math.log(math.fsum(math.exp(value - top) for value in log_capitals) / len(log_capitals))
+
+    def update(self, d: float) -> None:
+        if not isinstance(d, (float, int)) or not math.isfinite(d) or not -1 <= d <= 1:
+            raise ValueError("a paired difference must be finite and in [-1, 1]")
+        for row, theta in zip(self.log_lower, self.thetas):
+            for j, lam in enumerate(self.lambdas):
+                factor = 1 + lam * (d - theta)
+                row[j] += math.log(factor) if factor > 0 else -math.inf
+        for j, lam in enumerate(self.lambdas):
+            factor = 1 + lam * (d - self.theta)
+            self.log_crown[j] += math.log(factor) if factor > 0 else -math.inf
+        self.n += 1
+        self.sum += d
+        self.sumsq += d * d
+
+    @property
+    def crown_capital(self) -> float:
+        return math.exp(min(700, self._mixture(self.log_crown)))
+
+    @property
+    def signal(self) -> bool:
+        return self.crown_capital >= 1 / self.alpha
+
+    @property
+    def lower(self) -> float:
+        rejected = [theta for theta, row in zip(self.thetas, self.log_lower) if self._mixture(row) >= math.log(1 / self.alpha)]
+        return rejected[-1] if rejected else self.thetas[0]
+
+    def snapshot(self) -> dict[str, float | int | bool]:
+        return {"n": self.n, "mean": self.mean, "var": self.variance, "se": self.se,
+                "capital": self.crown_capital, "LB": self.lower, "signal": self.signal}
 
 
 class NormalMixtureCS:
@@ -172,7 +238,7 @@ class EmpiricalBernsteinCS(BettingTest):
 
 
 def make_test(method: str, **kwargs):
-    methods = {"betting": BettingTest, "normal_mixture": NormalMixtureCS, "empirical_bernstein": EmpiricalBernsteinCS}
+    methods = {"mixbet": MixBetTest, "betting": BettingTest, "normal_mixture": NormalMixtureCS, "empirical_bernstein": EmpiricalBernsteinCS}
     try:
         return methods[method](**kwargs)
     except KeyError:

@@ -1,5 +1,7 @@
-"""Local-only continuous evaluation test scheduler. No production writes."""
+"""Local continuous evaluation. No production writer or chain identity."""
 from .config import ContinuousConfig
-from .stats import BettingTest, EmpiricalBernsteinCS, NormalMixtureCS
+from .controller import Controller, replay
+from .engine import Batch, DecisionEngine
+from .sim import simulate
 
-__all__ = ["BettingTest", "ContinuousConfig", "EmpiricalBernsteinCS", "NormalMixtureCS"]
+__all__ = ["Batch", "ContinuousConfig", "Controller", "DecisionEngine", "replay", "simulate"]

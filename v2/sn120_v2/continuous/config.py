@@ -13,18 +13,18 @@ from ..canonical import canonical_json, digest
 class ContinuousConfig:
     king_gpus: int = 2
     seat_gpus: int = 6
-    cs_method: str = "betting"
-    alpha_crown: float = .01
+    cs_method: str = "mixbet"
+    alpha_crown: float = .02
     crown_threshold: float = 0.0
     cs_grid_lo: float = -.2
     cs_grid_hi: float = .2
     cs_grid_points: int = 401
     mixture_rho: float = .01
-    futility_rule: str = "cs_upper"
+    futility_rule: str = "fixed_z"
     alpha_futility: float = .05
     futility_margin: float = .005
-    fixed_z: float = 1.645
-    futility_min_draws: int = 100
+    futility_z: float = 0.5
+    futility_min_draws: int = 1000
     task_cap: int = 8000
     min_draws_crown: int = 500
     lag_window: int = 100
@@ -34,11 +34,12 @@ class ContinuousConfig:
     repair_on_reset: bool = False
     first_port: int = 8100
     request_timeout_s: float = 300.0
+    decision_every: int = 50
 
     def __post_init__(self) -> None:
-        if self.king_gpus < 1 or self.seat_gpus < 1 or self.task_cap < 1 or self.min_draws_crown < 1:
+        if self.king_gpus < 1 or self.seat_gpus < 1 or self.task_cap < 1 or self.min_draws_crown < 1 or self.lag_window < 1:
             raise ValueError("GPU counts and draw limits must be positive")
-        if self.cs_method not in ("betting", "normal_mixture", "empirical_bernstein"):
+        if self.cs_method not in ("mixbet", "betting", "normal_mixture", "empirical_bernstein"):
             raise ValueError("unknown cs_method")
         if not 0 < self.alpha_crown < 1 or not 0 < self.alpha_futility < 1:
             raise ValueError("alpha must be in (0,1)")

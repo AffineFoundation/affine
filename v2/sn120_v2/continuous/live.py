@@ -1,0 +1,345 @@
+"""Read-only production inputs and local production-code training/serving.
+
+No production journal, mirror, weights writer or chain identity is constructed.
+The public full queue and verified miner objects are the only intake source.
+"""
+from __future__ import annotations
+
+import dataclasses
+import json
+import time
+from pathlib import Path
+
+from .. import layout
+from ..admission import check_batch, frozen_batch, pool_grader, LazyPool
+from ..canonical import sha256_hex
+from ..dedup import normalized_rollouts
+from ..envs.math_grader import GradePool
+from ..envs.math_pool import load_pool
+from ..errors import ConfigError
+from ..gpu.evaluator import VllmEvaluator
+from ..gpu.kl import KLRunner
+from ..gpu.plan import BoxConfig
+from ..gpu.trainer import LoraTrainer
+from ..headlog import apply_lora, fold_head, lora_ref
+from ..irt import verify_snapshot
+from ..params import Params
+from ..recite import PoolIndex, measure_batch
+from ..sampling import train_seed
+from ..store import get_record
+from ..types import Entry, EntryResult, HeadManifest, SCORED, NULL_MODEL, Draw, RoundTicket
+from .controller import TaskSource
+from .engine import Batch
+from .isolation import ReadOnlyStore
+
+
+class LocalOutputStore:
+    """Public model reads are read-only; local artifacts are read/write."""
+    def __init__(self, production, local):
+        self.production, self.local = ReadOnlyStore(production), local
+
+    def _store(self, key):
+        return self.local if key.startswith("local/") else self.production
+
+    def get(self, key): return self._store(key).get(key)
+    def get_file(self, key, path): return self._store(key).get_file(key, path)
+    def exists(self, key): return self._store(key).exists(key)
+    def size(self, key): return self._store(key).size(key)
+    def sha256(self, key): return self._store(key).sha256(key)
+    def list(self, prefix): return self._store(prefix).list(prefix)
+    def _output(self, key):
+        if not key.startswith("local/"):
+            raise ConfigError("continuous artifact writes must be below local/")
+        return key
+
+    def put(self, key, data): return self.local.put(self._output(key), data)
+    def put_file(self, key, path): return self.local.put_file(self._output(key), path)
+    def copy(self, source, target): return self.local.copy(self._output(source), self._output(target))
+    def delete(self, key): return self.local.delete(self._output(key))
+
+
+class LiveInputs:
+    """Public queue source; no production journal is read or constructed."""
+    def __init__(self, prod_store, local_store, work_dir: Path):
+        self.store, self.local_store, self.work_dir = ReadOnlyStore(prod_store), local_store, work_dir
+        self.served, self.by_hotkey, self.served_rollouts = set(), {}, set()
+
+    def load(self, snapshot_key=layout.MINING_JSON):
+        self.snapshot = json.loads(self.store.get(snapshot_key))
+        if self.snapshot.get("schema") != "sn120-v2-public-1":
+            raise ConfigError("the live public snapshot is not a v2 snapshot")
+        self.head_manifest = get_record(self.store, layout.CURRENT, HeadManifest)
+        self.head = self.head_manifest.head
+        if self.head.version_id != self.snapshot["head"]["head"]["version_id"]:
+            raise ConfigError("public head and queue snapshot changed during the read")
+        self.params = Params.from_dict(self.snapshot["params"])
+        if self.params.params_hash != self.snapshot["params_hash"]:
+            raise ConfigError("live params hash differs from public params")
+        irt = json.loads(self.store.get(layout.irt_snapshot(self.snapshot["irt_snapshot_id"])))
+        verify_snapshot(irt)
+        self.pool = load_pool()
+        anchors = tuple(self.snapshot["round"].get("anchors", {}).get("ids", ())) if self.snapshot.get("round") else ()
+        tasks = {task_id: self.pool.task(task_id) for task_id in set(irt["tasks"]) | set(anchors)}
+        self.task_source = TaskSource(irt, tasks, anchors)
+        self.pool_index = PoolIndex((task_id, tasks[task_id].problem, tasks[task_id].answer) for task_id in irt["tasks"])
+        self.grades = LazyPool(lambda: GradePool(workers=4, timeout_s=20.0))
+        from ..assembly import HeadTokens
+        self.tokens = HeadTokens(self.store, self.work_dir / "tokenizer", self.head_manifest)
+        self.grader = pool_grader(self.pool, self.grades, chunk=4)
+        return self
+
+    def pending_batches(self):
+        files = {row["hotkey"]: row for row in self.snapshot["queue"]["files"]["verdicts"]}
+        selected, hotkeys = [], set()
+        from ..types import Registration
+        for position, row in sorted(self.snapshot["queue"]["line"], key=lambda row: row["position"]):
+            if row["hotkey"] in hotkeys or row.get("held") or not files.get(row["hotkey"], {}).get("file_valid"):
+                continue
+            hotkeys.add(row["hotkey"])
+            if row["batch_sha256"] in self.served:
+                continue
+            raw = self.store.get(layout.miner_object(row["hotkey"]))
+            if sha256_hex(raw) != row["batch_sha256"]:
+                continue
+            try:
+                checked = check_batch(raw, row["hotkey"], self.params, tokens=self.tokens, grader=self.grader)
+            except Exception:
+                continue
+            key = f"local/frozen/{checked.sha256}.json"
+            if not self.local_store.exists(key):
+                self.local_store.put(key, raw)
+            frozen = frozen_batch(checked, Registration(row["uid"], row["hotkey"], row["registration_block"]), key, self.params)
+            batch = Batch(checked.sha256, row["hotkey"], row["uid"], position, "", batch_sha256=checked.sha256, frozen=frozen)
+            normalized = normalized_rollouts(raw)
+            if normalized is not None and normalized in self.served_rollouts:
+                self.served.add(batch.batch_id)
+                continue
+            selected.append((position, raw, batch))
+            self.by_hotkey[batch.hotkey] = batch
+        return selected
+
+    def restore(self, journal):
+        """Restore completed intake identities; serving itself needs a fresh run."""
+        for record in journal:
+            if record.kind == "seat_serving":
+                self.served.add(record.data["batch_id"])
+                uri = f"local/frozen/{record.data['batch_id']}.json"
+                if self.local_store.exists(uri):
+                    normalized = normalized_rollouts(self.local_store.get(uri))
+                    if normalized is not None:
+                        self.served_rollouts.add(normalized)
+            elif record.kind == "crown_continuous":
+                batch_id = record.data["batch_id"]
+                uri = f"local/frozen/{batch_id}.json"
+                if self.local_store.exists(uri):
+                    raw = self.local_store.get(uri)
+                    checked = check_batch(raw, record.data["hotkey"], self.params, tokens=self.tokens, grader=self.grader)
+                    from ..types import Registration
+                    reg = Registration(record.data["uid"], record.data["hotkey"], 0)
+                    frozen = frozen_batch(checked, reg, uri, self.params)
+                    self.by_hotkey[record.data["hotkey"]] = Batch(
+                        batch_id, record.data["hotkey"], record.data["uid"],
+                        record.data["queue_pos"], record.data["lora_hash"],
+                        batch_sha256=batch_id, frozen=frozen,
+                    )
+
+    def mark_served(self, batch_id):
+        batch = next((b for b in self.by_hotkey.values() if b.batch_id == batch_id), None)
+        self.served.add(batch_id)
+        if batch is not None:
+            normalized = normalized_rollouts(self.local_store.get(batch.frozen.uri))
+            if normalized is not None:
+                self.served_rollouts.add(normalized)
+
+
+class ProductionBackend:
+    """Reuse unmodified production trainer, merge, evaluator and KL seams."""
+    def __init__(self, inputs: LiveInputs, config: BoxConfig, stream_seed="continuous-local"):
+        self.inputs, self.config = inputs, config
+        self.local_store, self.params, self.head = inputs.local_store, inputs.params, inputs.head
+        self.last_folded_head = self.head
+        self.fold_error = None
+        self.store = LocalOutputStore(inputs.store, self.local_store)
+        from ..gpu.folder import LoraFolder
+        self.folder = LoraFolder(self.local_store, config)
+        self.evaluator = VllmEvaluator(self.store, config, inputs.pool, inputs.grader)
+        self.kl_runner = KLRunner(config, self.evaluator.resident)
+        self.trainer = LoraTrainer(self.local_store, config, self._read_groups)
+        self.models, self.by_gpu = {}, {}
+        self.king_model, self.stream_seed = "null", stream_seed
+        self._king_codes = []
+        self._king_ticket_cache = None
+        self._counter = 0
+        self.gpus = []
+        self.head_history = {self.head.version_id: self.head}
+
+    def mark_served(self, batch_id):
+        self.inputs.mark_served(batch_id)
+
+    def restore_journal(self, journal):
+        self.inputs.restore(journal)
+
+    def _ticket(self, batch, artifact, head):
+        self._counter += 1
+        task_ids = tuple(self.inputs.task_source.tasks)
+        draw = Draw("continuous", self.stream_seed, task_ids, (1.0,) * len(task_ids))
+        entry = Entry(batch.queue_pos, batch.frozen.reg, batch.frozen)
+        ticket = RoundTicket(f"cont-{self._counter}", f"cont-{self._counter}", "continuous-local", head,
+                             self.params, draw, (entry,), int(time.time()), int(time.time()) + 10**9)
+        return ticket
+
+    def train(self, batch, gpu, head_version, state_dir):
+        # If a local fold failed, intake continues on the last folded head.
+        head_version = self.head.version_id
+        if self.head.loras:
+            raise ConfigError("continuous training requires a folded head")
+        from ..types import TrainRequest
+        seed = train_seed(self.stream_seed, batch.batch_sha256, self.params.train_seed_scope)
+        request = TrainRequest(f"cont-{batch.batch_id[:12]}", self.head, Entry(batch.queue_pos, batch.frozen.reg, batch.frozen),
+                               self.params, seed, (gpu,), f"local/loras/{batch.batch_id}")
+        artifact = self.trainer.train(request)
+        return dataclasses.replace(batch, lora_hash=artifact.lora_hash, trained_artifact=artifact), artifact
+
+    def _read_groups(self, raw, hotkey, params):
+        return check_batch(raw, hotkey, params, tokens=self.inputs.tokens, grader=self.inputs.grader).frozen_stages()
+
+    def prepare_crown(self, model):
+        record = self.models[model]
+        batch = self.inputs.by_hotkey[record["ticket"].entries[0].reg.hotkey]
+        result = self.gate_check(batch, record["gpu"], record["artifact"], None)
+        if result["kl"] is not None:
+            record["kl"] = result["kl"]
+        return result
+
+    def _measure_kl(self, ticket, entry, null_outcomes, tested):
+        """KL is exclusive: stop all local inference before using every card."""
+        servers = [(gpu, self.by_gpu[gpu]) for gpu in sorted(self.by_gpu)]
+        for gpu, _ in servers:
+            self.evaluator.close_one(gpu)
+        self.by_gpu.clear()
+        params = dataclasses.replace(ticket.params, n_gpus=len(self.gpus))
+        ticket = dataclasses.replace(ticket, params=params)
+        try:
+            return self.kl_runner.measure(ticket, [entry], (null_outcomes,), {entry.queue_pos: tested})
+        finally:
+            for gpu, model in servers:
+                self.serve_initial(gpu, model, self.config.work_dir)
+
+    def _king_ticket(self):
+        self._counter += 1
+        if not self.models:
+            raise ConfigError("KL needs an evaluated candidate ticket")
+        first = next(iter(self.models.values()))["ticket"]
+        return dataclasses.replace(first, round_id=f"cont-kl-{self._counter}",
+                                   lease_id=f"cont-kl-{self._counter}", head=self.head)
+
+    def promote(self, seat):
+        """Record lineage; stacked heads require a fold before further training/KL."""
+        record = self.models[seat.batch.batch_id]
+        artifact, entry = record["artifact"], record["ticket"].entries[0]
+        self.head = apply_lora(self.head, artifact, lora_ref(
+            f"continuous-{seat.generation}", entry, artifact), int(time.time()))
+        stacked = self.head
+        self.head_history[stacked.version_id] = stacked
+        try:
+            fold = self.folder.fold(stacked, self.params, f"local/folds/{stacked.version_id}", record["tested"])
+            self.head = fold_head(stacked, fold, int(time.time()))
+            self.last_folded_head = self.head
+            self.head_history[self.head.version_id] = self.head
+        except Exception as exc:
+            # Test-only fallback: keep intake moving on the last folded head.
+            self.head = self.last_folded_head
+            self.fold_error = type(exc).__name__
+        self.king_model = seat.batch.batch_id
+        return stacked.version_id
+
+    def reset_generation(self):
+        for record in self.models.values():
+            record["outcomes"].clear()
+            record["king_outcomes"].clear()
+            record["kl"] = None
+        self._king_codes.clear()
+        self._king_ticket_cache = None
+
+    def gate_check(self, batch, gpu, artifact, merged):
+        record = self.models[batch.batch_id]
+        ticket, tested = record["ticket"], record["tested"]
+        raw = self.local_store.get(batch.frozen.uri)
+        report = measure_batch(raw, self.inputs.pool_index)
+        if self.params.recite_max_share > 0 and report.share > self.params.recite_max_share:
+            return {"ok": False, "reasons": ["recitation_share"], "recite_share": report.share}
+        result = {"ok": True, "reasons": [], "recite_share": report.share, "kl": None}
+        if self.params.kl_floor_on:
+            record = self.models[batch.batch_id]
+            if record["outcomes"] and record["king_outcomes"]:
+                entry = EntryResult(batch.queue_pos, SCORED, lora=artifact, outcomes=("".join(record["outcomes"]),))
+                measured = self._measure_kl(ticket, entry, "".join(record["king_outcomes"]), tested)
+                result["kl"] = measured["entries"][batch.queue_pos]
+                if "error" in result["kl"]:
+                    result.update(ok=False, reasons=["kl_measurement"])
+        return result
+
+    def merge_and_serve(self, batch, gpu, artifact, head_version, state_dir):
+        if head_version != self.head.version_id:
+            raise ConfigError("merged serving requires the pinned continuous head")
+        tested = self.evaluator.build_merged(f"cont-{batch.batch_id[:12]}", self.head, artifact, self.params, gpu)
+        ticket = self._ticket(batch, artifact, self.head)
+        self.evaluator._serve_one(self.head, self.params, 1, gpu, model=batch.batch_id, base_dir=tested.path)
+        self.models[batch.batch_id] = {"tested": tested, "artifact": artifact, "ticket": ticket,
+                                      "outcomes": [], "king_outcomes": [], "gpu": gpu}
+        self.by_gpu[gpu] = batch.batch_id
+        return {"base_hash": tested.base_hash, "kernel": tested.kernel}
+
+    def serve_initial(self, gpu, model, work_dir):
+        if model == "null":
+            self.evaluator._serve_one(self.head, self.params, 1, gpu)
+        else:
+            record = self.models[model]
+            self.evaluator._serve_one(record["ticket"].head, self.params, 1, gpu, model=model, base_dir=record["tested"].path)
+        self.by_gpu[gpu] = model
+
+    def outcome_gate(self, model, codes, king_codes):
+        record = self.models[model]
+        record["outcomes"] = list(codes)
+        record["king_outcomes"] = [first for first, second in king_codes]
+        if not self.params.kl_floor_on or len(codes) < self.params.kl_rollouts or record.get("kl"):
+            return record.get("kl")
+        return None
+
+    def score(self, gpu, task, seed, sample, params, draw):
+        from ..types import EvalRequest
+        model = self.by_gpu[gpu]
+        ticket = self.models[model]["ticket"] if model != "null" else self._king_ticket()
+        if model == "null":
+            # Both copies must share one capture round and preserve sample identity.
+            if self._king_ticket_cache is None:
+                self._king_ticket_cache = self._king_ticket()
+            ticket = self._king_ticket_cache
+        artifact = () if model == "null" else (self.models[model]["artifact"],)
+        # This request is local evidence, not a sealed production round result.
+        request = EvalRequest(ticket.round_id, ticket.head, artifact, (task.task_id,), f"{self.stream_seed}#{task.task_id}#{draw}", 0, params)
+        key = NULL_MODEL if model == "null" else artifact[0].lora_hash
+        reply = self.evaluator._rollout(request, self.evaluator._solo_urls[gpu], (key, sample, 0), [])
+        if reply is None:
+            return {"code": "E", "pass": 0}
+        code = self.evaluator._grade((task.task_id,), [(key, sample, 0)], [(key, sample, 0), reply], request)[key, sample, 0]
+        if model == "null":
+            self._king_codes.append(code)
+        else:
+            self.models[model]["outcomes"].append(code)
+        return {"code": code, "pass": int(code == "P")}
+
+    def _ticket_for_king(self):
+        return self._king_ticket()
+
+    def release(self, gpu):
+        self.evaluator.close_one(gpu)
+        self.by_gpu.pop(gpu, None)
+
+    def reload(self, gpu, model):
+        self.serve_initial(gpu, model, self.config.work_dir)
+
+    def close(self):
+        self.trainer.close()
+        self.evaluator.close()
+        self.inputs.grades.close()
