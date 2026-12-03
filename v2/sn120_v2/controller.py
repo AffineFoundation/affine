@@ -114,8 +114,10 @@ from .types import (
 
 Leases = list[tuple[RoundTicket, BoxResult]]
 # merge_after_confirm: automatic re-arms of one deferred crown after an infrastructure no_decision round. 0 is off.
-# Each one is an ordinary CROWN_REARMED record; the total per crown stays capped by state.REARM_MAX.
-AUTO_REARM_MAX = 0
+# Each one is an ordinary CROWN_REARMED record. Both caps hold: at most AUTO_REARM_MAX automatic re-arms, and at most
+# state.REARM_MAX re-arms per crown in total, operator and automatic together; after an operator re-arm only one
+# automatic re-arm is left.
+AUTO_REARM_MAX = 2
 AUTO_REARM_REASON = "auto: infra no_decision"
 
 
@@ -1332,7 +1334,8 @@ class Controller:
         return True
 
     def _close(self, outcome: str, pairs: Leases, now: int, reason: str = "") -> None:
-        # Includes no-result/no-decision and duplicate-only closes: an unscoreable pending crown expires unpaid.
+        # Includes no-result/no-decision and duplicate-only closes: an unscoreable pending crown is unpaid; after an
+        # infrastructure no_decision it may be re-armed for a later round (_auto_rearm, state.REARM_MAX in total).
         self._resolve_confirmation(pairs, now)
         record, params, queue = self.state.round, self.params, self.state.queue
         decision = record.decision
@@ -1382,7 +1385,10 @@ class Controller:
             self._rotation = opened_rotation
         data |= {"served": served, "front": front, "attempted": attempted, "held": held, "released": released}
         self._log(ROUND_CLOSED, data, now)
-        self._auto_rearm(record.round_id, outcome, now)
+        try:
+            self._auto_rearm(record.round_id, outcome, now)
+        except Exception as exc:  # a re-arm is never worth a broken close: the round is closed and journaled already
+            self.last_error = f"automatic re-arm failed: {type(exc).__name__}: {exc}"
         if self.rollout_publisher is not None:
             # Side effect only: enqueue after the journal commit. The publisher
             # catches/retries all store failures and cannot delay round close.
@@ -1524,7 +1530,7 @@ class Controller:
         return pending
 
     def _auto_rearm(self, round_id: str, outcome: str, now: int) -> None:
-        """Off unless ``AUTO_REARM_MAX`` > 0: re-arm the crown that this just-closed no_decision round could not confirm.
+        """With ``AUTO_REARM_MAX`` > 0: re-arm the crown that this just-closed no_decision round could not confirm.
 
         Only for an unscored infrastructure no_decision of both the round and its confirmation, on the unchanged head,
         with the crown's winner batch intact; never for ``failed:`` or scored results. The rules are ``rearm_refusal``'s.

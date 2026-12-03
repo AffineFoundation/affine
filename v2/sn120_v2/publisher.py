@@ -66,6 +66,7 @@ from .params import (
     Params,
     Recipe,
 )
+from .state import REARM_MAX
 from .public import CUT_ADDRESS, CUT_LOGIN, CUT_QUERY, CUT_SECRET, HISTORY_PREVIEW, NOT_JUDGED, NOT_VALID, QUEUE_PREVIEW, TEXT_LIMIT, VALID, WINNER_STATS_SCHEMA, enrich_winner_stats, validate_confirmation_stats, validate_winner_stats, winner_stats_from_snapshot
 from .queue import SECONDS_PER_DAY
 from .sampling import SEED_BITS
@@ -519,7 +520,8 @@ def contract(params: Params, public_url: str, links_url: str = "") -> dict[str, 
             "public_round_fields": ["parent_outcomes", "parent_error", "confirmation"],
             "confirmation_fields": ["parent_version_id", "pending_round_id", "pending_uid", "new_version_id", "delta", "se", "z", "new_pass_rate", "old_pass_rate", "new_head_pass_rate", "old_head_pass_rate", "n_tasks", "excluded_training_prompts", "confirmed", "paid", "payout_status", "reason"]
                 + (["merged"] if params.merge_after_confirm else []),
-            **({"merge_rule": "after_confirmation", "merge_explanation": MERGE_AFTER_CONFIRM_EXPLANATION} if params.merge_after_confirm else {}),
+            **({"merge_rule": "after_confirmation", "merge_explanation": MERGE_AFTER_CONFIRM_EXPLANATION,
+                "no_decision_retest_max": REARM_MAX} if params.merge_after_confirm else {}),
         } if params.confirm_next_round else {"enabled": False, "payout": "historical immediate apply-and-pay; no parent slot or training-prompt exclusion"},
         "null_model": NULL_MODEL,
         "generator_task_check": copy.deepcopy(GENERATOR_TASK_CHECK),
@@ -1938,9 +1940,11 @@ def _confirmation_record_lines(doc: Mapping[str, Any], params: Params) -> list[s
         "After-the-fact record: each applied crown, its original paired z and delta, and the fresh paired test in the next round",
         "that decides payment. A crown is paid only if that test passes.",
         "Crowns before the confirmation rule are omitted. `pending` has no next-round test yet; `no_decision` means that test",
-        "could not run for an infrastructure reason, so it is unpaid and has null confirmation z/delta. Bands, cumulative rows",
-        "and the total rate include only completed paid/unpaid tests. A crown that is no longer in the current paid window still",
-        "has `paid=true`: this records the result of its test, not a separate or new payout rule.",
+        "could not run for an infrastructure reason and nothing was scored, so it is unpaid and has null confirmation z/delta.",
+        *([f"Such a crown can be re-armed for a later round, up to {REARM_MAX} times in total per crown; a re-armed crown shows as",
+           "`pending` again."] if params.merge_after_confirm else []),
+        "Bands, cumulative rows and the total rate include only completed paid/unpaid tests. A crown that is no longer in the",
+        "current paid window still has `paid=true`: this records the result of its test, not a separate or new payout rule.",
         "",
         *band_table(stats.get("bands") or []),
         "",
@@ -2050,8 +2054,13 @@ def _judging_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
                ". Exact ties and losses fail. SE and diagnostic z are published, but neither is a threshold."),
             "  Missing parent files or parent-scoring failures are unpaid",
             *([
-                "  no_decision, not confirmation and not a round failure. A failed or undecided crown is discarded and never touches the head;",
-                "  it is never re-tested. A confirmed crown's candidate becomes the head at its confirmation (head.json, mining.json head_chain).",
+                "  no_decision, not confirmation and not a round failure. A crown that fails its confirmation (a scored test that does not",
+                "  pass, or a `failed:` check) is discarded and never touches the head. When an infrastructure failure of the validator",
+                "  leaves the confirming round itself with no decision and no task scored, the crown is unpaid, re-armed and re-tested in",
+                f"  a following round, up to {REARM_MAX} times in total per crown. It is re-tested on the unchanged head only; if the head",
+                "  moved it is discarded. An undecided crown that is not re-armed, or is undecided after its last allowed retry, is",
+                "  discarded unpaid. The head never takes a crown until its confirmation passes; no_decision stays unpaid unless a later retry",
+                "  confirms. A confirmed crown's candidate becomes the head at its confirmation (head.json, mining.json head_chain).",
                 "  A crown that was folded into the head before this rule (a legacy pending crown) and then fails or has no decision is reverted:",
                 "  the head goes back to that crown's parent while the crown is still the head tip.",
                 "  The previous pending crown resolves first; then round r+1's own winner (z > z_crown against the unchanged head) becomes the",

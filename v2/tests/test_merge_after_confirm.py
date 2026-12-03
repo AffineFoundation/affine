@@ -166,7 +166,7 @@ def test_confirm_fail_or_no_decision_discards_the_crown(tmp_path, why):
     assert public(world, layout.HEAD_NOW)["version_id"] == head.version_id
     assert HEAD_REVERTED not in kinds(world)
     world.register(3, -1.0)
-    third = world.round()  # never re-tested
+    third = world.round()  # not re-armed: the confirming round itself had a result
     assert third.parent is None and third.confirmation is None
     assert_replays(world)
 

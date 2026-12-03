@@ -182,6 +182,7 @@ def fixed_phrases(params: Params, text: str) -> list[str]:
         irt.FISHER_MASS_RULE,
         irt.SQRT_FISHER_MASS_RULE if params.irt_draw_rule == "sqrt_fisher" else irt.MASS_RULES[params.irt_draw_rule],
         f"at most once each {admission.FAULT_HOLD_S // 60} minutes",
+        *([f"up to {publisher.REARM_MAX} times in total per crown"] if params.merge_after_confirm else []),
         f"after {admission.FAULT_TRIES} failed checks in a row",
         f"After {admission.FAULT_TRIES} counted checks in a row",
         f"No seat is moved when no turn was charged in the last {queue.SECONDS_PER_DAY // 3600} hours.",
