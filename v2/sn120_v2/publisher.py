@@ -128,7 +128,7 @@ LOCAL_OPTIONS = ("--host", "--port")  # options of the vLLM server that llms.txt
 # Two texts of modules that the publisher may not import: the training job needs torch and the grader needs sympy,
 # and the publisher runs with the standard library alone. Each is typed here; a test compares it with its source.
 OPTIMIZER = "adam, fresh per LoRA, betas 0.9/0.999, eps from recipe (default 1e-8), weight decay 0"  # gpu/train_job.py
-GRADER_VERSION = "math-verify-0.9.0+lenient-v1"  # envs/math_grader.py
+GRADER_VERSION = "math-verify-0.9.0+lenient-v3"  # envs/math_grader.py
 RETIRED_KING_Z_BAR = 1.5
 # A measured planning example, not a guarantee of a miner's sample.
 SAMPLING_GUIDANCE = ("With 2 rollouts per prompt, one official-head sample of 960 prompts produced 97 mixed-reward groups, a yield of about 10%; "
