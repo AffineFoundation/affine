@@ -91,9 +91,14 @@ def test_every_recorded_v1_verdict_is_matched(recorded):
         if case["id"] in v1_false_passes:
             expected = "wrong" if case["how"] == "live" else "unresolved:tail"
             assert (case["kind"], grade.code, grade.rule) == ("positive", FAIL, expected)
+    # lenient-v3 (E13) accepts 3.14 for the key pi: it is pi correctly rounded at 2 places and has 3 significant figures.
+    v3_rounded = {"202", "203"}
+    for case, grade in zip(cases, grades):
+        if str(case["id"]) in v3_rounded:
+            assert grade.code == PASS and grade.rule.endswith("E13"), (case["id"], grade)
     differ = [
         case["id"] for case, grade in zip(cases, grades)
-        if case["id"] not in v1_false_passes
+        if case["id"] not in v1_false_passes and str(case["id"]) not in v3_rounded
         and as_v1(grade) != (case["kind"], case["how"] if case["kind"] == "positive" else None)
     ]
     assert not differ, f"{len(differ)} cases differ from v1, first ids {differ[:20]}"
