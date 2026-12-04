@@ -279,7 +279,7 @@ class Controller:
             draw = self.next_alloc
             self.next_alloc += 1
             task_id, task, anchor = self.task_source.draw(draw, self.config.stream_seed, self.config.anchor_rate)
-            entry = {"task_id": task_id, "task": task, "anchor": anchor, "jobs": jobs, "results": {}}
+            entry = {"task_id": task_id, "task": task, "anchor": anchor, "jobs": jobs, "results": {}, "t0": time.time()}
             self.inflight[draw] = entry
             for job in jobs:
                 gpu, sample, model, version, generation = job
@@ -366,7 +366,16 @@ class Controller:
                 "king_gpus": list(self.engine.gpus.king_gpus), "generation": self.engine.generation,
                 "roles": {str(gpu): role for gpu, (role, _) in self.engine.gpus.roles.items()},
                 "removed": dict(self.engine.removed), "gated_out": self.engine.gated_out,
-                "kings": len(self.engine.kings), "voided_pairs": self.voided}
+                "kings": len(self.engine.kings), "voided_pairs": self.voided,
+                "head_of_line": self._head_of_line()}
+
+    def _head_of_line(self):
+        """The oldest uncommitted draw: which jobs it still waits for and for how long (commit is strictly in draw order)."""
+        entry = self.inflight.get(self.engine.draw + 1)
+        if entry is None:
+            return None
+        missing = [[job[0], job[1]] for job in entry["jobs"] if job not in entry["results"]]
+        return {"draw": self.engine.draw + 1, "age_s": round(time.time() - entry.get("t0", time.time())), "missing_gpu_sample": missing}
 
     def _start_intake(self, poll_s):
         """Queue reads and batch checks run off the scoring loop; results are handed over through a queue."""

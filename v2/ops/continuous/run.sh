@@ -5,6 +5,8 @@
 #   run.sh --supervise     full 2+6 on GPUs 0-7 under an auto-restart loop (use ctl.sh start)
 set -uo pipefail
 : "${SN120_CONT_HOME:=/root/sn120-cont}"
+# Optional non-secret settings (e.g. SN120_CONT_IRT_ID fallback); never put credentials here.
+[[ -f "$SN120_CONT_HOME/cont.env" ]] && . "$SN120_CONT_HOME/cont.env"
 : "${SN120_CONT_R2_ENV:=$SN120_CONT_HOME/secrets/r2-ro.env}"
 : "${SN120_CONT_CODE_DIGEST:=cac896e4b4c825522e57cdaa15406052f35de4074f068c6eb240f16a8db12e0b}"
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
