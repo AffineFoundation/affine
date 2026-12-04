@@ -171,7 +171,8 @@ class LiveInputs:
         """Restore completed intake identities; serving itself needs a fresh run."""
         for record in journal:
             # Only concluded batches count as served; a seat still training or serving at a restart is retried.
-            if record.kind == "seat_gated_out" or (record.kind == "seat_removed" and "batch_id" in record.data):
+            if record.kind == "seat_gated_out" or (record.kind == "seat_removed" and "batch_id" in record.data
+                                                   and record.data.get("reason") != "infra"):
                 self.served.add(record.data["batch_id"])
                 uri = f"local/frozen/{record.data['batch_id']}.json"
                 if self.local_store.exists(uri):
@@ -289,7 +290,9 @@ class ProductionBackend:
         return known.get(batch.batch_id) or getattr(batch.frozen, "reg", None) or Registration(batch.uid, batch.hotkey, 0)
 
     def _read_groups(self, raw, hotkey, params):
-        return check_batch(raw, hotkey, params, tokens=self.inputs.tokens, grader=self.inputs.grader).frozen_stages()
+        # As production (assembly._read_groups): v4 batches train by stages, older formats by groups.
+        batch = check_batch(raw, hotkey, params, tokens=self.inputs.tokens, grader=self.inputs.grader)
+        return batch.frozen_stages() if batch.format == "affine-batch-v4" else batch.groups
 
     def prepare_crown(self, model):
         record = self.models[model]

@@ -150,7 +150,8 @@ class Controller:
             (self.state_dir / "logs").mkdir(exist_ok=True)
             with open(self.state_dir / "logs" / "infra.log", "a") as handle:
                 handle.write(f"--- {self.clock()} {batch.batch_id} gpu {gpu}\n{traceback.format_exc()}\n")
-            self.journal.append("seat_removed", {"batch_id": batch.batch_id, "gpu": gpu, "reason": "infra", "error_type": type(exc).__name__}, self.clock())
+            reason = "rejected" if type(exc).__name__ == "BatchRejected" else "infra"  # the trainer's batch verdict vs our failure
+            self.journal.append("seat_removed", {"batch_id": batch.batch_id, "gpu": gpu, "reason": reason, "error_type": type(exc).__name__}, self.clock())
             self.backend.release(gpu)
             self.engine.gpus.release(gpu)
             return None
