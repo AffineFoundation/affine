@@ -21,7 +21,7 @@ from typing import Any, Mapping, Sequence
 
 from .canonical import is_sha256, to_jsonable
 from .errors import V2Error
-from .params import Params
+from .params import TRAINER_OPTION_KEYS, Params
 from .payout import paid_set, payees
 from .queue import waiting
 from .state import APPLIED, NO_DECISION, RoundRecord, State
@@ -329,6 +329,9 @@ def visible_params(params: Params) -> dict[str, Any]:
     shown.setdefault("max_stages", params.max_stages)
     recipe = dict(shown.get("recipe") or {})
     recipe.setdefault("sft_weight", params.recipe.sft_weight)
+    for key in TRAINER_OPTION_KEYS:  # a published trainer option shows its effective default
+        if params.recipe.bound(key) is not None:
+            recipe.setdefault(key, getattr(params.recipe, key))
     shown["recipe"] = recipe
     return shown
 

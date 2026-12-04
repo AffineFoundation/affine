@@ -47,7 +47,7 @@ from . import layout
 from .canonical import sha256_hex
 from .errors import BatchRejected, ConfigError, InfraError, VerifyError
 from .gpu.batch import advantages, render_prompt_ids
-from .params import Params, Recipe
+from .params import TRAINER_OPTION_KEYS, Params, Recipe
 from .seams import ObjectStore
 from .types import FrozenBatch, Registration, Verdict
 
@@ -57,7 +57,9 @@ FORMATS = (FORMAT_V1, "affine-batch-v2", "affine-batch-v3", FORMAT_V4)  # v2+ ma
 CONTROL_TOKENS = ("<|im_start|>", "<|im_end|>", "<|endoftext|>")
 _TOP_KEYS = frozenset(("version", "hotkey", "groups"))
 _V4_TOP_KEYS = frozenset(("version", "hotkey", "stages"))
-STAGE_TRAIN_KEYS = frozenset(("lora_lr", "adam_eps", "steps", "minibatches", "group_size", "sample_temperature", "sft_weight"))
+# The trainer options may go in a stage too; each still needs its published MinerBound, like every train key.
+STAGE_TRAIN_KEYS = frozenset(("lora_lr", "adam_eps", "steps", "minibatches", "group_size", "sample_temperature", "sft_weight", *TRAINER_OPTION_KEYS))
+_STAGE_TRAIN_TEXT = ", ".join(("lora_lr", "adam_eps", "steps", "minibatches", "group_size", "sample_temperature", "sft_weight", *TRAINER_OPTION_KEYS))
 _BOXED = "\\boxed"
 
 Group = tuple[str, tuple[tuple[str, float], ...]]  # (prompt, ((output, reward), ...))
@@ -137,7 +139,7 @@ RULES: dict[str, str] = {
     "nonfinite": "the file holds NaN or Infinity",
     "top_keys": "the top level is not an object with exactly version, hotkey, groups (stages for v4) and (v2+) the optional train",
     "stages": "v4 stages is not a list of 1 to max_stages objects, or a stage has wrong keys or no groups/sft",
-    "stage_train": "a v4 stage train has a key other than lora_lr, adam_eps, steps, minibatches, group_size, sample_temperature or sft_weight",
+    "stage_train": "a v4 stage train has a key other than lora_lr, adam_eps, steps, minibatches, group_size, sample_temperature, sft_weight, length_penalty, target_len, warmup_steps, lr_decay, min_lr_ratio or pack",
     "sft_keys": "an SFT trace does not have exactly the keys prompt, output",
     "version": "version is not a known format",
     "train": "train is not an object, has a key that is not settable, or has a value outside its published bound",
@@ -466,7 +468,7 @@ def _v4_stages(value: dict[str, Any], hotkey: str, params: Params, top_train: Ma
         at = f"stages[{i}]"
         _need(isinstance(stage, dict) and set(stage) <= {"train", "groups", "sft"} and bool(set(stage) & {"groups", "sft"}), "stages", f"{at} keys are train, groups, sft; groups and/or sft is required")
         train = stage.get("train", {})
-        _need(isinstance(train, dict) and set(train) <= STAGE_TRAIN_KEYS, "stage_train", f"{at}.train allows only lora_lr, adam_eps, steps, minibatches, group_size, sample_temperature, sft_weight")
+        _need(isinstance(train, dict) and set(train) <= STAGE_TRAIN_KEYS, "stage_train", f"{at}.train allows only {_STAGE_TRAIN_TEXT}")
         # Reuse the same numerical/type gate as top-level train. Only the key
         # allowlist differs; shape keys and global_norm_cap never reach it.
         _train(train, params.recipe)

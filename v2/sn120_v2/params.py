@@ -58,9 +58,15 @@ class MinerBound(Record):
     """One recipe field that a miner may set under ``train`` in the batch file.
 
     A number must be inside [``low``, ``high``], both ends included. A list
-    must be a non-empty subset of ``choices``. ``decided`` is False while the
-    bound is a placeholder that waits for a decision.
+    must be a non-empty subset of ``choices``. With ``scalar`` a value is one
+    string of ``choices`` (a str recipe field such as ``lr_decay``), never a
+    list. ``decided`` is False while the bound is a placeholder that waits for
+    a decision.
     """
+
+    # ``scalar`` came after the first published bounds. While False it is not written, so every existing bound keeps
+    # its canonical JSON and every stored recipe keeps its ``recipe_id``.
+    LEFT_OUT_AT_DEFAULT = ("scalar",)
 
     key: str  # the recipe field, and the key under "train"
     low: float = 0.0
@@ -68,9 +74,14 @@ class MinerBound(Record):
     integer: bool = False  # the number must be a whole number
     choices: tuple[str, ...] = ()
     decided: bool = False
+    scalar: bool = False  # with choices: the value is one string of choices, not a list
 
     def check(self, value: Any) -> Any:
         """Return the value to store, or raise ``BatchRejected``. A value is never clamped."""
+        if self.choices and self.scalar:
+            if not isinstance(value, str) or value not in self.choices:
+                raise BatchRejected(f"train.{self.key} must be one of {list(self.choices)}")
+            return value
         if self.choices:
             names = list(value) if isinstance(value, (list, tuple)) else []
             known = bool(names) and all(isinstance(name, str) and name in self.choices for name in names)
@@ -93,6 +104,19 @@ class MinerBound(Record):
 # the norm of the whole update.
 # PLACEHOLDER marks a bound the spec does not give. It is not a decision.
 SFT_MINER_BOUND = MinerBound("sft_weight", 0.0, 1.0, decided=True)
+
+# Optional trainer options. They are not in the default recipe: a params file publishes them as miner bounds, and a
+# recipe at their defaults trains exactly as before. ``target_len``'s top is the live train_max_output_tokens.
+LR_DECAYS = ("constant", "cosine", "linear")
+TRAINER_OPTION_MINER_BOUNDS = (
+    MinerBound("length_penalty", 0.0, 10.0, decided=True),
+    MinerBound("target_len", 1, 65536, integer=True, decided=True),
+    MinerBound("warmup_steps", 0, 1_000_000, integer=True, decided=True),
+    MinerBound("lr_decay", choices=LR_DECAYS, decided=True, scalar=True),
+    MinerBound("min_lr_ratio", 0.0, 1.0, decided=True),
+    MinerBound("pack", 0, 1, integer=True, decided=True),
+)
+TRAINER_OPTION_KEYS = tuple(bound.key for bound in TRAINER_OPTION_MINER_BOUNDS)
 
 DEFAULT_MINER_BOUNDS = (
     MinerBound("lora_lr", 1e-6, 1e-4),  # PLACEHOLDER
@@ -121,7 +145,9 @@ class Recipe(Record):
     # ``minibatches`` and ``adam_eps`` came after the first rounds. While at their defaults they are not written
     # (``canonical.to_jsonable``): a stored recipe keeps its JSON form and ``recipe_id``, and code from before the
     # fields can read it.
-    LEFT_OUT_AT_DEFAULT = ("minibatches", "adam_eps", "sft_weight")
+    # The trainer options (length shaping, learning-rate schedule, packing) follow the same rule.
+    LEFT_OUT_AT_DEFAULT = ("minibatches", "adam_eps", "sft_weight", "length_penalty", "target_len", "warmup_steps",
+                           "lr_decay", "min_lr_ratio", "pack", "pack_max_tokens")
 
     method: str = "grpo-lora"
     steps: int = 1  # passes over the whole file
@@ -133,6 +159,16 @@ class Recipe(Record):
     group_size: int = 0  # PLACEHOLDER: rollouts per GRPO group; 0 = use each prompt's rollouts as the file groups them
     sample_temperature: float = 1.0  # temperature the batch's rollouts were sampled at
     sft_weight: float = 1.0  # multiplier of each supervised trace's token-mean cross-entropy
+    # Length shaping of GRPO rewards, in training only: reward - length_penalty * max(0, L - target_len) / target_len.
+    length_penalty: float = 0.0  # 0 = off
+    target_len: int = 65536  # output tokens; no effect while length_penalty is 0
+    # Learning-rate schedule per optimizer update (gpu/schedule.py). The defaults keep lora_lr on every update.
+    warmup_steps: int = 0
+    lr_decay: str = "constant"  # one of LR_DECAYS
+    min_lr_ratio: float = 0.0  # the decay floor, as a share of lora_lr
+    # Packing: 1 runs rows in length-sorted right-padded micro-batches. Same math within float tolerance.
+    pack: int = 0
+    pack_max_tokens: int = 0  # validator-owned budget of one micro-batch, padding counted; 0 = train_max_context_tokens
     rank: int = 16
     alpha: float = 32.0
     dropout: float = 0.0
@@ -154,7 +190,8 @@ class Recipe(Record):
     @property
     def settable_fields(self) -> frozenset[str]:
         """Fields a bound may name; also the public compatibility filter's allowlist."""
-        return frozenset(f.name for f in dataclasses.fields(self)) - {"miner_bounds", "code_digest", "image_digests", "method"}
+        # ``pack_max_tokens`` is validator-owned: a miner's choice of budget could run a box out of memory.
+        return frozenset(f.name for f in dataclasses.fields(self)) - {"miner_bounds", "code_digest", "image_digests", "method", "pack_max_tokens"}
 
     def __post_init__(self) -> None:
         _need(self.steps >= 1, "recipe.steps must be at least 1")
@@ -164,6 +201,14 @@ class Recipe(Record):
         _need(math.isfinite(self.adam_eps) and self.adam_eps > 0, "recipe.adam_eps must be a finite positive number")
         _need(math.isfinite(self.sft_weight) and self.sft_weight >= 0, "recipe.sft_weight must be a finite number of at least 0")
         _need(math.isfinite(self.max_grad_norm) and self.max_grad_norm > 0, "recipe.max_grad_norm must be positive")
+        _need(isinstance(self.length_penalty, (int, float)) and math.isfinite(self.length_penalty) and self.length_penalty >= 0,
+              "recipe.length_penalty must be a finite number of at least 0")
+        _need(type(self.target_len) is int and self.target_len >= 1, "recipe.target_len must be an integer of at least 1")
+        _need(type(self.warmup_steps) is int and self.warmup_steps >= 0, "recipe.warmup_steps must be an integer of at least 0")
+        _need(self.lr_decay in LR_DECAYS, f"recipe.lr_decay must be one of {list(LR_DECAYS)}")
+        _need(isinstance(self.min_lr_ratio, (int, float)) and _unit(self.min_lr_ratio), "recipe.min_lr_ratio must be in [0, 1]")
+        _need(self.pack in (0, 1) and type(self.pack) is int, "recipe.pack must be 0 or 1")
+        _need(type(self.pack_max_tokens) is int and self.pack_max_tokens >= 0, "recipe.pack_max_tokens must be an integer of at least 0")
         cap = self.global_norm_cap
         _need(cap is None or (math.isfinite(cap) and cap > 0), "recipe.global_norm_cap must be positive, or null for no cap")
         _need(bool(self.target_modules), "recipe.target_modules must not be empty")
@@ -175,6 +220,7 @@ class Recipe(Record):
               f"miner_bounds must name distinct recipe fields; an unknown or duplicate key needs newer miner tools. Upgrade with: {MINER_UPGRADE_COMMAND}")
         for bound in self.miner_bounds:
             _need(bool(bound.choices) or bound.low <= bound.high, f"bad miner bound for {bound.key!r}")
+            _need(not bound.scalar or bool(bound.choices), f"a scalar miner bound needs choices: {bound.key!r}")
         # The high end of the miner bound is the ceiling for every file: the value of a file that sets none may not be above it.
         ceiling = self.bound("global_norm_cap")
         _need(ceiling is None or (cap is not None and cap <= ceiling.high), "recipe.global_norm_cap must not be above the high end of its miner bound")
@@ -182,6 +228,11 @@ class Recipe(Record):
     @property
     def recipe_id(self) -> str:
         return self.digest()
+
+    @property
+    def pack_budget(self) -> int:
+        """Prompt plus output tokens of one packed micro-batch, padding included."""
+        return self.pack_max_tokens or self.train_max_context_tokens
 
     def bound(self, key: str) -> MinerBound | None:
         """The bound of a miner-settable field, or None when a miner may not set ``key``."""
