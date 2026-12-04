@@ -27,6 +27,8 @@ class Batch:
     batch_sha256: str = ""
     frozen: object = dataclasses.field(default=None, compare=False)
     trained_artifact: object = dataclasses.field(default=None, compare=False)
+    # Pool task ids of this batch's own training prompts: draws on them are voided for this seat only.
+    excluded_tasks: frozenset = dataclasses.field(default=frozenset(), compare=False)
 
 
 @dataclasses.dataclass
@@ -48,6 +50,7 @@ class Seat:
     codes: list[str] = dataclasses.field(default_factory=list)
     king_codes: list[tuple[str, str]] = dataclasses.field(default_factory=list)
     anchors: list[bool] = dataclasses.field(default_factory=list)
+    excluded: int = 0  # draws voided for this seat because the task is one of its own training prompts
 
     def identity(self) -> dict:
         return {"batch_id": self.batch.batch_id, "hotkey": self.batch.hotkey, "uid": self.batch.uid,
@@ -214,6 +217,8 @@ class DecisionEngine:
         self.gpus.release(seat.gpu)
         self.removed[reason] += 1
         data = seat.identity() | {"reason": reason, "draw_range": [seat.join, seat.cursor], **facts}
+        if seat.excluded:
+            data["excluded_draws"] = seat.excluded
         self._journal("seat_removed", data)
         del self.seats[seat.batch.batch_id]
         return {"kind": "seat_removed", **data}

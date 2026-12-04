@@ -24,10 +24,12 @@ from ..gpu.trainer import LoraTrainer
 from ..headlog import apply_lora, fold_head, lora_ref
 from ..irt import verify_snapshot
 from ..params import Params
-from ..recite import PoolIndex, measure_batch
+from ..recite import PoolIndex, measure_batch, measure_rows
 from ..sampling import train_seed
 from ..store import get_record
 from ..types import Entry, EntryResult, HeadManifest, SCORED, NULL_MODEL, Draw, RoundTicket
+from .bundle import BUNDLE_FORMAT, check_bundle, data_prompts, excluded_task_ids, is_bundle, recipe_prompts, recite_rows
+from .config import ContinuousConfig
 from .controller import TaskSource
 from .engine import Batch
 from .isolation import ReadOnlyStore
@@ -66,6 +68,7 @@ class LiveInputs:
         self.intake_rejects = {}
         self.regs = {}  # batch_id -> Registration (FrozenBatch carries no registration)
         self.checked = {}  # batch_sha256 -> Batch or None (rejected); avoids re-grading on every refresh
+        self.cont = ContinuousConfig()  # replaced by the run's config (miner_code_enabled, bundle_max_bytes)
 
     def load(self, snapshot_key=layout.MINING_JSON, irt_snapshot_id=None):
         self.snapshot = json.loads(self.store.get(snapshot_key))
@@ -132,7 +135,11 @@ class LiveInputs:
         for line_row in sorted(self.snapshot["queue"]["line"], key=lambda row: row["position"]):
             position = line_row["position"]
             verdict = files.get(line_row["hotkey"], {})
-            if line_row["hotkey"] in hotkeys or line_row.get("held") or not verdict.get("file_valid") or not verdict.get("batch_sha256"):
+            # A training-code bundle is not an affine JSON file, so the public verdict says file_valid=false;
+            # with miner code enabled such a file is fetched and recognised by its content below.
+            if line_row["hotkey"] in hotkeys or line_row.get("held") or not verdict.get("batch_sha256"):
+                continue
+            if not verdict.get("file_valid") and not self.cont.miner_code_enabled:
                 continue
             row = dict(line_row, batch_sha256=verdict["batch_sha256"])
             hotkeys.add(row["hotkey"])
@@ -147,6 +154,13 @@ class LiveInputs:
             raw = self.store.get(layout.miner_object(row["hotkey"]))
             if sha256_hex(raw) != row["batch_sha256"]:
                 continue
+            if self.cont.miner_code_enabled and is_bundle(raw):
+                batch = self._intake_bundle(raw, row, position)
+                if batch is not None:
+                    yield position, raw, batch
+                continue
+            if not verdict.get("file_valid"):
+                continue
             try:
                 checked = check_batch(raw, row["hotkey"], self.params, tokens=self.tokens, grader=self.grader)
             except Exception as exc:
@@ -158,7 +172,8 @@ class LiveInputs:
             reg = Registration(row["uid"], row["hotkey"], row["registration_block"])
             frozen = frozen_batch(checked, reg, key, self.params)
             self.regs[checked.sha256] = reg
-            batch = Batch(checked.sha256, row["hotkey"], row["uid"], position, "", batch_sha256=checked.sha256, frozen=frozen)
+            batch = Batch(checked.sha256, row["hotkey"], row["uid"], position, "", batch_sha256=checked.sha256, frozen=frozen,
+                          excluded_tasks=self.exclusions(raw))
             normalized = normalized_rollouts(raw)
             if normalized is not None and normalized in self.served_rollouts:
                 self.served.add(batch.batch_id)
@@ -166,6 +181,36 @@ class LiveInputs:
             self.checked[row["batch_sha256"]] = batch
             self.by_hotkey[batch.hotkey] = batch
             yield position, raw, batch
+
+    def exclusions(self, raw, bundle=None):
+        """Pool task ids of a batch's own training prompts (recipe: as production; code: the bundle's data files)."""
+        try:
+            prompts = (data_prompts(raw, bundle, self.cont.bundle_max_bytes) if bundle is not None else recipe_prompts(raw))
+            return excluded_task_ids(prompts, getattr(self, "pool", None))
+        except Exception:  # exclusion is best-effort; a bad prompt never blocks intake
+            return frozenset()
+
+    def _bundle_batch(self, raw, hotkey, uid, position, key, registration_block=0):
+        from ..types import FrozenBatch, Registration
+        bundle = check_bundle(raw, hotkey, self.cont.bundle_max_bytes)
+        excluded = self.exclusions(raw, bundle)
+        frozen = FrozenBatch(hotkey, bundle.sha256, key, BUNDLE_FORMAT, len(excluded), 0)
+        self.regs[bundle.sha256] = Registration(uid, hotkey, registration_block)
+        return Batch(bundle.sha256, hotkey, uid, position, "", batch_sha256=bundle.sha256, frozen=frozen, excluded_tasks=excluded)
+
+    def _intake_bundle(self, raw, row, position):
+        """``affine-train-v1``: checked without running anything; trained later by the miner's code in the sandbox."""
+        key = f"local/frozen/{row['batch_sha256']}.tar"
+        try:
+            batch = self._bundle_batch(raw, row["hotkey"], row["uid"], position, key, row["registration_block"])
+        except Exception as exc:
+            self.intake_rejects[type(exc).__name__] = self.intake_rejects.get(type(exc).__name__, 0) + 1
+            return None
+        if not self.local_store.exists(key):
+            self.local_store.put(key, raw)
+        self.checked[row["batch_sha256"]] = batch
+        self.by_hotkey[batch.hotkey] = batch
+        return batch
 
     def restore(self, journal):
         """Restore completed intake identities; serving itself needs a fresh run."""
@@ -185,7 +230,13 @@ class LiveInputs:
                 batch_id = record.data["batch_id"]
                 self.served.add(batch_id)
                 uri = f"local/frozen/{batch_id}.json"
-                if self.local_store.exists(uri):
+                tar = f"local/frozen/{batch_id}.tar"
+                if not self.local_store.exists(uri) and self.local_store.exists(tar):
+                    self.by_hotkey[record.data["hotkey"]] = dataclasses.replace(
+                        self._bundle_batch(self.local_store.get(tar), record.data["hotkey"], record.data["uid"],
+                                           record.data["queue_pos"], tar),
+                        lora_hash=record.data["lora_hash"])
+                elif self.local_store.exists(uri):
                     raw = self.local_store.get(uri)
                     checked = check_batch(raw, record.data["hotkey"], self.params, tokens=self.tokens, grader=self.grader)
                     from ..types import Registration
@@ -194,13 +245,13 @@ class LiveInputs:
                     self.by_hotkey[record.data["hotkey"]] = Batch(
                         batch_id, record.data["hotkey"], record.data["uid"],
                         record.data["queue_pos"], record.data["lora_hash"],
-                        batch_sha256=batch_id, frozen=frozen,
+                        batch_sha256=batch_id, frozen=frozen, excluded_tasks=self.exclusions(raw),
                     )
 
     def mark_served(self, batch_id):
         batch = next((b for b in self.by_hotkey.values() if b.batch_id == batch_id), None)
         self.served.add(batch_id)
-        if batch is not None:
+        if batch is not None and batch.frozen.format != BUNDLE_FORMAT:
             normalized = normalized_rollouts(self.local_store.get(batch.frozen.uri))
             if normalized is not None:
                 self.served_rollouts.add(normalized)
@@ -208,8 +259,10 @@ class LiveInputs:
 
 class ProductionBackend:
     """Reuse unmodified production trainer, merge, evaluator and KL seams."""
-    def __init__(self, inputs: LiveInputs, config: BoxConfig, stream_seed="continuous-local"):
+    def __init__(self, inputs: LiveInputs, config: BoxConfig, stream_seed="continuous-local", cont_config: ContinuousConfig | None = None):
         self.inputs, self.config = inputs, config
+        self.cont = cont_config or ContinuousConfig()
+        self.journal_append = None  # set by the Controller: train_phase records of the one-hour rule
         self.local_store, self.params, self.head = inputs.local_store, inputs.params, inputs.head
         self.last_folded_head = self.head
         self.fold_error = None
@@ -219,7 +272,13 @@ class ProductionBackend:
         self.evaluator = VllmEvaluator(self.store, config, inputs.pool, inputs.grader)
         self.kl_runner = KLRunner(config, self.evaluator.resident)
         # Public head files are read through the read-only production view; every write lands below local/.
-        self.trainer = LoraTrainer(self.store, config, self._read_groups)
+        # One-hour rule: the recipe trainer (production code) and miner training code run under the same sandbox and clock.
+        from .sandbox import verify_pins
+        from .train1h import MinerCodeTrainer, SandboxedRecipeTrainer, TimedTrainer
+        self.timed = TimedTrainer(self.cont, Path(config.work_dir), emit=self._journal_phase,
+                                  pins=lambda gpu: verify_pins(self.cont, self.params, gpu=gpu, image_digest=config.image_digest))
+        self.trainer = SandboxedRecipeTrainer(self.store, config, self._read_groups, self.timed)
+        self.code_trainer = MinerCodeTrainer(self.store, config, self.cont, self.timed)
         self.models, self.by_gpu = {}, {}
         self.king_model, self.stream_seed = "null", stream_seed
         self._king_codes = []
@@ -230,6 +289,11 @@ class ProductionBackend:
 
     def mark_served(self, batch_id):
         self.inputs.mark_served(batch_id)
+
+    def _journal_phase(self, kind, data):
+        append = getattr(self, "journal_append", None)
+        if append is not None:
+            append(kind, data)
 
     def _seed_lora_cache(self, artifact):
         """The folder reads a LoRA by its public key; a locally trained LoRA is put in the verified cache instead."""
@@ -279,10 +343,24 @@ class ProductionBackend:
             if not all(store.exists(f"{artifact.prefix}/{name}") for name in artifact.files):
                 artifact = None
         if artifact is None:
-            artifact = self.trainer.train(request)
+            if getattr(batch.frozen, "format", None) == BUNDLE_FORMAT:
+                raw = store.get(batch.frozen.uri)
+                if sha256_hex(raw) != batch.batch_sha256:
+                    raise ConfigError("the frozen training bundle does not hash to its batch sha256")
+                self._timed_root(state_dir)
+                artifact = self.code_trainer.train(request, raw)
+            else:
+                self._timed_root(state_dir)
+                artifact = self.trainer.train(request)
             if hasattr(store, "put"):
                 store.put(saved, artifact.to_json())
         return dataclasses.replace(batch, lora_hash=artifact.lora_hash, trained_artifact=artifact), artifact
+
+    def _timed_root(self, state_dir):
+        timed = getattr(self, "timed", None)
+        if timed is not None and state_dir is not None:
+            timed.root = Path(state_dir)  # seats, train logs and train reports live in the run's state dir
+            timed.forbidden = (str(Path(state_dir).resolve()),)
 
     def _reg(self, batch):
         from ..types import Registration
@@ -350,7 +428,16 @@ class ProductionBackend:
             self.head = self.last_folded_head
             self.fold_error = type(exc).__name__
         self.king_model = seat.batch.batch_id
+        self._audit_exclusions(seat.batch)
         return stacked.version_id
+
+    def _audit_exclusions(self, batch):
+        """The crowned king's own-prompt task set is kept for audit only; it never changes the king's draws."""
+        try:
+            self.local_store.put(f"local/audit/king-excluded/{batch.batch_id}.json",
+                                 json.dumps({"batch_id": batch.batch_id, "task_ids": sorted(batch.excluded_tasks)}).encode())
+        except Exception:
+            pass
 
     def reset_generation(self):
         for record in self.models.values():
@@ -364,7 +451,11 @@ class ProductionBackend:
         record = self.models[batch.batch_id]
         ticket, tested = record["ticket"], record["tested"]
         raw = self.local_store.get(batch.frozen.uri)
-        report = measure_batch(raw, self.inputs.pool_index)
+        if getattr(batch.frozen, "format", None) == BUNDLE_FORMAT:
+            bundle = check_bundle(raw, batch.hotkey, self.cont.bundle_max_bytes)
+            report = measure_rows(recite_rows(raw, bundle, self.cont.bundle_max_bytes), self.inputs.pool_index)
+        else:
+            report = measure_batch(raw, self.inputs.pool_index)
         if self.params.recite_max_share > 0 and report.share > self.params.recite_max_share:
             return {"ok": False, "reasons": ["recitation_share"], "recite_share": report.share}
         result = {"ok": True, "reasons": [], "recite_share": report.share, "kl": None}

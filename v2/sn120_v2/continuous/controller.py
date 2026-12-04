@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from pathlib import Path
 
 from ..canonical import canonical_json, sha256_hex
+from ..errors import BatchRejected
 from ..journal import Journal, read_journal
 from ..params import Params
 from ..sampling import rollout_seed
@@ -88,6 +89,8 @@ class Controller:
         self.committed_total = 0
         self.started_at = clock()
         self.backend.exclusive = self.exclusive
+        # Worker threads journal training phases (one-hour rule) through the same file-locked journal.
+        self.backend.journal_append = lambda kind, data: self.journal.append(kind, data, self.clock())
         self.backend.work_dir = self.state_dir
         if hasattr(self.backend, "gpus"):
             self.backend.gpus = list(gpus)
@@ -150,8 +153,11 @@ class Controller:
             (self.state_dir / "logs").mkdir(exist_ok=True)
             with open(self.state_dir / "logs" / "infra.log", "a") as handle:
                 handle.write(f"--- {self.clock()} {batch.batch_id} gpu {gpu}\n{traceback.format_exc()}\n")
-            reason = "rejected" if type(exc).__name__ == "BatchRejected" else "infra"  # the trainer's batch verdict vs our failure
-            self.journal.append("seat_removed", {"batch_id": batch.batch_id, "gpu": gpu, "reason": reason, "error_type": type(exc).__name__}, self.clock())
+            reason = "rejected" if isinstance(exc, BatchRejected) else "infra"  # the trainer's batch verdict vs our failure
+            removed = {"batch_id": batch.batch_id, "gpu": gpu, "reason": reason, "error_type": type(exc).__name__}
+            if getattr(exc, "outcome", None):
+                removed["outcome"] = exc.outcome  # one-hour rule: timeout_no_adapter / crash / invalid_adapter
+            self.journal.append("seat_removed", removed, self.clock())
             self.backend.release(gpu)
             self.engine.gpus.release(gpu)
             return None
@@ -180,7 +186,13 @@ class Controller:
             self.engine.gpus.release(gpu)
             seat = self.engine.add_seat(batch, gpu, cursor=max(self.engine.draw, self.next_alloc - 1), recite_share=recite,
                                         lora_hash=batch.lora_hash, kl=kl, gates=gate)
-            self.journal.append("seat_serving", seat.identity() | {"head_version": head, "join": seat.join, "merged": merged, "kl": kl, "gate": gate}, self.clock())
+            self.journal.append("seat_serving", seat.identity() | {"head_version": head, "join": seat.join, "merged": merged, "kl": kl, "gate": gate,
+                                                                   "excluded_tasks": len(batch.excluded_tasks)}, self.clock())
+
+    def _mark_excluded(self, row, model, task_id):
+        seat = self.engine.seats.get(model)
+        if seat is not None and task_id in seat.batch.excluded_tasks:
+            row["excluded"] = True  # the flag is in the draw log, so replay voids the same draws
 
     def _row(self, draw, task_id, sample, model, version, gpu, score, generation, anchor):
         return {"draw": draw, "task_id": task_id, "rollout_seed": rollout_seed(self.config.stream_seed, f"{task_id}#{draw}", sample),
@@ -218,6 +230,7 @@ class Controller:
             row = self._row(draw, task_id, sample, model, version, gpu, outcome, generation, anchor)
             if isinstance(outcome, dict) and (outcome.get("error") or outcome.get("stale")):
                 row["void"] = True  # our scheduler failed, not the model: logged, never paired
+            self._mark_excluded(row, model, task_id)
             self.draw_log.append(row)
             if model == self.engine.king_model:
                 self.engine.record_king(row)
@@ -227,6 +240,10 @@ class Controller:
                        for (gpu, sample, model, version, generation), outcome in results if model == seat.batch.batch_id)
             pair = self.engine.pair_for(seat, draw)
             if pair is not None:
+                if row.get("excluded"):
+                    seat.cursor = draw + 1  # the seat trained on this task: its draw is void for this seat only
+                    seat.excluded += 1
+                    continue
                 if row.get("void") or any(king.get("void") for king in pair):
                     seat.cursor = draw + 1  # a scheduler-side failure is not evidence either way: the draw is not paired
                     self.voided += 1
@@ -335,6 +352,7 @@ class Controller:
         for job, outcome in results:
             gpu, sample, model, version, generation = job
             row = self._row(draw, task_id, sample, model, version, gpu, outcome, generation, anchor)
+            self._mark_excluded(row, model, task_id)
             self.draw_log.append(row)
             rows[job] = row
             if model == self.engine.king_model:
@@ -349,6 +367,10 @@ class Controller:
                 continue
             pair = self.engine.pair_for(seat, draw)
             if pair is not None:
+                if row.get("excluded"):
+                    seat.cursor = draw + 1  # the seat trained on this task: its draw is void for this seat only
+                    seat.excluded += 1
+                    continue
                 decisions.append(self.engine.update(seat, row, *pair))
         for seat in self.engine.signals():
             with self.exclusive():
@@ -493,9 +515,11 @@ def replay(state_dir) -> dict:
     for row in rows:
         by_draw.setdefault(row["draw"], []).append(row)
     actual = []
+    recorded_hash = start.data.get("config_hash")
     def emit(kind, data):
         if kind in ("seat_removed", "crown_continuous", "king_reset"):
-            actual.append(data | {"kind": kind})
+            # A journal written before a config key existed recorded its own hash; replay states that one.
+            actual.append(data | {"kind": kind} | ({"config_hash": recorded_hash} if recorded_hash else {}))
     engine.emit = emit
     retired = set()
     for draw, group in sorted(by_draw.items()):
@@ -510,6 +534,10 @@ def replay(state_dir) -> dict:
         for seat in list(engine.seats.values()):
             own = next((row for row in group if row["model"] == seat.batch.batch_id and row["generation"] == engine.generation), None)
             pair = engine.pair_for(seat, draw)
+            if own is not None and pair and own.get("excluded"):
+                seat.cursor = draw + 1
+                seat.excluded += 1
+                continue
             if own is not None and pair and (own.get("void") or any(king.get("void") for king in pair)):
                 seat.cursor = draw + 1
                 continue

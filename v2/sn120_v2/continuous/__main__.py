@@ -78,15 +78,19 @@ def run(args):
     (root / "current").symlink_to(segment)
     inputs = LiveInputs(_production_store(args), LocalStore(root / "objects"), root).load(args.snapshot, irt_snapshot_id=args.irt_snapshot_id)
     inputs.params, local_pin = _pin_params(inputs.params, args.image_digest, args.pin_local_install)
+    # One-hour rule: the train_cost (token-step) admission cap is replaced for continuous admission; every other rule stays.
+    inputs.params, admission_override = config.admission_params(inputs.params)
+    inputs.cont = config
     for path in previous:
         inputs.restore(read_journal(path / "journal.jsonl"))
-    backend = ProductionBackend(inputs, BoxConfig(root, args.image_digest), config.stream_seed)
+    backend = ProductionBackend(inputs, BoxConfig(root, args.image_digest), config.stream_seed, cont_config=config)
     controller = Controller(segment, config, parse_gpus(args.gpus), backend, inputs.task_source,
                             params=inputs.params, king_model="null", king_version=inputs.head.version_id)
     controller.journal.append("cont_inputs", {"params_hash_live": inputs.snapshot["params_hash"], "local_install_pin": local_pin,
                                               "image_digest": args.image_digest, "head_version": inputs.head.version_id,
                                               "irt_snapshot_id": inputs.irt_snapshot_id, "irt_snapshot_id_live": inputs.snapshot["irt_snapshot_id"],
-                                              "previous_segments": [path.name for path in previous]}, controller.clock())
+                                              "previous_segments": [path.name for path in previous],
+                                              "admission_override": admission_override}, controller.clock())
     controller.refresh = inputs.refresh  # the first queue read happens on the intake thread
     controller.stop_file = root / "STOP"  # one operator stop file for every segment
     import signal
