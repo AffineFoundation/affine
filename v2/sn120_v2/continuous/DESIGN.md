@@ -55,6 +55,69 @@ merged-base identities, gates, serving, removals, crowns and generation resets.
 Replay activates seats at their original joins, consumes raw paired rows and
 compares the full emitted removal/crown/reset stream exactly.
 
+## Training: the one-hour rule
+
+The continuous validator has no training-unit cap. Admission uses production
+`Params`, with `max_train_token_steps` replaced by
+`max_train_token_steps_override` (default 0, no cap). The replacement is made
+with `dataclasses.replace`, and the `cont_inputs` journal record holds the
+live and continuous values and both params hashes. The limit is time instead:
+each seat gets one GPU and `train_wall_s` (3600 s) of training wall clock.
+
+The clock starts at `/out/READY`, or `load_cap_s` (600 s) after the sandbox
+starts. At the deadline the seat gets SIGTERM, then after `kill_grace_s`
+(10 s) SIGKILL and a cgroup or container kill. `TimedTrainer` (`train1h.py`)
+then scores the newest COMPLETE checkpoint that passes the adapter checks
+(`adapter.py`).
+
+- Outcomes: `ok`, `timeout_scored`, `timeout_no_adapter`, `crash`,
+  `invalid_adapter`, `infra`.
+- A crash, OOM or nonzero exit before the deadline fails the seat even if an
+  adapter exists.
+- Runtime faults, pin mismatches and a failed trusted GPU probe raise
+  `InfraError`, so the batch is re-queued through the existing infra path.
+- Other failures raise `TrainFailed`, a `BatchRejected`. They are journaled
+  as `seat_removed` with reason `rejected` and the `outcome`.
+
+Each phase (stage, load, train, end) is journaled as `train_phase` with UTC
+unix times, the seed (`train_seed`, also passed as `AFFINE_SEED` and
+`/in/seed.json`), the pins, the exit code and the log size. The full per-seat
+report is `<state>/train-reports/<batch>-<seed>.json`, and the capped
+head+tail output is `<state>/train-logs/<batch>-<seed>.log`.
+
+Two paths share the sandbox and the clock:
+
+- **The recipe trainer** (`SandboxedRecipeTrainer`) is production
+  `LoraTrainer` with only `_run` replaced. The job runs as
+  `recipe_entry.py`, which calls production `train_job.train` unchanged and
+  adds `READY` and periodic checkpoints. Pins, row reading, report checks,
+  upload and the artifact are production code.
+- **Miner training code** (`MinerCodeTrainer`, `affine-train-v1` bundles,
+  `miner_code_enabled`) is described in MINER_TRAINING_CONTRACT.md. Its
+  checkpoint is re-encoded into the production LoRA layout before upload.
+
+The sandbox backends (`sandbox.py`) are:
+
+- `jail` (default): namespaces, a pivot_root, cgroup v2 and uid 65534. It
+  needs root.
+- `docker`: a pinned `repo@sha256` image with `--network none` and
+  `--cap-drop ALL`.
+- `none`: refused unless `allow_unsandboxed_for_tests`.
+
+`plan()` is a pure function, and the unit tests assert its argv, environment,
+mounts and devices. Residual risks are in SANDBOX_RISKS.md.
+
+Own-prompt exclusion: each `Batch` carries `excluded_tasks`, the pool task ids
+of its own training prompts. For a recipe file these are the GRPO and SFT
+prompts, read as production reads them; for a bundle, the declared data
+files. A draw on one of those tasks is flagged `excluded` in the draw log and
+voided for that seat only. The king and other seats still use it. The journal
+records only counts (`excluded_tasks` at serving, `excluded_draws` at
+removal). Replay reads the flag from the draw log, so it stays exact. A
+crowned king's set is written to `local/audit/king-excluded/` for audit and
+never changes its draws. A bundle's (prompt, target) rows feed the same
+recitation gate as a recipe file.
+
 ## Public output and simulation
 
 `public_summary.json` contains crowned-seat records and aggregate counts only.
