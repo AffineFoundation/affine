@@ -32,12 +32,12 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from sn120_v2 import judging, layout
-from sn120_v2.admission import Batch, Grader, HFTokens, Invalid, Tokens, check_batch, env_grader
+from sn120_v2.admission import STAGE_TRAIN_KEYS, Batch, Grader, HFTokens, Invalid, Tokens, check_batch, env_grader
 from sn120_v2.canonical import digest, sha256_hex, to_jsonable
 from sn120_v2.envs.math_pool import ENV_ID, load_pool
 from sn120_v2.errors import ConfigError, ContractError, InfraError, V2Error
 from sn120_v2.irt import draw_from_snapshot
-from sn120_v2.params import Params
+from sn120_v2.params import TRAINER_OPTION_KEYS, Params
 from sn120_v2.publisher import UPLOAD_HEADERS, miner_settable
 from sn120_v2.seams import Evaluator, ObjectStore, RoundRunner, Trainer
 from sn120_v2.types import NOT_RUN, NULL_MODEL, BoxResult, Draw, Entry, EvalChunk, EvalRequest, FrozenBatch, HeadManifest, HeadVersion, Registration, RoundTicket, check_outcomes
@@ -101,8 +101,23 @@ def bounds_text(params: Params) -> str:
              train_cost_guidance(params)]
     for row in miner_settable(params.recipe):
         status = " [decided: bound frozen into recipe_id; value is yours to set in range]" if row["decided"] else " [placeholder: bound can change; value is yours to set in range]"
-        lines.append(f"  {row['key']}: default {json.dumps(row['default'])}; allowed: {row['allowed']}{status}")
+        # A scalar choice bound (lr_decay) takes one string; this checkout's publisher.bound_text predates it.
+        allowed = "one of: " + ", ".join(row["choices"]) if row.get("scalar") else row["allowed"]
+        lines.append(f"  {row['key']}: default {json.dumps(row['default'])}; allowed: {allowed}{status}")
+    lines.append(stage_train_guidance(params))
     return "\n".join(lines)
+
+
+def stage_train_guidance(params: Params) -> str:
+    """The v4 stage allowlist, and which trainer options this recipe publishes."""
+    published = [key for key in TRAINER_OPTION_KEYS if params.recipe.bound(key) is not None]
+    text = ("v4 stage train allows only: " + ", ".join(sorted(STAGE_TRAIN_KEYS))
+            + "; each value also needs a published bound above. Each stage has a fresh Adam, so the trainer options' schedule and length shaping are per stage.")
+    if published:
+        text += " Trainer options published now: " + ", ".join(published) + " (see llms.txt section 2 for their formulas)."
+    else:
+        text += " No trainer option (" + ", ".join(TRAINER_OPTION_KEYS) + ") is published now."
+    return text
 
 
 def applied_train(params: Params, train: Mapping[str, Any]) -> dict[str, Any]:
