@@ -91,7 +91,9 @@ def bounds_text(params: Params) -> str:
              train_cost_guidance(params)]
     for row in miner_settable(params.recipe):
         status = " [decided: bound frozen into recipe_id; value is yours to set in range]" if row["decided"] else " [placeholder: bound can change; value is yours to set in range]"
-        lines.append(f"  {row['key']}: default {json.dumps(row['default'])}; allowed: {row['allowed']}{status}")
+        # A scalar choice bound (lr_decay) takes one string; this checkout's publisher.bound_text predates it.
+        allowed = "one of: " + ", ".join(row["choices"]) if row.get("scalar") else row["allowed"]
+        lines.append(f"  {row['key']}: default {json.dumps(row['default'])}; allowed: {allowed}{status}")
     return "\n".join(lines)
 
 
