@@ -11,12 +11,15 @@ clock starts when the base model and the miner's data and code are loaded:
 - **stage**: the validator prepares the seat directories, the inputs and the
   pinned runtime. This does not count toward the hour.
 - **load**: the sandbox starts and the miner's process loads the model. The
-  clock starts when the process creates `/out/READY`. If `READY` has not
-  appeared `load_cap_s` (600 s) after the sandbox started, the clock starts
-  then anyway.
-- **train**: training runs from the clock start to the deadline
-  (clock start + `train_wall_s`). The deadline is written as a UTC unix time to
-  `$AFFINE_DEADLINE_FILE` (`/run/affine/deadline`) when the clock starts.
+  clock starts when the process creates `/out/READY`, if that is within
+  `load_cap_s` (300 s). Time spent loading before READY does not count toward
+  the hour.
+- **train**: if READY arrived on time, training runs until READY + `train_wall_s`.
+  If READY takes longer than 300 s or never appears, the hour starts at 300 s
+  and the load time already used counts toward `train_wall_s`, so the deadline
+  is sandbox-start + `train_wall_s`. Stalling cannot buy extra GPU time.
+  The deadline is written as a UTC unix time to `$AFFINE_DEADLINE_FILE`
+  (`/run/affine/deadline`) when the clock starts.
 
 When the deadline is reached, the validator sends SIGTERM to every process of
 the seat. After `kill_grace_s` (10 s) it sends SIGKILL and kills the cgroup or
@@ -29,7 +32,7 @@ container. It then scores the **newest valid COMPLETE checkpoint**.
 | `timeout_no_adapter` | deadline reached with no COMPLETE checkpoint | seat fails |
 | `crash` | nonzero exit, signal, OOM (cgroup `oom_kill` or a CUDA OOM in the log), or the `/out` disk limit, before the deadline | seat fails, **even if a checkpoint exists** |
 | `invalid_adapter` | the checkpoint that would be scored fails a check below; or exit 0 with no COMPLETE checkpoint | seat fails |
-| `infra` | the sandbox runtime failed before the entrypoint ran, a runtime pin differs, or the GPU fails the trusted health probe after the run | not the miner's fault: the batch is re-queued through the infra path |
+| `infra` | the sandbox runtime failed before the entrypoint ran (jail status pipe), a runtime pin differs, or the trusted GPU probe (and, for docker 125–127, the docker-daemon check) reports a fault | not the miner's fault: the batch is re-queued, at most `max_infra_requeues` (2) times; the next infra-classed end fails the seat (`infra_limit`). The journal records `infra_requeues`. |
 
 After any outcome other than `ok`, a trusted process probes the GPU outside
 the sandbox (`nvidia-smi`, then a fresh CUDA allocation and a matmul). If the

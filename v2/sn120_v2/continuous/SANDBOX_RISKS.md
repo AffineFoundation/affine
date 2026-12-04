@@ -36,7 +36,7 @@ and what it does not.
   - docker: `--gpus device=N`.
 - **Limits.** A cgroup v2 per seat with `cpu.max`, `memory.max`,
   `memory.swap.max=0` and `pids.max`; the docker equivalents. `/out` is
-  measured every 15 s against `sandbox_disk_bytes`.
+  measured every 5 s against `sandbox_disk_bytes`.
 - **Nothing outlives the seat.**
   - At the deadline the validator sends SIGTERM to the process group,
     waits `kill_grace_s`, sends SIGKILL, then writes `cgroup.kill` (or runs
@@ -64,11 +64,17 @@ and what it does not.
 
 ## Residual risks (known, not mitigated here)
 
-1. **No seccomp filter.** The jail relies on namespaces, a dropped capability
-   set and uid 65534. Docker applies its default seccomp profile; the jail
-   applies none. A kernel exploit reachable by an unprivileged syscall
-   escapes the jail.
-   Mitigation to add: a seccomp allowlist, or gVisor/Kata for docker.
+1. **Seccomp is a default-deny allowlist, not a userspace kernel.** The jail
+   loads a libseccomp filter after setup and privilege drop (mount, ptrace,
+   bpf, unshare, setns, kexec, keyctl, perf_event_open, module load and similar
+   return EPERM). The allowlist is sized for CPython, PyTorch, CUDA and NCCL.
+   A kernel exploit in an allowed syscall still escapes the jail. A torch or
+   CUDA upgrade may need a new allowed syscall; a miss looks like a miner
+   crash (EPERM) rather than infra.
+   Docker keeps Docker's default seccomp profile plus `no-new-privileges`
+   (the plan never passes `seccomp=unconfined`).
+   Later option: gVisor or Kata, if this filter's kernel surface needs a
+   userspace kernel.
 2. **The GPU driver is shared attack surface.** The miner talks to the
    NVIDIA kernel driver through `/dev/nvidia*` ioctls. A driver bug can affect
    the host or other GPUs. GPU memory is not scrubbed between seats beyond
@@ -85,7 +91,7 @@ and what it does not.
    validator's sources (also provided on purpose in `/opt/affine/lib`), but no
    configuration or credentials. Anything secret placed inside the venv tree
    would be visible.
-6. **Disk accounting is polled.** `/out` is measured every 15 s, so a burst
+6. **Disk accounting is polled.** `/out` is measured every 5 s, so a burst
    can exceed `sandbox_disk_bytes` for up to one interval. Size the volume
    holding the state directory with headroom. `/tmp` is a size-capped tmpfs,
    but tmpfs pages count against host memory, and the cgroup memory limit
@@ -93,9 +99,11 @@ and what it does not.
 7. **Clock granularity.** `READY` is detected at the poll interval (1 s). The
    clock can therefore start up to one interval late, which gives the miner
    up to about one extra second.
-8. **Docker exit codes 125–127** from a miner process that wrote nothing are
-   indistinguishable from a daemon failure, so they re-queue as infra. A
-   miner can use this to get a free retry, never a score.
+8. **Docker exit codes 125–127** are infra only when the trusted GPU probe or
+   `docker info` also reports a fault. A healthy daemon and GPU make them a
+   miner fail, so they cannot buy a free retry by themselves. A miner who
+   can also take the GPU down still gets a re-queue, at most
+   `max_infra_requeues` (2) times; the next infra-classed end fails the batch.
 9. **No pre-flight canary.** The validator does not run a known-good job
    before each seat. Runtime drift is caught by the pins and the
    post-failure probe only.

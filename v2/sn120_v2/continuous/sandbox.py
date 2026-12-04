@@ -433,6 +433,20 @@ def verify_pins(config, params, *, gpu: int, image_digest: str, run: Runner = _r
     return pins
 
 
+
+
+def docker_daemon_ok(docker_bin: str = "docker", timeout_s: float = 15.0, *, run: Runner = _run) -> tuple[bool, dict]:
+    """Trusted check that the docker daemon itself is reachable. Used with exit codes 125–127."""
+    facts = {"docker_bin": docker_bin}
+    try:
+        info = run([docker_bin, "info"], timeout_s)
+        facts["docker_info_code"] = info.returncode
+        return info.returncode == 0, facts
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        facts["error"] = type(exc).__name__
+        return False, facts
+
+
 PROBE_CODE = (
     "import torch\n"
     "assert torch.cuda.is_available() and torch.cuda.device_count() == 1\n"

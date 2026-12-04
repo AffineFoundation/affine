@@ -6,8 +6,10 @@ same sandbox under ``TimedTrainer``:
 
     stage  - the seat directories, the inputs, the runtime pins;
     load   - the sandbox runs; the clock has not started;
-    train  - from ``/out/READY`` (or ``load_cap_s`` after the start, whichever
-             is first) to exit or the deadline = start + ``train_wall_s``.
+    train  - from ``/out/READY`` until READY + ``train_wall_s``. If READY is
+             later than ``load_cap_s`` (or never appears), the hour starts at
+             ``load_cap_s`` and the time already spent loading counts toward
+             ``train_wall_s`` (deadline = sandbox-start + ``train_wall_s``).
 
 At the deadline: SIGTERM, ``kill_grace_s``, SIGKILL, the cgroup/container
 killed; then the newest COMPLETE checkpoint that passes every adapter check
@@ -20,10 +22,13 @@ is scored. Outcomes:
     invalid_adapter    the checkpoint that would be scored fails the adapter checks (or none after exit 0)
     infra              the runtime failed to start, a pin differs, or the GPU fails the health probe
 
-``infra`` raises ``InfraError`` (the controller re-queues the batch).
+``infra`` raises ``InfraError`` (the controller re-queues the batch, up to
+``max_infra_requeues`` times; the next infra-classed end fails the batch).
 Every other non-scored outcome raises ``TrainFailed`` (a ``BatchRejected``:
 a miner verdict). After any end other than ``ok`` the GPU is probed by a
 trusted process; a failed probe turns the verdict into ``infra``.
+Docker exit codes 125–127 are infra only when that probe, or a trusted
+docker-daemon check, also reports a fault; otherwise they are a miner crash.
 """
 from __future__ import annotations
 
@@ -112,6 +117,41 @@ def default_lib(root: Path) -> Path:
     return lib
 
 
+
+
+def infra_requeue_decision(prior: int, limit: int) -> tuple[str, int]:
+    """Decide whether an infra-classed end re-queues the batch or fails it.
+
+    ``prior`` is how many infra re-queues this batch has already received.
+    At most ``limit`` re-queues are allowed, so the next end after that
+    (the ``limit + 1``-th infra-classed end) is a miner fail (``infra_limit``).
+    The returned count is what to journal as ``infra_requeues``.
+    """
+    prior = max(0, int(prior))
+    limit = max(0, int(limit))
+    if prior >= limit:
+        return "infra_limit", prior
+    return "infra", prior + 1
+
+
+def infra_requeues_from_journal(records, batch_id: str | None = None) -> dict[str, int]:
+    """The last journaled infra re-queue count per batch (only ``reason=infra`` rows)."""
+    counts: dict[str, int] = {}
+    for record in records:
+        kind = getattr(record, "kind", None) or (record.get("kind") if isinstance(record, dict) else None)
+        data = getattr(record, "data", None) or (record.get("data") if isinstance(record, dict) else None) or {}
+        if kind != "seat_removed" or data.get("reason") != "infra":
+            continue
+        bid = data.get("batch_id")
+        if not bid or (batch_id is not None and bid != batch_id):
+            continue
+        n = data.get("infra_requeues")
+        if n is None:
+            counts[bid] = counts.get(bid, 0) + 1
+        else:
+            counts[bid] = max(counts.get(bid, 0), int(n))
+    return counts
+
 class TimedTrainer:
     """Runs one seat's training in the sandbox under the one-hour clock and picks the adapter to score."""
 
@@ -120,8 +160,9 @@ class TimedTrainer:
                  pins: Callable[[int], dict] | None = None, launcher: Callable = sb.launch,
                  clock: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep,
                  poll_s: float = 1.0, python: str = sys.executable, python_roots: tuple[str, ...] | None = None,
-                 lib_dir: Path | None = None, forbidden: tuple[str, ...] = (), disk_check_s: float = 15.0,
-                 cgroup_parent: str = "/sys/fs/cgroup/affine-seats", docker_python: str = "python3"):
+                 lib_dir: Path | None = None, forbidden: tuple[str, ...] = (), disk_check_s: float | None = None,
+                 cgroup_parent: str = "/sys/fs/cgroup/affine-seats", docker_python: str = "python3",
+                 runtime_check: Callable[[], tuple[bool, dict]] | None = None):
         if config.sandbox_backend == "none" and not config.allow_unsandboxed_for_tests:
             raise InfraError("sandbox_backend none is for tests only")
         self.config, self.root = config, Path(root)
@@ -134,7 +175,9 @@ class TimedTrainer:
         self.python_roots = tuple(p for p in roots if p and p != "/")
         self.lib_dir = lib_dir
         self.forbidden = tuple(forbidden)
-        self.disk_check_s, self.cgroup_parent = disk_check_s, cgroup_parent
+        self.disk_check_s = config.disk_check_s if disk_check_s is None else disk_check_s
+        self.cgroup_parent = cgroup_parent
+        self.runtime_check = runtime_check or (lambda: sb.docker_daemon_ok())
         self._lock = threading.Lock()
         self._running: dict[str, sb.Handle] = {}
         self._closed = False
@@ -240,10 +283,13 @@ class TimedTrainer:
                 if train_start is None:
                     if os.path.lexists(ready):
                         train_start, how = now, "ready"
-                    elif now >= started + config.load_cap_s:
-                        train_start, how = started + config.load_cap_s, "load_cap"
-                    if train_start is not None:
                         deadline = train_start + config.train_wall_s
+                    elif now >= started + config.load_cap_s:
+                        # Stalling past the load cap never extends the GPU budget:
+                        # the hour already includes the time spent loading.
+                        train_start, how = started + config.load_cap_s, "load_cap"
+                        deadline = started + config.train_wall_s
+                    if train_start is not None:
                         _write_atomic(dirs["run"] / "deadline", f"{deadline:.3f}\n".encode())
                         report.update(train_start=train_start, deadline=deadline, clock_start=how)
                         self._phase(label, "train", report, clock_start=how, deadline_unix=deadline)
@@ -274,7 +320,9 @@ class TimedTrainer:
         report.update(facts, exit_code=code, timed_out=timed_out, ended_run_at=ended,
                       train_s=(min(ended, deadline) - train_start) if train_start is not None else 0.0,
                       oom_kills=handle.oom_kills())
-        if not timed_out and handle.setup_failed(code) and self._runtime_fault(plan, code, dirs["out"]):
+        # Jail setup failures are trusted (status pipe). Docker 125–127 are not:
+        # only a failed GPU probe or a failed docker-daemon check makes them infra.
+        if not timed_out and handle.setup_failed(code) and handle.plan.backend != "docker":
             raise InfraError(f"the {plan.backend} sandbox runtime failed (exit {code})")
         result = None
         if read_result:
@@ -287,8 +335,12 @@ class TimedTrainer:
         if outcome != "ok":
             healthy, probe = self.probe(gpu)
             report["probe"] = probe
-            if not healthy:
-                raise InfraError("the GPU failed the health probe after training")
+            runtime_ok, runtime = True, {}
+            if handle.plan.backend == "docker" and code in sb.DOCKER_RUNTIME_CODES:
+                runtime_ok, runtime = self.runtime_check()
+                report["runtime_check"] = runtime
+            if not healthy or not runtime_ok:
+                raise InfraError("the GPU or the sandbox runtime failed the trusted check after training")
         report.update(outcome=outcome, detail=detail, ckpt=ckpt,
                       step_norm=checked.step_norm if checked else None,
                       adapter={"rank": checked.rank, "alpha": checked.alpha, "target_modules": list(checked.target_modules),
@@ -297,10 +349,8 @@ class TimedTrainer:
 
     @staticmethod
     def _runtime_fault(plan: sb.Plan, code, out: Path) -> bool:
-        if plan.backend == "jail":
-            return True  # only this code writes the status pipe
-        # docker: 125/126/127 also end a miner process that exits with them; count them as ours only if nothing ran.
-        return not os.path.lexists(out / "READY") and not complete_checkpoints(out)
+        """Jail setup failures are ours. Docker 125–127 are not decided here; see the trusted checks."""
+        return plan.backend == "jail"
 
     def _verdict(self, code, timed_out, disk_hit, handle, log_path, out, recipe, model_dir, base_hash, dest):
         if disk_hit:

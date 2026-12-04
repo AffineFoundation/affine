@@ -119,18 +119,21 @@ class FakeHandle:
 
 
 def make_timed(tmp_path, script, *, config=None, clock=None, probe=(True, {"gpu_class": "FAKE"}), events=None, handles=None,
-               **handle_kw):
+               plan_backend=None, runtime_check=(True, {"docker_info_code": 0}), **handle_kw):
     clock = clock or Clock()
     events = events if events is not None else []
     handles = handles if handles is not None else []
 
     def launcher(plan, sink):
+        if plan_backend is not None:
+            plan = dataclasses.replace(plan, backend=plan_backend)
         handle = FakeHandle(plan, sink, clock, script, **handle_kw)
         handles.append(handle)
         return handle
     timed = TimedTrainer(config or cont(), tmp_path / "timed", emit=lambda kind, data: events.append((kind, data)),
                          probe=lambda gpu: probe, pins=lambda gpu: {"backend": "none", "torch": "x"}, launcher=launcher,
-                         clock=clock, sleep=clock.sleep, poll_s=1.0, lib_dir=tmp_path / "lib")
+                         clock=clock, sleep=clock.sleep, poll_s=1.0, lib_dir=tmp_path / "lib",
+                         runtime_check=lambda: runtime_check)
     return timed, clock, events, handles
 
 
@@ -155,7 +158,8 @@ def test_cap_override_replaces_only_the_token_step_cap():
 
 def test_config_defaults_and_refusals():
     default = ContinuousConfig()
-    assert (default.train_wall_s, default.load_cap_s, default.sandbox_backend) == (3600, 600, "jail")
+    assert (default.train_wall_s, default.load_cap_s, default.sandbox_backend) == (3600, 300, "jail")
+    assert default.disk_check_s == 5.0 and default.max_infra_requeues == 2
     assert default.bundle_max_bytes == 512 * 1024 ** 2 and default.train_log_max_bytes == 64 * 1024 ** 2
     assert default.max_train_token_steps_override == 0 and default.miner_code_enabled
     with pytest.raises(ValueError):
@@ -208,7 +212,8 @@ def test_load_cap_starts_the_clock_without_ready(tmp_path, model_dir):
     start = clock()
     run = run_seat(timed, model_dir, tmp_path)
     assert run.report["clock_start"] == "load_cap"
-    assert run.report["train_start"] == start + 20 and run.report["deadline"] == start + 120
+    assert run.report["train_start"] == start + 20
+    assert run.report["deadline"] == start + 100  # load time counts toward the hour
 
 
 def test_timeout_scores_newest_complete_and_ignores_tmp_and_incomplete(tmp_path, model_dir):
@@ -287,18 +292,31 @@ def test_runtime_setup_failure_is_infra(tmp_path, model_dir):
         run_seat(timed, model_dir, tmp_path)
 
 
-def test_docker_runtime_codes_after_the_miner_ran_are_the_miners(tmp_path, model_dir):
+def test_docker_125_with_healthy_checks_is_a_miner_crash(tmp_path, model_dir):
     def script(h, elapsed):
-        (h.out / "READY").write_text("x")
+        write_ckpt(h.out, 1)
         h.exit_with(125)
-    timed, _, _, handles = make_timed(tmp_path, script, setup_failed=True)
-    plan = sb.Plan("docker", (), {}, (), (), {}, "none", "", 1, "/in")
-    assert TimedTrainer._runtime_fault(plan, 125, tmp_path / "nothing")  # nothing ran: ours
-    out = tmp_path / "ran"
-    (out).mkdir()
-    (out / "READY").write_text("x")
-    assert not TimedTrainer._runtime_fault(plan, 125, out)  # the miner reached READY: its own exit code
-    assert TimedTrainer._runtime_fault(dataclasses.replace(plan, backend="jail"), 1, out)
+    timed, _, _, _ = make_timed(tmp_path, script, setup_failed=True, plan_backend="docker",
+                                runtime_check=(True, {"docker_info_code": 0}))
+    run = run_seat(timed, model_dir, tmp_path)
+    assert (run.outcome, run.detail, run.ckpt) == ("crash", "exit 125", None)
+    assert run.report["runtime_check"] == {"docker_info_code": 0}
+
+
+def test_docker_125_with_failed_probe_is_infra(tmp_path, model_dir):
+    timed, _, events, _ = make_timed(tmp_path, lambda h, e: h.exit_with(125), setup_failed=True, plan_backend="docker",
+                                     probe=(False, {"torch_code": 1}), runtime_check=(True, {"docker_info_code": 0}))
+    with pytest.raises(InfraError):
+        run_seat(timed, model_dir, tmp_path)
+    assert events[-1][1]["outcome"] == "infra"
+
+
+def test_docker_125_with_failed_daemon_check_is_infra(tmp_path, model_dir):
+    timed, _, events, _ = make_timed(tmp_path, lambda h, e: h.exit_with(126), setup_failed=True, plan_backend="docker",
+                                     runtime_check=(False, {"docker_info_code": 1}))
+    with pytest.raises(InfraError):
+        run_seat(timed, model_dir, tmp_path)
+    assert events[-1][1]["outcome"] == "infra"
 
 
 def test_disk_limit_is_a_crash(tmp_path, model_dir):
@@ -525,6 +543,7 @@ def test_docker_plan_flags_and_env_by_name(tmp_path):
     assert plan.env["CUDA_VISIBLE_DEVICES"] == "0" and plan.env["AFFINE_SEED"] == "11" and plan.env["AFFINE_OUT"] == "/out"
     assert argv[-5:] == ["repo/img@sha256:" + "a" * 64, "/usr/bin/python3", "-s", "-m", "pkg.train"]
     assert not any("docker.sock" in a for a in argv)
+    assert not any("unconfined" in a for a in argv)  # default docker seccomp stays on
     with pytest.raises(ConfigError):
         sb.plan(spec(tmp_path, "docker", image="repo/img:latest"))
 
@@ -909,3 +928,132 @@ def test_jail_smoke(tmp_path, model_dir):
                     prepare_in=lambda d: None, recipe=Recipe(), base_hash="h", dest=tmp_path / "d")
     log = Path(run.report["log"]).read_text(errors="replace")
     assert run.outcome == "invalid_adapter" and run.exit_code == 0, log  # exit 0, no checkpoint
+
+# ---------------------------------------------------------------- AFF-91 follow-up: load counts, re-queue limit, seccomp, disk interval
+
+
+def test_late_ready_counts_load_toward_the_hour(tmp_path, model_dir):
+    def script(h, elapsed):
+        if elapsed >= 40:
+            (h.out / "READY").write_text("x")
+            write_ckpt(h.out, 1)
+            h.exit_with(0)
+    timed, clock, _, _ = make_timed(tmp_path, script)
+    start = clock()
+    run = run_seat(timed, model_dir, tmp_path)
+    assert run.report["clock_start"] == "load_cap"
+    assert run.report["train_start"] == start + 20
+    assert run.report["deadline"] == start + 100
+    assert run.outcome == "ok"
+
+
+def test_on_time_ready_does_not_count_load(tmp_path, model_dir):
+    # READY inside the load cap: the hour starts at READY, not at sandbox start.
+    def script(h, elapsed):
+        if elapsed >= 5 and not (h.out / "READY").exists():
+            (h.out / "READY").write_text("x")
+        if elapsed >= 20:
+            write_ckpt(h.out, 1)
+            h.exit_with(0)
+    timed, clock, _, _ = make_timed(tmp_path, script)
+    start = clock()
+    run = run_seat(timed, model_dir, tmp_path)
+    assert run.report["clock_start"] == "ready"
+    assert run.report["deadline"] == pytest.approx(start + 6 + 100)
+
+
+def test_disk_check_default_is_five_seconds(tmp_path):
+    assert ContinuousConfig().disk_check_s == 5.0
+    timed = TimedTrainer(cont(), tmp_path, pins=lambda gpu: {}, probe=lambda gpu: (True, {}),
+                         launcher=lambda p, s: None, lib_dir=tmp_path / "lib")
+    assert timed.disk_check_s == 5.0
+
+
+def test_infra_requeue_decision_and_journal_count():
+    from sn120_v2.continuous.train1h import infra_requeue_decision, infra_requeues_from_journal
+    assert infra_requeue_decision(0, 2) == ("infra", 1)
+    assert infra_requeue_decision(1, 2) == ("infra", 2)
+    assert infra_requeue_decision(2, 2) == ("infra_limit", 2)
+    assert infra_requeue_decision(5, 2) == ("infra_limit", 5)
+
+    class Rec:
+        def __init__(self, kind, data):
+            self.kind, self.data = kind, data
+    records = [
+        Rec("seat_removed", {"batch_id": "A", "reason": "infra", "infra_requeues": 1}),
+        Rec("seat_removed", {"batch_id": "A", "reason": "infra", "infra_requeues": 2}),
+        Rec("seat_removed", {"batch_id": "B", "reason": "rejected"}),
+        Rec("seat_removed", {"batch_id": "C", "reason": "infra"}),  # missing count: counted as one
+        Rec("seat_removed", {"batch_id": "A", "reason": "infra_limit", "infra_requeues": 2}),
+    ]
+    assert infra_requeues_from_journal(records) == {"A": 2, "C": 1}
+    assert infra_requeues_from_journal(records, "A") == {"A": 2}
+
+
+def test_third_infra_end_fails_the_batch(tmp_path):
+    from sn120_v2.continuous.controller import Controller
+    from sn120_v2.continuous.engine import Batch
+    from sn120_v2.errors import InfraError
+    from test_continuous import Source, config as engine_config
+
+    served = []
+
+    class Boom:
+        exclusive = None
+        def train(self, batch, gpu, head, state):
+            raise InfraError("synthetic gpu death")
+        def release(self, gpu):
+            pass
+        def close(self):
+            pass
+        def serve_initial(self, *args, **kwargs):
+            pass
+        def mark_served(self, batch_id):
+            served.append(batch_id)
+
+    controller = Controller(tmp_path / "ctrl", engine_config(task_cap=64, king_gpus=1, seat_gpus=1), list(range(2)), Boom(), Source(), params=None)
+    batch = Batch("batch-x", "hk", 1, 0, "")
+    for _ in range(3):
+        controller._train(batch, 0, "head")
+    removed = []
+    for line in (tmp_path / "ctrl" / "journal.jsonl").read_text().splitlines():
+        ev = json.loads(line)
+        if ev.get("kind") == "seat_removed":
+            removed.append(ev["data"])
+    assert [r["reason"] for r in removed] == ["infra", "infra", "infra_limit"]
+    assert [r["infra_requeues"] for r in removed] == [1, 2, 2]
+    assert served == ["batch-x"]
+
+
+def test_seccomp_allowlist_excludes_dangerous_syscalls():
+    from sn120_v2.continuous import seccomp
+    for name in ("mount", "umount2", "ptrace", "kexec_load", "bpf", "unshare", "setns", "keyctl", "perf_event_open",
+                 "init_module", "reboot", "userfaultfd", "io_uring_setup", "pivot_root"):
+        assert name in seccomp.DENIED and name not in seccomp.ALLOWED
+    for name in ("mmap", "ioctl", "clone", "futex", "socket", "connect", "epoll_wait", "memfd_create", "prctl",
+                 "clock_gettime", "read", "write", "exit_group"):
+        assert name in seccomp.ALLOWED
+    assert seccomp.DENIED.isdisjoint(seccomp.ALLOWED)
+    present = set(seccomp.denied_on_this_arch())
+    assert {"mount", "ptrace", "bpf", "unshare", "setns", "keyctl", "perf_event_open"} <= present
+
+
+def test_seccomp_blocks_denied_syscalls_in_a_child():
+    from sn120_v2.continuous import seccomp
+    code = textwrap.dedent("""
+        import ctypes, errno, sys
+        sys.path.insert(0, sys.argv[1])
+        from sn120_v2.continuous.seccomp import apply, resolve_name, _lib
+        apply()
+        lib = ctypes.CDLL(None, use_errno=True)
+        lib.syscall.restype = ctypes.c_long
+        nr = resolve_name("ptrace", _lib())
+        ctypes.set_errno(0)
+        rc = lib.syscall(nr, 0, 0, 0, 0)
+        err = ctypes.get_errno()
+        print(rc, err)
+        sys.exit(0 if rc == -1 and err == errno.EPERM else 2)
+    """)
+    proc = subprocess.run([sys.executable, "-s", "-c", code, str(Path(__file__).resolve().parents[1])],
+                          capture_output=True, text=True, timeout=15)
+    assert proc.returncode == 0, proc.stdout + proc.stderr

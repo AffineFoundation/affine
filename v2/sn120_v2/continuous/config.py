@@ -38,8 +38,10 @@ class ContinuousConfig:
     inflight_per_gpu: int = 256
     poll_s: float = 120.0
     # One-hour training rule (TRAINING section of DESIGN.md, MINER_TRAINING_CONTRACT.md).
-    train_wall_s: int = 3600  # training wall clock per seat, from READY (or load_cap_s) to the hard kill
-    load_cap_s: int = 600  # longest wait for /out/READY after the sandbox starts; the clock then starts anyway
+    train_wall_s: int = 3600  # training wall clock per seat, from READY; late load counts toward this
+    load_cap_s: int = 300  # longest wait for /out/READY before the hour starts anyway (late load counts toward the hour)
+    disk_check_s: float = 5.0  # how often /out is measured against sandbox_disk_bytes
+    max_infra_requeues: int = 2  # infra ends that re-queue a batch; the next infra-classed end fails it
     kill_grace_s: float = 10.0  # SIGTERM to SIGKILL at the deadline
     bundle_max_bytes: int = 512 * 1024 * 1024  # data + code, uncompressed
     train_log_max_bytes: int = 64 * 1024 * 1024  # head + tail of the sandbox output
@@ -75,6 +77,8 @@ class ContinuousConfig:
             raise ValueError("invalid stream configuration")
         if self.train_wall_s < 1 or self.load_cap_s < 0 or self.kill_grace_s < 0 or self.probe_timeout_s <= 0:
             raise ValueError("invalid training clock")
+        if self.disk_check_s <= 0 or self.max_infra_requeues < 0:
+            raise ValueError("invalid disk_check_s or max_infra_requeues")
         if min(self.bundle_max_bytes, self.train_log_max_bytes, self.sandbox_cpus, self.sandbox_mem_bytes,
                self.sandbox_disk_bytes, self.sandbox_pids) < 1 or self.recipe_ckpt_min_interval_s < 0:
             raise ValueError("sandbox limits must be positive")

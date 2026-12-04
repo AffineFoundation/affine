@@ -18,6 +18,7 @@ from ..params import Params
 from ..sampling import rollout_seed
 from ..store import LocalStore
 from .config import ContinuousConfig
+from .train1h import infra_requeue_decision, infra_requeues_from_journal
 from .engine import Batch, DecisionEngine
 from .isolation import ReadOnlyStore, assert_no_wallet
 from .logs import DrawLog, read_draws
@@ -94,8 +95,11 @@ class Controller:
         self.backend.work_dir = self.state_dir
         if hasattr(self.backend, "gpus"):
             self.backend.gpus = list(gpus)
+        journal_path = self.state_dir / "journal.jsonl"
+        existing = read_journal(journal_path) if journal_path.exists() else []
+        self.infra_requeues = infra_requeues_from_journal(existing)
         if hasattr(self.backend, "restore_journal"):
-            self.backend.restore_journal(read_journal(self.state_dir / "journal.jsonl"))
+            self.backend.restore_journal(existing)
         for gpu in self.engine.gpus.king_gpus:
             self.backend.serve_initial(gpu, king_model, self.state_dir)
 
@@ -153,11 +157,21 @@ class Controller:
             (self.state_dir / "logs").mkdir(exist_ok=True)
             with open(self.state_dir / "logs" / "infra.log", "a") as handle:
                 handle.write(f"--- {self.clock()} {batch.batch_id} gpu {gpu}\n{traceback.format_exc()}\n")
-            reason = "rejected" if isinstance(exc, BatchRejected) else "infra"  # the trainer's batch verdict vs our failure
-            removed = {"batch_id": batch.batch_id, "gpu": gpu, "reason": reason, "error_type": type(exc).__name__}
+            if isinstance(exc, BatchRejected):
+                reason = "rejected"
+                requeues = self.infra_requeues.get(batch.batch_id, 0)
+            else:
+                reason, requeues = infra_requeue_decision(self.infra_requeues.get(batch.batch_id, 0),
+                                                          self.config.max_infra_requeues)
+                if reason == "infra":
+                    self.infra_requeues[batch.batch_id] = requeues
+            removed = {"batch_id": batch.batch_id, "gpu": gpu, "reason": reason, "error_type": type(exc).__name__,
+                       "infra_requeues": requeues}
             if getattr(exc, "outcome", None):
                 removed["outcome"] = exc.outcome  # one-hour rule: timeout_no_adapter / crash / invalid_adapter
             self.journal.append("seat_removed", removed, self.clock())
+            if reason != "infra" and hasattr(self.backend, "mark_served"):
+                self.backend.mark_served(batch.batch_id)
             self.backend.release(gpu)
             self.engine.gpus.release(gpu)
             return None

@@ -135,6 +135,12 @@ def drop_privileges(uid: int) -> None:
     _check(_libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), "no_new_privs")
     if os.geteuid() == 0 or os.getuid() == 0:
         raise SetupError("still root")
+    # After setup: the miner cannot mount, ptrace, unshare, setns, bpf, ...
+    from .seccomp import apply as apply_seccomp
+    try:
+        apply_seccomp()
+    except RuntimeError as exc:
+        raise SetupError(f"seccomp: {exc}") from exc
 
 
 def _write(fd: int, data: bytes) -> None:

@@ -64,20 +64,29 @@ with `dataclasses.replace`, and the `cont_inputs` journal record holds the
 live and continuous values and both params hashes. The limit is time instead:
 each seat gets one GPU and `train_wall_s` (3600 s) of training wall clock.
 
-The clock starts at `/out/READY`, or `load_cap_s` (600 s) after the sandbox
-starts. At the deadline the seat gets SIGTERM, then after `kill_grace_s`
-(10 s) SIGKILL and a cgroup or container kill. `TimedTrainer` (`train1h.py`)
-then scores the newest COMPLETE checkpoint that passes the adapter checks
-(`adapter.py`).
+The clock starts at `/out/READY` if it appears within `load_cap_s` (300 s).
+If READY is later than that, or never appears, the hour starts at 300 s and
+the time already spent loading counts toward `train_wall_s`, so the deadline
+is sandbox-start + 3600 s. At the deadline the seat gets SIGTERM, then after
+`kill_grace_s` (10 s) SIGKILL and a cgroup or container kill. `TimedTrainer`
+(`train1h.py`) then scores the newest COMPLETE checkpoint that passes the
+adapter checks (`adapter.py`). `/out` is measured against the disk limit
+every `disk_check_s` (5 s).
 
 - Outcomes: `ok`, `timeout_scored`, `timeout_no_adapter`, `crash`,
   `invalid_adapter`, `infra`.
 - A crash, OOM or nonzero exit before the deadline fails the seat even if an
   adapter exists.
 - Runtime faults, pin mismatches and a failed trusted GPU probe raise
-  `InfraError`, so the batch is re-queued through the existing infra path.
+  `InfraError`. Docker exit codes 125–127 are infra only when that probe or
+  a trusted `docker info` check also reports a fault. A batch is re-queued
+  at most `max_infra_requeues` (2) times; the next infra-classed end fails
+  it (`infra_limit`). The journal records `infra_requeues`.
 - Other failures raise `TrainFailed`, a `BatchRejected`. They are journaled
   as `seat_removed` with reason `rejected` and the `outcome`.
+- The jail loads a default-deny seccomp allowlist after setup (see
+  `seccomp.py` and SANDBOX_RISKS.md). Docker keeps its default seccomp
+  profile and `no-new-privileges`.
 
 Each phase (stage, load, train, end) is journaled as `train_phase` with UTC
 unix times, the seed (`train_seed`, also passed as `AFFINE_SEED` and

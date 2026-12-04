@@ -22,8 +22,10 @@ request_timeout_s = 300.0
 repair_on_reset = false
 # One-hour training rule (sn120_v2/continuous/MINER_TRAINING_CONTRACT.md)
 train_wall_s = 3600
-load_cap_s = 600
+load_cap_s = 300
 kill_grace_s = 10.0
+disk_check_s = 5.0
+max_infra_requeues = 2
 bundle_max_bytes = 536870912
 train_log_max_bytes = 67108864
 sandbox_backend = "jail"  # jail | docker | none (tests only)
