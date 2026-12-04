@@ -162,7 +162,7 @@ class Recipe(Record):
         _need(self.rank >= 1, "recipe.rank must be at least 1")
         _need(math.isfinite(self.lora_lr) and self.lora_lr > 0, "recipe.lora_lr must be a positive number")
         _need(math.isfinite(self.adam_eps) and self.adam_eps > 0, "recipe.adam_eps must be a finite positive number")
-        _need(_unit(self.sft_weight), "recipe.sft_weight must be in [0, 1]")
+        _need(math.isfinite(self.sft_weight) and self.sft_weight >= 0, "recipe.sft_weight must be a finite number of at least 0")
         _need(math.isfinite(self.max_grad_norm) and self.max_grad_norm > 0, "recipe.max_grad_norm must be positive")
         cap = self.global_norm_cap
         _need(cap is None or (math.isfinite(cap) and cap > 0), "recipe.global_norm_cap must be positive, or null for no cap")
