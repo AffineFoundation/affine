@@ -79,6 +79,8 @@ def main() -> None:
     if not devices:
         raise SystemExit("no GPU is visible")
     gpus = [device for device in devices if device != "cpu"]  # the cpu runs only check this script
+    if gpus:
+        torch.cuda.init()  # an explicit --devices skips device_count(); the peak-memory reset needs a CUDA context
     stages = synthetic_stages(args.rows, args.max_len, args.seed)
     options = dict(steps=args.steps, warmup_steps=1, lr_decay="cosine", min_lr_ratio=0.1, length_penalty=0.5, target_len=max(1, args.max_len // 2))
     out = Path(args.out_dir)
