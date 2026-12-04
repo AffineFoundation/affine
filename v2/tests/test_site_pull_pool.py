@@ -22,12 +22,15 @@ def test_layout_key_accepts_exact_pool_keys_and_refuses_unknowns():
     pull = pull_module()
     fixed = (layout.RESERVE_MANIFEST, layout.RESERVE_WITHDRAWN, layout.RETIRED_POOL, layout.RETIRED_TASKS, layout.POOL_SUMMARY)
     dynamic = (layout.reserve_shard("0001-set.jsonl", "a" * 64), layout.active_pool("b" * 64),
-               layout.pool_rotation("r000066"), layout.pool_rotation_state("c" * 64), layout.pool_ranking("r000066"))
+               layout.pool_rotation("r000066"), layout.pool_rotation_state("c" * 64), layout.pool_ranking("r000066"),
+               layout.pool_guard("d" * 64))
     assert all(pull.layout_key(key) and pull.mine(key) for key in (*fixed, *dynamic))
     bad = ("public/pool/other.json", "public/pool/reserve/other.json", "public/pool/reserve/shards/deep/x.jsonl",
            "public/pool/reserve/shards/0001-set.jsonl.jsonl", "public/pool/reserve/shards/0001-set.bad.jsonl",
            "public/pool/active/not-sha/deep.json", "public/pool/rotation/r000066/extra.json",
-           "public/pool/state/bad.json", "public/pool/active/../x.json", "public/pool/ranking/r1.json", "public/pool/ranking/other.json")
+           "public/pool/state/bad.json", "public/pool/active/../x.json", "public/pool/ranking/r1.json", "public/pool/ranking/other.json",
+           f"public/pool/guard/{'d' * 64}.json", f"public/pool/guard/{'d' * 63}.jsonl",
+           f"public/pool/guard/{'g' * 64}.jsonl", f"public/pool/guard/{'d' * 64}/other.jsonl")
     assert not any(pull.layout_key(key) for key in bad)
 
 
@@ -91,6 +94,78 @@ def test_open_round_pool_uses_mining_view_and_mirrors_ranking_and_summary(tmp_pa
     (tmp_path / "missing-round" / layout.MINING_JSON).write_bytes(canonical_json({"round": {"round_id": "r000071"}, "history": [], "kings": []}))
     second.pool()
     assert second.problems == [] and not (tmp_path / "missing-round" / layout.pool_ranking(rid)).exists()
+
+
+def test_open_round_pool_mirrors_verified_guard_ledger_only(tmp_path):
+    store = LocalStore(tmp_path / "store")
+    site = tmp_path / "site"
+    rid = "r000070"
+    active, state = "a" * 64, "b" * 64
+    raw = (b'{"id":"omni:1","content_sha":"' + b"c" * 64 +
+           b'","verdict":"pass","category":"safe","guard_version":"v1","added_at":"2026-12-04"}\n')
+    sha = hashlib.sha256(raw).hexdigest()
+    key = layout.pool_guard(sha)
+    store.put(layout.pool_rotation(rid), canonical_json({"round_id": rid}))
+    store.put(layout.active_pool(active), canonical_json(["new:1"]))
+    store.put(layout.pool_rotation_state(state), canonical_json({"round_id": rid}))
+    store.put(key, raw)
+    doc = {"history": [], "kings": [], "round": {"round_id": rid, "irt_snapshot_id": "irt-one",
+           "pool": {"active_sha": active, "state_sha": state, "guard_ledger_sha": sha}}}
+    (site / layout.MINING_JSON).parent.mkdir(parents=True)
+    (site / layout.MINING_JSON).write_bytes(canonical_json(doc))
+    pull = pull_module().Pull(store, site, 123)
+    pull.pool()
+    assert not store.exists(layout.round_file(rid))
+    assert (site / key).read_bytes() == raw
+
+    store.put(key, b"tampered")
+    bad_site = tmp_path / "bad"
+    (bad_site / layout.MINING_JSON).parent.mkdir(parents=True)
+    (bad_site / layout.MINING_JSON).write_bytes(canonical_json(doc))
+    bad = pull_module().Pull(store, bad_site, 124)
+    bad.pool()
+    assert not (bad_site / key).exists()
+    assert any("does not match guard_ledger_sha" in note for note in bad.notes)
+    for other in (layout.pool_rotation(rid), layout.active_pool(active), layout.pool_rotation_state(state)):
+        assert (bad_site / other).read_bytes() == store.get(other)
+
+    store.delete(key)
+    missing_site = tmp_path / "missing"
+    (missing_site / layout.MINING_JSON).parent.mkdir(parents=True)
+    (missing_site / layout.MINING_JSON).write_bytes(canonical_json(doc))
+    missing = pull_module().Pull(store, missing_site, 125)
+    missing.pool()
+    assert not (missing_site / key).exists()
+    assert any("is not in the store yet" in note for note in missing.notes)
+    for other in (layout.pool_rotation(rid), layout.active_pool(active), layout.pool_rotation_state(state)):
+        assert (missing_site / other).read_bytes() == store.get(other)
+
+
+def test_pool_guard_honors_max_file_size_and_is_not_trimmed(tmp_path):
+    store = LocalStore(tmp_path / "store")
+    site = tmp_path / "site"
+    rid = "r000071"
+    raw = b'{"id":"omni:1"}\n'
+    sha = hashlib.sha256(raw).hexdigest()
+    key = layout.pool_guard(sha)
+    store.put(layout.pool_rotation(rid), canonical_json({"round_id": rid}))
+    store.put(key, raw)
+    doc = {"history": [], "kings": [], "round": {"round_id": rid, "pool": {"guard_ledger_sha": sha}}}
+    (site / layout.MINING_JSON).parent.mkdir(parents=True)
+    (site / layout.MINING_JSON).write_bytes(canonical_json(doc))
+    oversized = pull_module().Pull(store, site, 123, max_bytes=len(raw) - 1)
+    oversized.pool()
+    assert not (site / key).exists()
+    assert any("above --max-file-mb" in note for note in oversized.notes)
+    assert (site / layout.pool_rotation(rid)).is_file()
+
+    first = pull_module().Pull(store, site, 124)
+    first.pool()
+    assert (site / key).read_bytes() == raw
+    (site / layout.MINING_JSON).write_bytes(canonical_json({"history": [], "kings": [], "round": None}))
+    second = pull_module().Pull(store, site, 125)
+    second.pool()
+    assert (site / key).read_bytes() == raw and key in second.owned
 
 
 def test_old_rotation_decision_trims_but_content_addressed_artifacts_stay(tmp_path):

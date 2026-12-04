@@ -91,6 +91,7 @@ POOL_ACTIVE, POOL_ROTATION, POOL_STATE, POOL_RANKING = (make("x").partition("x")
     layout.active_pool, layout.pool_rotation, layout.pool_rotation_state, layout.pool_ranking,
 ))
 POOL_SHARDS = "public/pool/reserve/shards/"
+POOL_GUARD = layout.pool_guard("x").partition("x")[0]
 ROLLOUT_INDEX = layout.ROLLOUT_INDEX  # the one adoptable hand-written path
 BACKFILL_INDEX = "public/rollouts/backfill_index.json"  # never read from the store, never owned
 ROLLOUT_INDEX_SCHEMA = "sn120-v2-rollouts-index-2"
@@ -159,6 +160,9 @@ def layout_key(key: str) -> bool:
                 return bool(SHA256.fullmatch(part)) and key == layout.pool_rotation_state(part)
             if key.startswith(POOL_RANKING):
                 return bool(ROUND_ID.fullmatch(part)) and key == layout.pool_ranking(part)
+            if key.startswith(POOL_GUARD):
+                sha = key.rsplit("/", 1)[-1].removesuffix(".jsonl")
+                return bool(SHA256.fullmatch(sha)) and key == layout.pool_guard(sha)
             if key.startswith(POOL_SHARDS):
                 stem = key[len(POOL_SHARDS):].removesuffix(".jsonl")
                 name, separator, sha = stem.rpartition(".")
@@ -519,6 +523,20 @@ class Pull:
                         self.refresh(key)
                     else:
                         self.copy_once(key)
+                sha = rotation.get("guard_ledger_sha") or block.get("guard_ledger_sha")
+                if sha:
+                    key = layout.pool_guard(sha)
+                    try:
+                        data = self.store.get(key)
+                    except KeyError:
+                        self.notes.append(f"{key} is named in the pool rotation and is not in the store yet: not copied")
+                    else:
+                        if hashlib.sha256(data).hexdigest() != sha:
+                            self.notes.append(f"{key} does not match guard_ledger_sha: not copied")
+                        elif len(data) > self.max_bytes:
+                            self.notes.append(f"{key} has {len(data)} bytes, above --max-file-mb: not copied")
+                        else:
+                            self.put(key, data)
             except (KeyError, ValueError, TypeError, AttributeError) as error:
                 self.notes.append(f"{key} cannot be mirrored ({type(error).__name__}): not copied")
         for key in sorted(self.owned):
