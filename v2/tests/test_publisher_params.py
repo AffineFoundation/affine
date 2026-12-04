@@ -51,7 +51,8 @@ ONLY_IN_THE_TABLE = {
     "kl_time_limit_s": "worker phase cap; not a miner update rule",
 }
 # A recipe field that only the recipe table of section 2 states (with its note), and no sentence.
-ONLY_IN_THE_RECIPE_TABLE = {"method", "dropout", "kl", "image_digests"}
+# target_len and pack_max_tokens are stated in sentences only while a trainer-option bound is published: test_publisher_trainer_options.py
+ONLY_IN_THE_RECIPE_TABLE = {"method", "dropout", "kl", "image_digests", "target_len", "pack_max_tokens"}
 
 
 def made_world(tmp_path: Path) -> sim.SimWorld:
@@ -86,8 +87,8 @@ def all_moved(params: Params) -> Params:
         names = [f.name for f in dataclasses.fields(record) if f.name not in ("recipe", "miner_bounds", "_legacy_fields", "max_stages", *special)]
         return dataclasses.replace(record, **{name: moved(getattr(record, name)) for name in names}, **special)
 
-    bounds = tuple(shift(bound) for bound in params.recipe.miner_bounds)
-    recipe = shift(params.recipe, miner_bounds=bounds, global_norm_cap=1.75)
+    bounds = tuple(shift(bound, scalar=bound.scalar) for bound in params.recipe.miner_bounds)
+    recipe = shift(params.recipe, miner_bounds=bounds, global_norm_cap=1.75, pack=1, lr_decay="cosine")
     return shift(params, recipe=recipe, looks=(0.2, 0.6, 1.0), irt_middle_band=(0.3, 0.7), irt_draw_rule="band", rotation_enabled=True, rotation_rule="info", train_seed_scope="batch", dedup_enabled=False, null_samples_per_task=2, fold_every_k=1, crown_gate="king", null_prune_from_round="r000001", max_stages=4, train_tokens_per_s_floor=40_000, anchor_n=0, max_kl_tok=0.25)  # max_kl_tok must stay above the moved min_kl_tok; anchor_n > 0 needs argmax_symmetric: test_anchors.py
 
 
@@ -100,7 +101,7 @@ def sentences(text: str) -> str:
 OTHER = {
     "looks": (0.2, 0.6, 1.0), "irt_middle_band": (0.3, 0.7), "irt_draw_rule": "fisher", "global_norm_cap": 1.75, "target_modules": ("q_proj",),
     "image_digests": (sim.SIM_IMAGE, "other-image"), "dtype": "float32", "kv_cache_dtype": "fp8", "env_pin": "pin-1", "method": "other-method", "code_digest": "c" * 64,
-    "max_stages": 4, "train_tokens_per_s_floor": 40_000,
+    "max_stages": 4, "train_tokens_per_s_floor": 40_000, "lr_decay": "cosine",
     "rotation_rule": "info", "train_seed_scope": "batch", "null_samples_per_task": 2, "crown_gate": "king", "null_prune_from_round": "r000001",
 }  # fmt: skip
 
@@ -232,7 +233,7 @@ def fixed_phrases(params: Params, text: str) -> list[str]:
         "0 = the groups of your file",
         "1 = one update from all rows of your batch",
         "canonical hashed/stored object omits `minibatches` while the value is 1, `adam_eps` while it is the",
-        "default 1e-8, and `sft_weight` while it is the default 1. The public snapshot visibly includes those effective",
+        "default 1e-8, `sft_weight` while it is the default 1, and the trainer options `length_penalty`, `target_len`,",
         publisher.SFT_SIZING_GUIDANCE,
         "an ordered list of 1 to 5 stages",
         "not a list of 1 to max_stages objects",
