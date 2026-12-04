@@ -130,7 +130,9 @@ def test_generation_reset_and_dedup_restore(tmp_path, monkeypatch):
     raw = b'{"rollouts": [{"prompt": "p", "completion": "c"}]}'
     local = SimpleNamespace(exists=lambda key: True, get=lambda key: raw)
     inputs = LiveInputs(object(), local, tmp_path)
-    record = SimpleNamespace(kind="seat_serving", data={"batch_id": "b"})
     monkeypatch.setattr("sn120_v2.continuous.live.normalized_rollouts", lambda raw: "normalized")
-    inputs.restore([record])
+    # A seat that was still serving at a restart is retried; a concluded one is served.
+    inputs.restore([SimpleNamespace(kind="seat_serving", data={"batch_id": "a"})])
+    assert inputs.served == set()
+    inputs.restore([SimpleNamespace(kind="seat_removed", data={"batch_id": "b", "reason": "futility"})])
     assert inputs.served == {"b"} and inputs.served_rollouts == {"normalized"}

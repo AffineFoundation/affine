@@ -268,7 +268,19 @@ class ProductionBackend:
         seed = train_seed(self.stream_seed, batch.batch_sha256, self.params.train_seed_scope)
         request = TrainRequest(f"cont-{batch.batch_id[:12]}", self.head, Entry(batch.queue_pos, self._reg(batch), batch.frozen),
                                self.params, seed, (gpu,), f"local/loras/{batch.batch_id}")
-        artifact = self.trainer.train(request)
+        from ..types import LoRAArtifact
+        saved = f"local/artifacts/{batch.batch_id}-{self.head.version_id[:16]}-{seed}.json"
+        artifact = None
+        store = getattr(self, "local_store", None)
+        if hasattr(store, "exists") and store.exists(saved):
+            # A restart re-serves a LoRA this box already trained with the same head and seed (same bytes).
+            artifact = LoRAArtifact.from_json(store.get(saved))
+            if not all(store.exists(f"{artifact.prefix}/{name}") for name in artifact.files):
+                artifact = None
+        if artifact is None:
+            artifact = self.trainer.train(request)
+            if hasattr(store, "put"):
+                store.put(saved, artifact.to_json())
         return dataclasses.replace(batch, lora_hash=artifact.lora_hash, trained_artifact=artifact), artifact
 
     def _reg(self, batch):
@@ -368,7 +380,8 @@ class ProductionBackend:
             raise ConfigError("merged serving requires the pinned continuous head")
         tested = self.evaluator.build_merged(f"cont-{batch.batch_id[:12]}", self.head, artifact, self.params, gpu)
         ticket = self._ticket(batch, artifact, self.head)
-        self.evaluator._serve_one(self.head, self.params, 1, gpu, model=batch.batch_id, base_dir=tested.path)
+        # The served alias is the LoRA hash: score() addresses a candidate by artifact.lora_hash, as production does.
+        self.evaluator._serve_one(self.head, self.params, 1, gpu, model=artifact.lora_hash, base_dir=tested.path)
         self.models[batch.batch_id] = {"tested": tested, "artifact": artifact, "ticket": ticket,
                                       "outcomes": [], "king_outcomes": [], "gpu": gpu}
         self.by_gpu[gpu] = batch.batch_id
@@ -379,7 +392,7 @@ class ProductionBackend:
             self.evaluator._serve_one(self.head, self.params, 1, gpu)
         else:
             record = self.models[model]
-            self.evaluator._serve_one(record["ticket"].head, self.params, 1, gpu, model=model, base_dir=record["tested"].path)
+            self.evaluator._serve_one(record["ticket"].head, self.params, 1, gpu, model=record["artifact"].lora_hash, base_dir=record["tested"].path)
         self.by_gpu[gpu] = model
 
     def outcome_gate(self, model, codes, king_codes):
@@ -393,7 +406,7 @@ class ProductionBackend:
     def score(self, gpu, task, seed, sample, params, draw, model=None):
         from ..types import EvalRequest
         if model is not None and self.by_gpu.get(gpu) != model:
-            return {"code": "E", "pass": 0}  # the GPU was reassigned while this request waited
+            return {"code": "E", "pass": 0, "stale": True}  # the GPU was reassigned while this request waited
         model = self.by_gpu[gpu]
         ticket = self.models[model]["ticket"] if model != "null" else self._king_ticket()
         if model == "null":
@@ -408,7 +421,7 @@ class ProductionBackend:
         reply = self.evaluator._rollout(request, self.evaluator._solo_urls[gpu], (key, sample, 0), [])
         if reply is None:
             return {"code": "E", "pass": 0}
-        code = self.evaluator._grade((task.task_id,), [(key, sample, 0)], [(key, sample, 0), reply], request)[key, sample, 0]
+        code = self.evaluator._grade((task.task_id,), [(key, sample, 0)], [reply], request)[key, sample, 0]
         if model == "null":
             self._king_codes.append(code)
         else:

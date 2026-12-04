@@ -81,6 +81,7 @@ class Controller:
         self.refresh = None
         self._score_takes_model = None
         self._closing = False
+        self.voided = 0
         self._commit_times = collections.deque()
         self.stop_file = self.state_dir / "STOP"
         self._last_status = 0.0
@@ -119,7 +120,10 @@ class Controller:
             report = {"batch_id": batch.batch_id, "gpu": gpu, "head_version": head_version,
                       "head_version_trained_on": head_version,
                       "lora_hash": artifact["lora_hash"] if isinstance(artifact, dict) else artifact.lora_hash}
-            self.journal.append("seat_trained", report, self.clock())
+            stats = getattr(artifact, "report", None)
+            train = {key: getattr(stats, key) for key in ("steps", "tokens", "wall_s", "gpu_class", "truncated_rows", "dropped_rows")
+                     if stats is not None and hasattr(stats, key)}
+            self.journal.append("seat_trained", report | {"train": train}, self.clock())
             gate = self.backend.gates.check(batch, artifact, self.params) if hasattr(self.backend, "gates") and hasattr(self.backend.gates, "check") else {"ok": True, "reasons": [], "recite_share": 0.0}
             if not gate["ok"]:
                 self.engine.gated_out += 1
@@ -211,6 +215,8 @@ class Controller:
             results = raw_results
         for (gpu, sample, model, version, generation), outcome in results:
             row = self._row(draw, task_id, sample, model, version, gpu, outcome, generation, anchor)
+            if isinstance(outcome, dict) and (outcome.get("error") or outcome.get("stale")):
+                row["void"] = True  # our scheduler failed, not the model: logged, never paired
             self.draw_log.append(row)
             if model == self.engine.king_model:
                 self.engine.record_king(row)
@@ -220,6 +226,10 @@ class Controller:
                        for (gpu, sample, model, version, generation), outcome in results if model == seat.batch.batch_id)
             pair = self.engine.pair_for(seat, draw)
             if pair is not None:
+                if row.get("void") or any(king.get("void") for king in pair):
+                    seat.cursor = draw + 1  # a scheduler-side failure is not evidence either way: the draw is not paired
+                    self.voided += 1
+                    continue
                 decisions.append(self.engine.update(seat, row, *pair))
         for seat in self.engine.signals():
             decisions.append(self.engine.crown(seat))
@@ -249,8 +259,9 @@ class Controller:
 
     def _participants(self):
         jobs = []
-        for copy, gpu in enumerate(self.engine.gpus.king_gpus):
-            jobs.append((gpu, copy, self.engine.king_model, self.engine.head_version, self.engine.generation))
+        kings = list(self.engine.gpus.king_gpus)
+        for copy in range(2):  # two king samples per draw; one king GPU (smoke) serves both
+            jobs.append((kings[copy % len(kings)], copy, self.engine.king_model, self.engine.head_version, self.engine.generation))
         for seat in self.engine.seats.values():
             jobs.append((seat.gpu, 0, seat.batch.batch_id, seat.model_version, seat.generation))
         return jobs
@@ -355,7 +366,7 @@ class Controller:
                 "king_gpus": list(self.engine.gpus.king_gpus), "generation": self.engine.generation,
                 "roles": {str(gpu): role for gpu, (role, _) in self.engine.gpus.roles.items()},
                 "removed": dict(self.engine.removed), "gated_out": self.engine.gated_out,
-                "kings": len(self.engine.kings)}
+                "kings": len(self.engine.kings), "voided_pairs": self.voided}
 
     def _start_intake(self, poll_s):
         """Queue reads and batch checks run off the scoring loop; results are handed over through a queue."""
@@ -424,7 +435,9 @@ class Controller:
             idle = not (self.pending or self.training or self.engine.seats or self.score_futures)
             if (finished_allocating and not self.score_futures and not self.inflight) or (until_empty and idle):
                 break
-        # drain what is in flight so the logs are complete
+        # drain what is in flight so the logs are complete; a STOP abandons uncommitted draws instead (fast stop)
+        if self.stop_file.exists():
+            self.score_futures.clear()
         while self.score_futures:
             done, _ = wait(list(self.score_futures), timeout=5, return_when=FIRST_COMPLETED)
             self._collect(done)
@@ -487,6 +500,9 @@ def replay(state_dir) -> dict:
         for seat in list(engine.seats.values()):
             own = next((row for row in group if row["model"] == seat.batch.batch_id and row["generation"] == engine.generation), None)
             pair = engine.pair_for(seat, draw)
+            if own is not None and pair and (own.get("void") or any(king.get("void") for king in pair)):
+                seat.cursor = draw + 1
+                continue
             if own is not None and pair:
                 before = seat.test.n
                 engine.update(seat, own, *pair)
