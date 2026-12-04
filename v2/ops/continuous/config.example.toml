@@ -20,3 +20,25 @@ log_rotate_bytes = 67108864
 first_port = 8100
 request_timeout_s = 300.0
 repair_on_reset = false
+# One-hour training rule (sn120_v2/continuous/MINER_TRAINING_CONTRACT.md)
+train_wall_s = 3600
+load_cap_s = 600
+kill_grace_s = 10.0
+bundle_max_bytes = 536870912
+train_log_max_bytes = 67108864
+sandbox_backend = "jail"  # jail | docker | none (tests only)
+allow_unsandboxed_for_tests = false
+sandbox_cpus = 16
+sandbox_mem_bytes = 274877906944
+sandbox_disk_bytes = 214748364800
+sandbox_pids = 4096
+sandbox_uid = 65534
+pinned_image = ""  # docker: "repo@sha256:<64 hex>"
+pinned_install_digest = ""  # "" = the recipe's pinned image_digests
+pinned_code_digest = ""  # "" = recipe.code_digest
+pinned_cuda_driver = ""  # "" = journaled, not enforced
+pinned_torch = ""  # "" = journaled, not enforced
+miner_code_enabled = true
+max_train_token_steps_override = 0  # 0 = no token-step cap; the hour is the limit
+recipe_ckpt_min_interval_s = 60.0
+probe_timeout_s = 120.0
