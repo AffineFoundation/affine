@@ -97,6 +97,7 @@ from .types import (
     ParentEval,
     PendingKing,
     SKIP,
+    TIMED_OUT,
     BoxResult,
     ChainSnapshot,
     Draw,
@@ -1355,7 +1356,11 @@ class Controller:
                         held.append(key)
         started = time.monotonic()
         snapshot_id = self.state.snapshot_id
-        if outcome in (APPLIED, NULL) and pairs:
+        # A round whose every trained batch timed out scored no null M: there is no ledger to fold into the task table
+        # or the rotation. It closes like an unscored round (pool_runtime.unscored_rotation). A round with no timed_out
+        # entry keeps the rule it always had.
+        unscored = bool(decision) and any(e.status == TIMED_OUT for e in decision.entries) and not any(result.null_outcomes for _, result in pairs)
+        if outcome in (APPLIED, NULL) and pairs and not unscored:
             snapshot_id = self._update_sampler(pairs, outcome)
         closed = dataclasses.replace(record, outcome=outcome, closed_at=now)
         report = round_report(closed, pairs) | {"note": public_text(reason), "wall_s": self._wall(pairs, now)}
@@ -1368,7 +1373,7 @@ class Controller:
         report["new_head_version_id"] = self.state.head.version_id if moved else None
         self.store.put(layout.round_file(record.round_id), canonical_json(report))
         data = {"round_id": record.round_id, "outcome": outcome, "reason": reason, "snapshot_id": snapshot_id}
-        if self.pool is not None and self._rotation is not None and outcome in (APPLIED, NULL) and pairs:
+        if self.pool is not None and self._rotation is not None and outcome in (APPLIED, NULL) and pairs and not unscored:
             closed_rotation = self._rotation
             for index, (ticket, result) in enumerate(pairs):
                 closed_rotation = self.pool.close(closed_rotation, gate_draw(ticket.draw).task_ids,
@@ -1376,7 +1381,7 @@ class Controller:
                                                   publish=index == len(pairs) - 1)
             data["rotation_state_sha"] = closed_rotation.digest()
             self._rotation = closed_rotation
-        elif self.pool is not None and outcome in (NO_DECISION, ABANDONED) and record.rotation is not None:
+        elif self.pool is not None and (outcome in (NO_DECISION, ABANDONED) or unscored) and record.rotation is not None:
             # ROUND_OPENED already advances replayed state to this exact artifact.
             # Advance the long-lived runtime too, but do not fold an unscored ledger.
             from .pool_runtime import load_rotation
@@ -1737,8 +1742,9 @@ class Controller:
                     if overlap is not None:
                         self._kept_done(overlap.settle())
                 failed = [entry.reason for entry in result.entries if entry.status == ENTRY_NO_DECISION]
-                if failed and not any(entry.status in (SCORED, NOT_SCORED) for entry in result.entries):
+                if failed and not any(entry.status in (SCORED, NOT_SCORED, TIMED_OUT) for entry in result.entries):
                     # Not one batch trained, so the fault is taken as the box's, not a seat's: the lease fails, and no failure is counted for a seat.
+                    # A timed_out batch trained for the whole training time: the box worked, so its result is used.
                     raise InfraError(f"no training finished in this round: {len(failed)} of {len(result.entries)} batches failed. The first: {failed[0]}")
                 self._proven(wait=True)  # ``HeadLost`` here fails the lease as a fault of the box does: the result is not stored, nobody is charged
                 self.submit_result(result, clock())

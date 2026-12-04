@@ -2,7 +2,8 @@
 
 A seat is one paid registration. Turn order has three zones:
 
-  front   seats sent back, not charged: no_decision (our failure), not_trained or not_scored (the round's time ended)
+  front   seats sent back, not charged: no_decision (our failure), not_trained or not_scored (the round's time ended);
+          a timed_out seat is charged and does not come back
   normal  everyone else
   back    seats moved back because they had no valid file for too long
 

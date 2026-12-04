@@ -25,7 +25,7 @@ from .params import Params
 from .payout import paid_set, payees
 from .queue import waiting
 from .state import APPLIED, NO_DECISION, RoundRecord, State
-from .types import KL_FIELDS, NOT_SCORED, NOT_TRAINED, WINNER, BoxResult, ChainSnapshot, EntryDecision, King, QueueEntry, RoundTicket, Verdict
+from .types import KL_FIELDS, NOT_SCORED, NOT_TRAINED, TIMED_OUT, WINNER, BoxResult, ChainSnapshot, EntryDecision, King, QueueEntry, RoundTicket, Verdict
 
 SCHEMA = "sn120-v2-public-1"
 WINNER_STATS_SCHEMA = "sn120-v2-winner-stats-1"
@@ -977,6 +977,9 @@ def round_text(report: Mapping[str, Any]) -> str:
     waiting = sum(e.get("status") == NOT_TRAINED for e in entries)
     if waiting:
         lines.append(f"not trained: {waiting} of {report['seats']} batches. The training time of the round ended first. They are not charged and are first in the next round.")
+    late = sum(e.get("status") == TIMED_OUT for e in entries)
+    if late:
+        lines.append(f"timed out: {late} of {report['seats']} batches. They had the whole training time and did not finish. They are charged, cannot win and are not paid.")
     cut = sum(e.get("status") == NOT_SCORED for e in entries)
     if cut:
         lines.append(f"not scored: {cut} of {report['seats']} batches. The time limit of the round came before the first look. They are not charged and are first in the next round.")
