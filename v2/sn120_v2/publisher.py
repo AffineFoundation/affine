@@ -72,7 +72,7 @@ from .queue import SECONDS_PER_DAY
 from .sampling import SEED_BITS
 from .seams import ObjectStore
 from .state import ABANDONED, load
-from .types import CAP, DUPLICATE, ERROR, FAIL, NO_DECISION, NOT_RUN, NOT_SCORED, NOT_TRAINED, NULL_MODEL, NULL_UPDATE, PASS, SKIP, HeadManifest, HeadVersion
+from .types import CAP, DUPLICATE, ERROR, FAIL, NO_DECISION, NOT_RUN, NOT_SCORED, NOT_TRAINED, NULL_MODEL, NULL_UPDATE, PASS, SKIP, TIMED_OUT, HeadManifest, HeadVersion
 from .worker import AT_THE_LEASE_S, LocalRunner
 
 REPO = "https://github.com/AffineFoundation/affine"
@@ -91,14 +91,34 @@ REBUILD_COST = (
     "time of one weight shape). `--device cuda:0` runs the product on a GPU; that time is not measured."
 )
 LORA_TABLE = "<batches of the round>"  # what llms.txt prints for --max-loras
-# Worked arithmetic for the train-cost rule, not a per-installation contract value.
-# The current contract's cap and the bounds table remain the authority for a miner.
-TRAIN_COST_EXAMPLE = (
-    "Worked example of the live cap 22,130,000: with steps=16 the token budget is 1,383,125 (integer floor). "
-    "Official check --tokenizer rejects a large/long mixed-reward batch whose steps × kept trained tokens exceeds "
-    "that cap, even if the same file would pass at default steps=1. Do not add long rollouts for KL margin without "
-    "rechecking train_cost with your chosen steps."
-)
+HOUR_S = 60 * 60  # a unit, not a limit: the limit is always params.train_time_budget_s
+EXAMPLE_STEPS = 16  # the steps of the worked train-cost example
+
+
+def train_time_rule(params: Params) -> str:
+    """The training-time rule in one sentence, from ``params`` alone (worker.LocalRunner._train)."""
+    budget = params.train_time_budget_s
+    inside = "the hour" if budget == HOUR_S else f"those {show(budget / 60)} minutes"
+    return (
+        f"Your batch must finish training on a single B300 within {show(budget / 60)} minutes (counted from the start of the "
+        f"lease) or it fails: the entry is charged, cannot win and is not paid (status `{TIMED_OUT}`). Everything inside "
+        f"{inside} is up to you (data, steps, learning rate, batching, optimizer settings), within the stated format limits."
+    )
+
+
+def train_cost_example(params: Params) -> str:
+    """Worked arithmetic for the train-cost rule, from the cap in ``params``; empty when there is no cap."""
+    cap = params.max_train_token_steps
+    if cap <= 0:
+        return ""
+    return (
+        f"Worked example of the cap {cap:,}: with steps={EXAMPLE_STEPS} the token budget is {cap // EXAMPLE_STEPS:,} (integer floor). "
+        "Official check --tokenizer rejects a large/long mixed-reward batch whose steps × kept trained tokens exceeds "
+        "that cap, even if the same file would pass at default steps=1. Do not add long rollouts for KL margin without "
+        "rechecking train_cost with your chosen steps."
+    )
+
+
 LOCAL_INSTALL = (
     "In a clean Python 3.12 venv, `python -m pip install -e './v2[gpu,envs,r2]'`. "
     "If an old torch pin conflicts, use a clean venv: `vllm==0.32.0` requires torch 2.13."
@@ -451,9 +471,13 @@ def contract(params: Params, public_url: str, links_url: str = "") -> dict[str, 
             "sft_weight": "token-mean cross-entropy multiplier; stage train may set it only when its opt-in MinerBound is published",
             "sft_official_verification": "each SFT prompt must be known to the official grader and its output must have official reward exactly 1",
             "stage_train_keys": sorted(STAGE_TRAIN_KEYS),
+            "train_time_budget_s": params.train_time_budget_s,
+            "train_time_counted_from": "the start of the lease",
+            "train_timeout_status": TIMED_OUT,
+            "train_time_rule": train_time_rule(params),
         },
         "training_time_floor": (
-            None if params.train_tokens_per_s_floor <= 0 else {
+            None if params.train_tokens_per_s_floor <= 0 or params.max_train_token_steps <= 0 else {
                 "enabled": True,
                 "train_tokens_per_s_floor": params.train_tokens_per_s_floor,
                 "minimum_seconds": math.ceil(params.max_train_token_steps / params.train_tokens_per_s_floor),
@@ -694,7 +718,8 @@ def _v4_file_lines(params: Params) -> list[str]:
 
 
 def _training_time_floor_lines(params: Params) -> list[str]:
-    if params.train_tokens_per_s_floor <= 0:
+    # With no cost cap there is nothing to reserve time for: the floor would be 0 seconds, so it is not shown.
+    if params.train_tokens_per_s_floor <= 0 or params.max_train_token_steps <= 0:
         return []
     minimum = math.ceil(params.max_train_token_steps / params.train_tokens_per_s_floor)
     return [
@@ -776,8 +801,8 @@ def _recipe_lines(params: Params) -> list[str]:
         "",
         *table(("key", "default", "allowed"), settable),
         "",
-        "- These are the bounds for launch. The bounds are part of the recipe: a change of a bound gives a new",
-        "  `recipe_id`.",
+        "- The bounds are part of the recipe: a change of a bound gives a new `recipe_id`.",
+        *textwrap.wrap("- " + train_time_rule(params), width=118, subsequent_indent="  "),
         "- `decided` means the bound is frozen into `recipe_id`, not that you cannot set the value. You may still set",
         "  `minibatches`, `rank`, `global_norm_cap` and every other field anywhere in its published range above. These",
         "  bounds, not the decided flag alone, are the authority. A bound not yet frozen still leaves the value yours",
@@ -929,7 +954,8 @@ def _training_lines(params: Params) -> list[str]:
         "  `step_norm_before_cap`. With more than one minibatch the recipe values hold `minibatches` too. `lora_hash` is the",
         "  id of this file set (section 9).",
         f"- A failure of the box in a training (not of the batch) is tried again: at most {BOX_TRIES} tries in all, inside the",
-        f"  training time. Then the entry is `{NO_DECISION}` (section 4).",
+        f"  training time. Then the entry is `{NO_DECISION}` (section 4). A training still running at the end of the",
+        f"  training time is not a failure of the box: see `{TIMED_OUT}` (section 3).",
         f"- What a training of your own repeats: with the same round seed, {seed_repeat}. The trained B can differ",
         "  between two machines, and between two runs on one machine; no run has measured by how much. The tests of",
         "  the code run this training on a CPU, on a very small model. The box runs it on GPUs.",
@@ -959,16 +985,16 @@ def _round_time_lines(params: Params) -> list[str]:
         f"- Training time: the first {show(train_end / 60)} minutes. Batches train longest-expected-first, with queue order breaking ties.",
         "  Each batch trains on one GPU, up to one training job per GPU at a time; any remaining batch waits for a free GPU.",
         *_training_time_floor_lines(params),
-        "- At the end of the training time no new training starts, and each training that still runs is stopped. Such",
-        f"  a batch is `{NOT_TRAINED}`: you are not charged, your seat is first in the next round, and no failure is counted",
-        "  for the seat. Each GPU starts scoring when its own training is done or stopped; other GPUs may still train.",
-        "- One exception: a batch that started at the lease had the whole training time. If the first try of its",
-        f"  training did not finish in that time, that is a failure of ours: `{NO_DECISION}`. Section 4 says when such a",
-        "  failure is counted for the seat. If a try of its training failed before (a failure of the box) and a later try",
-        f"  is stopped at the end of the training time, the batch is `{NOT_TRAINED}` as above: the box took a part of its time.",
-        f"- The box can start its work on a round later than {AT_THE_LEASE_S} s after the start of the lease, for example when the",
-        "  validator's program started again in the round. Then no batch had the whole training time: a batch that",
-        f"  does not finish is `{NOT_TRAINED}` as above, and no failure is counted for the seat.",
+        *textwrap.wrap("- " + train_time_rule(params), width=118, subsequent_indent="  "),
+        "- At the end of the training time no new training starts, and each training that still runs is stopped. A batch",
+        "  that started at the lease had the whole training time. If the first try of its training is still running at",
+        f"  the end, the batch is `{TIMED_OUT}` as above. Each GPU starts scoring when its own training is done or stopped;",
+        "  other GPUs may still train.",
+        f"- A batch that the box gave less time is `{NOT_TRAINED}`: you are not charged, your seat is first in the next round,",
+        "  and no failure is counted for the seat. This is the case when the training time ended before the batch could",
+        "  start, when a try of its training failed before (a failure of the box) and a later try is stopped at the end",
+        f"  of the training time, and when the box started its work on the round later than {AT_THE_LEASE_S} s after the start",
+        "  of the lease (for example when the validator's program started again in the round).",
         f"- Scoring streams over the draw with no chunk barrier. Null M and every open LoRA answer every task. An open LoRA is a",
         "  LoRA that was not dropped at a look (section 6).",
         "- The stop time cuts every look, the first one too. No rollout may run past the stop time. The common prefix scored",
@@ -1182,19 +1208,20 @@ def _state_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         f"- `{NO_DECISION}`: our infrastructure failed (section 3). You are not charged and you go to the front of the",
         "  queue.",
         "- When the whole round fails on our side (no scores for anyone), every seated batch returns to the front of the queue, is not charged, and the failure is not counted toward max_infra_attempts.",
-        "- A failure is counted for your seat in one case only: your batch had the whole training time of the round",
-        f"  (it started at the lease, and the box started its work on the round at most {AT_THE_LEASE_S} s after the start of the",
-        "  lease), the first try of its training did not finish in that time (section 3), and at least one other batch",
-        "  of the same round finished its training.",
-        f"  Your entry then has the status `{NO_DECISION}` and no scores. When {params.max_infra_attempts} failures",
-        "  are counted for a seat, the seat is held: it takes no turn until the operator releases it. A release also",
-        f"  sets the count to zero. A `{NO_DECISION}` that comes from the scoring (section 6) has scores and is not counted.",
+        *textwrap.wrap(f"- `{TIMED_OUT}`: " + train_time_rule(params) + " Your batch had the whole training time (it started at the"
+                       f" lease, and the box started its work on the round at most {AT_THE_LEASE_S} s after the start of the lease) and"
+                       " the first try of its training was still running at its end (section 3). The entry has no scores. The hotkey's"
+                       " turn is used and the seat does not return to the queue.", width=118, subsequent_indent="  "),
+        f"- Rounds before the `{TIMED_OUT}` status wrote such a batch as `{NO_DECISION}` and counted a failure for the seat;",
+        f"  those records stay as they were. When {params.max_infra_attempts} failures are counted for a seat, the seat is held:",
+        "  it takes no turn until the operator releases it. A release also sets the count to zero. No failure is counted",
+        f"  for a new round. A `{NO_DECISION}` that comes from the scoring (section 6) has scores and is not counted.",
         "- A training job that failed is never counted for your seat: out of memory on the box, a crash of the job,",
         "  any other error of the training. The box tries the training again (section 3). If each try fails, your",
         f"  entry has the status `{NO_DECISION}` and no scores, and its `reason` starts with `training failed`. You are not",
         "  charged and you go to the front of the queue.",
         "- A round with no result: the box failed, not a seat. This is the case when the training failed for at least",
-        "  one batch and finished for no batch, when the box stopped with an error, when its result did not arrive",
+        f"  one batch and no batch finished its training or was `{TIMED_OUT}`, when the box stopped with an error, when its result did not arrive",
         "  before the end of the lease, or when the operator ended the round. Ordinarily nobody is charged, no failure",
         "  is counted for a seat, and each seat of the round goes to the front of the queue. The next round starts",
         f"  {duration(params.apply_retry_s)} after the",
@@ -1203,7 +1230,8 @@ def _state_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         "  entries have no `status`; the `note` is only in the round file. If Stage A already found duplicates, those",
         f"  copies remain charged `{DUPLICATE}` and lose their seats even when every lease fails. Their terminal entries",
         "  are shown; every other seat stays uncharged and goes to the front, and the same retry delay applies.",
-        f"- A round that has a result also gets the outcome `{NO_DECISION}` when none of its entries was charged. Each entry",
+        f"- A round that has a result also gets the outcome `{NO_DECISION}` when none of its entries was charged. A round whose",
+        f"  charged entries are all `{TIMED_OUT}` has the outcome `null`: the head stays and nobody is paid. Each entry",
         "  then has a `status`, and the status of your entry says what applies to your seat.",
         f"- `{NOT_TRAINED}`: the training time of the round ended before your batch was trained (section 3). You are not",
         "  charged and you go to the front of the queue. It is not counted as a failure, so it never holds a seat.",
@@ -1330,16 +1358,16 @@ def _file_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         "  (the end-of-turn token). An output as long as the room or longer counts the room. A GRPO rollout with advantage",
         "  0 counts 0. Thus v1-v3 compare `max_train_token_steps` with `steps x tokens`, summed over the kept training",
         "  rows; v4 uses the formula above for each stage and sums those costs.",
-        *textwrap.wrap("- " + TRAIN_COST_EXAMPLE, width=118, subsequent_indent="  "),
+        *(textwrap.wrap("- " + train_cost_example(params), width=118, subsequent_indent="  ") if params.max_train_token_steps > 0 else []),
         *cost_cap,
-        f"- Two limits keep the training of a round short: the training time of the round ({show(params.train_time_budget_s / 60)} minutes for",
-        f"  all batches, section 3) and this cost cap for one file ({f'{show(params.max_train_token_steps)} token-steps' if params.max_train_token_steps > 0 else 'no cap now'}).",
+        *textwrap.wrap("- " + train_time_rule(params) + (f" The cost cap above ({show(params.max_train_token_steps)} token-steps) also"
+                       " applies to one file." if params.max_train_token_steps > 0 else ""), width=118, subsequent_indent="  "),
         "- The cost does not count `minibatches`; more minibatches mean more updates at the same token cost. The v4",
         "  formula includes GRPO's q_old rescoring pass. Each update also has a fixed cost",
         f"  of its own, about {show(UPDATE_COST_S)} s. That number is an estimate and not a measured value. So steps x minibatches",
         f"  updates add about {show(UPDATE_COST_S)} s x steps x minibatches to the training of your file, and no rule of the file check",
-        "  counts that time. A training that still runs at the end of the training time is stopped, and the batch is not",
-        "  judged in that round (section 3). Keep a margin of your own when you set `minibatches` high.",
+        "  counts that time. A training that still runs at the end of the training time is stopped, and the batch is",
+        f"  `{TIMED_OUT}` (section 3). Keep a margin of your own when you set `minibatches` high.",
         "- Nothing is repaired or clamped. The first rule that fails makes the whole file invalid.",
         "- Check a file before you upload it, with the same code as the validator:",
         "  `python v2/miner/affine_miner.py check --mining-json mining.json --hotkey <ss58> batch.json`. Add",
@@ -2259,9 +2287,13 @@ def _replicate_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         "- **The file check does NOT train and does NOT measure `kl_seq` or `kl_tok`; a passing file check is NOT a passing KL",
         "  gate.** Use `replicate run` above for the trained merged candidate and full live gate. The official floors",
         "  are `params.min_kl_seq` and `params.min_kl_tok`, not fixed numbers in the miner tool.",
-        "- **Training cost:** `max_train_token_steps = steps x tokens`, summed over kept training rows; minibatches do",
-        "  NOT multiply it. Worked example: cap 22,130,000 with steps=16 gives 1,383,125 tokens (integer floor). A bound's",
-        "  `decided` flag freezes the bound into `recipe_id`; you may still choose its value within the published range.",
+        *(["- **Training cost:** `max_train_token_steps = steps x tokens`, summed over kept training rows; minibatches do",
+           f"  NOT multiply it. Worked example: cap {params.max_train_token_steps:,} with steps={EXAMPLE_STEPS} gives"
+           f" {params.max_train_token_steps // EXAMPLE_STEPS:,} tokens (integer floor)."] if params.max_train_token_steps > 0 else
+          ["- **Training time:** there is no cost cap (`max_train_token_steps` is 0)."]),
+        *textwrap.wrap("  " + train_time_rule(params) + " A bound's `decided` flag freezes the bound into `recipe_id`; you may"
+                       " still choose its value within the published range.",
+                       width=118, subsequent_indent="  "),
         "- What differs from the box. The report of `run` names each difference under `differences`. Your install:",
         "  the list of the packages of the box, with their versions, is not published, so in practice your install has",
         "  another digest than the pinned one, and its versions of torch and vLLM can differ. The number of GPUs, when it is not",

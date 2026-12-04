@@ -78,6 +78,12 @@ def train_cost_guidance(params: Params) -> str:
     )
     if cap > 0:
         text += f" The current cap is {cap:,}. With steps=16, the token budget is {cap // 16:,} (integer floor)."
+    else:
+        text += " There is no cap now (max_train_token_steps is 0)."
+    text += (
+        f" Training time: the batch must finish training on a single B300 within {params.train_time_budget_s / 60:g} minutes"
+        " (counted from the start of the lease) or it fails: charged, cannot win, not paid (status timed_out)."
+    )
     if bound is not None:
         text += f" Your allowed steps range is {bound.low:g}–{bound.high:g}."
     return text
@@ -738,7 +744,7 @@ def main(argv: list[str] | None = None) -> int:
             command.add_argument("--no-live-pool", action="store_true", help="skip the warning-only live official-active pool check")
             command.add_argument("--active", help="local live_pool JSONL or raw active-ID list for the warning check; with --grade, resolved JSONL supplies the offline full catalog")
             command.add_argument("--no-live-catalog", action="store_true", help="explicit offline grading: only bundled math:/dapo: tasks; reserve gen: SFT cannot be verified")
-            command.epilog = "WARNING: this does NOT train or measure kl_seq or kl_tok; a passing file check is NOT a passing KL gate. Enabled floors come from params.min_kl_seq and params.min_kl_tok. Measure them with `python -m sn120_v2.replicate run`. max_train_token_steps = steps × sum(prompt + output + eos over kept training rows); minibatches do NOT multiply it. Live worked example: cap 22,130,000 / steps=16 = 1,383,125 tokens; official check --tokenizer rejects a mixed batch above that budget."
+            command.epilog = "WARNING: this does NOT train or measure kl_seq or kl_tok; a passing file check is NOT a passing KL gate. Enabled floors come from params.min_kl_seq and params.min_kl_tok. Measure them with `python -m sn120_v2.replicate run`. max_train_token_steps = steps × sum(prompt + output + eos over kept training rows); minibatches do NOT multiply it. The cap comes from params (0 = no cap); `bounds` prints the current cap and its worked example. The batch must also finish training on a single B300 within params.train_time_budget_s of the lease, or it is timed_out (charged, cannot win, not paid)."
         command.add_argument("--mining-json", required=True, help="mining.json: a file or an http(s) URL")
         if name == "bounds":
             continue

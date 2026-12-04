@@ -671,11 +671,12 @@ def test_the_times_of_a_round_and_the_queue_place_follow_the_params(tmp_path):
     assert "The box stops scoring 5 minutes before it, at minute 75 (the stop time)" in flat  # worker.LocalRunner.run
     assert "ends early, as soon as every LoRA is dropped or decided" in flat
     assert "Training time: the first 25 minutes." in flat and "Batches train longest-expected-first" in flat
-    assert "Such a batch is `not_trained`: you are not charged, your seat is first in the next round" in flat
-    assert "the training time of the round (25 minutes for all batches, section 3) and this cost cap for one file (123456 token-steps)" in flat
+    assert "A batch that the box gave less time is `not_trained`: you are not charged, your seat is first in the next round" in flat
+    assert "Your batch must finish training on a single B300 within 25 minutes (counted from the start of the lease) or it fails" in flat
+    assert "within 25 minutes (counted from the start of the lease)" in flat and "123456 token-steps" in flat
     assert "`train_cost`: for v1-v3, cost = steps x the tokens" in flat and "A file with a cost above 123456 token-steps is invalid." in flat
     no_cap = " ".join(published(world(tmp_path / "no-cap", max_train_token_steps=0).publisher.snapshots[-1])[1].split())
-    assert "There is no cap on the cost now" in no_cap and "this cost cap for one file (no cap now)" in no_cap
+    assert "There is no cap on the cost now" in no_cap and "cost cap above" not in no_cap and "Worked example" not in no_cap
     assert "Scoring streams over the draw with no chunk barrier." in flat
     assert "at minute 75 (the stop time). The stop is hard." in flat and "The stop time cuts every look, the first one too." in flat
     assert "At the stop time, with the first look (100 tasks) complete: each open LoRA is judged by the win rule of section 6 on the complete cutoff blocks that null M and every open LoRA finished" in flat
@@ -723,7 +724,7 @@ def test_the_text_on_no_decision_says_what_the_controller_does_and_what_the_roun
     doc, text, _ = published(made.publisher.snapshots[-1])
     flat, last = " ".join(text.split()), doc["history"][-1]
     assert "A round with no result: the box failed, not a seat." in flat
-    assert "when the training failed for at least one batch and finished for no batch, when the box stopped with an error, when its result did not arrive before the end of the lease, or when the operator ended the round" in flat
+    assert "when the training failed for at least one batch and no batch finished its training or was `timed_out`, when the box stopped with an error, when its result did not arrive before the end of the lease, or when the operator ended the round" in flat
     assert "nobody is charged, no failure is counted for a seat, and each seat of the round goes to the front of the queue" in flat
     assert not state.served_regs and all((seat.front, seat.infra_attempts, seat.held) == (True, 0, False) for seat in state.queue.values())
     assert "The next round starts 420 s after the failure, or later." in flat and made.round() is None
@@ -753,8 +754,8 @@ def test_the_text_on_no_decision_says_what_the_controller_does_and_what_the_roun
         mine = next(entry for entry in report["entries"] if entry["uid"] == 3)
         assert report["outcome"] == "null" and report["note"] == "" and mine["status"] == "no_decision" and "delta" not in mine
         assert (state.queue[(3, 1003)].infra_attempts, state.queue[(3, 1003)].held) == (count, count == 2)
-    assert "A failure is counted for your seat in one case only: your batch had the whole training time of the round (it started at the lease, and the box started its work on the round at most 120 s after the start of the lease), the first try of its training did not finish in that time (section 3), and at least one other batch of the same round finished its training." in flat
-    assert "Your entry then has the status `no_decision` and no scores. When 2 failures are counted for a seat, the seat is held: it takes no turn until the operator releases it." in flat
+    assert "A failure is counted for your seat in one case only" not in flat, "a batch out of time is timed_out now, not a counted no_decision"
+    assert "Rounds before the `timed_out` status wrote such a batch as `no_decision` and counted a failure for the seat; those records stay as they were. When 2 failures are counted for a seat, the seat is held: it takes no turn until the operator releases it." in flat
     made.controller.release_seat((3, 1003), made.now)
     assert "A release also sets the count to zero." in flat and (state.queue[(3, 1003)].infra_attempts, state.queue[(3, 1003)].held) == (0, False)
 
