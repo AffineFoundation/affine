@@ -1,0 +1,3 @@
+# Draft #120 notice — do not post until Jacob says go
+
+Affine: Training rule change on the new validator. The token-step cost cap is removed. Each batch gets 1 B300 and 60:00 of training wall time, starting once your model and data are loaded (write /out/READY within 300 seconds; if you take longer, that load time counts toward the hour). You may now ship your own training code (affine-train-v1 bundle, up to 512 MiB), run in a no-network sandbox. At 60:00 we score your newest complete checkpoint; no checkpoint, a crash or an OOM is a fail. Your own training prompts don't count toward your score. Contract: <link>. Effective <UTC time>.
