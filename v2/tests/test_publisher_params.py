@@ -139,6 +139,8 @@ def test_each_param_alone_moves_the_text(tmp_path):
             name = field.name
             if name in ("recipe", "miner_bounds", "env", "_legacy_fields"):  # the recipe and its bounds: field by field below; env: one value exists
                 continue
+            if name.startswith("z_sym"):  # valid only with argmax_symmetric and no confirm_next_round; the validator branch covers its rows and text
+                continue
             value, changed = one_changed(record, name)
             if name == "rotation_enabled":
                 # Default-off params and llms bytes are unchanged; enabling is
