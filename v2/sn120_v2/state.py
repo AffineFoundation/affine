@@ -35,6 +35,7 @@ REGISTRATIONS_SYNCED = "registrations_synced"
 SEATS_DEMOTED = "seats_demoted"
 SEAT_RELEASED = "seat_released"
 SEATS_FRONTED = "seats_fronted"
+SEATS_RESTORED = "seats_restored"  # seats at the back with a valid file at a round open return to normal
 ROUND_OPENED = "round_opened"
 LEASE_FAILED = "lease_failed"
 ROUND_SETTLED = "round_settled"
@@ -225,6 +226,16 @@ def _seats_fronted(state: State, data: dict, at: int) -> None:
         _need(key in state.queue, f"a seat that went to the front is not in the queue: {key}")
         _edit(state, key, front=True, demoted=False)
         state.front_on_arrival.add(key)  # as for the front seats of the import: a seat that leaves and comes back keeps the flag
+        state.demote_on_arrival.discard(key)
+
+
+def _seats_restored(state: State, data: dict, at: int) -> None:
+    """Seats at the back had a valid file at a round open: they return to the normal zone. Front seats are never named."""
+    _need(state.round is None, "seats were restored while a round was open")
+    for key in _keys(data["keys"]):
+        _need(key in state.queue, f"a restored seat is not in the queue: {key}")
+        _need(not state.queue[key].front, f"a restored seat is at the front: {key}")
+        _edit(state, key, demoted=False)
         state.demote_on_arrival.discard(key)
 
 
@@ -542,6 +553,7 @@ HANDLERS: dict[str, Callable[[State, dict, int], None]] = {
     SEATS_DEMOTED: _seats_demoted,
     SEAT_RELEASED: _seat_released,
     SEATS_FRONTED: _seats_fronted,
+    SEATS_RESTORED: _seats_restored,
     ROUND_OPENED: _round_opened,
     LEASE_FAILED: _lease_failed,
     ROUND_SETTLED: _round_settled,
