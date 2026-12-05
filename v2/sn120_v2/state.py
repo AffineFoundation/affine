@@ -50,7 +50,8 @@ HEAD_REVERTED = "head_reverted"
 # re-tests it on a fresh draw against the same bar, and only the confirmed candidate with the highest pooled z merges.
 CANDIDATES_ADVANCED = "candidates_advanced"
 CANDIDATES_RESOLVED = "candidates_resolved"
-CANDIDATE_MAX_TRIES = 2  # confirming rounds with no decision for one candidate, in total; then it is dropped unpaid
+CANDIDATE_MAX_TRIES = 2
+SYM_DROPPED_SHOWN = 20  # dropped-at-open candidates kept for the public view  # confirming rounds with no decision for one candidate, in total; then it is dropped unpaid
 CANDIDATE_STATUSES = ("confirmed", "failed", "dropped", "carried")  # operator: an earlier folded head is the head again; history is kept
 CROWN_REARMED = "crown_rearmed"  # operator: a deferred crown whose confirmation had no decision awaits the next round again
 
@@ -159,6 +160,9 @@ class State:
     # closed since the last merge (or since the mode was turned on). Both empty/zero while the mode is off.
     candidates: list[Candidate] = field(default_factory=list)
     sym_k: int = 0
+    # Symmetric z: the last candidates dropped at a round open (missing or changed pinned copy), newest last, with
+    # only their public facts and the reason. A drop inside a round is on that round's record instead.
+    sym_dropped: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def head(self) -> HeadVersion:
@@ -205,7 +209,7 @@ def _params_set(state: State, data: dict, at: int) -> None:
     if state.params.symmetric and not was_on:
         _need(state.pending_king is None, "symmetric z was turned on while a crown is pending")
         _need(state.round is None, "symmetric z was turned on inside a round")
-        state.sym_k, state.candidates = 0, []
+        state.sym_k, state.candidates, state.sym_dropped = 0, [], []
     elif was_on and not state.params.symmetric:
         # Turning the mode off ends every waiting confirmation: the candidates are dropped, unpaid.
         _need(state.round is None or not state.round.confirming, "symmetric z was turned off inside a confirming round")
@@ -340,6 +344,8 @@ def _candidates_resolved(state: State, data: dict, at: int) -> None:
             state.candidates[index] = replace(candidate, tries=candidate.tries + 1)
         else:
             del state.candidates[index]
+        if not in_round:
+            state.sym_dropped = [*state.sym_dropped, candidate.public() | {"at_round_id": data["round_id"], "reason": row["reason"]}][-SYM_DROPPED_SHOWN:]
     if in_round:
         _need(record.sym_bar is not None and not record.candidate_results, "a round resolves its candidates once")
         _need(sorted((c.crown_round_id, c.reg.uid, c.reg.registration_block) for c in record.confirming) ==

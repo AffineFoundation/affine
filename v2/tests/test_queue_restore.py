@@ -223,7 +223,7 @@ def test_queue_refresh_shows_the_run_verdict_for_the_same_bytes_and_its_own_for_
 
 
 # Symmetric-z fields of State, RoundRecord and Params. An old journal leaves them at their defaults; the digest omits them only then.
-SYMMETRIC_FIELDS = {"candidates": [], "sym_k": 0, "z_sym": None, "z_sym_decay": 0.9, "z_sym_floor": 0.5, "sym_bar": None, "confirming": (), "candidate_results": (), "advanced": ()}
+SYMMETRIC_FIELDS = {"candidates": [], "sym_k": 0, "sym_dropped": [], "z_sym": None, "z_sym_decay": 0.9, "z_sym_floor": 0.5, "sym_bar": None, "confirming": (), "candidate_results": (), "advanced": ()}
 
 
 def plain(value):

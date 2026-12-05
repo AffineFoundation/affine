@@ -436,6 +436,7 @@ def symmetric_view(state: State, params: Params) -> dict[str, Any]:
         "floor": params.z_sym_floor,
         "rounds_since_merge": state.sym_k,
         "candidates": [candidate.public() for candidate in state.candidates],
+        "dropped_at_open": [dict(row) for row in state.sym_dropped],
     }
 
 
