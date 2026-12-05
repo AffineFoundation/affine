@@ -267,7 +267,8 @@ def score_entry(
     if params.crown_gate == "argmax_symmetric":
         if not delta > TIE_TOLERANCE:
             reasons.append(f"delta {delta:.6g} does not beat the king by more than {TIE_TOLERANCE:g}")
-        if params.crown_bar > 0 and not (se > 0 and z > params.crown_bar):
+        # Symmetric z: the z test is the round's (or a candidate's own) inclusive bar, applied in ``decide``.
+        if not params.symmetric and params.crown_bar > 0 and not (se > 0 and z > params.crown_bar):
             reasons.append(f"z {z:.3f} is not above {params.crown_bar:g}")
     elif not z > params.z_bar:
         reasons.append(f"z {z:.3f} is not above {params.z_bar:g}")
@@ -359,6 +360,45 @@ def pick_winner(candidates: Sequence[tuple[int, Score]]) -> int | None:
         if score.eligible and (best is None or score.delta > best[1] + TIE_TOLERANCE):
             best = (queue_pos, score.delta)
     return None if best is None else best[0]
+
+
+@dataclasses.dataclass(frozen=True)
+class CrownStats:
+    """Symmetric z: a confirming candidate's crown-round evidence, as its candidate record holds it."""
+
+    bar: float  # its own crown bar; the fresh z must reach the same number
+    delta: float
+    se: float
+    crown_round_id: str
+
+
+@dataclasses.dataclass(frozen=True)
+class SymmetricRound:
+    """Symmetric z inputs of one round, all pinned on its record: the round's bar and its confirming candidates."""
+
+    bar: float
+    crowns: Mapping[int, CrownStats] = dataclasses.field(default_factory=dict)  # by queue position in this round
+
+
+def pooled(crown: CrownStats, score: Score) -> tuple[float, float]:
+    """(pooled z, pooled delta) of a crown and its fresh confirmation: (d1 + d2) / sqrt(se1^2 + se2^2), (d1 + d2) / 2."""
+    total = crown.delta + score.delta
+    spread = math.sqrt(crown.se ** 2 + score.se ** 2)
+    return (total / spread if spread > 0 else 0.0), total / 2
+
+
+def passes_bar(score: Score, bar: float) -> bool:
+    """Symmetric z: z at or above the bar (inclusive), with a positive se."""
+    return score.se > 0 and score.z >= bar
+
+
+def pick_merge(confirmed: Mapping[int, tuple[CrownStats, Score]]) -> int | None:
+    """Highest pooled z; ties: higher pooled delta, then the earlier crown round, then the lower queue position."""
+    def key(pos: int) -> tuple[float, float, str, int]:
+        crown, score = confirmed[pos]
+        z, delta = pooled(crown, score)
+        return (-z, -delta, crown.crown_round_id, pos)
+    return min(confirmed, key=key) if confirmed else None
 
 
 def check_result(ticket: RoundTicket, result: BoxResult) -> None:
@@ -465,6 +505,7 @@ def decide(
     duplicate_evidence: Sequence[EntryDecision] = (),
     duplicate_clusters: Sequence[dict] = (),
     gates: Mapping[int, str] | None = None,
+    symmetric: SymmetricRound | None = None,
 ) -> RoundDecision:
     """Settle a round from sealed results and replayable duplicate evidence.
 
@@ -596,17 +637,46 @@ def decide(
         candidates = [(position, anchored[position]) for position, _ in candidates]
         rows = [(seat, entry, status, reason, anchored.get(seat.queue_pos, score)) for seat, entry, status, reason, score in rows]
 
-    winner = pick_winner([(position, score) for position, score in candidates if position not in blocked])
+    passed: set[int] = set()
+    if symmetric is not None:
+        # Every eligible entry at or above its bar passes: a new entry advances, a candidate confirms. The one merge
+        # is the confirmed candidate with the highest pooled z; nothing else of the round is applied or paid.
+        _need(params.symmetric, "a symmetric round needs z_sym")
+        own = {pos: symmetric.crowns[pos].bar if pos in symmetric.crowns else symmetric.bar for pos, _ in candidates}
+        passed = {pos for pos, score in candidates if pos not in blocked and score.eligible and passes_bar(score, own[pos])}
+        scores = dict(candidates)
+        winner = pick_merge({pos: (symmetric.crowns[pos], scores[pos]) for pos in passed if pos in symmetric.crowns})
+    else:
+        winner = pick_winner([(position, score) for position, score in candidates if position not in blocked])
     entries = []
     for seat, entry, status, reason, score in sorted(rows, key=lambda row: row[0].queue_pos):
         if status == LOST and seat.queue_pos in blocked:
             reason = blocked[seat.queue_pos]
+        elif status == LOST and symmetric is not None:
+            pos = seat.queue_pos
+            bar = own[pos]
+            crown = symmetric.crowns.get(pos)
+            if pos == winner:
+                status, reason = WINNER, ""
+            elif crown is not None and pos in passed:
+                reason = f"confirmed at or above its bar {bar:g}; another confirmed candidate had a higher pooled z"
+            elif crown is not None:
+                reason = "not confirmed: " + ("; ".join(score.reasons) or f"fresh z {score.z:.3f} is below its bar {bar:g}")
+            elif pos in passed:
+                reason = f"advanced: z {score.z:.3f} is at or above the bar {bar:g}"
+            else:
+                reason = "; ".join(score.reasons) or f"z {score.z:.3f} is below the bar {bar:g}"
         elif status == LOST:
             status = WINNER if seat.queue_pos == winner else LOST
             reason = "" if status == WINNER else "; ".join(score.reasons) or "another LoRA had a higher delta"
         entries.append(_entry_decision(seat, entry, status, reason, score))
 
-    if winner is not None and params.crown_gate == "argmax_symmetric":
+    if symmetric is not None and winner is not None:
+        why = f"candidate entry {winner} confirmed at or above its bar on a fresh draw, with the highest pooled z"
+    elif symmetric is not None and not problems and candidates:
+        advanced = len([pos for pos in passed if pos not in symmetric.crowns])
+        why = f"no candidate merged; {advanced} new {'entry' if advanced == 1 else 'entries'} advanced at the bar {symmetric.bar:g}"
+    elif winner is not None and params.crown_gate == "argmax_symmetric":
         why = f"entry {winner} had the highest mean pass rate, above the king" + (f", with z above {params.crown_bar:g}" if params.crown_bar > 0 else "")
     elif winner is not None and params.crown_gate == "field_median":
         why = (f"entry {winner} beat M by more than {params.z_bar:g} SE and the field's "

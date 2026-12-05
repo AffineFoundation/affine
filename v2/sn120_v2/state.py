@@ -21,7 +21,7 @@ from .errors import JournalCorrupt, V2Error
 from .journal import LEADER, JournalRecord, pull, read_journal
 from .params import GenesisSpec, Params
 from .seams import ObjectStore
-from .types import Confirmation, Entry, EntryDecision, HeadManifest, HeadVersion, King, ParentEval, PendingKing, QueueEntry, Registration, RoundDecision, V1Import
+from .types import Candidate, Confirmation, Entry, EntryDecision, HeadManifest, HeadVersion, King, ParentEval, PendingKing, QueueEntry, Registration, RoundDecision, V1Import
 
 RegKey = tuple[int, int]
 HISTORY = 200  # closed rounds kept in memory for the public snapshot
@@ -45,7 +45,13 @@ CONFIRMATION_RESOLVED = "confirmation_resolved"
 HEAD_FOLDED = "head_folded"
 CROWN_DEFERRED = "crown_deferred"  # merge_after_confirm: a crown awaits its re-test; the head does not move
 ROUND_CLOSED = "round_closed"
-HEAD_REVERTED = "head_reverted"  # operator: an earlier folded head is the head again; history is kept
+HEAD_REVERTED = "head_reverted"
+# Symmetric z (Params.z_sym). Every entry that passes the round's bar advances as a private candidate; the next round
+# re-tests it on a fresh draw against the same bar, and only the confirmed candidate with the highest pooled z merges.
+CANDIDATES_ADVANCED = "candidates_advanced"
+CANDIDATES_RESOLVED = "candidates_resolved"
+CANDIDATE_MAX_TRIES = 2  # confirming rounds with no decision for one candidate, in total; then it is dropped unpaid
+CANDIDATE_STATUSES = ("confirmed", "failed", "dropped", "carried")  # operator: an earlier folded head is the head again; history is kept
 CROWN_REARMED = "crown_rearmed"  # operator: a deferred crown whose confirmation had no decision awaits the next round again
 
 REARM_MAX = 2  # re-arms of one deferred crown, in total
@@ -91,7 +97,7 @@ class RoundRecord(Record):
     outcome: str = ""  # empty while the round is open
     closed_at: int = 0
     LEFT_OUT_AT_DEFAULT = ("rotation", "duplicate_decisions", "duplicate_clusters", "first_seen", "parent", "confirmation", "excluded_training_prompts",
-                           "anchor_ids", "anchor_p")
+                           "anchor_ids", "anchor_p", "sym_bar", "confirming", "candidate_results", "advanced")
     OMIT_EMPTY_FACTORY_DEFAULTS = ("first_seen",)
     rotation: dict[str, Any] | None = None
     # Stage-A evidence and charged seats are fixed at open. This snapshot also drives stage-B priority at settlement.
@@ -105,6 +111,12 @@ class RoundRecord(Record):
     # ``n_tasks`` counts the gate draw only.
     anchor_ids: tuple[str, ...] = ()
     anchor_p: tuple[float, ...] = ()
+    # Symmetric z: the bar pinned at open (None = the mode is off for this round), the candidates admitted first to
+    # confirm, their resolution (journaled before any merge) and the public facts of this round's new candidates.
+    sym_bar: float | None = None
+    confirming: tuple[Candidate, ...] = ()
+    candidate_results: tuple[dict[str, Any], ...] = ()
+    advanced: tuple[dict[str, Any], ...] = ()
 
     def lease(self, lease_id: str) -> Lease:
         return next(lease for lease in self.leases if lease.lease_id == lease_id)
@@ -143,6 +155,10 @@ class State:
     # Deferred crowns put back after a no_decision confirmation, oldest first:
     # {"at", "confirmation_round_id", "crown_round_id", "new_version_id", "reason"}. Nothing else changes.
     rearmed: list[dict[str, Any]] = field(default_factory=list)
+    # Symmetric z: candidates awaiting their confirmation, in admission order, and the number of decided rounds
+    # closed since the last merge (or since the mode was turned on). Both empty/zero while the mode is off.
+    candidates: list[Candidate] = field(default_factory=list)
+    sym_k: int = 0
 
     @property
     def head(self) -> HeadVersion:
@@ -184,7 +200,16 @@ def _genesis(state: State, data: dict, at: int) -> None:
 
 def _params_set(state: State, data: dict, at: int) -> None:
     _need(state.round is None or state.round.decision is not None, "the parameters changed while a round was running")
+    was_on = state.params is not None and state.params.symmetric
     state.params = Params.from_dict(data["params"])
+    if state.params.symmetric and not was_on:
+        _need(state.pending_king is None, "symmetric z was turned on while a crown is pending")
+        _need(state.round is None, "symmetric z was turned on inside a round")
+        state.sym_k, state.candidates = 0, []
+    elif was_on and not state.params.symmetric:
+        # Turning the mode off ends every waiting confirmation: the candidates are dropped, unpaid.
+        _need(state.round is None or not state.round.confirming, "symmetric z was turned off inside a confirming round")
+        state.sym_k, state.candidates = 0, []
 
 
 def _v1_imported(state: State, data: dict, at: int) -> None:
@@ -243,12 +268,18 @@ def _round_opened(state: State, data: dict, at: int) -> None:
     record = RoundRecord.from_dict(data["round"])
     _need(state.round is None, "a round opened while another round is open")
     _need(record.head_version_id == state.head.version_id, "a round opened against a head that is not current")
+    confirming = _check_confirming(state, record)
     for lease in record.leases:
         for entry in lease.entries:
+            if entry.reg.key in confirming:
+                # A candidate's registration was served at its crown round; its re-test is not a second turn.
+                _need(confirming.pop(entry.reg.key) == (entry.reg, entry.batch), "a confirming seat is not its candidate's pinned batch")
+                continue
             _need(entry.reg.key in state.queue and not state.queue[entry.reg.key].leased, "a round took a seat that is not waiting")
             _edit(state, entry.reg.key, leased=True)
     for entry in record.duplicate_decisions:
         _need((entry.uid, entry.registration_block) in state.queue, "a duplicate seat was not waiting at round open")
+    _need(not confirming or not record.leases, "a confirming candidate has no seat in the round")
     state.round, state.round_seq = record, state.round_seq + 1
     if record.parent is not None:
         _need(state.pending_king is not None and record.parent.pending == state.pending_king,
@@ -265,6 +296,88 @@ def _round_opened(state: State, data: dict, at: int) -> None:
     if record.rotation is not None:
         _need(bool(record.rotation.get("state_sha")) and record.rotation.get("active_sha"), "rotated round lacks pool artifact ids")
         state.rotation_state_sha = record.rotation["state_sha"]
+
+
+def _check_confirming(state: State, record: RoundRecord) -> dict[RegKey, tuple[Registration, Any]]:
+    """Symmetric z: the round's bar and its confirming candidates fit the state. Returns them by registration key."""
+    if record.sym_bar is None:
+        _need(not record.confirming, "only a symmetric round admits candidates")
+        return {}
+    params = state.params
+    _need(params is not None and params.symmetric and record.sym_bar == params.sym_bar(state.sym_k),
+          "a symmetric round's bar does not follow from the parameters and the rounds since the last merge")
+    waiting = {(c.crown_round_id, c.reg.key): c for c in state.candidates}
+    out = {}
+    for candidate in record.confirming:
+        _need(waiting.get((candidate.crown_round_id, candidate.reg.key)) == candidate, "a confirming candidate is not waiting")
+        _need(candidate.reg.key not in out, "a candidate is admitted twice")
+        out[candidate.reg.key] = (candidate.reg, candidate.batch)
+    keys = [c.reg.key for c in record.confirming]
+    _need(len(keys) <= params.batch_cap, "more candidates than batch_cap were admitted")
+    return out
+
+
+def _candidates_resolved(state: State, data: dict, at: int) -> None:
+    """Symmetric z: the outcome of each admitted (or dropped-at-open) candidate. Only a merged one is ever paid."""
+    results = [dict(row) for row in data["results"]]
+    _need(bool(results), "a candidate resolution names no candidate")
+    record = state.round
+    in_round = record is not None and record.round_id == data["round_id"]
+    _need(in_round or record is None, "a candidate resolution names a round that is not open")
+    waiting = {(c.crown_round_id, c.reg.uid, c.reg.registration_block): c for c in state.candidates}
+    merged = [row for row in results if row.get("merged")]
+    _need(len(merged) <= 1, "one merge per round")
+    for row in results:
+        _need(row["status"] in CANDIDATE_STATUSES, f"unknown candidate status {row['status']!r}")
+        _need(not row.get("merged") or row["status"] == "confirmed", "only a confirmed candidate merges")
+        key = (row["crown_round_id"], row["uid"], row["registration_block"])
+        candidate = waiting.pop(key, None)
+        _need(candidate is not None and candidate.hotkey == row["hotkey"], "a resolved candidate is not waiting")
+        _need(in_round or row["status"] == "dropped", "outside a round a candidate can only be dropped")
+        index = state.candidates.index(candidate)
+        if row["status"] == "carried":
+            _need(candidate.tries + 1 < CANDIDATE_MAX_TRIES, "a candidate was carried beyond its tries")
+            state.candidates[index] = replace(candidate, tries=candidate.tries + 1)
+        else:
+            del state.candidates[index]
+    if in_round:
+        _need(record.sym_bar is not None and not record.candidate_results, "a round resolves its candidates once")
+        _need(sorted((c.crown_round_id, c.reg.uid, c.reg.registration_block) for c in record.confirming) ==
+              sorted((row["crown_round_id"], row["uid"], row["registration_block"]) for row in results),
+              "a round resolves exactly the candidates it admitted")
+        winner = record.decision.winner if record.decision else None
+        _need((winner.uid, winner.hotkey) == (merged[0]["uid"], merged[0]["hotkey"]) if merged else winner is None,
+              "the merged candidate is exactly the round's winner")
+        state.round = replace(record, candidate_results=tuple(results))
+
+
+def _candidates_advanced(state: State, data: dict, at: int) -> None:
+    """Symmetric z: every new entry of the round that passed its bar waits for its confirmation. Nothing is paid."""
+    record = _open_round(state, data)
+    _need(record.sym_bar is not None and record.decision is not None and not record.advanced,
+          "candidates advance once, from a settled symmetric round")
+    _need(data["bar"] == record.sym_bar, "candidates advance at the round's own bar")
+    rows = {entry.queue_pos: entry for entry in record.decision.entries}
+    confirming = {c.reg.key for c in record.confirming}
+    waiting = {c.hotkey for c in state.candidates}
+    advanced = []
+    for raw in data["candidates"]:
+        candidate = Candidate.from_dict(raw)
+        row = rows.get(candidate.queue_pos)
+        _need(candidate.crown_round_id == record.round_id and candidate.bar == record.sym_bar and candidate.tries == 0,
+              "a candidate names its crown round and bar")
+        _need(row is not None and row.score is not None and row.status == "lost" and candidate.reg.key not in confirming
+              and (row.uid, row.hotkey, row.registration_block, row.batch_sha256) ==
+              (candidate.reg.uid, candidate.hotkey, candidate.reg.registration_block, candidate.batch_sha256)
+              and (candidate.z, candidate.delta, candidate.se, candidate.n_tasks) ==
+              (row.score.z, row.score.delta, row.score.se, row.score.n_tasks)
+              and row.score.eligible and row.score.z >= record.sym_bar,
+              "a candidate is an eligible new entry of the round at or above its bar")
+        _need(candidate.hotkey not in waiting, "a hotkey waits as a candidate twice")
+        waiting.add(candidate.hotkey)
+        state.candidates.append(candidate)
+        advanced.append(candidate.public())
+    state.round = replace(record, advanced=tuple(advanced))
 
 
 def _open_round(state: State, data: dict) -> RoundRecord:
@@ -522,6 +635,17 @@ def _round_closed(state: State, data: dict, at: int) -> None:
     outcome = data["outcome"]
     _need(outcome in (APPLIED, NULL, NO_DECISION, ABANDONED), f"unknown round outcome {outcome!r}")
     _need((outcome == APPLIED) == record.applied, "a round can close as applied exactly when its winner is on the head")
+    confirming = {c.reg.key for c in record.confirming}
+    _need(not confirming or bool(record.candidate_results), "a confirming round closed before its candidates were resolved")
+    _need(not any((uid, block) in confirming for uid, block, _ in data["served"]), "a confirming candidate was charged a second turn")
+    if record.sym_bar is not None:
+        # The decay counter: decided rounds since the last merge. NO_DECISION, ABANDONED and duplicate-only closes
+        # (no scored draw) do not count.
+        decision = record.decision
+        if outcome == APPLIED:
+            state.sym_k = 0
+        elif outcome == NULL and decision is not None and decision.n_tasks > 0 and any(e.charged for e in decision.entries):
+            state.sym_k += 1
     for uid, block, hotkey in data["served"]:
         state.queue.pop((uid, block), None)
         state.served_regs.add((uid, block))
@@ -565,6 +689,8 @@ HANDLERS: dict[str, Callable[[State, dict, int], None]] = {
     ROUND_CLOSED: _round_closed,
     HEAD_REVERTED: _head_reverted,
     CROWN_REARMED: _crown_rearmed,
+    CANDIDATES_RESOLVED: _candidates_resolved,
+    CANDIDATES_ADVANCED: _candidates_advanced,
 }
 
 

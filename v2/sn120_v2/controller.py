@@ -46,7 +46,7 @@ from .dedup import cluster_entries, cluster_past_kings, normalized_rollouts, sta
 from .errors import BatchRejected, ConfigError, HeadMismatchError, InfraError, LeaseError, V2Error, VerifyError
 from .headlog import apply_lora, fold_due, fold_head, genesis_head, lora_ref
 from .journal import JOURNAL_FILE, Journal, pull
-from .judging import check_result, decide, duplicate_decision, legacy_parent_one_sample, score_confirmation
+from .judging import CrownStats, SymmetricRound, check_result, decide, duplicate_decision, legacy_parent_one_sample, score_confirmation
 from .params import GenesisSpec, Params
 from .payout import payees
 from .public import phase as public_phase
@@ -59,6 +59,9 @@ from .state import (
     ABANDONED,
     APPLIED,
     APPLY_DEFERRED,
+    CANDIDATE_MAX_TRIES,
+    CANDIDATES_ADVANCED,
+    CANDIDATES_RESOLVED,
     CONFIRMATION_RESOLVED,
     CROWN_DEFERRED,
     GENESIS,
@@ -92,7 +95,9 @@ from .types import NO_DECISION as ENTRY_NO_DECISION
 from .types import (
     NOT_SCORED,
     NULL_MODEL,
+    Candidate,
     Confirmation,
+    Entry,
     SCORED,
     EntryDecision,
     ParentEval,
@@ -198,6 +203,13 @@ def public_snapshot(head: HeadPublish, state: State, params: Params, now: int, v
     if head.chain is not None and state.heads:
         shown["head_chain"] = head.chain(state)
     return shown
+
+
+def candidate_result(candidate: Candidate, status: str, reason: str, merged: bool = False, **extra: Any) -> dict[str, Any]:
+    """One row of a ``candidates_resolved`` record. Public facts only: no batch, LoRA, task or answer."""
+    return {"crown_round_id": candidate.crown_round_id, "uid": candidate.reg.uid, "hotkey": candidate.hotkey,
+            "registration_block": candidate.reg.registration_block, "status": status, "reason": reason,
+            "crown_z": candidate.z, "bar": candidate.bar, "tries": candidate.tries, "merged": merged, **extra}
 
 
 def check_env_pin(params: Params) -> None:
@@ -381,6 +393,14 @@ class Controller:
                 raise V2Error("a round is open; set the parameters when it has closed (a decided round takes new digests only)")
         if not self.state.heads:
             raise V2Error("the journal has no genesis yet; give the parameters to bootstrap")
+        if params.symmetric and not self.params.symmetric:
+            if self.state.pending_king is not None:
+                raise V2Error("symmetric z cannot be turned on while a crown is pending; wait for a round close that "
+                              "leaves no pending crown")
+            if record is not None:
+                raise V2Error("symmetric z is turned on between rounds only")
+        if self.params.symmetric and not params.symmetric and record is not None and record.confirming:
+            raise V2Error("symmetric z cannot be turned off inside a confirming round")
         self._log(PARAMS_SET, {"params": params.to_dict()}, now)
         # set-params runs in its own process, but a controller may also keep
         # running (the loop uses this method between rounds). Keep its live
@@ -627,14 +647,25 @@ class Controller:
         # A missing manifest is an explicit unscoreable parent, not a reason to block this round's candidates.
         return ParentEval(pending, self.state.manifests.get(pending.parent_version_id))
 
-    def _training_task_exclusions(self, parent: ParentEval | None) -> frozenset[str]:
-        """Map the previous winner's real batch prompts to current pool ids. Bad/unmapped prompts never block open."""
+    def _training_task_exclusions(self, parent: ParentEval | None, confirming: Sequence[Candidate] = ()) -> frozenset[str]:
+        """Map the previous winner's real batch prompts to current pool ids. Bad/unmapped prompts never block open.
+
+        Symmetric z: the union over the confirming candidates' pinned batches, with the same fail-open rule.
+        """
+        if confirming:
+            excluded: set[str] = set()
+            for candidate in confirming:
+                excluded |= self._batch_task_exclusions(candidate.batch.uri, candidate.batch_sha256)
+            return frozenset(excluded)
         if parent is None or not self.params.confirm_next_round:
             return frozenset()
         pending = parent.pending
+        return self._batch_task_exclusions(layout.winner_batch(pending.crown_round_id), pending.batch_sha256)
+
+    def _batch_task_exclusions(self, key: str, batch_sha256: str) -> frozenset[str]:
         try:
-            raw = self.store.get(layout.winner_batch(pending.crown_round_id))
-            if sha256_hex(raw) != pending.batch_sha256:
+            raw = self.store.get(key)
+            if sha256_hex(raw) != batch_sha256:
                 raise VerifyError("the pending crown's winner batch does not match its batch sha256")
             body = json.loads(raw)
             if body.get("version") not in FORMATS:
@@ -749,17 +780,23 @@ class Controller:
         if restored:
             self._log(SEATS_RESTORED, {"keys": [list(key) for key in restored], "reason": "valid file at the open check"}, now)
         round_id = f"r{state.round_seq + 1:06d}"
-        picked = select_round(state.queue, verdicts, lambda reg: self._freeze(reg, round_id), params.batch_cap)
-        self._waiting_for_seats = len(picked.entries) < params.n_min_start
-        if len(picked.entries) < params.n_min_start:
+        # Symmetric z: confirming candidates take the first seats; the queue fills the rest exactly as before.
+        sym_bar = params.sym_bar(state.sym_k) if params.symmetric else None
+        confirming = self._admit_candidates(round_id, now) if params.symmetric else ()
+        seats = [Entry(pos, candidate.reg, candidate.batch) for pos, candidate in enumerate(confirming)]
+        picked = select_round(state.queue, verdicts, lambda reg: self._freeze(reg, round_id), params.batch_cap - len(seats),
+                              **({"skip_hotkeys": {c.hotkey for c in state.candidates}, "first_pos": len(seats)} if params.symmetric else {}))
+        self._waiting_for_seats = len(seats) + len(picked.entries) < params.n_min_start
+        if len(seats) + len(picked.entries) < params.n_min_start:
             return []
         parent = self._parent_slot()
-        excluded = self._training_task_exclusions(parent)
+        excluded = self._training_task_exclusions(parent, confirming)
         # Stage A: immediately after freeze and before entropy, tickets and any training GPU work.
+        # Candidates passed it in their crown round; only the new queue seats run it.
         with timed(f"dedup stage A of {round_id}"):
             kept, duplicate_rows, duplicate_clusters, first_seen = self._stage_a(picked.entries, now)
-        picked = dataclasses.replace(picked, entries=tuple(kept))
-        if len(picked.entries) < params.n_min_start:
+        picked = dataclasses.replace(picked, entries=(*seats, *kept))
+        if len(picked.entries) < params.n_min_start and not seats:
             if duplicate_rows:
                 # No undersized ticket: charge the copies, return genuine survivors to the front, and preserve the
                 # ordinary ROUND_CLOSED accounting. This also closes an all-past-king selection with no lease.
@@ -773,7 +810,7 @@ class Controller:
                 record = RoundRecord(round_id, head.version_id, params.params_hash, params.recipe_id, "", "", 0,
                                      now, (), picked.skipped, decision, duplicate_decisions=tuple(duplicate_rows),
                                      duplicate_clusters=tuple(duplicate_clusters), first_seen=first_seen,
-                                     parent=parent, excluded_training_prompts=len(excluded))
+                                     parent=parent, excluded_training_prompts=len(excluded), sym_bar=sym_bar)
                 self._log(ROUND_OPENED, {"round": record.to_dict()}, now)
                 self._close(NULL, [], now)
                 return []
@@ -799,7 +836,7 @@ class Controller:
                 self.store.put(layout.irt_snapshot(snapshot["snapshot_id"]), canonical_json(to_jsonable(snapshot)))
         round_seed = make_round_seed(round_id, head.version_id, entropy)
         # No pending crown: retain the original three-argument call and byte-for-byte draw behavior.
-        draw = (self.sampler.draw(head, round_seed, params.n_tasks, excluded) if parent is not None
+        draw = (self.sampler.draw(head, round_seed, params.n_tasks, excluded) if parent is not None or confirming
                 else self.sampler.draw(head, round_seed, params.n_tasks))
         # The gate draw above is unchanged. Anchors are additional tasks, chosen from the same round seed.
         draw = self._with_anchors(draw, excluded)
@@ -815,6 +852,7 @@ class Controller:
             len(draw.task_ids) - len(draw.anchor_ids), now, tuple(leases), picked.skipped,
             rotation=rotation, anchor_ids=draw.anchor_ids, anchor_p=draw.anchor_p, duplicate_decisions=tuple(duplicate_rows), duplicate_clusters=tuple(duplicate_clusters),
             first_seen=first_seen, parent=parent, excluded_training_prompts=len(excluded),
+            sym_bar=sym_bar, confirming=tuple(confirming),
         )
         data = {"round": record.to_dict()}
         if rotation is not None:
@@ -823,6 +861,93 @@ class Controller:
         log_time(f"open: round {round_id} is open, {len(picked.entries)} seats. From the file check to here", started)
         self._after(f"open: the public files of round {round_id}", self._publish, now, PUBLISH)
         return tickets
+
+    def _admit_candidates(self, round_id: str, now: int) -> tuple[Candidate, ...]:
+        """Symmetric z: the waiting candidates that take seats in this round, first, in their order.
+
+        Order: crown z descending, then crown round, then registration block. A candidate whose pinned copy is
+        missing or does not match its sha256 is dropped, unpaid, with a public reason. Candidates over batch_cap wait.
+        """
+        waiting = sorted(self.state.candidates, key=lambda c: (-c.z, c.crown_round_id, c.reg.registration_block, c.reg.uid))
+        dropped, admitted = [], []
+        for candidate in waiting:
+            try:
+                ok = self.store.exists(candidate.batch.uri) and self.store.sha256(candidate.batch.uri) == candidate.batch_sha256
+            except Exception:  # noqa: BLE001 - any read failure of the pinned copy drops the candidate
+                ok = False
+            if not ok:
+                dropped.append(candidate_result(candidate, "dropped", "its pinned batch copy is missing or does not match its sha256"))
+            elif len(admitted) < self.params.batch_cap:
+                admitted.append(candidate)
+        if dropped:
+            self._log(CANDIDATES_RESOLVED, {"round_id": round_id, "results": dropped}, now)
+        return tuple(admitted)
+
+    def _symmetric(self, record: RoundRecord) -> SymmetricRound | None:
+        """Symmetric z inputs of a round, from its record only: the bar and each confirming seat's crown evidence."""
+        if record.sym_bar is None:
+            return None
+        positions = {entry.reg.key: entry.queue_pos for lease in record.leases for entry in lease.entries}
+        crowns = {positions[c.reg.key]: CrownStats(c.bar, c.delta, c.se, c.crown_round_id)
+                  for c in record.confirming if c.reg.key in positions}
+        return SymmetricRound(record.sym_bar, crowns)
+
+    def _resolve_candidates(self, record: RoundRecord, now: int) -> None:
+        """Symmetric z: journal each confirming candidate's outcome once, before any merge (idempotent)."""
+        if not record.confirming or record.candidate_results:
+            return
+        decision = record.decision
+        positions = {entry.reg.key: entry.queue_pos for lease in record.leases for entry in lease.entries}
+        rows = {row.queue_pos: row for row in decision.entries} if decision else {}
+        crowns = self._symmetric(record).crowns
+        results = []
+        for candidate in record.confirming:
+            row = rows.get(positions.get(candidate.reg.key, -1))
+            if row is None or not row.charged and row.status != SKIP:
+                tries = candidate.tries + 1
+                status = "carried" if tries < CANDIDATE_MAX_TRIES else "dropped"
+                reason = (row.reason if row is not None else "no decision") or "no decision"
+                results.append(candidate_result(candidate, status, f"no decision ({public_text(reason)}); try {tries} of {CANDIDATE_MAX_TRIES}"))
+                continue
+            merged = decision.winner is not None and row.queue_pos == decision.winner_queue_pos
+            confirmed = merged or (row.status == "lost" and row.reason.startswith("confirmed"))
+            extra: dict[str, Any] = {}
+            if row.score is not None:
+                from .judging import pooled
+                z, delta = pooled(crowns[row.queue_pos], row.score)
+                extra = {"fresh_z": row.score.z, "fresh_delta": row.score.delta, "pooled_z": z, "pooled_delta": delta}
+            results.append(candidate_result(candidate, "confirmed" if confirmed else "failed",
+                                            "" if merged else public_text(row.reason), merged=merged, **extra))
+        self._log(CANDIDATES_RESOLVED, {"round_id": record.round_id, "results": results}, now)
+
+    def _advance_candidates(self, record: RoundRecord, pairs: Leases, now: int) -> None:
+        """Symmetric z: every new entry of the round that passed its bar waits as a private candidate. Nothing is paid."""
+        decision = record.decision
+        if record.sym_bar is None or decision is None or record.advanced:
+            return
+        confirming = {c.reg.key for c in record.confirming}
+        seats = {seat.queue_pos: seat for ticket, _ in pairs for seat in ticket.entries}
+        waiting = {c.hotkey for c in self.state.candidates}
+        advanced = []
+        for row in decision.entries:
+            seat = seats.get(row.queue_pos)
+            if (seat is None or seat.reg.key in confirming or row.status != "lost" or row.score is None
+                    or not row.reason.startswith("advanced:") or seat.reg.hotkey in waiting):
+                continue
+            key = layout.candidate_batch(record.round_id, seat.reg.hotkey)
+            try:
+                self.store.copy(seat.batch.uri, key)
+                if self.store.sha256(key) != seat.batch.batch_sha256:
+                    raise VerifyError("the pinned copy does not match its sha256")
+            except Exception as exc:  # noqa: BLE001 - the confirming open drops a candidate whose copy is bad
+                print(f"candidate of {record.round_id}: entry {row.queue_pos} pinned copy failed ({type(exc).__name__})",
+                      file=sys.stderr, flush=True)
+            score = row.score
+            advanced.append(Candidate(seat.reg, dataclasses.replace(seat.batch, uri=key), record.round_id, score.z,
+                                      score.delta, score.se, score.n_tasks, record.sym_bar, row.queue_pos).to_dict())
+            waiting.add(seat.reg.hotkey)
+        if advanced:
+            self._log(CANDIDATES_ADVANCED, {"round_id": record.round_id, "bar": record.sym_bar, "candidates": advanced}, now)
 
     def _with_anchors(self, draw: Draw, excluded: frozenset[str]) -> Draw:
         """Add the round's anchors (``sn120_v2.anchors``) to the gate draw. Off, or without a pool: the draw itself."""
@@ -932,7 +1057,9 @@ class Controller:
                 return self._close(NULL, [], now, self._lease_failures())
             return self._close(NO_DECISION, [], now, self._lease_failures())
         gates = self._crown_gates(pairs)
-        decision = decide(pairs, gates=gates)
+        symmetric = self._symmetric(record)
+        sym = {"symmetric": symmetric} if symmetric is not None else {}
+        decision = decide(pairs, gates=gates, **sym)
         # The null-only first pass supplies exclusions. The second pass consumes stage-B evidence before
         # creating any candidate or choosing a winner. It is deterministic and replays from the journal.
         seats = {entry.queue_pos: entry for ticket, _ in pairs for entry in ticket.entries}
@@ -949,11 +1076,11 @@ class Controller:
                 with timed(f"dedup stage B of {record.round_id}"):
                     drops, clusters = stage_b(list(seats.values()), artifacts, first, pairs[0][0].params,
                                               self.store.get, expected, excluded, self._dedup_note)
-                decision = decide(pairs, drops, clusters, gates=gates)
+                decision = decide(pairs, drops, clusters, gates=gates, **sym)
         except Exception as exc:  # a whole-stage error must never block or crash the round
             self._dedup_note(f"dedup stage B failed open with no drops: {type(exc).__name__}: {exc}")
             drops, clusters = [], []
-            decision = decide(pairs, gates=gates)
+            decision = decide(pairs, gates=gates, **sym)
         decision = dataclasses.replace(
             decision,
             entries=tuple(sorted((*decision.entries, *record.duplicate_decisions), key=lambda row: row.queue_pos)),
@@ -1196,6 +1323,8 @@ class Controller:
         pairs = self._leases(record, "done")
         self._resolve_confirmation(pairs, now)
         record = self.state.round
+        self._resolve_candidates(record, now)
+        record = self.state.round
         if self.params.merge_after_confirm:
             return self._finish_deferred(record, pairs, now)
         winner = record.decision.winner
@@ -1399,12 +1528,18 @@ class Controller:
         # Includes no-result/no-decision and duplicate-only closes: an unscoreable pending crown is unpaid; after an
         # infrastructure no_decision it may be re-armed for a later round (_auto_rearm, state.REARM_MAX in total).
         self._resolve_confirmation(pairs, now)
+        self._resolve_candidates(self.state.round, now)
+        if outcome in (APPLIED, NULL):
+            self._advance_candidates(self.state.round, pairs, now)
         record, params, queue = self.state.round, self.params, self.state.queue
         decision = record.decision
         counted = {e.queue_pos for _, result in pairs for e in result.entries if e.counted_for_seat}
         served, front, attempted, held, released = [], [], [], [], []
+        confirming = {c.reg.key for c in record.confirming}
         for entry in decision.entries if decision else ():
             key = [entry.uid, entry.registration_block]
+            if tuple(key) in confirming:
+                continue  # symmetric z: a candidate's turn was charged at its crown round; candidates_resolved settles it
             if entry.status == SKIP:
                 released.append(key)
             elif entry.charged and outcome != ABANDONED:

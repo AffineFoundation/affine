@@ -55,16 +55,22 @@ def select_round(
     verdicts: Mapping[str, Verdict],
     freeze: Callable[[Registration], FrozenBatch | None],
     cap: int,
+    *,
+    skip_hotkeys: Collection[str] = (),
+    first_pos: int = 0,
 ) -> Selection:
     """Walk the queue and admit up to ``cap`` seats that have a valid frozen file.
 
     A seat with no valid file is skipped. A held seat is passed over. Each
     hotkey gets one entry per round: a second seat of the same hotkey waits
     for a later round.
+
+    Symmetric z: confirming candidates take the first seats. ``first_pos`` is the number of those seats (queue
+    positions start after them) and ``skip_hotkeys`` their hotkeys, which get no queue seat in the same round.
     """
     entries: list[Entry] = []
     skipped: list[RegKey] = []
-    hotkeys: set[str] = set()
+    hotkeys: set[str] = set(skip_hotkeys)
     for seat in waiting(queue):
         if len(entries) >= cap:
             break
@@ -76,7 +82,7 @@ def select_round(
         if batch is None:
             skipped.append(reg.key)
             continue
-        entries.append(Entry(queue_pos=len(entries), reg=reg, batch=batch))
+        entries.append(Entry(queue_pos=first_pos + len(entries), reg=reg, batch=batch))
         hotkeys.add(reg.hotkey)
     return Selection(tuple(entries), tuple(skipped))
 
