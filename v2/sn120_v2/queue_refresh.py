@@ -30,6 +30,7 @@ from .store import ObjectStore
 from .types import ChainSnapshot, Verdict
 
 CACHE = "public-queue-refresh.json"  # local sidecar cache, next to the journal; not a public object
+RUN_VERDICTS = "run-verdicts.json"  # the run process's last file check: public verdict fields only; not in the journal
 INTERVAL_S = 300  # about five minutes; the operator script sleeps this long between runs
 
 
@@ -61,9 +62,54 @@ def preview_queue(state: State, chain: ChainSnapshot | None, params: Params, now
     return view, len(plan.added)
 
 
-def check_waiting(admission: Any, state: State, now: int) -> Mapping[str, Verdict]:
-    """Admission's verdict on the stored file of every waiting seat. Read-only for the journal."""
-    return dict(admission.verdicts([seat.reg.hotkey for seat in waiting(state.queue)]))
+def run_verdicts_path(state_dir: str | Path) -> Path:
+    return Path(state_dir) / RUN_VERDICTS
+
+
+def write_run_verdicts(path: Path, verdicts: Mapping[str, Verdict], checked_at: int) -> None:
+    """Atomically write the run process's verdicts: hotkey, valid, batch_sha256 and checked_at only."""
+    payload = {
+        "checked_at": checked_at,
+        "verdicts": {
+            hotkey: {"hotkey": hotkey, "valid": bool(v.valid), "batch_sha256": v.batch_sha256, "checked_at": v.checked_at}
+            for hotkey, v in sorted(verdicts.items())
+        },
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n")
+    tmp.replace(path)
+
+
+def read_run_verdicts(path: Path | None) -> dict[str, Verdict]:
+    """The run process's last verdicts by hotkey, or none when the sidecar is missing or unreadable."""
+    if path is None:
+        return {}
+    try:
+        payload = json.loads(path.read_text())
+        rows = payload["verdicts"]
+        return {
+            hotkey: Verdict(hotkey, row["valid"], batch_sha256=row["batch_sha256"], checked_at=row["checked_at"])
+            for hotkey, row in rows.items()
+            if isinstance(row, dict) and type(row.get("valid")) is bool and isinstance(row.get("batch_sha256"), str)
+            and row["batch_sha256"] and type(row.get("checked_at")) is int
+        }
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {}
+
+
+def check_waiting(admission: Any, state: State, now: int, run: Mapping[str, Verdict] | None = None) -> Mapping[str, Verdict]:
+    """Admission's verdict on the stored file of every waiting seat. Read-only for the journal.
+
+    With ``run`` (the run process's last verdicts), a file whose bytes are those the run judged shows the
+    run's verdict, so the public verdict is the verdict that admits seats; only a changed file shows this check.
+    """
+    verdicts = dict(admission.verdicts([seat.reg.hotkey for seat in waiting(state.queue)]))
+    for hotkey, mine in verdicts.items():
+        theirs = (run or {}).get(hotkey)
+        if theirs is not None and mine.batch_sha256 and theirs.batch_sha256 == mine.batch_sha256:
+            verdicts[hotkey] = theirs
+    return verdicts
 
 
 def write_cache(path: Path, snapshot: Mapping[str, Any], *, preview_added: int = 0) -> None:
@@ -163,17 +209,19 @@ def refresh(
     irt_snapshot: Mapping[str, Any] | None = None,
     last_round_note: str = "",
     publish: bool = True,
+    run_verdicts: Path | None = None,
 ) -> dict[str, Any]:
     """Check waiting files (and mid-round chain arrivals) and optionally publish.
 
-    ``state`` is a read-only load of the journal. Returns a report with the
+    ``state`` is a read-only load of the journal. ``run_verdicts`` is the run process's verdict sidecar
+    (``run_verdicts_path``): a file the run judged with the same bytes shows the run's verdict. Returns a report with the
     published snapshot's queue times and counts; it never writes the journal.
     """
     from .controller import HeadPublish, public_snapshot
 
     checked_at = now
     view, preview_added = preview_queue(state, chain, params, now)
-    verdicts = check_waiting(admission, view, now)
+    verdicts = check_waiting(admission, view, now, read_run_verdicts(run_verdicts))
     valid = sum(verdict.valid for verdict in verdicts.values())
     snapshot = public_snapshot(
         head if head is not None else HeadPublish(),

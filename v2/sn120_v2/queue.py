@@ -5,7 +5,8 @@ A seat is one paid registration. Turn order has three zones:
   front   seats sent back, not charged: no_decision (our failure), not_trained or not_scored (the round's time ended);
           a timed_out seat is charged and does not come back
   normal  everyone else
-  back    seats moved back because they had no valid file for too long
+  back    seats moved back because their file stayed missing or not valid for too long;
+          at a round open, a seat at the back with a valid file returns to normal
 
 Inside each zone the order is registration block, then UID. So seats that
 return to the front keep their original order.
@@ -14,7 +15,7 @@ return to the front keep their original order.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import Callable, Iterable, Mapping
+from typing import Callable, Collection, Iterable, Mapping
 
 from .errors import InfraError, V2Error
 from .types import ChainSnapshot, Entry, FrozenBatch, QueueEntry, Registration, Verdict
@@ -99,10 +100,23 @@ def squat_trim(
     turns_last_day: int,
     min_wait_s: int,
     age_factor: float,
+    *,
+    missing: Collection[str] = frozenset(),
+    final: Collection[str] = frozenset(),
+    judged_valid: Collection[tuple[str, str]] | None = None,
+    params_hash: str = "",
 ) -> list[RegKey]:
-    """Normal seats with no valid file and an age strictly over ``age_factor * min_wait_s``.
+    """Normal seats with an age strictly over ``age_factor * min_wait_s`` whose file is proven absent or stays not valid.
 
-    With no turns in the last day the wait is unknown, so no seat is moved.
+    An aged normal seat moves to the back only when:
+
+    * its hotkey is in ``missing``: the store said there is no object at this check, and the check gave no verdict; or
+    * its verdict is not valid, the verdict is final (its hotkey is in ``final``: not a held transient fault, not a
+      count short of the fault tries), and the pair (``batch_sha256``, ``params_hash``) is not in ``judged_valid``.
+
+    ``judged_valid`` is the set of pairs once judged valid; None means it could not be read, and then no not-valid
+    verdict moves a seat. A seat with no verdict that is not proven missing never moves. With no turns in the last
+    day the wait is unknown, so no seat is moved.
     """
     if turns_last_day <= 0:
         return []
@@ -110,12 +124,31 @@ def squat_trim(
     for seat in waiting(queue):
         if zone(seat) != NORMAL:
             continue
-        verdict = verdicts.get(seat.reg.hotkey)
-        has_file = verdict is not None and verdict.valid
         age = now - seat.reg.registered_at
-        if not has_file and seat.reg.registered_at > 0 and age > age_factor * min_wait_s:
+        if seat.reg.registered_at <= 0 or not age > age_factor * min_wait_s:
+            continue
+        hotkey = seat.reg.hotkey
+        verdict = verdicts.get(hotkey)
+        if verdict is None:
+            demote = hotkey in missing
+        elif verdict.valid:
+            demote = False
+        else:
+            demote = hotkey in final and judged_valid is not None and (verdict.batch_sha256, params_hash) not in judged_valid
+        if demote:
             moved.append(seat.reg.key)
     return moved
+
+
+def restore_valid(queue: Queue, verdicts: Mapping[str, Verdict]) -> list[RegKey]:
+    """Waiting seats at the back (demoted, not at the front) whose file is valid at this check, in turn order.
+
+    They return to the normal zone, where the turn order puts them by registration block, then UID.
+    """
+    return [
+        seat.reg.key for seat in waiting(queue)
+        if seat.demoted and not seat.front and (verdict := verdicts.get(seat.reg.hotkey)) is not None and verdict.valid
+    ]
 
 
 @dataclass(frozen=True)

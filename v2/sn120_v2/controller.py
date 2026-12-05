@@ -52,7 +52,7 @@ from .payout import payees
 from .public import phase as public_phase
 from .public import last_round_view, public_text, round_report, snapshot, winner_stats
 from .recite import PoolIndex, fail_reason as recite_fail_reason, measure_batch
-from .queue import SyncPlan, plan_sync, select_round, split_among_boxes, squat_trim, waiting
+from .queue import SyncPlan, plan_sync, restore_valid, select_round, split_among_boxes, squat_trim, waiting
 from .sampling import make_round_seed, train_seed
 from .seams import Admission, Folder, ObjectStore, Publisher, RoundRunner, TaskSampler
 from .state import (
@@ -76,6 +76,7 @@ from .state import (
     SEAT_RELEASED,
     SEATS_DEMOTED,
     SEATS_FRONTED,
+    SEATS_RESTORED,
     V1_IMPORTED,
     Lease,
     RoundRecord,
@@ -264,6 +265,10 @@ class Controller:
         self._retry_at = 0
         self._verdicts: dict[str, Verdict] = {}  # admission's last check of the waiting files, for the public snapshot
         self._verdicts_at: int | None = None
+        self._missing: frozenset[str] = frozenset()  # admission's last check: hotkeys with no object in the store
+        self._final: frozenset[str] = frozenset()  # admission's last check: hotkeys whose verdict is final
+        self._judged_valid: set[tuple[str, str]] | None = None  # (sha, params hash) pairs once valid; None: ledger unreadable
+        self._valid_seen: set[tuple[str, str]] = set()  # the same pairs as judged valid by this process
         self._registrations: ChainSnapshot | None = None  # latest already-read chain view, for pending rows only
         self._stop_asked = False
         self._close_publish_pending = False
@@ -460,6 +465,40 @@ class Controller:
             except Exception as exc:
                 # This private evidence is optional; its cache outage cannot reject an otherwise valid file.
                 self._dedup_note(f"first-seen ledger cannot be written ({type(exc).__name__}); using queue ties")
+
+    def _update_judged_valid(self, verdicts: Mapping[str, Verdict], now: int) -> set[tuple[str, str]] | None:
+        """The (batch_sha256, params_hash) pairs once judged valid, after this check's valid pairs are appended.
+
+        The ledger is private and only appended, like the first-seen ledger, and it never blocks a round. When
+        it cannot be read, or is malformed, it is not written and None is returned: the squat rule then moves no
+        seat for a not-valid verdict at this open. A failed write keeps the pairs read and this process's pairs.
+        """
+        params_hash = self.params.params_hash
+        current = {(v.batch_sha256, params_hash) for v in verdicts.values() if v.valid and is_sha256(v.batch_sha256)}
+        self._valid_seen |= current
+        try:
+            raw = json.loads(self.store.get(layout.QUEUE_JUDGED_VALID))
+        except KeyError:
+            raw = {}
+        except Exception as exc:
+            self._dedup_note(f"judged-valid ledger cannot be read ({type(exc).__name__}); no seat moves back for a not-valid file")
+            return None
+        if not isinstance(raw, dict) or not all(
+            isinstance(by_sha, dict) and all(is_sha256(sha) and type(at) is int for sha, at in by_sha.items())
+            for by_sha in raw.values()
+        ):
+            self._dedup_note("judged-valid ledger is malformed; left unchanged; no seat moves back for a not-valid file")
+            return None
+        known = {(sha, ph) for ph, by_sha in raw.items() for sha in by_sha}
+        added = sorted(pair for pair in self._valid_seen if pair not in known)
+        if added:
+            for sha, ph in added:
+                raw.setdefault(ph, {})[sha] = now
+            try:
+                self.store.put(layout.QUEUE_JUDGED_VALID, canonical_json(raw))
+            except Exception as exc:
+                self._dedup_note(f"judged-valid ledger cannot be written ({type(exc).__name__}); kept in memory")
+        return known | self._valid_seen
 
     def _first_seen(self) -> dict[str, int]:
         try:
@@ -658,8 +697,24 @@ class Controller:
         lines, self._file_notes = verdict_log(seats, verdicts, self._file_notes, now)
         print("\n".join(lines), file=sys.stderr, flush=True)
         self._verdicts, self._verdicts_at = verdicts, now
+        self._missing = frozenset(getattr(self.admission, "missing_hotkeys", frozenset()))
+        self._final = frozenset(getattr(self.admission, "final_hotkeys", frozenset()))
         self._update_first_seen(verdicts, now)
+        self._judged_valid = self._update_judged_valid(verdicts, now)
+        self._write_run_verdicts(verdicts, now)
         return verdicts
+
+    def _write_run_verdicts(self, verdicts: Mapping[str, Verdict], now: int) -> None:
+        """Keep this check's public verdict fields beside the journal, so the queue refresh shows the same verdicts."""
+        from .queue_refresh import run_verdicts_path, write_run_verdicts
+
+        path = getattr(self.journal, "path", None)
+        if path is None:
+            return
+        try:
+            write_run_verdicts(run_verdicts_path(Path(path).parent), verdicts, now)
+        except Exception as exc:
+            print(f"run verdicts sidecar cannot be written ({type(exc).__name__})", file=sys.stderr, flush=True)
 
     def open_round(
         self, now: int, entropy: str | Callable[[], str], boxes: Sequence[str] = ("box-0",), clock: Callable[[], int] | None = None
@@ -684,9 +739,15 @@ class Controller:
         started = time.monotonic()
         with timed("open: the check of the waiting files"):
             verdicts = self.check_files(now)
-        moved = squat_trim(state.queue, verdicts, now, state.turns_last_day(now), params.squat_min_wait_s, params.squat_age_factor)
+        moved = squat_trim(state.queue, verdicts, now, state.turns_last_day(now), params.squat_min_wait_s, params.squat_age_factor,
+                           missing=self._missing, final=self._final, judged_valid=self._judged_valid, params_hash=params.params_hash)
+        restored = restore_valid(state.queue, verdicts)
+        if set(moved) & set(restored):
+            raise V2Error(f"a seat would be moved back and restored in one open: {sorted(set(moved) & set(restored))}")
         if moved:
             self._log(SEATS_DEMOTED, {"keys": [list(key) for key in moved]}, now)
+        if restored:
+            self._log(SEATS_RESTORED, {"keys": [list(key) for key in restored], "reason": "valid file at the open check"}, now)
         round_id = f"r{state.round_seq + 1:06d}"
         picked = select_round(state.queue, verdicts, lambda reg: self._freeze(reg, round_id), params.batch_cap)
         self._waiting_for_seats = len(picked.entries) < params.n_min_start
