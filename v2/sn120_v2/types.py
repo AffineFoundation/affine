@@ -417,6 +417,47 @@ class PendingKing(Record):
 
 
 @dataclass(frozen=True)
+class Candidate(Record):
+    """Symmetric z: an entry that passed its round's bar and awaits its confirmation on a later fresh draw.
+
+    ``batch`` is a private pinned copy of the entry's frozen batch (``batch.uri`` names it; its sha256 is checked at
+    the confirming open). Nothing of a candidate is public but its uid, crown round, z and bar. Nothing is applied or
+    paid at advancement. ``tries`` counts confirming rounds that had no decision for it.
+    """
+
+    reg: Registration
+    batch: FrozenBatch
+    crown_round_id: str
+    z: float
+    delta: float
+    se: float
+    n_tasks: int
+    bar: float  # its own crown bar; the confirmation uses this same number
+    queue_pos: int  # its queue position in the crown round
+    tries: int = 0
+
+    def __post_init__(self) -> None:
+        _need(self.batch.hotkey == self.reg.hotkey, "a candidate's pinned batch belongs to another hotkey")
+        _need(type(self.tries) is int and self.tries >= 0, "candidate tries must be an integer of at least 0")
+
+    @property
+    def uid(self) -> int:
+        return self.reg.uid
+
+    @property
+    def hotkey(self) -> str:
+        return self.reg.hotkey
+
+    @property
+    def batch_sha256(self) -> str:
+        return self.batch.batch_sha256
+
+    def public(self) -> dict[str, Any]:
+        """The only public facts of a candidate."""
+        return {"uid": self.reg.uid, "crown_round_id": self.crown_round_id, "z": self.z, "bar": self.bar}
+
+
+@dataclass(frozen=True)
 class ParentEval(Record):
     """The exact old merged head to score in the confirming round."""
 

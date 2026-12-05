@@ -61,6 +61,11 @@ def frozen_batch(round_id: str, hotkey: str) -> str:
     return f"private/rounds/{_part(round_id)}/batches/{_part(hotkey)}.json"
 
 
+def candidate_batch(crown_round_id: str, hotkey: str) -> str:
+    """Symmetric z: the private pinned copy of a candidate's frozen batch. Never under public/."""
+    return f"private/candidates/{_part(crown_round_id)}/{_part(hotkey)}.json"
+
+
 def ticket(round_id: str, lease_id: str) -> str:
     return f"private/rounds/{_part(round_id)}/{_part(lease_id)}/ticket.json"
 
