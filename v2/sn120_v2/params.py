@@ -268,6 +268,7 @@ class Params(Record):
         "kl_max_tokens", "kl_time_limit_s", "confirm_next_round", "max_stages", "train_tokens_per_s_floor",
         "z_crown", "recite_max_share", "max_kl_tok", "anchor_n", "anchor_min_p", "anchor_min_rollouts", "anchor_hi_p",
         "anchor_hi_share", "anchor_z_veto", "anchor_min_scored", "merge_after_confirm",
+        "z_sym", "z_sym_decay", "z_sym_floor",
     )
 
     netuid: int = 120
@@ -340,6 +341,13 @@ class Params(Record):
     # With confirm_next_round: a crown is not merged into the head until its LoRA passes the next round's fresh paired
     # re-test on the unchanged head (z >= z_bar). A crown that fails is discarded. Omitted from JSON while false.
     merge_after_confirm: bool = False
+    # Symmetric z. Set, every eligible entry with z >= the round's bar advances as a candidate; the next round re-tests
+    # it on a fresh draw against the same bar, and the confirmed candidate with the highest pooled z merges and is paid.
+    # The bar is max(z_sym_floor, z_sym * z_sym_decay ** k), k = decided rounds closed since the last merge (or since
+    # the mode was turned on). None = off: everything as before. All three are omitted from JSON at their defaults.
+    z_sym: float | None = None
+    z_sym_decay: float = 0.9
+    z_sym_floor: float = 0.5
     min_kl_seq: float = 0.0  # minimum mean KL(new||head) per sampled rollout; 0 = off
     min_kl_tok: float = 0.0  # minimum summed KL divided by measured completion tokens; 0 = off
     kl_rollouts: int = 128  # deterministic sample-0 subsample; capped completions included
@@ -546,6 +554,19 @@ class Params(Record):
         _need(not self.merge_after_confirm or self.confirm_next_round, "merge_after_confirm needs confirm_next_round")
         _need(not self.merge_after_confirm or self.fold_every_k == 1, "merge_after_confirm needs fold_every_k = 1")
         _need(not self.eval_merged or self.fold_every_k == 1, "merged-candidate evaluation needs fold_every_k = 1")
+        _need(isinstance(self.z_sym_decay, (int, float)) and not isinstance(self.z_sym_decay, bool)
+              and math.isfinite(self.z_sym_decay), "z_sym_decay must be a finite number")
+        _need(isinstance(self.z_sym_floor, (int, float)) and not isinstance(self.z_sym_floor, bool)
+              and math.isfinite(self.z_sym_floor), "z_sym_floor must be a finite number")
+        if self.z_sym is not None:
+            _need(isinstance(self.z_sym, (int, float)) and not isinstance(self.z_sym, bool) and math.isfinite(self.z_sym),
+                  "z_sym must be None or a finite number")
+            _need(self.crown_gate == "argmax_symmetric", "z_sym applies only to crown_gate argmax_symmetric")
+            _need(0 < self.z_sym_floor <= self.z_sym, "z_sym needs 0 < z_sym_floor <= z_sym")
+            _need(0 < self.z_sym_decay <= 1, "z_sym needs 0 < z_sym_decay <= 1")
+            _need(not self.confirm_next_round, "z_sym replaces confirm_next_round: set it false")
+            _need(not self.merge_after_confirm, "z_sym replaces merge_after_confirm: set it false")
+            _need(self.z_crown is None, "z_sym replaces z_crown: leave it unset")
         _need(self.max_output_tokens < self.max_context_tokens, "max_output_tokens must be below max_context_tokens")
         _need(self.lease_timeout_s > 0 and self.max_infra_attempts >= 1, "lease settings must be positive")
         _need(0 <= self.promote_reserve_s < self.round_time_limit_s, "promote_reserve_s must be below round_time_limit_s")
@@ -569,6 +590,17 @@ class Params(Record):
     def crown_bar(self) -> float:
         """The bar a crown needs (strict z above it). Confirmation never uses this; it uses ``z_bar``."""
         return self.z_bar if self.z_crown is None else self.z_crown
+
+    @property
+    def symmetric(self) -> bool:
+        """Symmetric z is on: one bar to advance and to confirm, every passer advances, the bar decays."""
+        return self.z_sym is not None
+
+    def sym_bar(self, rounds_since_merge: int) -> float:
+        """The symmetric bar after ``rounds_since_merge`` decided rounds with no merge: max(floor, z_sym * decay ** k)."""
+        _need(self.z_sym is not None and type(rounds_since_merge) is int and rounds_since_merge >= 0,
+              "sym_bar needs z_sym and a count of at least 0")
+        return max(self.z_sym_floor, self.z_sym * self.z_sym_decay ** rounds_since_merge)
 
     @property
     def null_samples(self) -> int:
