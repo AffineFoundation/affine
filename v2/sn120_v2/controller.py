@@ -37,7 +37,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from . import layout
+from . import layout, sprt
 from .admission import FORMATS, SHA_SHOWN, freeze_log, verdict_log, verdict_note
 from .afterking import PUBLISH, Beside, Overlap
 from .anchors import eligible_records, gate_draw, gate_outcomes, interleave, select
@@ -46,7 +46,7 @@ from .dedup import cluster_entries, cluster_past_kings, normalized_rollouts, sta
 from .errors import BatchRejected, ConfigError, HeadMismatchError, InfraError, LeaseError, V2Error, VerifyError
 from .headlog import apply_lora, fold_due, fold_head, genesis_head, lora_ref
 from .journal import JOURNAL_FILE, Journal, pull
-from .judging import check_result, decide, duplicate_decision, legacy_parent_one_sample, score_confirmation
+from .judging import SprtRound, check_result, decide, duplicate_decision, legacy_parent_one_sample, score_confirmation
 from .params import GenesisSpec, Params
 from .payout import payees
 from .public import phase as public_phase
@@ -77,6 +77,8 @@ from .state import (
     SEATS_DEMOTED,
     SEATS_FRONTED,
     SEATS_RESTORED,
+    SPRT_DROPPED,
+    SPRT_SETTLED,
     V1_IMPORTED,
     Lease,
     RoundRecord,
@@ -92,7 +94,9 @@ from .types import NO_DECISION as ENTRY_NO_DECISION
 from .types import (
     NOT_SCORED,
     NULL_MODEL,
+    Carried,
     Confirmation,
+    Entry,
     SCORED,
     EntryDecision,
     ParentEval,
@@ -381,6 +385,12 @@ class Controller:
                 raise V2Error("a round is open; set the parameters when it has closed (a decided round takes new digests only)")
         if not self.state.heads:
             raise V2Error("the journal has no genesis yet; give the parameters to bootstrap")
+        if params.sprt != self.params.sprt:
+            if params.sprt and self.state.pending_king is not None:
+                raise V2Error("the SPRT mode cannot be turned on while a crown is pending; wait for a round close that "
+                              "leaves no pending crown")
+            if record is not None:
+                raise V2Error("the SPRT mode is turned on or off between rounds only")
         self._log(PARAMS_SET, {"params": params.to_dict()}, now)
         # set-params runs in its own process, but a controller may also keep
         # running (the loop uses this method between rounds). Keep its live
@@ -632,9 +642,12 @@ class Controller:
         if parent is None or not self.params.confirm_next_round:
             return frozenset()
         pending = parent.pending
+        return self._batch_task_exclusions(layout.winner_batch(pending.crown_round_id), pending.batch_sha256)
+
+    def _batch_task_exclusions(self, key: str, batch_sha256: str) -> frozenset[str]:
         try:
-            raw = self.store.get(layout.winner_batch(pending.crown_round_id))
-            if sha256_hex(raw) != pending.batch_sha256:
+            raw = self.store.get(key)
+            if sha256_hex(raw) != batch_sha256:
                 raise VerifyError("the pending crown's winner batch does not match its batch sha256")
             body = json.loads(raw)
             if body.get("version") not in FORMATS:
@@ -749,17 +762,22 @@ class Controller:
         if restored:
             self._log(SEATS_RESTORED, {"keys": [list(key) for key in restored], "reason": "valid file at the open check"}, now)
         round_id = f"r{state.round_seq + 1:06d}"
-        picked = select_round(state.queue, verdicts, lambda reg: self._freeze(reg, round_id), params.batch_cap)
-        self._waiting_for_seats = len(picked.entries) < params.n_min_start
-        if len(picked.entries) < params.n_min_start:
+        # SPRT: carried entries take the first seats, highest score first; the queue fills the rest exactly as before.
+        carried = self._admit_carried(round_id, now) if params.sprt else ()
+        seats = [Entry(pos, c.reg, c.batch) for pos, c in enumerate(carried)]
+        picked = select_round(state.queue, verdicts, lambda reg: self._freeze(reg, round_id), params.batch_cap - len(seats),
+                              **({"skip_hotkeys": {c.hotkey for c in carried}, "first_pos": len(seats)} if params.sprt else {}))
+        self._waiting_for_seats = len(seats) + len(picked.entries) < params.n_min_start
+        if len(seats) + len(picked.entries) < params.n_min_start:
             return []
         parent = self._parent_slot()
         excluded = self._training_task_exclusions(parent)
         # Stage A: immediately after freeze and before entropy, tickets and any training GPU work.
+        # Carried entries passed it in their first round; only the new queue seats run it.
         with timed(f"dedup stage A of {round_id}"):
             kept, duplicate_rows, duplicate_clusters, first_seen = self._stage_a(picked.entries, now)
-        picked = dataclasses.replace(picked, entries=tuple(kept))
-        if len(picked.entries) < params.n_min_start:
+        picked = dataclasses.replace(picked, entries=(*seats, *kept))
+        if len(picked.entries) < params.n_min_start and not seats:
             if duplicate_rows:
                 # No undersized ticket: charge the copies, return genuine survivors to the front, and preserve the
                 # ordinary ROUND_CLOSED accounting. This also closes an all-past-king selection with no lease.
@@ -773,7 +791,7 @@ class Controller:
                 record = RoundRecord(round_id, head.version_id, params.params_hash, params.recipe_id, "", "", 0,
                                      now, (), picked.skipped, decision, duplicate_decisions=tuple(duplicate_rows),
                                      duplicate_clusters=tuple(duplicate_clusters), first_seen=first_seen,
-                                     parent=parent, excluded_training_prompts=len(excluded))
+                                     parent=parent, excluded_training_prompts=len(excluded), **self._sprt_open(params))
                 self._log(ROUND_OPENED, {"round": record.to_dict()}, now)
                 self._close(NULL, [], now)
                 return []
@@ -815,6 +833,7 @@ class Controller:
             len(draw.task_ids) - len(draw.anchor_ids), now, tuple(leases), picked.skipped,
             rotation=rotation, anchor_ids=draw.anchor_ids, anchor_p=draw.anchor_p, duplicate_decisions=tuple(duplicate_rows), duplicate_clusters=tuple(duplicate_clusters),
             first_seen=first_seen, parent=parent, excluded_training_prompts=len(excluded),
+            **self._sprt_open(params, carried),
         )
         data = {"round": record.to_dict()}
         if rotation is not None:
@@ -823,6 +842,80 @@ class Controller:
         log_time(f"open: round {round_id} is open, {len(picked.entries)} seats. From the file check to here", started)
         self._after(f"open: the public files of round {round_id}", self._publish, now, PUBLISH)
         return tickets
+
+    def _sprt_open(self, params: Params, carried: Sequence[Carried] = ()) -> dict[str, Any]:
+        """SPRT fields of a round record at open: on, the seated carried entries and the drops not yet shown."""
+        if not params.sprt:
+            return {}
+        return {"sprt": True, "carried": tuple(carried), "sprt_dropped": tuple(self.state.sprt_pending_drops)}
+
+    def _admit_carried(self, round_id: str, now: int) -> tuple[Carried, ...]:
+        """SPRT: the carried entries that take the first seats of this round, in seat order (highest score first).
+
+        A carried entry whose pinned copy is missing or does not match its sha256, or that is over a lowered carry cap,
+        is dropped, unpaid, with a public reason (one ``sprt_dropped`` record).
+        """
+        dropped, admitted = [], []
+        for c in self.state.carried:
+            try:
+                ok = self.store.exists(c.batch.uri) and self.store.sha256(c.batch.uri) == c.batch_sha256
+            except Exception:  # noqa: BLE001 - any read failure of the pinned copy drops the entry
+                ok = False
+            reason = ("dropped: its pinned batch copy is missing or does not match its sha256" if not ok else
+                      f"dropped: {sprt.OVER_CAP}" if len(admitted) >= self.params.sprt_carry_cap else "")
+            if reason:
+                dropped.append({"uid": c.uid, "hotkey": c.hotkey, "registration_block": c.reg.registration_block,
+                                "status": sprt.DROPPED, "reason": reason})
+            else:
+                admitted.append(c)
+        if dropped:
+            self._log(SPRT_DROPPED, {"round_id": round_id, "rows": dropped}, now)
+        return tuple(admitted)
+
+    def _sprt_round(self, record: RoundRecord) -> SprtRound | None:
+        """SPRT inputs of a round, from its record only: each carried seat's first round and running evidence."""
+        if not record.sprt:
+            return None
+        positions = {entry.reg.key: entry.queue_pos for lease in record.leases for entry in lease.entries}
+        return SprtRound(record.round_id, {positions[c.reg.key]: (c.first_round_id, c.track) for c in record.carried})
+
+    def _settle_sprt(self, record: RoundRecord, outcome: str, now: int, reason: str) -> None:
+        """SPRT: journal the round's settlement once, before the close: every tracked entry's outcome and so the carried
+        set. A new entry that carries gets a private pinned copy of its frozen batch first. No decision (or an abandoned
+        apply): every carried entry missed the round and keeps its score."""
+        if not record.sprt or record.sprt_settled is not None:
+            return
+        decision = record.decision
+        seats = {entry.queue_pos: entry for lease in record.leases for entry in lease.entries}
+        before = {c.reg.key: c for c in record.carried}
+        infra = decision is None or outcome == ABANDONED or decision.n_tasks == 0
+        why = public_text(reason or (decision.reason if decision is not None else "") or "no decision")
+        if infra:
+            positions = {entry.reg.key: pos for pos, entry in seats.items()}
+            rows = [sprt.outcome_row(o) for o in sprt.no_decision(
+                [(positions[c.reg.key], c.first_round_id, c.track) for c in record.carried], why, self.params.sprt_config())]
+        else:
+            rows = [dict(row) for row in decision.sprt]
+        full = []
+        for row in rows:
+            seat = seats[row["queue_pos"]]
+            old = before.get(seat.reg.key)
+            uri = old.batch.uri if old is not None else seat.batch.uri
+            if old is None and row["status"] in sprt.ALIVE:
+                uri = layout.carried_batch(record.round_id, seat.reg.hotkey)
+                try:
+                    self.store.copy(seat.batch.uri, uri)
+                    if self.store.sha256(uri) != seat.batch.batch_sha256:
+                        raise VerifyError("the pinned copy does not match its sha256")
+                except Exception as exc:  # noqa: BLE001 - the next open drops an entry whose pinned copy is bad
+                    print(f"carried entry of {record.round_id}: seat {row['queue_pos']} pinned copy failed ({type(exc).__name__})",
+                          file=sys.stderr, flush=True)
+            track = sprt.row_track(row)
+            full.append({**row, "uid": seat.reg.uid, "hotkey": seat.reg.hotkey, "registration_block": seat.reg.registration_block,
+                         "batch_sha256": seat.batch.batch_sha256, "uri": uri,
+                         "first_round_id": old.first_round_id if old is not None else record.round_id,
+                         "pooled_delta": track.pooled_delta, "pooled_se": track.pooled_se})
+        self._log(SPRT_SETTLED, {"round_id": record.round_id, "infra": infra, "reason": why if infra else "", "rows": full}, now)
 
     def _with_anchors(self, draw: Draw, excluded: frozenset[str]) -> Draw:
         """Add the round's anchors (``sn120_v2.anchors``) to the gate draw. Off, or without a pool: the draw itself."""
@@ -932,7 +1025,9 @@ class Controller:
                 return self._close(NULL, [], now, self._lease_failures())
             return self._close(NO_DECISION, [], now, self._lease_failures())
         gates = self._crown_gates(pairs)
-        decision = decide(pairs, gates=gates)
+        sprt_round = self._sprt_round(record)
+        sym = {"sprt_round": sprt_round} if sprt_round is not None else {}
+        decision = decide(pairs, gates=gates, **sym)
         # The null-only first pass supplies exclusions. The second pass consumes stage-B evidence before
         # creating any candidate or choosing a winner. It is deterministic and replays from the journal.
         seats = {entry.queue_pos: entry for ticket, _ in pairs for entry in ticket.entries}
@@ -949,11 +1044,11 @@ class Controller:
                 with timed(f"dedup stage B of {record.round_id}"):
                     drops, clusters = stage_b(list(seats.values()), artifacts, first, pairs[0][0].params,
                                               self.store.get, expected, excluded, self._dedup_note)
-                decision = decide(pairs, drops, clusters, gates=gates)
+                decision = decide(pairs, drops, clusters, gates=gates, **sym)
         except Exception as exc:  # a whole-stage error must never block or crash the round
             self._dedup_note(f"dedup stage B failed open with no drops: {type(exc).__name__}: {exc}")
             drops, clusters = [], []
-            decision = decide(pairs, gates=gates)
+            decision = decide(pairs, gates=gates, **sym)
         decision = dataclasses.replace(
             decision,
             entries=tuple(sorted((*decision.entries, *record.duplicate_decisions), key=lambda row: row.queue_pos)),
@@ -1399,12 +1494,16 @@ class Controller:
         # Includes no-result/no-decision and duplicate-only closes: an unscoreable pending crown is unpaid; after an
         # infrastructure no_decision it may be re-armed for a later round (_auto_rearm, state.REARM_MAX in total).
         self._resolve_confirmation(pairs, now)
+        self._settle_sprt(self.state.round, outcome, now, reason)
         record, params, queue = self.state.round, self.params, self.state.queue
         decision = record.decision
         counted = {e.queue_pos for _, result in pairs for e in result.entries if e.counted_for_seat}
         served, front, attempted, held, released = [], [], [], [], []
+        carried = {c.reg.key for c in record.carried}
         for entry in decision.entries if decision else ():
             key = [entry.uid, entry.registration_block]
+            if tuple(key) in carried:
+                continue  # SPRT: a carried entry's turn was charged in its first round; sprt_settled settles it
             if entry.status == SKIP:
                 released.append(key)
             elif entry.charged and outcome != ABANDONED:

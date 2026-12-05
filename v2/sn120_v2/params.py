@@ -268,6 +268,7 @@ class Params(Record):
         "kl_max_tokens", "kl_time_limit_s", "confirm_next_round", "max_stages", "train_tokens_per_s_floor",
         "z_crown", "recite_max_share", "max_kl_tok", "anchor_n", "anchor_min_p", "anchor_min_rollouts", "anchor_hi_p",
         "anchor_hi_share", "anchor_z_veto", "anchor_min_scored", "merge_after_confirm",
+        "sprt_alpha", "sprt_beta", "sprt_delta1", "sprt_shared_sd", "sprt_min_rounds", "sprt_carry_cap", "sprt_clip_z",
     )
 
     netuid: int = 120
@@ -339,6 +340,20 @@ class Params(Record):
     # With confirm_next_round: a crown is not merged into the head until its LoRA passes the next round's fresh paired
     # re-test on the unchanged head (z > z_bar). A crown that fails is discarded. Omitted from JSON while false.
     merge_after_confirm: bool = False
+    # SPRT running score (``sn120_v2.sprt``). Set ``sprt_alpha``, each entry keeps a running log-likelihood ratio over the
+    # rounds it plays (trained again on the king, scored on fresh tasks each round): it crowns at
+    # A = ln((1 - beta) / alpha) after at least ``sprt_min_rounds`` rounds (paid at once), is dropped at
+    # B = ln(beta / (1 - alpha)) and otherwise carries, in one of up to ``sprt_carry_cap`` carried seats. H1 is a
+    # pass-rate gain of ``sprt_delta1``; ``sprt_shared_sd`` is the per-round noise common to every entry (pass-rate
+    # units); z is clipped at +-``sprt_clip_z``. None = off: everything as before. All seven are omitted from JSON at
+    # their defaults.
+    sprt_alpha: float | None = None
+    sprt_beta: float = 0.1
+    sprt_delta1: float = 0.010
+    sprt_shared_sd: float = 0.006
+    sprt_min_rounds: int = 2
+    sprt_carry_cap: int = 4
+    sprt_clip_z: float = 4.0
     min_kl_seq: float = 0.0  # minimum mean KL(new||head) per sampled rollout; 0 = off
     min_kl_tok: float = 0.0  # minimum summed KL divided by measured completion tokens; 0 = off
     kl_rollouts: int = 128  # deterministic sample-0 subsample; capped completions included
@@ -545,6 +560,25 @@ class Params(Record):
         _need(not self.merge_after_confirm or self.confirm_next_round, "merge_after_confirm needs confirm_next_round")
         _need(not self.merge_after_confirm or self.fold_every_k == 1, "merge_after_confirm needs fold_every_k = 1")
         _need(not self.eval_merged or self.fold_every_k == 1, "merged-candidate evaluation needs fold_every_k = 1")
+        for name in ("sprt_beta", "sprt_delta1", "sprt_shared_sd", "sprt_clip_z"):
+            value = getattr(self, name)
+            _need(isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value), f"{name} must be a finite number")
+        for name in ("sprt_min_rounds", "sprt_carry_cap"):
+            _need(type(getattr(self, name)) is int, f"{name} must be an integer")
+        if self.sprt_alpha is not None:
+            _need(isinstance(self.sprt_alpha, (int, float)) and not isinstance(self.sprt_alpha, bool) and math.isfinite(self.sprt_alpha),
+                  "sprt_alpha must be None or a finite number")
+            _need(self.crown_gate == "argmax_symmetric", "sprt_alpha applies only to crown_gate argmax_symmetric")
+            _need(not self.confirm_next_round, "the SPRT crown is the confirmation: set confirm_next_round false")
+            _need(not self.merge_after_confirm, "the SPRT crown is the confirmation: set merge_after_confirm false")
+            _need(self.z_crown is None, "the SPRT bounds replace z_crown: leave it unset")
+            _need(0 < self.sprt_alpha < 0.5, "sprt_alpha must be in (0, 0.5)")
+            _need(0 < self.sprt_beta < 0.5, "sprt_beta must be in (0, 0.5)")
+            _need(self.sprt_delta1 > 0, "sprt_delta1 must be above 0")
+            _need(self.sprt_shared_sd >= 0, "sprt_shared_sd must be 0 or more")
+            _need(self.sprt_min_rounds >= 1, "sprt_min_rounds must be at least 1")
+            _need(1 <= self.sprt_carry_cap < self.batch_cap, "sprt_carry_cap must be at least 1 and below batch_cap")
+            _need(self.sprt_clip_z > 0, "sprt_clip_z must be above 0")
         _need(self.max_output_tokens < self.max_context_tokens, "max_output_tokens must be below max_context_tokens")
         _need(self.lease_timeout_s > 0 and self.max_infra_attempts >= 1, "lease settings must be positive")
         _need(0 <= self.promote_reserve_s < self.round_time_limit_s, "promote_reserve_s must be below round_time_limit_s")
@@ -568,6 +602,19 @@ class Params(Record):
     def crown_bar(self) -> float:
         """The bar a crown needs (strict z above it). Confirmation never uses this; it uses ``z_bar``."""
         return self.z_bar if self.z_crown is None else self.z_crown
+
+    @property
+    def sprt(self) -> bool:
+        """SPRT running-score mode is on (``sprt_alpha`` set)."""
+        return self.sprt_alpha is not None
+
+    def sprt_config(self) -> "SprtConfig":
+        """The pure-function view of the SPRT fields (``sn120_v2.sprt.Config``)."""
+        from .sprt import Config as SprtConfig
+
+        _need(self.sprt, "sprt_config needs sprt_alpha")
+        return SprtConfig(self.sprt_alpha, self.sprt_beta, self.sprt_delta1, self.sprt_shared_sd, self.sprt_min_rounds,
+                          self.sprt_carry_cap, self.sprt_clip_z)
 
     @property
     def null_samples(self) -> int:

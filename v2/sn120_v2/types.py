@@ -10,7 +10,7 @@ Times are whole seconds since the Unix epoch, in UTC.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from .canonical import Record, digest, is_sha256, manifest_digest, sha256_hex, to_jsonable
@@ -417,6 +417,58 @@ class PendingKing(Record):
 
 
 @dataclass(frozen=True)
+class Carried(Record):
+    """SPRT running score: an entry carried to later rounds with its running evidence (``sn120_v2.sprt.Track``).
+
+    ``batch`` is a private pinned copy of the entry's frozen batch (``batch.uri`` names it; its sha256 is checked at
+    every open). Its registration was charged in its first round; a carried seat is never charged again. Nothing of a
+    carried entry is public but its uid, first round, rounds, score and pooled delta. Nothing is paid until it crowns.
+    """
+
+    reg: Registration
+    batch: FrozenBatch
+    first_round_id: str
+    score: float = 0.0  # S: the running log-likelihood ratio since its first round or its last restart
+    rounds: int = 0  # k: rounds that added a step to S
+    sum_delta: float = 0.0
+    sum_var: float = 0.0  # sum of se^2 over those rounds
+    last_z: float | None = None
+    misses: int = 0  # consecutive rounds with no decision for it
+
+    def __post_init__(self) -> None:
+        _need(self.batch.hotkey == self.reg.hotkey, "a carried entry's pinned batch belongs to another hotkey")
+        _need(type(self.rounds) is int and self.rounds >= 0 and type(self.misses) is int and self.misses >= 0,
+              "carried rounds and misses must be integers of at least 0")
+
+    @property
+    def uid(self) -> int:
+        return self.reg.uid
+
+    @property
+    def hotkey(self) -> str:
+        return self.reg.hotkey
+
+    @property
+    def batch_sha256(self) -> str:
+        return self.batch.batch_sha256
+
+    @property
+    def track(self):  # -> sprt.Track (imported lazily: sprt has no record types)
+        from .sprt import Track
+
+        return Track(self.score, self.rounds, self.sum_delta, self.sum_var, self.last_z, self.misses)
+
+    def with_track(self, track) -> "Carried":
+        return replace(self, score=track.score, rounds=track.rounds, sum_delta=track.sum_delta, sum_var=track.sum_var,
+                       last_z=track.last_z, misses=track.misses)
+
+    def public(self) -> dict[str, Any]:
+        """The only public facts of a carried entry (mining.json ``sprt.carried``)."""
+        return {"uid": self.reg.uid, "first_round_id": self.first_round_id, "rounds": self.rounds, "score": self.score,
+                "pooled_delta": self.track.pooled_delta}
+
+
+@dataclass(frozen=True)
 class ParentEval(Record):
     """The exact old merged head to score in the confirming round."""
 
@@ -647,8 +699,10 @@ class RoundDecision(Record):
     null_cap_rate: float
     reason: str = ""
     # Public evidence only: keeper/dropped identities, SHA, stage, similarity and first_seen; never batch content.
-    LEFT_OUT_AT_DEFAULT = ("duplicate_clusters",)
+    LEFT_OUT_AT_DEFAULT = ("duplicate_clusters", "sprt")
     duplicate_clusters: tuple[dict[str, Any], ...] = ()
+    # SPRT running score: every tracked seat's outcome (``sn120_v2.sprt.outcome_row``); empty when the mode is off.
+    sprt: tuple[dict[str, Any], ...] = ()
 
     def __post_init__(self) -> None:
         winners = [entry.queue_pos for entry in self.entries if entry.status == WINNER]
