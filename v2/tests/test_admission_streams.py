@@ -152,6 +152,7 @@ def same(serial: Line, many: Line, got: tuple) -> None:
     assert serial.memory() == many.memory(), "the memory differs"
     assert serial.store.calls() == many.store.calls(), "the store calls of a file, or their order, differ"
     assert serial.clock.now == many.clock.now, "the clock was read more or less often"
+    assert (serial.adm.missing_hotkeys, serial.adm.final_hotkeys) == (many.adm.missing_hotkeys, many.adm.final_hotkeys), "the squat-rule sets differ"
 
 
 def test_the_verdicts_with_many_streams_are_byte_for_byte_the_verdicts_of_one_stream(build):
@@ -185,6 +186,22 @@ def test_the_verdicts_with_many_streams_are_byte_for_byte_the_verdicts_of_one_st
     got = tuple(line.check(repeated) for line in lines)
     assert got[0] == got[1] and serial.memory() == many.memory() and serial.clock.now == many.clock.now
     assert len(serial.store.threads) == 1 and len(many.store.threads) > 1, "one stream calls the store from the caller's thread only"
+
+
+def test_every_file_is_graded_on_the_callers_thread_with_many_streams(build):
+    """Only the store reads run on the stream threads: the official grade of a file never depends on the count of streams."""
+    threads: list[str] = []
+
+    def recording(prompt: str, output: str, capped: bool) -> float | None:
+        threads.append(threading.current_thread().name)
+        return grade(prompt, output, capped)
+
+    serial, many = both(build)
+    for line in (serial, many):
+        line.adm.grader = recording
+    got = tuple(line.check() for line in (serial, many))
+    same(serial, many, got)
+    assert threads and set(threads) == {threading.current_thread().name}
 
 
 @pytest.mark.parametrize("call, at", [("size", 1), ("sha256", 1), ("size", 2), ("get", 1)])
