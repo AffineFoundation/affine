@@ -222,9 +222,14 @@ def test_queue_refresh_shows_the_run_verdict_for_the_same_bytes_and_its_own_for_
 # ------------------------------------------------------------------ invariants
 
 
+# Symmetric-z fields of State, RoundRecord and Params. An old journal leaves them at their defaults; the digest omits them only then.
+SYMMETRIC_FIELDS = {"candidates": [], "sym_k": 0, "z_sym": None, "z_sym_decay": 0.9, "z_sym_floor": 0.5, "sym_bar": None, "confirming": (), "candidate_results": (), "advanced": ()}
+
+
 def plain(value):
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return {field.name: plain(getattr(value, field.name)) for field in dataclasses.fields(value)}
+        return {field.name: plain(getattr(value, field.name)) for field in dataclasses.fields(value)
+                if not (field.name in SYMMETRIC_FIELDS and getattr(value, field.name) == SYMMETRIC_FIELDS[field.name])}
     if isinstance(value, dict):
         return {str(key): plain(item) for key, item in sorted(value.items(), key=lambda pair: str(pair[0]))}
     if isinstance(value, (set, frozenset)):
