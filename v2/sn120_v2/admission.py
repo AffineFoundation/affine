@@ -1079,6 +1079,9 @@ class StoreAdmission:
         self._seen: dict[str, tuple[tuple[str, str], Verdict]] = {}  # hotkey -> ((sha256 of the checked bytes or "oversized", params hash), verdict)
         self._tries: dict[str, tuple[tuple[str, str], str, int]] = {}  # hotkey -> (the same tag, rule and reason, failed checks in a row)
         self._held: dict[str, tuple[tuple[str, str], Verdict, float]] = {}  # hotkey -> (the same tag, a verdict in TRANSIENT, the time of its check)
+        # What the last call of ``verdicts`` found beside its verdicts, for the squat rule of the queue:
+        self.missing_hotkeys: frozenset[str] = frozenset()  # the store said there is no object for the hotkey: no verdict
+        self.final_hotkeys: frozenset[str] = frozenset()  # the verdict given is final: not a held TRANSIENT one, not short of FAULT_TRIES
 
     def _raw(self, key: str) -> bytes | Invalid | None:
         """The object's bytes; the verdict of an oversized object, which is never downloaded; None when there is no object."""
@@ -1176,9 +1179,16 @@ class StoreAdmission:
 
         Each try to open a round starts with this call. So the time that the second tries of the freeze may
         use (``FREEZE_RETRY_S``) starts again here.
+
+        Beside the verdicts, the call records ``missing_hotkeys`` (the store said there is no object: these have
+        no verdict) and ``final_hotkeys`` (the verdict given is final, not a held one). A hotkey absent from the
+        result and from ``missing_hotkeys`` was not judged.
         """
         self._second_used = 0.0
+        self.missing_hotkeys, self.final_hotkeys = frozenset(), frozenset()
         out: dict[str, Verdict] = {}
+        missing: set[str] = set()
+        final_set: set[str] = set()
         with contextlib.closing(self._ahead(hotkeys)) as fetches:
             for hotkey, fetch in fetches:
                 fetched = fetch()
@@ -1186,16 +1196,20 @@ class StoreAdmission:
                 if tag is None:
                     for memory in (self._seen, self._tries, self._held):
                         memory.pop(hotkey, None)
+                    missing.add(hotkey)
                     continue
                 kept, held = self._seen.get(hotkey), self._held.get(hotkey)
+                is_final = True
                 if held is not None and held[0] == tag and 0 <= self.clock() - held[2] < FAULT_HOLD_S:
                     kept = held[:2]
+                    is_final = False
                 elif kept is None or kept[0] != tag:
                     if fetched.error is not None:
                         raise fetched.error
                     raw = fetched.raw if fetched.read else self._raw(layout.miner_object(hotkey))
                     found = self._judged(hotkey, raw)
                     if found is None:
+                        missing.add(hotkey)  # the object went away between the hash and the download
                         continue
                     tag = ("oversized" if isinstance(raw, Invalid) else sha256_hex(found[0]), tag[1])  # of the bytes that are judged
                     result, final = self._tried(hotkey, tag, found[1])
@@ -1207,7 +1221,14 @@ class StoreAdmission:
                         self._seen[hotkey] = kept
                     else:
                         self._held[hotkey] = (*kept, now)
+                    is_final = final
                 out[hotkey] = kept[1]
+                missing.discard(hotkey)  # a second seat of the hotkey: its last read counts
+                if is_final:
+                    final_set.add(hotkey)
+                else:
+                    final_set.discard(hotkey)
+        self.missing_hotkeys, self.final_hotkeys = frozenset(missing), frozenset(final_set)
         return out
 
     def _tried(self, hotkey: str, tag: tuple[str, str], result: Batch | Invalid) -> tuple[Batch | Invalid, bool]:

@@ -224,6 +224,10 @@ def reserve_shard(name: str, sha256: str) -> str:
 
 DEDUP_FIRST_SEEN = "private/dedup/first_seen.json"
 
+# Private, only appended: {params_hash: {batch_sha256: unix time of the first valid verdict}}. The squat rule never
+# moves a seat back for a not-valid verdict on a pair that was once judged valid.
+QUEUE_JUDGED_VALID = "private/queue/judged_valid.json"
+
 
 def dedup_rollout_hashes(batch_sha256: str) -> str:
     """Private cached normalized rollout-hash set; batch content is never stored here."""
