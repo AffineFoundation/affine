@@ -3,4 +3,4 @@ from sn120_v2.gpu.plan import code_digest
 
 
 def test_live_gpu_code_digest():
-    assert code_digest() == "cac896e4b4c825522e57cdaa15406052f35de4074f068c6eb240f16a8db12e0b"
+    assert code_digest() == "2f38961e9bdff064cf2c67ff67f8b7522a3f3d3148f620cf415d284458f721c4"

@@ -20,9 +20,11 @@ import transformers
 from ..errors import BatchRejected, InfraError
 from ..params import Recipe
 from .batch import staged_rows
+from .packing import pack_facts, packed_rows, reset_facts, score_old
+from .schedule import option_values, set_lr, updates_per_pass
 from .train_job import (
-    LOGIT_CHUNK, WARM_UP_TOKENS, Replica, bring, check_names, encode,
-    minibatches_of, one_thread_in_the_tuner, ppo_loss, save, score_old, token_scores,
+    LOGIT_CHUNK, WARM_UP_TOKENS, Replica, bring, check_names, encode, minibatches_of, one_thread_in_the_tuner,
+    ppo_loss, save, token_scores,
 )
 
 
@@ -63,6 +65,8 @@ class StageReplica(Replica):
 
     def mixed_rows(self, rows: Sequence[dict], n_rows: int) -> tuple[float, int]:
         """Accumulate PPO and SFT gradients with the same row normalizer."""
+        if self.recipe.pack:
+            return packed_rows(self, rows, n_rows)
         head, loss, trained = self.model.get_output_embeddings(), 0.0, 0
         for row in rows:
             if row.get("kind") == "sft":
@@ -89,7 +93,7 @@ class StageReplica(Replica):
         return loss, trained
 
 
-def _step(replicas: Sequence[StageReplica], optimizer: torch.optim.Optimizer, recipe: Recipe) -> float:
+def _step(replicas: Sequence[StageReplica], optimizer: torch.optim.Optimizer, recipe: Recipe, update: int = 0, total: int = 1) -> float:
     first = replicas[0]
     for other in replicas[1:]:
         for mine, theirs in zip(first.weights, other.weights):
@@ -99,6 +103,7 @@ def _step(replicas: Sequence[StageReplica], optimizer: torch.optim.Optimizer, re
     norm = float(torch.nn.utils.clip_grad_norm_(first.weights, recipe.max_grad_norm))
     if not math.isfinite(norm):
         raise BatchRejected("training gave a gradient that is not finite")
+    set_lr(optimizer, recipe, update, total)  # the stage's own schedule: each stage has a fresh Adam
     optimizer.step()
     optimizer.zero_grad(set_to_none=True)
     for other in replicas[1:]:
@@ -125,6 +130,7 @@ def run_stages(job: dict, out_dir: Path, devices: Sequence[str] | None = None) -
     tokenizer = transformers.AutoTokenizer.from_pretrained(job["base_dir"], local_files_only=True)
     losses, grad_norms, stage_reports = [], [], []
     all_rows = dropped = truncated = forward_tokens = 0
+    packed = {"pack": 0, "micro_batches": 0, "padding_tokens": 0}  # summed over stages, for report.json only
     loaded = time.monotonic()
     with ThreadPoolExecutor(len(replicas)) as pool:
         for index, stage in enumerate(stages):
@@ -162,20 +168,30 @@ def run_stages(job: dict, out_dir: Path, devices: Sequence[str] | None = None) -
             sft_tokens = sum(len(row["prompt_ids"]) + len(row["tokens"]) for row in active if row["kind"] == "sft")
             forward_tokens += grpo_tokens * (recipe.steps + 1) + sft_tokens * recipe.steps
             trained = stage_losses = 0
+            total = recipe.steps * updates_per_pass(len(active), recipe.minibatches)
             for _ in range(recipe.steps):
                 for group in minibatches_of(active, recipe.minibatches, order):
                     shares = [group[i::len(current)] for i in range(len(current))]
                     results = list(pool.map(lambda pair: pair[0].mixed_rows(pair[1], len(group)), zip(current, shares)))
-                    norm = _step(current, optimizer, recipe)
+                    norm = _step(current, optimizer, recipe, stage_losses, total)
                     losses.append(sum(loss for loss, _ in results))
                     grad_norms.append(norm)
                     trained = sum(count for _, count in results)
                     stage_losses += 1
             stage_recipe = {key: getattr(recipe, key) for key in ("lora_lr", "adam_eps", "steps", "minibatches", "group_size", "sample_temperature", "sft_weight")}
-            stage_reports.append({"index": index, "seed": seed, "rows": len(rows), "steps": recipe.steps, "updates": stage_losses, "trained_tokens": trained, "recipe": stage_recipe})
+            stage_recipe.update(option_values(recipe))  # only the trainer options a stage changed: a default report keeps its layout
+            stage_report = {"index": index, "seed": seed, "rows": len(rows), "steps": recipe.steps, "updates": stage_losses, "trained_tokens": trained, "recipe": stage_recipe}
+            stage_packing = pack_facts(current, recipe)
+            packed["micro_batches"] += stage_packing["micro_batches"]
+            packed["padding_tokens"] += stage_packing["padding_tokens"]
+            packed["pack"] = max(packed["pack"], recipe.pack)
+            if recipe.pack:
+                stage_report["packing"] = stage_packing
+            reset_facts(replicas)  # each stage counts its own micro-batches
+            stage_reports.append(stage_report)
     facts = {"losses": losses, "grad_norms": grad_norms, "trained_tokens": stage_reports[-1]["trained_tokens"], "rows": all_rows,
              "truncated_rows": truncated, "dropped_rows": dropped, "stages": stage_reports}
     result = save(first, top, job, out_dir, facts)
     result.update(load_s=loaded - started, step_s=time.monotonic() - loaded, n_gpus=len(current), rows=all_rows, updates=len(losses), forward_tokens=forward_tokens,
-                  train_steps=sum(row["steps"] for row in stage_reports))
+                  train_steps=sum(row["steps"] for row in stage_reports), **(packed if packed["pack"] else {}))
     return result
