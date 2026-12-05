@@ -55,8 +55,9 @@ import dataclasses
 import math
 from fractions import Fraction
 from statistics import NormalDist, median
-from typing import Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
+from . import sprt
 from .anchors import anchor_positions, gate_draw, gate_outcomes
 from .errors import ContractError, HeadMismatchError
 from .params import Params
@@ -73,6 +74,7 @@ from .types import (
     PASS,
     SCORED,
     SKIP,
+    TIMED_OUT,
     WINNER,
     BoxResult,
     KL_FIELDS,
@@ -265,10 +267,11 @@ def score_entry(
     if n < params.min_scored_tasks:
         reasons.append(f"scored on {n} tasks; the rule needs {params.min_scored_tasks}")
     if params.crown_gate == "argmax_symmetric":
-        if not delta > TIE_TOLERANCE:
+        if not delta > TIE_TOLERANCE and not params.sprt:
             reasons.append(f"delta {delta:.6g} does not beat the king by more than {TIE_TOLERANCE:g}")
-        # Symmetric z: the z test is the round's (or a candidate's own) inclusive bar, applied in ``decide``.
-        if not params.symmetric and params.crown_bar > 0 and not (se > 0 and z > params.crown_bar):
+        if not params.crown_bar > 0 or params.sprt:
+            pass  # SPRT: no per-round delta or z bar; every round adds a step to the running score (``decide``)
+        elif not (se > 0 and z > params.crown_bar):
             reasons.append(f"z {z:.3f} is not above {params.crown_bar:g}")
     elif not z > params.z_bar:
         reasons.append(f"z {z:.3f} is not above {params.z_bar:g}")
@@ -363,42 +366,34 @@ def pick_winner(candidates: Sequence[tuple[int, Score]]) -> int | None:
 
 
 @dataclasses.dataclass(frozen=True)
-class CrownStats:
-    """Symmetric z: a confirming candidate's crown-round evidence, as its candidate record holds it."""
+class SprtRound:
+    """SPRT inputs of one round, all from its record: its id and each carried seat's first round and running evidence."""
 
-    bar: float  # its own crown bar; the fresh z must reach the same number
-    delta: float
-    se: float
-    crown_round_id: str
+    round_id: str
+    priors: Mapping[int, tuple[str, "sprt.Track"]] = dataclasses.field(default_factory=dict)  # by queue position
 
 
-@dataclasses.dataclass(frozen=True)
-class SymmetricRound:
-    """Symmetric z inputs of one round, all pinned on its record: the round's bar and its confirming candidates."""
-
-    bar: float
-    crowns: Mapping[int, CrownStats] = dataclasses.field(default_factory=dict)  # by queue position in this round
-
-
-def pooled(crown: CrownStats, score: Score) -> tuple[float, float]:
-    """(pooled z, pooled delta) of a crown and its fresh confirmation: (d1 + d2) / sqrt(se1^2 + se2^2), (d1 + d2) / 2."""
-    total = crown.delta + score.delta
-    spread = math.sqrt(crown.se ** 2 + score.se ** 2)
-    return (total / spread if spread > 0 else 0.0), total / 2
-
-
-def passes_bar(score: Score, bar: float) -> bool:
-    """Symmetric z: z at or above the bar (inclusive), with a positive se."""
-    return score.se > 0 and score.z >= bar
-
-
-def pick_merge(confirmed: Mapping[int, tuple[CrownStats, Score]]) -> int | None:
-    """Highest pooled z; ties: higher pooled delta, then the earlier crown round, then the lower queue position."""
-    def key(pos: int) -> tuple[float, float, str, int]:
-        crown, score = confirmed[pos]
-        z, delta = pooled(crown, score)
-        return (-z, -delta, crown.crown_round_id, pos)
-    return min(confirmed, key=key) if confirmed else None
+def sprt_observations(rows: Sequence[tuple[Any, Any, str, str, Score | None]], blocked: Mapping[int, str],
+                      priors: Mapping[int, Any]) -> dict[int, "sprt.Obs"]:
+    """What the round says about each seat: an eligible score adds a step; a charged failure drops; the rest missed it."""
+    out = {}
+    for seat, _, status, reason, score in rows:
+        pos = seat.queue_pos
+        if status == LOST and pos in blocked:
+            out[pos] = sprt.Obs(sprt.FAILED, reason=blocked[pos])
+        elif status == LOST and not score.eligible:
+            out[pos] = sprt.Obs(sprt.FAILED, reason="; ".join(score.reasons))
+        elif status == LOST and not score.se > 0:
+            out[pos] = sprt.Obs(sprt.FAILED, reason="its se is not positive")
+        elif status == LOST:
+            out[pos] = sprt.Obs(sprt.SCORED, score.delta, score.se)
+        elif status in (DUPLICATE, NULL_UPDATE, TIMED_OUT):
+            out[pos] = sprt.Obs(sprt.FAILED, reason=reason or status)
+        else:
+            out[pos] = sprt.Obs(sprt.MISSED, reason=reason or status)
+    for pos in priors:
+        out.setdefault(pos, sprt.Obs(sprt.MISSED, reason="no result for this seat"))
+    return out
 
 
 def check_result(ticket: RoundTicket, result: BoxResult) -> None:
@@ -505,7 +500,7 @@ def decide(
     duplicate_evidence: Sequence[EntryDecision] = (),
     duplicate_clusters: Sequence[dict] = (),
     gates: Mapping[int, str] | None = None,
-    symmetric: SymmetricRound | None = None,
+    sprt_round: SprtRound | None = None,
 ) -> RoundDecision:
     """Settle a round from sealed results and replayable duplicate evidence.
 
@@ -637,45 +632,35 @@ def decide(
         candidates = [(position, anchored[position]) for position, _ in candidates]
         rows = [(seat, entry, status, reason, anchored.get(seat.queue_pos, score)) for seat, entry, status, reason, score in rows]
 
-    passed: set[int] = set()
-    if symmetric is not None:
-        # Every eligible entry at or above its bar passes: a new entry advances, a candidate confirms. The one merge
-        # is the confirmed candidate with the highest pooled z; nothing else of the round is applied or paid.
-        _need(params.symmetric, "a symmetric round needs z_sym")
-        own = {pos: symmetric.crowns[pos].bar if pos in symmetric.crowns else symmetric.bar for pos, _ in candidates}
-        passed = {pos for pos, score in candidates if pos not in blocked and score.eligible and passes_bar(score, own[pos])}
-        scores = dict(candidates)
-        winner = pick_merge({pos: (symmetric.crowns[pos], scores[pos]) for pos in passed if pos in symmetric.crowns})
+    outcomes: dict[int, sprt.Outcome] = {}
+    if sprt_round is not None:
+        # SPRT: each seat's step joins its running score; at most one entry crowns (its this-round LoRA is applied).
+        _need(params.sprt, "an SPRT round needs sprt_alpha")
+        observed = sprt_observations(rows, blocked, sprt_round.priors)
+        seats_in = [sprt.Seat(pos, *(sprt_round.priors[pos] if pos in sprt_round.priors else (sprt_round.round_id, sprt.Track())),
+                              pos in sprt_round.priors, obs) for pos, obs in sorted(observed.items())]
+        outcomes = {o.pos: o for o in sprt.settle(seats_in, params.sprt_config())}
+        winner = sprt.crowned(list(outcomes.values()))
     else:
         winner = pick_winner([(position, score) for position, score in candidates if position not in blocked])
     entries = []
     for seat, entry, status, reason, score in sorted(rows, key=lambda row: row[0].queue_pos):
-        if status == LOST and seat.queue_pos in blocked:
+        if status == LOST and sprt_round is not None:
+            found = outcomes.get(seat.queue_pos)
+            status = WINNER if seat.queue_pos == winner else LOST
+            reason = "" if status == WINNER else found.reason if found is not None else reason
+        elif status == LOST and seat.queue_pos in blocked:
             reason = blocked[seat.queue_pos]
-        elif status == LOST and symmetric is not None:
-            pos = seat.queue_pos
-            bar = own[pos]
-            crown = symmetric.crowns.get(pos)
-            if pos == winner:
-                status, reason = WINNER, ""
-            elif crown is not None and pos in passed:
-                reason = f"confirmed at or above its bar {bar:g}; another confirmed candidate had a higher pooled z"
-            elif crown is not None:
-                reason = "not confirmed: " + ("; ".join(score.reasons) or f"fresh z {score.z:.3f} is below its bar {bar:g}")
-            elif pos in passed:
-                reason = f"advanced: z {score.z:.3f} is at or above the bar {bar:g}"
-            else:
-                reason = "; ".join(score.reasons) or f"z {score.z:.3f} is below the bar {bar:g}"
         elif status == LOST:
             status = WINNER if seat.queue_pos == winner else LOST
             reason = "" if status == WINNER else "; ".join(score.reasons) or "another LoRA had a higher delta"
         entries.append(_entry_decision(seat, entry, status, reason, score))
 
-    if symmetric is not None and winner is not None:
-        why = f"candidate entry {winner} confirmed at or above its bar on a fresh draw, with the highest pooled z"
-    elif symmetric is not None and not problems and candidates:
-        advanced = len([pos for pos in passed if pos not in symmetric.crowns])
-        why = f"no candidate merged; {advanced} new {'entry' if advanced == 1 else 'entries'} advanced at the bar {symmetric.bar:g}"
+    if sprt_round is not None and winner is not None:
+        why = f"entry {winner} crowned: its running score reached the upper bound {params.sprt_config().upper:.4f}"
+    elif sprt_round is not None and not problems and candidates:
+        kept = sum(o.status == sprt.CARRIED for o in outcomes.values())
+        why = f"no crown; {kept} {'entry' if kept == 1 else 'entries'} carried to the next round"
     elif winner is not None and params.crown_gate == "argmax_symmetric":
         why = f"entry {winner} had the highest mean pass rate, above the king" + (f", with z above {params.crown_bar:g}" if params.crown_bar > 0 else "")
     elif winner is not None and params.crown_gate == "field_median":
@@ -703,6 +688,7 @@ def decide(
         null_cap_rate=math.fsum(null_caps) / len(null_caps) if null_caps else 0.0,
         reason=why,
         duplicate_clusters=tuple(duplicate_clusters),
+        sprt=tuple(sprt.outcome_row(outcomes[pos]) for pos in sorted(outcomes)),
     )
 
 

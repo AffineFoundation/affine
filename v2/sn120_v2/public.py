@@ -24,7 +24,7 @@ from .errors import V2Error
 from .params import TRAINER_OPTION_KEYS, Params
 from .payout import paid_set, payees
 from .queue import waiting
-from .state import ABANDONED, APPLIED, NO_DECISION, RoundRecord, State
+from .state import APPLIED, NO_DECISION, RoundRecord, State
 from .types import KL_FIELDS, NOT_SCORED, NOT_TRAINED, TIMED_OUT, WINNER, BoxResult, ChainSnapshot, EntryDecision, King, QueueEntry, RoundTicket, Verdict
 
 SCHEMA = "sn120-v2-public-1"
@@ -188,7 +188,7 @@ def round_view(record: RoundRecord) -> dict[str, Any]:
         "duplicates": [entry_view(entry) | {"reason": public_text(entry.reason)} for entry in record.duplicate_decisions],
         **({"confirmation": confirmation_view(record.confirmation)} if record.confirmation is not None else {}),
         **({"anchors": anchors_view(record.anchor_ids, record.anchor_p)} if record.anchor_ids else {}),
-        **({"symmetric_z": round_symmetric_view(record)} if record.sym_bar is not None else {}),
+        **({"sprt": round_sprt_view(record)} if record.sprt else {}),
     }
     if record.decision is None:
         view["entries"] = sorted([
@@ -220,24 +220,19 @@ def round_view(record: RoundRecord) -> dict[str, Any]:
     return view
 
 
-RESULT_FIELDS = ("uid", "crown_round_id", "bar", "crown_z", "status", "reason", "fresh_z", "pooled_z", "merged")
+SPRT_RESULT_FIELDS = ("uid", "first_round_id", "status", "reason", "rounds", "score", "pooled_delta")
 
 
-def round_symmetric_view(record: RoundRecord) -> dict[str, Any]:
-    """A symmetric round's bar, the candidates it seated first, their results and the entries it advanced.
+def round_sprt_view(record: RoundRecord) -> dict[str, Any]:
+    """An SPRT round: the carried entries it seated first, every tracked entry's result and the drops shown at its open.
 
-    Candidates show only uid, crown round, z and bar; results add the fresh and pooled z, never a batch or LoRA.
-    A round that named a merge but closed abandoned (its apply failed) shows that candidate as not merged: it was
-    resolved, it no longer waits, and it is not paid.
+    Each row is a uid, its first round, its status and its running score; never a batch or a LoRA.
     """
-    abandoned = record.outcome == ABANDONED
     return {
-        "bar": record.sym_bar,
-        "confirming": [candidate.public() for candidate in record.confirming],
-        "excluded_training_prompts": record.excluded_training_prompts,
-        "results": [{key: public_text(row[key]) if key == "reason" else (bool(row.get(key)) and not abandoned) if key == "merged"
-                     else row.get(key) for key in RESULT_FIELDS} for row in record.candidate_results],
-        "advanced": [dict(row) for row in record.advanced],
+        "carried_in": [c.public() for c in record.carried],
+        "dropped_at_open": [dict(row) for row in record.sprt_dropped],
+        "results": [{key: public_text(row[key]) if key == "reason" else row[key] for key in SPRT_RESULT_FIELDS}
+                    for row in record.sprt_settled or ()],
     }
 
 
@@ -389,8 +384,8 @@ def snapshot(
     """
     verdicts = verdicts or {}
     cap = params.batch_cap
-    if params.symmetric:  # candidates take their seats first; the line shares what is left
-        cap = max(1, cap - min(len(state.candidates), cap))
+    if params.sprt:  # carried entries take their seats first; the line shares what is left
+        cap = max(1, cap - min(len(state.carried), params.sprt_carry_cap))
     line = line_view(waiting(state.queue), verdicts, cap)
     view = {
         "schema": SCHEMA,
@@ -421,33 +416,28 @@ def snapshot(
         "confirmations": confirmation_stats(state),
         "null_prune_from_round": params.null_prune_from_round,
     }
-    if params.symmetric:
-        view["symmetric_z"] = symmetric_view(state, params)
-        view["queue"] |= {"bar": view["symmetric_z"]["bar"], "confirming": confirming_seats(state, params)}
+    if params.sprt:
+        view["sprt"] = sprt_view(state, params)
+        view["queue"] |= {"carried": carried_seats(state, params)}
     return view
 
 
-def symmetric_view(state: State, params: Params) -> dict[str, Any]:
-    """mining.json ``symmetric_z``: the bar of the next round to open, its rule and the waiting candidates.
-
-    A candidate shows only its uid, crown round, z and own bar; its batch and LoRA stay private until it is merged.
-    """
+def sprt_view(state: State, params: Params) -> dict[str, Any]:
+    """mining.json ``sprt``: the rule's numbers and the entries carried to the next round (uid, first round, rounds,
+    running score and pooled delta only; a carried entry's batch and LoRA stay private unless it is crowned)."""
+    cfg = params.sprt_config()
     return {
-        "bar": params.sym_bar(state.sym_k),
-        "base": params.z_sym,
-        "decay": params.z_sym_decay,
-        "floor": params.z_sym_floor,
-        "rounds_since_merge": state.sym_k,
-        "candidates": [candidate.public() for candidate in state.candidates],
-        "dropped_at_open": [dict(row) for row in state.sym_dropped],
+        "alpha": cfg.alpha, "beta": cfg.beta, "delta1": cfg.delta1, "shared_sd": cfg.shared_sd,
+        "A": cfg.upper, "B": cfg.lower, "min_rounds": cfg.min_rounds, "carry_cap": cfg.carry_cap, "clip_z": cfg.clip_z,
+        "carried": [c.public() for c in state.carried],
+        "dropped_at_open": [dict(row) for row in state.sprt_pending_drops],
     }
 
 
-def confirming_seats(state: State, params: Params) -> list[dict[str, Any]]:
-    """The seats the waiting candidates take first at the next open, in admission order; over-cap ones wait."""
-    order = sorted(state.candidates, key=lambda c: (-c.z, c.crown_round_id, c.reg.registration_block, c.reg.uid))
-    return [candidate.public() | {"status": "confirming" if seat < params.batch_cap else "waiting"}
-            for seat, candidate in enumerate(order)]
+def carried_seats(state: State, params: Params) -> list[dict[str, Any]]:
+    """The seats carried entries take first at the next open, highest running score first; over the cap: dropped."""
+    return [c.public() | {"seat": seat, "status": "carried" if seat < params.sprt_carry_cap else "over the carry cap"}
+            for seat, c in enumerate(state.carried)]
 
 
 

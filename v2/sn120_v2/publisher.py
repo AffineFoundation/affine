@@ -67,7 +67,8 @@ from .params import (
     Params,
     Recipe,
 )
-from .state import CANDIDATE_MAX_TRIES, REARM_MAX
+from .sprt import MISS_MAX as SPRT_MISS_MAX
+from .state import REARM_MAX
 from .public import CUT_ADDRESS, CUT_LOGIN, CUT_QUERY, CUT_SECRET, HISTORY_PREVIEW, NOT_JUDGED, NOT_VALID, QUEUE_PREVIEW, TEXT_LIMIT, VALID, WINNER_STATS_SCHEMA, enrich_winner_stats, validate_confirmation_stats, validate_winner_stats, winner_stats_from_snapshot
 from .queue import SECONDS_PER_DAY
 from .sampling import SEED_BITS
@@ -288,54 +289,49 @@ MERGE_AFTER_CONFIRM_EXPLANATION = (
 )
 
 
-SYMMETRIC_Z_CHANGELOG = (
-    "- 2026-12-05: symmetric z. One bar Z to advance and to confirm on the next round's fresh draw; every entry at or above Z advances and takes a seat in the next round; one merge per round (highest pooled z over both rounds); Z starts at 1.75, drops 10% after each decided round without a merge, floor 0.5, and resets after a merge. The current bar is in mining.json (symmetric_z). Only merged entries' batch files are published.",
+SPRT_CHANGELOG = (
+    "- 2026-12-05: SPRT running score. Each entry keeps a running score over the rounds it plays (trained again on the king and scored on fresh tasks each round). It crowns when the score reaches the upper bound after at least 2 rounds, is dropped when it reaches the lower bound, and otherwise carries to the next round, taking one of up to 4 carried seats. On a crown the other carried entries restart against the new king. The crown pays immediately; there is no separate confirm round.",
 )
 
 
 def rule_changelog(params: Params) -> tuple[str, ...]:
-    """The rule changelog; the merge-after-confirmation and symmetric-z entries are listed only while that rule is on."""
+    """The rule changelog; the merge-after-confirmation and SPRT entries are listed only while that rule is on."""
     return (RULE_CHANGELOG + (MERGE_AFTER_CONFIRM_CHANGELOG if params.merge_after_confirm else ())
-            + (SYMMETRIC_Z_CHANGELOG if params.symmetric else ()))
+            + (SPRT_CHANGELOG if params.sprt else ()))
 
 
-def sym_now(doc: Mapping[str, Any], params: Params) -> str:
-    """The current symmetric bar as text, read from the document's ``symmetric_z`` block."""
-    block = doc.get("symmetric_z") or {}
-    return show(block.get("bar", params.z_sym))
-
-
-def symmetric_rule_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
-    """The symmetric-z win and confirmation rule (llms.txt section 6)."""
-    block = doc.get("symmetric_z") or {}
+def sprt_rule_lines(params: Params) -> list[str]:
+    """The SPRT running-score win rule (llms.txt section 6)."""
+    cfg = params.sprt_config()
     return [
-        "- Win rule, symmetric z (`z_sym`): one bar Z both to advance and to confirm. Duplicates are removed first (the existing",
-        "  dedup), and the round has one round-wide training seed. The cap-hit (`cap_hit_floor`/`cap_hit_margin`), cover, full-draw",
-        "  and `min_scored_tasks` checks apply in both rounds.",
-        f"- The bar: Z = max(`z_sym_floor`, `z_sym` * `z_sym_decay`^k) = max({show(params.z_sym_floor)}, {show(params.z_sym)} *"
-        f" {show(params.z_sym_decay)}^k), where k counts the decided rounds since the last merge (or since the rule",
-        "  was turned on). A decided round is one that ended applied or null with at least one charged entry; a round with no",
-        "  decision, an abandoned round and a round of duplicates only do not count. A merge resets k to 0. Each round pins its",
-        f"  Z when it opens. Now: k = {show(block.get('rounds_since_merge'))}, so the next round's Z = {sym_now(doc, params)}"
-        " (`symmetric_z.bar` in mining.json).",
-        f"- Advance: every new eligible entry with delta above the tie tolerance ({show(TIE_TOLERANCE)}) and paired z >= Z (at or",
-        "  above the bar; z == Z advances) becomes a candidate. Every passer advances, not only the best. Nothing is applied or",
-        "  paid at advancement. A candidate's batch file and LoRA stay private; only its uid, crown round, z and bar are public",
-        "  (`symmetric_z.candidates`).",
-        "- Confirm: in the next round that opens, candidates take seats first (up to `batch_cap`; highest crown z first, then the",
-        "  earlier crown round, then the earlier registration block); the queue fills the rest. A candidate's hotkey takes no",
-        "  queue seat and is not charged again. Its frozen batch is retrained on the current head with that round's seed and",
-        "  scored on that round's fresh draw. The draw excludes the task ids of the candidates' training prompts, as for",
-        "  confirmation before. It confirms with eligible delta above the tie tolerance and fresh z >= its own crown bar (the Z",
-        "  it advanced at, not the decayed bar). A candidate that fails is dropped, unpaid, and never advances again.",
-        "- Merge: at most one per round. Among confirmed candidates, the highest pooled z = (d1 + d2) / sqrt(se1^2 + se2^2) over",
-        "  the crown and confirming rounds merges; ties go to the higher pooled delta, then the earlier crown round, then the",
-        "  earlier queue position. Only that candidate is applied and becomes a king; the other confirmed candidates are unpaid",
-        "  and do not advance again. The merged entry's LoRA and batch file are published at the merge, never before.",
-        "- A candidate whose confirming round had no decision for it is carried once to the next round; after two such rounds it is",
-        "  dropped, unpaid. A candidate over the seat cap waits without using a try. A candidate whose private copy is missing or",
-        "  does not match its sha256 is dropped, unpaid, with a public reason.",
-        "- New entries of a confirming round that pass that round's Z advance as usual.",
+        "- Win rule, SPRT running score (`sprt_alpha` set): duplicates are removed first (the existing dedup), and the round has",
+        "  one round-wide training seed. The cap-hit (`cap_hit_floor`/`cap_hit_margin`), cover, full-draw and `min_scored_tasks`",
+        "  checks, the KL bounds, the anchor veto and the recite check apply in every round an entry plays; an entry that fails",
+        "  one is dropped, unpaid, with a public reason. There is no z bar in this mode; `z_bar`, `z_crown` and `z_field_bar` are",
+        "  not used.",
+        "- Each entry keeps a running score S over the rounds it plays. Every round it is trained again from its frozen batch on",
+        "  the current king with that round's seed, and scored on that round's fresh draw. With its paired delta d and se against",
+        f"  the king: z = clip(d / se, -{show(cfg.clip_z)}, +{show(cfg.clip_z)}) (`sprt_clip_z`), v = se^2 + `sprt_shared_sd`^2 =",
+        f"  se^2 + {show(cfg.shared_sd)}^2, and S increases by (`sprt_delta1` / v) * (z * se - `sprt_delta1` / 2), with",
+        f"  `sprt_delta1` = {show(cfg.delta1)}. k counts the rounds it was scored in. An entry needs se > 0.",
+        f"- Two bounds, from `sprt_alpha` = {show(cfg.alpha)} and `sprt_beta` = {show(cfg.beta)}: the upper bound",
+        f"  A = ln((1 - beta) / alpha) = {cfg.upper:.4f} and the lower bound B = ln(beta / (1 - alpha)) = {cfg.lower:.4f}.",
+        f"- Crown: an entry with S >= A after at least `sprt_min_rounds` = {cfg.min_rounds} rounds crowns. At most one crown per",
+        "  round: the highest S; ties go to the higher pooled delta, then the earlier first round, then the earlier queue",
+        "  position. The crowned entry's LoRA of that round is applied and paid at once, with the existing apply-and-pay path;",
+        "  there is no separate confirm round. Its LoRA and batch file are published then, never before.",
+        "- Drop: an entry with S <= B is dropped, unpaid, and does not play again.",
+        f"- Carry: any other entry (B < S, including S >= A with fewer than {cfg.min_rounds} rounds) carries to the next round with S",
+        f"  and k kept. Carried entries take the first seats, highest S first, up to `sprt_carry_cap` = {cfg.carry_cap}; an entry",
+        "  over that cap is dropped, unpaid. New queue seats fill the rest of `batch_cap`. A carried hotkey takes no queue seat",
+        "  and is not charged again. There is no limit on the rounds an entry may carry.",
+        "- Restart on a crown: when an entry crowns, every other entry that would carry restarts at S = 0, k = 0 against the new",
+        "  king.",
+        "- A carried entry with no decision in a round for an infrastructure reason keeps S and k; after 2 such rounds in a row it",
+        "  is dropped, unpaid. A carried entry whose private pinned copy of its batch is missing or does not match its sha256 is",
+        "  dropped, unpaid, with a public reason.",
+        "- Public: `sprt` in mining.json has the numbers above and the carried entries (uid, first round, rounds, score, pooled",
+        "  delta); a round's `sprt` block has each entry's status and reason. A carried entry's batch file and LoRA stay private.",
     ]
 
 RECIPE_NOTES = {
@@ -689,18 +685,17 @@ def contract(params: Params, public_url: str, links_url: str = "") -> dict[str, 
             **({"merge_rule": "after_confirmation", "merge_explanation": MERGE_AFTER_CONFIRM_EXPLANATION,
                 "no_decision_retest_max": REARM_MAX} if params.merge_after_confirm else {}),
         } if params.confirm_next_round else {
-            "enabled": True,
-            "rule": "symmetric_z",
-            "bar": "max(z_sym_floor, z_sym * z_sym_decay**k); k = decided rounds (applied, or null with a charged entry) since the last merge or since the rule was turned on; pinned at round open",
-            "advance_rule": "eligible AND delta > tie_tolerance AND z >= bar (inclusive); every passer advances",
-            "confirm_rule": "next symmetric round: candidate seated first, its pinned frozen batch retrained on the current head with the round seed; eligible AND delta > tie_tolerance AND fresh z >= its own crown bar",
-            "merge_rule": "at most one per round: highest pooled z = (d1 + d2) / sqrt(se1**2 + se2**2); ties: higher pooled delta, earlier crown round, lower queue_pos",
-            "tie_tolerance": TIE_TOLERANCE,
-            "max_tries": CANDIDATE_MAX_TRIES,
-            "paid": "only the merged candidate; nothing at advancement",
-            "public_candidate_fields": ["uid", "crown_round_id", "z", "bar"],
-            "training_prompt_exclusion": "map the confirming candidates' batch prompts through task.batch_prompt(); skip unmapped prompts; exclude mapped task ids before the shared draw",
-        } if params.symmetric else {"enabled": False, "payout": "historical immediate apply-and-pay; no parent slot or training-prompt exclusion"},
+            "enabled": False,
+            "rule": "sprt",
+            "payout": "immediate apply-and-pay of the crowned entry's LoRA of its crown round; no confirm round",
+            "step": "S += (sprt_delta1 / (se**2 + sprt_shared_sd**2)) * (clip(d / se, -sprt_clip_z, sprt_clip_z) * se - sprt_delta1 / 2)",
+            "bounds": "A = ln((1 - sprt_beta) / sprt_alpha) crowns; B = ln(sprt_beta / (1 - sprt_alpha)) drops",
+            "crown_rule": "k >= sprt_min_rounds AND S >= A; at most one per round: highest S; ties: higher pooled delta, earlier first round, lower queue_pos",
+            "carry_rule": "B < S and not crowned: carried with S and k, highest S first, at most sprt_carry_cap; over the cap dropped",
+            "restart_rule": "on a crown every other carried entry restarts at S = 0, k = 0",
+            "no_decision_max": SPRT_MISS_MAX,
+            "public_carried_fields": ["uid", "first_round_id", "rounds", "score", "pooled_delta"],
+        } if params.sprt else {"enabled": False, "payout": "historical immediate apply-and-pay; no parent slot or training-prompt exclusion"},
         "null_model": NULL_MODEL,
         "generator_task_check": copy.deepcopy(GENERATOR_TASK_CHECK),
         "public_url": public_url,
@@ -1313,8 +1308,8 @@ def _state_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         ] if params.null_samples_per_task is not None else [
             "  null M and every LoRA use the same tasks and seeds;",
         ]),
-        "  (5) " + ("advance every entry at or above the bar; merge at most one confirmed candidate"
-                   if params.symmetric else "crown at most one winner as pending; merge it only after next-round confirmation"
+        "  (5) " + ("update each entry's running score; apply at most one crowned entry; carry the others"
+                   if params.sprt else "crown at most one winner as pending; merge it only after next-round confirmation"
                    if params.merge_after_confirm else "apply at most one winner") + "; (6) publish; (7) start again. Batches cannot use advance knowledge of",
         "  the entropy, round seed or training seeds to target a particular draw or initialization.",
         "",
@@ -1700,10 +1695,10 @@ def _onboarding_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
     base = (doc["contract"].get("public_url") or "https://affine.io").rstrip("/")
     mining = f"{base}/{layout.MINING_JSON.rsplit('/', 1)[-1]}"
     check = f"`python v2/miner/affine_miner.py check --mining-json {mining} --hotkey <ss58> batch.json`"
-    if params.symmetric:
-        crown = (f"`z >= Z`, the symmetric bar (this snapshot: Z = {sym_now(doc, params)}, `symmetric_z.bar`; it drops per decided round "
-                 f"without a merge (times `z_sym_decay` = {show(params.z_sym_decay)}) down to `z_sym_floor` = {show(params.z_sym_floor)} and resets after a merge, so always reread it). "
-                 "Every entry at or above Z advances")
+    if params.sprt:
+        crown = ("a running score S over the rounds it plays that reaches the upper bound A after at least "
+                 f"`sprt_min_rounds` = {params.sprt_min_rounds} rounds (this snapshot: A = {params.sprt_config().upper:.4f}; "
+                 "`sprt` in mining.json). It is dropped at the lower bound B and otherwise carries to the next round")
     elif params.crown_gate != "argmax_symmetric":
         crown = "the crown gate in the live params"
     elif params.z_crown is None:
@@ -1712,9 +1707,9 @@ def _onboarding_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
     else:
         crown = (f"strict `z > z_crown` (this snapshot: `z_crown={show(params.z_crown)}`, so `z > {show(params.z_crown)}`; "
                  "always reread the live value rather than treating it as permanent; confirmation uses `z_bar`)")
-    if params.symmetric:
-        confirmation = ("An advanced entry takes a seat in the next round and must reach `z >= ` its own bar again on that round's fresh draw. "
-                        "At most one confirmed entry per round (highest pooled z) is merged and paid; nothing is paid at advancement.")
+    if params.sprt:
+        confirmation = ("There is no separate confirm round: the running score is the repeated test. The crown round's LoRA "
+                        "is applied and paid immediately; carried, dropped and restarted entries are not paid.")
     elif params.merge_after_confirm:
         confirmation = (f"The crown is not merged until next round's fresh paired confirmation passes with strict `z > {show(params.z_bar)}`. "
                         "Miners train on and are judged against the unchanged head until then; only a confirmed crown is merged and paid.")
@@ -1745,8 +1740,8 @@ def _onboarding_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         "   a RUNNING round, and again when a round takes its entries. `queue.files_checked_at` and each row's `checked_at`",
         "   identify the snapshot. A mid-round check is for visibility; the open check is the one that picks the entries.",
         "6. **One entry per hotkey per round; no coldkey seat limit.** A charged hotkey needs a new hotkey/registration for another turn.",
-        (f"7. **Advance gate.** An eligible entry needs delta above the published tie tolerance and {crown}."
-         if params.symmetric else
+        (f"7. **Crown gate.** An eligible entry needs {crown}."
+         if params.sprt else
          f"7. **Crown gate.** The eligible highest-delta candidate needs the published tie tolerance and {crown}."),
         f"8. **Confirm before payment.** {confirmation}",
         "9. **Weights and public results.** Only confirmed, still-registered kings split weight equally; confirmation adds no backpay.",
@@ -1974,12 +1969,12 @@ def _scoring_lines(params: Params) -> list[str]:
                     f"  retired. {'`z_bar` and `z_field_bar` are ignored.' if params.z_crown is None else '`z_field_bar` is ignored; `z_bar` still gates confirmation.'} Early drops are disabled, so every candidate is scored on the full",
                     "  draw or shared stop-limit prefix. The cap-hit (`cap_hit_floor`/`cap_hit_margin`), full-draw, cover and",
                 ] if params.crown_bar == 0 else [
-                    "  Merged evaluation is unchanged. Symmetric z: every entry with delta above the tie tolerance",
-                    f"  ({show(TIE_TOLERANCE)}) AND z at or above the round's bar Z advances; a confirming candidate needs z at or above its own crown",
-                    "  bar; section 6 has the bar, the confirmation and the merge pick. `z_bar` and `z_field_bar` are ignored. Early",
-                    "  drops are disabled, so every candidate is scored on the full draw or shared stop-limit prefix. The cap-hit",
+                    "  Merged evaluation is unchanged. SPRT running score: each round adds a step from the clipped paired z to the",
+                    "  entry's running score; it crowns at the upper bound after the minimum rounds (section 6). There is no z bar;",
+                    "  `z_bar` and `z_field_bar` are ignored. Early drops are disabled, so every candidate is scored on the full draw or",
+                    "  shared stop-limit prefix. The cap-hit",
                     "  (`cap_hit_floor`/`cap_hit_margin`), full-draw, cover and",
-                ] if params.symmetric else [
+                ] if params.sprt else [
                     "  Merged evaluation is unchanged. A LoRA crowns only with the highest delta among entries with delta above the tie",
                     f"  tolerance ({show(TIE_TOLERANCE)}) AND z strictly above {crown_name(params)} ({show(params.crown_bar)}). `z_field_bar` is ignored. Early",
                     "  drops are disabled, so every candidate is scored on the full draw or shared stop-limit prefix. The cap-hit",
@@ -2004,8 +1999,8 @@ def _scoring_lines(params: Params) -> list[str]:
         "- Win rule, in full. A LoRA is eligible when all of these are true. It has an outcome for every task of the",
         "  draw, or, when the stop time ended the scoring, for every task that null M has an outcome for; a LoRA that",
         "  was dropped at a look does not. n is at least `min_scored_tasks`.",
-        *(["  its delta above the king must be greater than the tie tolerance" + (f" ({show(TIE_TOLERANCE)}), and its se must be positive and z at or above the bar Z of section 6."
-                                                                                 if params.symmetric else f" ({show(TIE_TOLERANCE)}), and its se must be positive and z strictly above {crown_name(params)} ({show(params.crown_bar)})." if params.crown_bar > 0 else ".")] if params.crown_gate == "argmax_symmetric"
+        *(["  its se must be positive; its running score then moves by the step of section 6." if params.sprt else
+           "  its delta above the king must be greater than the tie tolerance" + (f" ({show(TIE_TOLERANCE)}), and its se must be positive and z strictly above {crown_name(params)} ({show(params.crown_bar)})." if params.crown_bar > 0 else ".")] if params.crown_gate == "argmax_symmetric"
           else ["  z > `z_bar` AND `field_z` > `z_field_bar`."] if params.crown_gate == "field_median" else ["  z > `z_bar`."]),
         "  (its count of",
         *([
@@ -2176,8 +2171,8 @@ def _confirmation_record_lines(doc: Mapping[str, Any], params: Params) -> list[s
         f"Resolved tests: {total.get('n', 0)}; paid: {total.get('paid', 0)}; rate: {rate(total.get('rate'))}. "
         f"Pending: {total.get('pending', 0)}; no_decision: {total.get('no_decision', 0)}. "
         f"Lowest paid original z: {z(stats.get('lowest_paid_z'))}; highest unpaid original z: {z(stats.get('highest_unpaid_z'))}.",
-        *(["This record is descriptive, from the rule before symmetric z. The current bar Z is in section 6 and in "
-           "`symmetric_z` of mining.json."] if params.symmetric else
+        *(["This record is descriptive, from the rule before the SPRT running score. The current rule is in section 6 and in "
+           "`sprt` of mining.json."] if params.sprt else
           ["This record is descriptive, not a rule change. The crown bar is unchanged: strict "
            f"`z > {show(params.z_bar)}`."] if params.z_crown is None else
           [f"This record is descriptive, not a rule change. The crown bar is strict `z > {show(params.z_crown)}` (`z_crown`); "
@@ -2249,9 +2244,9 @@ def _judging_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
             "- Estimator: d_t = LoRA pass rate - null M pass rate on task t. delta = sum(w_t * d_t) / sum(w_t), with the",
             "  published sampling weights w_t. se = sqrt(n / (n - 1) * sum((w_t * (d_t - delta))^2)) / sum(w_t). z = delta / se.",
         ]),
-        *(symmetric_rule_lines(doc, params) if params.symmetric else _win_rule_lines(params)),
+        *(sprt_rule_lines(params) if params.sprt else _win_rule_lines(params)),
         *_anchor_lines(params),
-        *([] if params.symmetric else [
+        *(["  With no crown, M stays and there is no new king."] if params.sprt else [
         "- The eligible LoRA with the highest delta wins. A tie goes to the miner that was earlier in the queue.",
         "  With no eligible LoRA, M stays and there is no king. There is no second confirmation round."
         if not params.confirm_next_round else
@@ -2327,9 +2322,9 @@ def _judging_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         "",
         "## 7. Payout",
         "",
-        (f"- A king is a confirmed candidate that was merged (section 6). The window is the last {params.kings_window} distinct king UIDs."
-         "  Candidates that advance, fail, are dropped or are confirmed but not merged are never paid."
-         if params.symmetric else
+        (f"- A king is a crowned entry (section 6), applied and paid in its crown round. The window is the last {params.kings_window}"
+         "  distinct king UIDs. Entries that carry, restart or are dropped are never paid."
+         if params.sprt else
          f"- A king is a round winner that was applied. The window is the last {params.kings_window} distinct king UIDs. A UID that wins"
          "  again has one place in the window, with its newest win."
          if not params.confirm_next_round else
@@ -2475,9 +2470,6 @@ def _replicate_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         "  same-position matches in the first 300). Public `draw.task_ids` also interleaves `draw.anchor_ids`; filter those",
         "  ids out of gate comparisons. Confirmations resolved in r000225 and later exclude every mapped pool; earlier ones",
         "  (including r000221, 7 ids, and r000224) used the base pool only, and `confirmation.excluded_training_prompts` shows which.",
-        *(["  Under symmetric z the same step applies to a round that seats candidates: their training prompts are excluded",
-           "  (`symmetric_z.excluded_training_prompts` of the round), and those batches are private until a merge."]
-          if params.symmetric else []),
         "  The one-sided anchor veto can reject a crown but anchors never enter delta or z; replicate does not apply",
         "  the veto. On v2, `against_box` does not yet filter anchors, so `same_draw` is not anchor-aware.",
         "- **A screen is not the scoring round.** Live `train_seed_scope` is `round`: training uses the first 63 bits",
@@ -2485,9 +2477,9 @@ def _replicate_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         "  rollout seeds change too. Use weighted paired delta with `null_samples_per_task` null samples (sample 0",
         "  shares the LoRA seed), live params and `params_hash`, and `--round` for the mining.json head. Keep screens",
         *([
-        "  disjoint from training prompts. Even confirmed z=2 on 1200 tasks is noisy: official z must reach the bar Z",
-        f"  (`symmetric_z.bar`) on {params.n_tasks} tasks and then reach its own bar again on the next round's fresh draw.",
-        ] if params.symmetric else [
+        "  disjoint from training prompts. Even confirmed z=2 on 1200 tasks is noisy: the official running score adds one",
+        f"  clipped step per round on {params.n_tasks} fresh tasks and must reach the upper bound after at least {params.sprt_min_rounds} rounds.",
+        ] if params.sprt else [
         "  disjoint from training prompts. Even confirmed z=2 on 1200 tasks is noisy: official z must exceed",
         f"  `z_crown` on {params.n_tasks} tasks and then pass next-round confirmation.",
         ]),
@@ -2595,11 +2587,11 @@ def llms_text(doc: Mapping[str, Any]) -> str:
     params, head = Params.from_dict(doc["params"]), HeadManifest.from_dict(doc["head"]).head
     loras = [(ref.lora_hash, ref.round_id, ref.miner_uid, ref.batch_sha256) for ref in head.loras]
     numbers = [(f"`{f.name}`", getattr(params, f.name)) for f in dataclasses.fields(params)
-               if not f.name.startswith("_") and f.name != "recipe" and not (f.name in Params.LEFT_OUT_AT_DEFAULT and (f.name == "null_samples_per_task" or f.name == "min_kl_tok" or f.name.startswith("rotation_") or f.name == "confirm_next_round" or f.name == "merge_after_confirm" or f.name == "z_crown" or f.name.startswith("z_sym") or f.name in ("recite_max_share", "max_kl_tok")) and getattr(params, f.name) == f.default) and not (f.name.startswith("anchor_") and params.anchor_n == 0)]
+               if not f.name.startswith("_") and f.name != "recipe" and not (f.name in Params.LEFT_OUT_AT_DEFAULT and (f.name == "null_samples_per_task" or f.name == "min_kl_tok" or f.name.startswith("rotation_") or f.name == "confirm_next_round" or f.name == "merge_after_confirm" or f.name == "z_crown" or f.name.startswith("sprt_") or f.name in ("recite_max_share", "max_kl_tok")) and getattr(params, f.name) == f.default) and not (f.name.startswith("anchor_") and params.anchor_n == 0)]
     url = doc["contract"]["public_url"]
-    if params.symmetric:
-        winner_action = ("Every entry with z at or above the bar Z advances and is re-tested on the next round's fresh draw against the same bar. "
-                         "At most one confirmed entry (highest pooled z) is merged per round; only merged entries are paid.")
+    if params.sprt:
+        winner_action = ("Each entry keeps a running score over the rounds it plays; it crowns at the upper bound after at least "
+                         f"{params.sprt_min_rounds} rounds and its LoRA is applied and paid at once. Others carry or are dropped.")
     elif params.merge_after_confirm:
         winner_action = ("The winner becomes a pending crown and is not merged into the head until next round's fresh paired confirmation passes. "
                          "Only confirmed crowns are merged and paid.")
@@ -2624,8 +2616,8 @@ def llms_text(doc: Mapping[str, Any]) -> str:
         ] if params.null_samples_per_task is not None else [
             "round and a null copy of M are scored on the same public tasks with the same seeds. At most one LoRA wins,",
         ]),
-        f"and only if it beats M by more than the tie tolerance and has z at or above the bar Z (now {sym_now(doc, params)})."
-        if params.symmetric else
+        f"and only if its running score over the rounds it plays reaches the upper bound A = {params.sprt_config().upper:.4f}."
+        if params.sprt else
         f"and only if it beats M by more than the tie tolerance" + (f" and has z strictly above {show(params.crown_bar)}." if params.crown_gate == "argmax_symmetric" and params.crown_bar > 0 else ".")
         if params.crown_gate == "argmax_symmetric" else
         f"and only if it beats M by more than {show(params.z_bar)} standard error.",
@@ -2730,7 +2722,7 @@ def check_pair(mining: bytes, llms: bytes, live: Params | None = None, whole_tex
         problems.append(f"llms.txt and mining.json are not a pair: llms.txt names snapshot {found and found.group(1)}, mining.json {doc['snapshot_digest']}")
     stated = stated_params(text)
     values = {f.name: show(getattr(params, f.name)) for f in dataclasses.fields(params)
-              if not f.name.startswith("_") and f.name != "recipe" and not (f.name in Params.LEFT_OUT_AT_DEFAULT and (f.name == "null_samples_per_task" or f.name == "min_kl_tok" or f.name.startswith("rotation_") or f.name == "confirm_next_round" or f.name == "merge_after_confirm" or f.name == "z_crown" or f.name.startswith("z_sym") or f.name in ("recite_max_share", "max_kl_tok")) and getattr(params, f.name) == f.default) and not (f.name.startswith("anchor_") and params.anchor_n == 0)}
+              if not f.name.startswith("_") and f.name != "recipe" and not (f.name in Params.LEFT_OUT_AT_DEFAULT and (f.name == "null_samples_per_task" or f.name == "min_kl_tok" or f.name.startswith("rotation_") or f.name == "confirm_next_round" or f.name == "merge_after_confirm" or f.name == "z_crown" or f.name.startswith("sprt_") or f.name in ("recite_max_share", "max_kl_tok")) and getattr(params, f.name) == f.default) and not (f.name.startswith("anchor_") and params.anchor_n == 0)}
     for name in sorted(values.keys() | stated.keys()):
         if stated.get(name) != values.get(name):
             problems.append(f"`{name}`: llms.txt states {stated.get(name, 'no value')}, mining.json has {values.get(name, 'no such parameter')}")

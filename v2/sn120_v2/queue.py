@@ -65,7 +65,7 @@ def select_round(
     hotkey gets one entry per round: a second seat of the same hotkey waits
     for a later round.
 
-    Symmetric z: confirming candidates take the first seats. ``first_pos`` is the number of those seats (queue
+    SPRT: carried entries take the first seats. ``first_pos`` is the number of those seats (queue
     positions start after them) and ``skip_hotkeys`` their hotkeys, which get no queue seat in the same round.
     """
     entries: list[Entry] = []

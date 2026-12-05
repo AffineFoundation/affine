@@ -52,11 +52,9 @@ The live parameters in `mining.json.params` override this guide. Read [`docs/MIN
 
 7. **Compete for a crown.** Among otherwise eligible candidates, the highest delta wins; the current symmetric crown gate also requires delta above the published tie tolerance and **strict `z > crown bar`**. The crown bar is `params.z_crown` when that value is present and not null, and `params.z_bar` otherwise. Both are live parameters and can change. Derive them with the stdlib snippet below rather than copying a number into your tooling.
 
-   **Symmetric z (when `params.z_sym` is set).** One bar Z both to advance and to confirm, read from `symmetric_z.bar` in mining.json. Every eligible entry with delta above the tie tolerance and `z >= Z` (inclusive) advances; nothing is paid at advancement and its batch file stays private. Z = max(`z_sym_floor`, `z_sym` × `z_sym_decay`^k), where k counts decided rounds since the last merge; it resets after a merge. `z_crown` is not set and `z_bar` is not used in this mode.
+   **SPRT running score (when `params.sprt_alpha` is set).** There is no z bar. Each entry keeps a running score over the rounds it plays: every round it is trained again from its frozen batch on the current king and scored on fresh tasks, and its clipped paired z adds one step. It crowns when the score reaches the upper bound A after at least `sprt_min_rounds` rounds (one crown per round, the highest score), is dropped at the lower bound B, and otherwise carries to the next round, taking one of up to `sprt_carry_cap` carried seats. On a crown the other carried entries restart against the new king. The crown's LoRA is applied and paid immediately; step 8 does not apply. A carried hotkey is not charged again. The numbers and the carried entries are in `sprt` of mining.json; the full rule is section 6 of llms.txt.
 
 8. **Wait for fresh paired confirmation.** A crowned candidate is not merged or served as the new head, and is not paid, until the next round confirms it. Miners train on and are judged against the unchanged head until then. In the next round, parent and candidate receive fresh paired samples on a shared draw. Only a successful new comparison, with the crown-round and fresh paired strict `z > z_bar` thresholds satisfied, is confirmed, merged and paid. Old winner outcomes do not substitute for this new evidence; an unconfirmed or failed crown earns nothing.
-
-   **Symmetric z.** An advanced entry takes a seat first in the next round; its frozen batch is retrained on the current head with that round's seed and scored on the fresh draw. It confirms with `z >=` its own crown bar. At most one confirmed entry per round is merged and paid: the highest pooled z = (d1 + d2) / sqrt(se1² + se2²) over both rounds. The others, and failed ones, are not paid and do not advance again. A candidate with no decision is carried once.
 
 9. **Read confirmed kings and canonical winner statistics.** Only confirmed kings whose winning hotkeys remain registered split the weight equally. Confirmation creates no back-payment. The single writer attempts weights on the hourly cadence configured by `params.weights_cadence_s`. On a failed chain/state read it writes nothing and preserves the last valid weights; there is no burn or owner-only fallback. Use [`https://affine.io/public/winner-stats.json`](https://affine.io/public/winner-stats.json); [`https://affine.io/winner-stats.json`](https://affine.io/winner-stats.json) is the same bytes at the site root.
 
@@ -174,9 +172,8 @@ z_crown = params.get("z_crown")
 crown_bar = z_crown if z_crown is not None else params["z_bar"]
 print("crown bar (strict z >) =", crown_bar, "from", "z_crown" if z_crown is not None else "z_bar")
 print("confirmation bar (strict z >) =", params["z_bar"], "from z_bar")
-if params.get("z_sym") is not None:  # symmetric z: one inclusive bar to advance and to confirm
-    sym = doc.get("symmetric_z") or {}
-    print("symmetric z: bar (z >=) =", sym.get("bar"), "rounds_since_merge =", sym.get("rounds_since_merge"))
+if params.get("sprt_alpha") is not None:  # SPRT running score: no z bar; the rule's numbers are in doc["sprt"]
+    print("sprt =", {k: v for k, v in doc.get("sprt", {}).items() if k != "carried"})
 print("weights_cadence_s =", params["weights_cadence_s"])
 print("irt_draw_rule =", params["irt_draw_rule"])
 print("irt_middle_band =", params["irt_middle_band"])

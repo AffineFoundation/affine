@@ -21,7 +21,7 @@ from .errors import JournalCorrupt, V2Error
 from .journal import LEADER, JournalRecord, pull, read_journal
 from .params import GenesisSpec, Params
 from .seams import ObjectStore
-from .types import Candidate, Confirmation, Entry, EntryDecision, HeadManifest, HeadVersion, King, ParentEval, PendingKing, QueueEntry, Registration, RoundDecision, V1Import
+from .types import Carried, Confirmation, Entry, EntryDecision, HeadManifest, HeadVersion, King, ParentEval, PendingKing, QueueEntry, Registration, RoundDecision, V1Import
 
 RegKey = tuple[int, int]
 HISTORY = 200  # closed rounds kept in memory for the public snapshot
@@ -46,13 +46,11 @@ HEAD_FOLDED = "head_folded"
 CROWN_DEFERRED = "crown_deferred"  # merge_after_confirm: a crown awaits its re-test; the head does not move
 ROUND_CLOSED = "round_closed"
 HEAD_REVERTED = "head_reverted"  # operator: an earlier folded head is the head again; history is kept
-# Symmetric z (Params.z_sym). Every entry that passes the round's bar advances as a private candidate; the next round
-# re-tests it on a fresh draw against the same bar, and only the confirmed candidate with the highest pooled z merges.
-CANDIDATES_ADVANCED = "candidates_advanced"
-CANDIDATES_RESOLVED = "candidates_resolved"
-CANDIDATE_MAX_TRIES = 2  # confirming rounds with no decision for one candidate, in total; then it is dropped unpaid
-SYM_DROPPED_SHOWN = 20  # dropped-at-open candidates kept for the public view
-CANDIDATE_STATUSES = ("confirmed", "failed", "dropped", "carried")
+# SPRT running score (Params.sprt_alpha, ``sn120_v2.sprt``). One ``sprt_settled`` record per close of an SPRT round
+# holds every tracked entry's outcome and so the carried set after the round; ``sprt_dropped`` drops carried entries at
+# an open (pinned copy missing or changed, or over a lowered carry cap). Only a crowned entry is ever applied and paid.
+SPRT_SETTLED = "sprt_settled"
+SPRT_DROPPED = "sprt_dropped"
 CROWN_REARMED = "crown_rearmed"  # operator: a deferred crown whose confirmation had no decision awaits the next round again
 
 REARM_MAX = 2  # re-arms of one deferred crown, in total
@@ -98,7 +96,7 @@ class RoundRecord(Record):
     outcome: str = ""  # empty while the round is open
     closed_at: int = 0
     LEFT_OUT_AT_DEFAULT = ("rotation", "duplicate_decisions", "duplicate_clusters", "first_seen", "parent", "confirmation", "excluded_training_prompts",
-                           "anchor_ids", "anchor_p", "sym_bar", "confirming", "candidate_results", "advanced")
+                           "anchor_ids", "anchor_p", "sprt", "carried", "sprt_dropped", "sprt_settled")
     OMIT_EMPTY_FACTORY_DEFAULTS = ("first_seen",)
     rotation: dict[str, Any] | None = None
     # Stage-A evidence and charged seats are fixed at open. This snapshot also drives stage-B priority at settlement.
@@ -112,12 +110,12 @@ class RoundRecord(Record):
     # ``n_tasks`` counts the gate draw only.
     anchor_ids: tuple[str, ...] = ()
     anchor_p: tuple[float, ...] = ()
-    # Symmetric z: the bar pinned at open (None = the mode is off for this round), the candidates admitted first to
-    # confirm, their resolution (journaled before any merge) and the public facts of this round's new candidates.
-    sym_bar: float | None = None
-    confirming: tuple[Candidate, ...] = ()
-    candidate_results: tuple[dict[str, Any], ...] = ()
-    advanced: tuple[dict[str, Any], ...] = ()
+    # SPRT running score: on for this round; the carried entries seated first (as they stood at open); the public rows
+    # of carried entries dropped at an open since the last round; and the round's settlement (None until the close).
+    sprt: bool = False
+    carried: tuple[Carried, ...] = ()
+    sprt_dropped: tuple[dict[str, Any], ...] = ()
+    sprt_settled: tuple[dict[str, Any], ...] | None = None
 
     def lease(self, lease_id: str) -> Lease:
         return next(lease for lease in self.leases if lease.lease_id == lease_id)
@@ -156,13 +154,10 @@ class State:
     # Deferred crowns put back after a no_decision confirmation, oldest first:
     # {"at", "confirmation_round_id", "crown_round_id", "new_version_id", "reason"}. Nothing else changes.
     rearmed: list[dict[str, Any]] = field(default_factory=list)
-    # Symmetric z: candidates awaiting their confirmation, in admission order, and the number of decided rounds
-    # closed since the last merge (or since the mode was turned on). Both empty/zero while the mode is off.
-    candidates: list[Candidate] = field(default_factory=list)
-    sym_k: int = 0
-    # Symmetric z: the last candidates dropped at a round open (missing or changed pinned copy), newest last, with
-    # only their public facts and the reason. A drop inside a round is on that round's record instead.
-    sym_dropped: list[dict[str, Any]] = field(default_factory=list)
+    # SPRT running score: the carried entries in seat order (highest score first), and public rows of carried entries
+    # dropped at an open that no round record has shown yet. Both empty while the mode is off.
+    carried: list[Carried] = field(default_factory=list)
+    sprt_pending_drops: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def head(self) -> HeadVersion:
@@ -204,16 +199,13 @@ def _genesis(state: State, data: dict, at: int) -> None:
 
 def _params_set(state: State, data: dict, at: int) -> None:
     _need(state.round is None or state.round.decision is not None, "the parameters changed while a round was running")
-    was_on = state.params is not None and state.params.symmetric
+    was_on = state.params is not None and state.params.sprt
     state.params = Params.from_dict(data["params"])
-    if state.params.symmetric and not was_on:
-        _need(state.pending_king is None, "symmetric z was turned on while a crown is pending")
-        _need(state.round is None, "symmetric z was turned on inside a round")
-        state.sym_k, state.candidates, state.sym_dropped = 0, [], []
-    elif was_on and not state.params.symmetric:
-        # Turning the mode off ends every waiting confirmation: the candidates are dropped, unpaid.
-        _need(state.round is None or not state.round.confirming, "symmetric z was turned off inside a confirming round")
-        state.sym_k, state.candidates = 0, []
+    if state.params.sprt != was_on:
+        _need(state.round is None, "the SPRT mode is turned on or off between rounds only")
+        _need(not state.params.sprt or state.pending_king is None, "the SPRT mode was turned on while a crown is pending")
+        # Turning it off ends every carried entry, unpaid; turning it on starts with none.
+        state.carried, state.sprt_pending_drops = [], []
 
 
 def _v1_imported(state: State, data: dict, at: int) -> None:
@@ -272,18 +264,19 @@ def _round_opened(state: State, data: dict, at: int) -> None:
     record = RoundRecord.from_dict(data["round"])
     _need(state.round is None, "a round opened while another round is open")
     _need(record.head_version_id == state.head.version_id, "a round opened against a head that is not current")
-    confirming = _check_confirming(state, record)
+    carried = _check_carried(state, record)
     for lease in record.leases:
         for entry in lease.entries:
-            if entry.reg.key in confirming:
-                # A candidate's registration was served at its crown round; its re-test is not a second turn.
-                _need(confirming.pop(entry.reg.key) == (entry.reg, entry.batch), "a confirming seat is not its candidate's pinned batch")
+            if entry.reg.key in carried:
+                # A carried entry's registration was served in its first round; a carried seat is not a second turn.
+                _need(carried.pop(entry.reg.key) == (entry.reg, entry.batch), "a carried seat is not its entry's pinned batch")
                 continue
             _need(entry.reg.key in state.queue and not state.queue[entry.reg.key].leased, "a round took a seat that is not waiting")
             _edit(state, entry.reg.key, leased=True)
     for entry in record.duplicate_decisions:
         _need((entry.uid, entry.registration_block) in state.queue, "a duplicate seat was not waiting at round open")
-    _need(not confirming or not record.leases, "a confirming candidate has no seat in the round")
+    _need(not carried or not record.leases, "a carried entry has no seat in the round")
+    state.sprt_pending_drops = [] if record.sprt else state.sprt_pending_drops
     state.round, state.round_seq = record, state.round_seq + 1
     if record.parent is not None:
         _need(state.pending_king is not None and record.parent.pending == state.pending_king,
@@ -302,88 +295,83 @@ def _round_opened(state: State, data: dict, at: int) -> None:
         state.rotation_state_sha = record.rotation["state_sha"]
 
 
-def _check_confirming(state: State, record: RoundRecord) -> dict[RegKey, tuple[Registration, Any]]:
-    """Symmetric z: the round's bar and its confirming candidates fit the state. Returns them by registration key."""
-    if record.sym_bar is None:
-        _need(not record.confirming, "only a symmetric round admits candidates")
+def _check_carried(state: State, record: RoundRecord) -> dict[RegKey, tuple[Registration, Any]]:
+    """SPRT: an SPRT round seats every carried entry, as the state holds them, first. Returns them by registration key."""
+    if not record.sprt:
+        _need(not record.carried and not record.sprt_dropped and record.sprt_settled is None, "only an SPRT round carries entries")
+        _need(not state.carried, "carried entries wait while the SPRT mode is on only")
         return {}
     params = state.params
-    _need(params is not None and params.symmetric and record.sym_bar == params.sym_bar(state.sym_k),
-          "a symmetric round's bar does not follow from the parameters and the rounds since the last merge")
-    waiting = {(c.crown_round_id, c.reg.key): c for c in state.candidates}
-    out = {}
-    for candidate in record.confirming:
-        _need(waiting.get((candidate.crown_round_id, candidate.reg.key)) == candidate, "a confirming candidate is not waiting")
-        _need(candidate.reg.key not in out, "a candidate is admitted twice")
-        out[candidate.reg.key] = (candidate.reg, candidate.batch)
-    keys = [c.reg.key for c in record.confirming]
-    _need(len(keys) <= params.batch_cap, "more candidates than batch_cap were admitted")
-    return out
+    _need(params is not None and params.sprt, "an SPRT round needs the SPRT mode")
+    _need(list(record.carried) == state.carried, "an SPRT round seats exactly the carried entries, in their order")
+    _need(len(record.carried) <= params.sprt_carry_cap, "more carried entries than sprt_carry_cap were seated")
+    _need(list(record.sprt_dropped) == state.sprt_pending_drops, "an SPRT round shows exactly the drops since the last round")
+    _need(record.sprt_settled is None, "a round opens unsettled")
+    seats = sorted((entry.queue_pos, entry.reg.key) for lease in record.leases for entry in lease.entries)
+    _need([key for _, key in seats[:len(record.carried)]] == [c.reg.key for c in record.carried],
+          "carried entries take the first seats, in their order")
+    return {c.reg.key: (c.reg, c.batch) for c in record.carried}
 
 
-def _candidates_resolved(state: State, data: dict, at: int) -> None:
-    """Symmetric z: the outcome of each admitted (or dropped-at-open) candidate. Only a merged one is ever paid."""
-    results = [dict(row) for row in data["results"]]
-    _need(bool(results), "a candidate resolution names no candidate")
-    record = state.round
-    in_round = record is not None and record.round_id == data["round_id"]
-    _need(in_round or record is None, "a candidate resolution names a round that is not open")
-    waiting = {(c.crown_round_id, c.reg.uid, c.reg.registration_block): c for c in state.candidates}
-    merged = [row for row in results if row.get("merged")]
-    _need(len(merged) <= 1, "one merge per round")
-    for row in results:
-        _need(row["status"] in CANDIDATE_STATUSES, f"unknown candidate status {row['status']!r}")
-        _need(not row.get("merged") or row["status"] == "confirmed", "only a confirmed candidate merges")
-        key = (row["crown_round_id"], row["uid"], row["registration_block"])
-        candidate = waiting.pop(key, None)
-        _need(candidate is not None and candidate.hotkey == row["hotkey"], "a resolved candidate is not waiting")
-        _need(in_round or row["status"] == "dropped", "outside a round a candidate can only be dropped")
-        index = state.candidates.index(candidate)
-        if row["status"] == "carried":
-            _need(candidate.tries + 1 < CANDIDATE_MAX_TRIES, "a candidate was carried beyond its tries")
-            state.candidates[index] = replace(candidate, tries=candidate.tries + 1)
-        else:
-            del state.candidates[index]
-        if not in_round:
-            state.sym_dropped = [*state.sym_dropped, candidate.public() | {"at_round_id": data["round_id"], "reason": row["reason"]}][-SYM_DROPPED_SHOWN:]
-    if in_round:
-        _need(record.sym_bar is not None and not record.candidate_results, "a round resolves its candidates once")
-        _need(sorted((c.crown_round_id, c.reg.uid, c.reg.registration_block) for c in record.confirming) ==
-              sorted((row["crown_round_id"], row["uid"], row["registration_block"]) for row in results),
-              "a round resolves exactly the candidates it admitted")
-        winner = record.decision.winner if record.decision else None
-        _need((winner.uid, winner.hotkey) == (merged[0]["uid"], merged[0]["hotkey"]) if merged else winner is None,
-              "the merged candidate is exactly the round's winner")
-        state.round = replace(record, candidate_results=tuple(results))
+def _sprt_dropped(state: State, data: dict, at: int) -> None:
+    """SPRT: carried entries dropped at an open (pinned copy missing or changed, over the carry cap). Unpaid."""
+    _need(state.round is None and state.params is not None and state.params.sprt, "carried entries are dropped at an open only")
+    rows = [dict(row) for row in data["rows"]]
+    _need(bool(rows), "a drop names no carried entry")
+    for row in rows:
+        found = [c for c in state.carried if (c.reg.uid, c.reg.registration_block, c.hotkey) == (row["uid"], row["registration_block"], row["hotkey"])]
+        _need(len(found) == 1 and row["status"] == "dropped" and bool(row["reason"]), "a dropped entry is carried, with a reason")
+        state.carried.remove(found[0])
+        state.sprt_pending_drops.append(found[0].public() | {"at_round_id": data["round_id"], "reason": row["reason"]})
 
 
-def _candidates_advanced(state: State, data: dict, at: int) -> None:
-    """Symmetric z: every new entry of the round that passed its bar waits for its confirmation. Nothing is paid."""
+def _sprt_settled(state: State, data: dict, at: int) -> None:
+    """SPRT: one record per close. Every tracked entry's outcome, checked against the decision (or recomputed when the
+    round had no usable decision), and the carried set after the round. The crowned entry is the round's winner."""
+    from . import sprt
+
     record = _open_round(state, data)
-    _need(record.sym_bar is not None and record.decision is not None and not record.advanced,
-          "candidates advance once, from a settled symmetric round")
-    _need(data["bar"] == record.sym_bar, "candidates advance at the round's own bar")
-    rows = {entry.queue_pos: entry for entry in record.decision.entries}
-    confirming = {c.reg.key for c in record.confirming}
-    waiting = {c.hotkey for c in state.candidates}
-    advanced = []
-    for raw in data["candidates"]:
-        candidate = Candidate.from_dict(raw)
-        row = rows.get(candidate.queue_pos)
-        _need(candidate.crown_round_id == record.round_id and candidate.bar == record.sym_bar and candidate.tries == 0,
-              "a candidate names its crown round and bar")
-        _need(row is not None and row.score is not None and row.status == "lost" and candidate.reg.key not in confirming
-              and (row.uid, row.hotkey, row.registration_block, row.batch_sha256) ==
-              (candidate.reg.uid, candidate.hotkey, candidate.reg.registration_block, candidate.batch_sha256)
-              and (candidate.z, candidate.delta, candidate.se, candidate.n_tasks) ==
-              (row.score.z, row.score.delta, row.score.se, row.score.n_tasks)
-              and row.score.eligible and row.score.z >= record.sym_bar,
-              "a candidate is an eligible new entry of the round at or above its bar")
-        _need(candidate.hotkey not in waiting, "a hotkey waits as a candidate twice")
-        waiting.add(candidate.hotkey)
-        state.candidates.append(candidate)
-        advanced.append(candidate.public())
-    state.round = replace(record, advanced=tuple(advanced))
+    _need(record.sprt and record.sprt_settled is None, "an SPRT round settles once")
+    params = state.params
+    cfg = params.sprt_config()
+    seats = {entry.queue_pos: entry for lease in record.leases for entry in lease.entries}
+    carried = {c.reg.key: c for c in record.carried}
+    positions = {entry.reg.key: pos for pos, entry in seats.items()}
+    rows = [dict(row) for row in data["rows"]]
+    core = [{key: row[key] for key in ("queue_pos", "status", "reason", *sprt.TRACK_FIELDS)} for row in rows]
+    if data["infra"]:
+        expected = [sprt.outcome_row(o) for o in sprt.no_decision(
+            [(positions[c.reg.key], c.first_round_id, c.track) for c in record.carried], data["reason"], cfg)]
+    else:
+        _need(record.decision is not None, "a decided SPRT settlement needs the round's decision")
+        expected = [dict(row) for row in record.decision.sprt]
+        winner = record.decision.winner_queue_pos
+        _need([row["queue_pos"] for row in expected if row["status"] == sprt.CROWNED] == ([] if winner is None else [winner]),
+              "the crowned entry is exactly the round's winner")
+    _need(core == expected, "an SPRT settlement does not follow from the round")
+    alive = []
+    for row in rows:
+        _need(row["status"] in sprt.STATUSES, f"unknown SPRT status {row['status']!r}")
+        seat = seats[row["queue_pos"]]
+        before = carried.get(seat.reg.key)
+        _need((row["uid"], row["hotkey"], row["registration_block"], row["batch_sha256"]) ==
+              (seat.reg.uid, seat.reg.hotkey, seat.reg.registration_block, seat.batch.batch_sha256),
+              "an SPRT row names another seat")
+        _need(row["first_round_id"] == (before.first_round_id if before else record.round_id), "an SPRT row names another first round")
+        if row["status"] in sprt.ALIVE:
+            _need(row["uri"] == (before.batch.uri if before else _carried_uri(record.round_id, seat.reg.hotkey)),
+                  "a carried entry keeps its private pinned copy")
+            alive.append(Carried(seat.reg, replace(seat.batch, uri=row["uri"]), row["first_round_id"]).with_track(sprt.row_track(row)))
+    _need(len(alive) <= cfg.carry_cap, "more entries carried than sprt_carry_cap")
+    alive.sort(key=lambda c: sprt.rank(c.track, c.first_round_id, positions[c.reg.key]))
+    state.carried = alive
+    state.round = replace(record, sprt_settled=tuple(rows))
+
+
+def _carried_uri(round_id: str, hotkey: str) -> str:
+    from .layout import carried_batch
+
+    return carried_batch(round_id, hotkey)
 
 
 def _open_round(state: State, data: dict) -> RoundRecord:
@@ -641,17 +629,9 @@ def _round_closed(state: State, data: dict, at: int) -> None:
     outcome = data["outcome"]
     _need(outcome in (APPLIED, NULL, NO_DECISION, ABANDONED), f"unknown round outcome {outcome!r}")
     _need((outcome == APPLIED) == record.applied, "a round can close as applied exactly when its winner is on the head")
-    confirming = {c.reg.key for c in record.confirming}
-    _need(not confirming or bool(record.candidate_results), "a confirming round closed before its candidates were resolved")
-    _need(not any((uid, block) in confirming for uid, block, _ in data["served"]), "a confirming candidate was charged a second turn")
-    if record.sym_bar is not None:
-        # The decay counter: decided rounds since the last merge. NO_DECISION, ABANDONED and duplicate-only closes
-        # (no scored draw) do not count.
-        decision = record.decision
-        if outcome == APPLIED:
-            state.sym_k = 0
-        elif outcome == NULL and decision is not None and decision.n_tasks > 0 and any(e.charged for e in decision.entries):
-            state.sym_k += 1
+    carried = {c.reg.key for c in record.carried}
+    _need(not record.sprt or record.sprt_settled is not None, "an SPRT round closed before its settlement")
+    _need(not any((uid, block) in carried for uid, block, _ in data["served"]), "a carried entry was charged a second turn")
     for uid, block, hotkey in data["served"]:
         state.queue.pop((uid, block), None)
         state.served_regs.add((uid, block))
@@ -695,8 +675,8 @@ HANDLERS: dict[str, Callable[[State, dict, int], None]] = {
     ROUND_CLOSED: _round_closed,
     HEAD_REVERTED: _head_reverted,
     CROWN_REARMED: _crown_rearmed,
-    CANDIDATES_RESOLVED: _candidates_resolved,
-    CANDIDATES_ADVANCED: _candidates_advanced,
+    SPRT_SETTLED: _sprt_settled,
+    SPRT_DROPPED: _sprt_dropped,
 }
 
 
