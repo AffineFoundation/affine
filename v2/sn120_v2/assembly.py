@@ -158,13 +158,22 @@ def setting(name: str, meaning: str) -> str:
     return f"{meaning} ({name}={value})" if value else f"{meaning} ({name} is NOT SET: this is the default)"
 
 
+# Commands that must not take the journal lock. They read the local journal
+# with ``load()`` only, even when the stack would otherwise catch up from the store.
+LOCK_FREE_COMMANDS = frozenset({"refresh-public-queue"})
+
+
 def stack(context: StackContext) -> Stack:
     store = R2Store.from_env()
-    state = context.load(store)  # brings the local journal up to date from the store, and pins context.params
+    # ``refresh-public-queue`` must not call journal.pull: that takes the lock
+    # the run loop needs. The local journal is the live file on this box.
+    state = context.load(store if context.command not in LOCK_FREE_COMMANDS else None)
     params = context.params
     pool = load_pool()
     pool_runtime = None
-    if params.rotation_enabled and context.command != "set-params":
+    # refresh-public-queue must not construct PoolRuntime: its init takes the
+    # shared reserve ingest lock and can block the run loop's exclusive ingest.
+    if params.rotation_enabled and context.command not in LOCK_FREE_COMMANDS and context.command != "set-params":
         from .pool_runtime import PoolRuntime
         pool_runtime = PoolRuntime(store, params, state)
     if context.command != "set-params":

@@ -21,11 +21,11 @@ from typing import Any, Mapping, Sequence
 
 from .canonical import is_sha256, to_jsonable
 from .errors import V2Error
-from .params import Params
+from .params import TRAINER_OPTION_KEYS, Params
 from .payout import paid_set, payees
 from .queue import waiting
 from .state import APPLIED, NO_DECISION, RoundRecord, State
-from .types import KL_FIELDS, NOT_SCORED, NOT_TRAINED, WINNER, BoxResult, ChainSnapshot, EntryDecision, King, QueueEntry, RoundTicket, Verdict
+from .types import KL_FIELDS, NOT_SCORED, NOT_TRAINED, TIMED_OUT, WINNER, BoxResult, ChainSnapshot, EntryDecision, King, QueueEntry, RoundTicket, Verdict
 
 SCHEMA = "sn120-v2-public-1"
 WINNER_STATS_SCHEMA = "sn120-v2-winner-stats-1"
@@ -329,6 +329,9 @@ def visible_params(params: Params) -> dict[str, Any]:
     shown.setdefault("max_stages", params.max_stages)
     recipe = dict(shown.get("recipe") or {})
     recipe.setdefault("sft_weight", params.recipe.sft_weight)
+    for key in TRAINER_OPTION_KEYS:  # a published trainer option shows its effective default
+        if params.recipe.bound(key) is not None:
+            recipe.setdefault(key, getattr(params.recipe, key))
     shown["recipe"] = recipe
     return shown
 
@@ -429,6 +432,8 @@ def confirmation_stats(state: State) -> dict[str, Any]:
         if winner is None or record.round_id not in under_rule:
             continue
         resolution = resolved.get(record.round_id)
+        if state.pending_king is not None and record.round_id == state.pending_king.crown_round_id:
+            resolution = None  # a re-armed crown: its earlier no_decision is superseded by the confirmation it awaits
         if resolution is None:
             # With the confirmation rule active, only the current crown can still be awaiting its next round.
             if state.pending_king is None or record.round_id != state.pending_king.crown_round_id:
@@ -533,8 +538,8 @@ def _winner_stats(records: Sequence[RoundRecord], kings_seq: Sequence[King], hea
                          if head.round_id == record.round_id and head.parent_version_id == record.head_version_id), None)
         if head is None:
             head = next((head for head in reversed(heads) if head.round_id == record.round_id), None)
-        confirmation = confirmations.get(record.round_id)
         pending_king = king is not None and not isinstance(king, King)
+        confirmation = None if pending_king else confirmations.get(record.round_id)  # a re-armed crown awaits its confirmation again
         if deferred:
             head = None
         applied_at = king.applied_at if king is not None and not deferred else (head.applied_at if head is not None else record.closed_at)
@@ -975,6 +980,9 @@ def round_text(report: Mapping[str, Any]) -> str:
     waiting = sum(e.get("status") == NOT_TRAINED for e in entries)
     if waiting:
         lines.append(f"not trained: {waiting} of {report['seats']} batches. The training time of the round ended first. They are not charged and are first in the next round.")
+    late = sum(e.get("status") == TIMED_OUT for e in entries)
+    if late:
+        lines.append(f"timed out: {late} of {report['seats']} batches. They had the whole training time and did not finish. They are charged, cannot win and are not paid.")
     cut = sum(e.get("status") == NOT_SCORED for e in entries)
     if cut:
         lines.append(f"not scored: {cut} of {report['seats']} batches. The time limit of the round came before the first look. They are not charged and are first in the next round.")

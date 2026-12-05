@@ -32,12 +32,12 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from sn120_v2 import judging, layout
-from sn120_v2.admission import Batch, Grader, HFTokens, Invalid, Tokens, check_batch, env_grader
+from sn120_v2.admission import STAGE_TRAIN_KEYS, Batch, Grader, HFTokens, Invalid, Tokens, check_batch, env_grader
 from sn120_v2.canonical import digest, sha256_hex, to_jsonable
 from sn120_v2.envs.math_pool import ENV_ID, load_pool
 from sn120_v2.errors import ConfigError, ContractError, InfraError, V2Error
 from sn120_v2.irt import draw_from_snapshot
-from sn120_v2.params import Params
+from sn120_v2.params import TRAINER_OPTION_KEYS, Params
 from sn120_v2.publisher import UPLOAD_HEADERS, miner_settable
 from sn120_v2.seams import Evaluator, ObjectStore, RoundRunner, Trainer
 from sn120_v2.types import NOT_RUN, NULL_MODEL, BoxResult, Draw, Entry, EvalChunk, EvalRequest, FrozenBatch, HeadManifest, HeadVersion, Registration, RoundTicket, check_outcomes
@@ -78,6 +78,12 @@ def train_cost_guidance(params: Params) -> str:
     )
     if cap > 0:
         text += f" The current cap is {cap:,}. With steps=16, the token budget is {cap // 16:,} (integer floor)."
+    else:
+        text += " There is no cap now (max_train_token_steps is 0)."
+    text += (
+        f" Training time: the batch must finish training on a single B300 within {params.train_time_budget_s / 60:g} minutes"
+        " (counted from the start of the lease) or it fails: charged, cannot win, not paid (status timed_out)."
+    )
     if bound is not None:
         text += f" Your allowed steps range is {bound.low:g}–{bound.high:g}."
     return text
@@ -102,7 +108,20 @@ def bounds_text(params: Params) -> str:
     for row in miner_settable(params.recipe):
         status = " [decided: bound frozen into recipe_id; value is yours to set in range]" if row["decided"] else " [placeholder: bound can change; value is yours to set in range]"
         lines.append(f"  {row['key']}: default {json.dumps(row['default'])}; allowed: {row['allowed']}{status}")
+    lines.append(stage_train_guidance(params))
     return "\n".join(lines)
+
+
+def stage_train_guidance(params: Params) -> str:
+    """The v4 stage allowlist, and which trainer options this recipe publishes."""
+    published = [key for key in TRAINER_OPTION_KEYS if params.recipe.bound(key) is not None]
+    text = ("v4 stage train allows only: " + ", ".join(sorted(STAGE_TRAIN_KEYS))
+            + "; each value also needs a published bound above. Each stage has a fresh Adam, so the trainer options' schedule and length shaping are per stage.")
+    if published:
+        text += " Trainer options published now: " + ", ".join(published) + " (see llms.txt section 2 for their formulas)."
+    else:
+        text += " No trainer option (" + ", ".join(TRAINER_OPTION_KEYS) + ") is published now."
+    return text
 
 
 def applied_train(params: Params, train: Mapping[str, Any]) -> dict[str, Any]:
@@ -738,7 +757,7 @@ def main(argv: list[str] | None = None) -> int:
             command.add_argument("--no-live-pool", action="store_true", help="skip the warning-only live official-active pool check")
             command.add_argument("--active", help="local live_pool JSONL or raw active-ID list for the warning check; with --grade, resolved JSONL supplies the offline full catalog")
             command.add_argument("--no-live-catalog", action="store_true", help="explicit offline grading: only bundled math:/dapo: tasks; reserve gen: SFT cannot be verified")
-            command.epilog = "WARNING: this does NOT train or measure kl_seq or kl_tok; a passing file check is NOT a passing KL gate. Enabled floors come from params.min_kl_seq and params.min_kl_tok. Measure them with `python -m sn120_v2.replicate run`. max_train_token_steps = steps × sum(prompt + output + eos over kept training rows); minibatches do NOT multiply it. Live worked example: cap 22,130,000 / steps=16 = 1,383,125 tokens; official check --tokenizer rejects a mixed batch above that budget."
+            command.epilog = "WARNING: this does NOT train or measure kl_seq or kl_tok; a passing file check is NOT a passing KL gate. Enabled floors come from params.min_kl_seq and params.min_kl_tok. Measure them with `python -m sn120_v2.replicate run`. max_train_token_steps = steps × sum(prompt + output + eos over kept training rows); minibatches do NOT multiply it. The cap comes from params (0 = no cap); `bounds` prints the current cap and its worked example. The batch must also finish training on a single B300 within params.train_time_budget_s of the lease, or it is timed_out (charged, cannot win, not paid)."
         command.add_argument("--mining-json", required=True, help="mining.json: a file or an http(s) URL")
         if name == "bounds":
             continue

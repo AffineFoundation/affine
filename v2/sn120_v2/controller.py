@@ -97,6 +97,7 @@ from .types import (
     ParentEval,
     PendingKing,
     SKIP,
+    TIMED_OUT,
     BoxResult,
     ChainSnapshot,
     Draw,
@@ -113,6 +114,12 @@ from .types import (
 )
 
 Leases = list[tuple[RoundTicket, BoxResult]]
+# merge_after_confirm: automatic re-arms of one deferred crown after an infrastructure no_decision round. 0 is off.
+# Each one is an ordinary CROWN_REARMED record. Both caps hold: at most AUTO_REARM_MAX automatic re-arms, and at most
+# state.REARM_MAX re-arms per crown in total, operator and automatic together; after an operator re-arm only one
+# automatic re-arm is left.
+AUTO_REARM_MAX = 2
+AUTO_REARM_REASON = "auto: infra no_decision"
 
 
 @dataclasses.dataclass
@@ -1328,7 +1335,8 @@ class Controller:
         return True
 
     def _close(self, outcome: str, pairs: Leases, now: int, reason: str = "") -> None:
-        # Includes no-result/no-decision and duplicate-only closes: an unscoreable pending crown expires unpaid.
+        # Includes no-result/no-decision and duplicate-only closes: an unscoreable pending crown is unpaid; after an
+        # infrastructure no_decision it may be re-armed for a later round (_auto_rearm, state.REARM_MAX in total).
         self._resolve_confirmation(pairs, now)
         record, params, queue = self.state.round, self.params, self.state.queue
         decision = record.decision
@@ -1348,7 +1356,11 @@ class Controller:
                         held.append(key)
         started = time.monotonic()
         snapshot_id = self.state.snapshot_id
-        if outcome in (APPLIED, NULL) and pairs:
+        # A round whose every trained batch timed out scored no null M: there is no ledger to fold into the task table
+        # or the rotation. It closes like an unscored round (pool_runtime.unscored_rotation). A round with no timed_out
+        # entry keeps the rule it always had.
+        unscored = bool(decision) and any(e.status == TIMED_OUT for e in decision.entries) and not any(result.null_outcomes for _, result in pairs)
+        if outcome in (APPLIED, NULL) and pairs and not unscored:
             snapshot_id = self._update_sampler(pairs, outcome)
         closed = dataclasses.replace(record, outcome=outcome, closed_at=now)
         report = round_report(closed, pairs) | {"note": public_text(reason), "wall_s": self._wall(pairs, now)}
@@ -1361,7 +1373,7 @@ class Controller:
         report["new_head_version_id"] = self.state.head.version_id if moved else None
         self.store.put(layout.round_file(record.round_id), canonical_json(report))
         data = {"round_id": record.round_id, "outcome": outcome, "reason": reason, "snapshot_id": snapshot_id}
-        if self.pool is not None and self._rotation is not None and outcome in (APPLIED, NULL) and pairs:
+        if self.pool is not None and self._rotation is not None and outcome in (APPLIED, NULL) and pairs and not unscored:
             closed_rotation = self._rotation
             for index, (ticket, result) in enumerate(pairs):
                 closed_rotation = self.pool.close(closed_rotation, gate_draw(ticket.draw).task_ids,
@@ -1369,7 +1381,7 @@ class Controller:
                                                   publish=index == len(pairs) - 1)
             data["rotation_state_sha"] = closed_rotation.digest()
             self._rotation = closed_rotation
-        elif self.pool is not None and outcome in (NO_DECISION, ABANDONED) and record.rotation is not None:
+        elif self.pool is not None and (outcome in (NO_DECISION, ABANDONED) or unscored) and record.rotation is not None:
             # ROUND_OPENED already advances replayed state to this exact artifact.
             # Advance the long-lived runtime too, but do not fold an unscored ledger.
             from .pool_runtime import load_rotation
@@ -1378,6 +1390,10 @@ class Controller:
             self._rotation = opened_rotation
         data |= {"served": served, "front": front, "attempted": attempted, "held": held, "released": released}
         self._log(ROUND_CLOSED, data, now)
+        try:
+            self._auto_rearm(record.round_id, outcome, now)
+        except Exception as exc:  # a re-arm is never worth a broken close: the round is closed and journaled already
+            self.last_error = f"automatic re-arm failed: {type(exc).__name__}: {exc}"
         if self.rollout_publisher is not None:
             # Side effect only: enqueue after the journal commit. The publisher
             # catches/retries all store failures and cannot delay round close.
@@ -1493,6 +1509,56 @@ class Controller:
         self._publish(now)
         return self.state.manifest
 
+    # ------------------------------------------------------------ operator: crown re-arm
+
+    def rearm_confirmation(self, round_id: str, reason: str, now: int) -> PendingKing:
+        """Journal CROWN_REARMED (idle only): the deferred crown that round ``round_id`` failed to decide is pending again.
+
+        The crown is read from the journal (that round's pinned parent), never from operator input. Its winner batch
+        in the store must still hash to the crown's batch sha256. The next round to open pins it and confirms it as usual.
+        """
+        from .state import CROWN_REARMED, rearm_batch_refusal, rearm_refusal
+
+        if self.state.round is not None:
+            raise V2Error(f"round {self.state.round.round_id} is open; a re-arm needs an idle controller")
+        if not reason.strip():
+            raise V2Error("a crown re-arm needs a reason")
+        refusal = rearm_refusal(self.state, round_id)
+        if refusal:
+            raise V2Error(refusal)
+        pending = next(record for record in reversed(self.state.rounds) if record.round_id == round_id).parent.pending
+        refusal = rearm_batch_refusal(self.store, pending)
+        if refusal:
+            raise V2Error(refusal)
+        self._log(CROWN_REARMED, {"confirmation_round_id": round_id, "pending": pending.to_dict(), "reason": reason}, now)
+        self._publish(now)
+        return pending
+
+    def _auto_rearm(self, round_id: str, outcome: str, now: int) -> None:
+        """With ``AUTO_REARM_MAX`` > 0: re-arm the crown that this just-closed no_decision round could not confirm.
+
+        Only for an unscored infrastructure no_decision of both the round and its confirmation, on the unchanged head,
+        with the crown's winner batch intact; never for ``failed:`` or scored results. The rules are ``rearm_refusal``'s.
+        """
+        from .state import CROWN_REARMED, rearm_batch_refusal, rearm_refusal
+
+        if AUTO_REARM_MAX <= 0 or outcome != NO_DECISION:
+            return
+        record = next((closed for closed in reversed(self.state.rounds) if closed.round_id == round_id), None)
+        if record is None or record.confirmation is None or record.parent is None or rearm_refusal(self.state, round_id):
+            return
+        pending = record.parent.pending
+        automatic = [entry for entry in self.state.rearmed
+                     if (entry["crown_round_id"], entry["new_version_id"]) == (pending.crown_round_id, pending.new_version_id)
+                     and entry["reason"].startswith("auto:")]
+        if len(automatic) >= AUTO_REARM_MAX:
+            return
+        refusal = rearm_batch_refusal(self.store, pending)
+        if refusal:
+            self.last_error = f"automatic re-arm skipped: {refusal}"
+            return
+        self._log(CROWN_REARMED, {"confirmation_round_id": round_id, "pending": pending.to_dict(), "reason": AUTO_REARM_REASON}, now)
+
     # ------------------------------------------------------------ publish
 
     def stop_requested(self, asked: bool) -> None:
@@ -1541,12 +1607,17 @@ class Controller:
         try:
             from .irt import IRTSampler
 
-            self.publisher.publish(public_snapshot(
+            from .queue_refresh import cache_path, merge_cached_queue
+
+            snapshot = public_snapshot(
                 self.head, self.state, self.params, now, self._verdicts, self._verdicts_at, self._registrations,
                 stop_asked=self._stop_asked, close_publish_pending=self._close_publish_pending, waiting_for_seats=self._waiting_for_seats,
                 irt_snapshot=self.sampler.public_snapshot() if isinstance(self.sampler, IRTSampler) else None,
                 last_round_note=self._last_round_note(),
-            ))
+            )
+            # A newer sidecar file-check (including mid-round) must not be overwritten by this publish.
+            snapshot = merge_cached_queue(snapshot, cache_path(self.journal.path.parent))
+            self.publisher.publish(snapshot)
             self._published, self._published_at = shown, records
         except Exception as exc:
             self.last_error = f"publish failed: {exc}"
@@ -1676,8 +1747,9 @@ class Controller:
                     if overlap is not None:
                         self._kept_done(overlap.settle())
                 failed = [entry.reason for entry in result.entries if entry.status == ENTRY_NO_DECISION]
-                if failed and not any(entry.status in (SCORED, NOT_SCORED) for entry in result.entries):
+                if failed and not any(entry.status in (SCORED, NOT_SCORED, TIMED_OUT) for entry in result.entries):
                     # Not one batch trained, so the fault is taken as the box's, not a seat's: the lease fails, and no failure is counted for a seat.
+                    # A timed_out batch trained for the whole training time: the box worked, so its result is used.
                     raise InfraError(f"no training finished in this round: {len(failed)} of {len(result.entries)} batches failed. The first: {failed[0]}")
                 self._proven(wait=True)  # ``HeadLost`` here fails the lease as a fault of the box does: the result is not stored, nobody is charged
                 self.submit_result(result, clock())

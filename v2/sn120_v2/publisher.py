@@ -62,16 +62,18 @@ from .params import (
     GENESIS_MODEL_REVISION,
     OPTIONAL_TARGET_MODULES,
     TARGET_MODULE_NEEDS,
+    TRAINER_OPTION_KEYS,
     MinerBound,
     Params,
     Recipe,
 )
+from .state import REARM_MAX
 from .public import CUT_ADDRESS, CUT_LOGIN, CUT_QUERY, CUT_SECRET, HISTORY_PREVIEW, NOT_JUDGED, NOT_VALID, QUEUE_PREVIEW, TEXT_LIMIT, VALID, WINNER_STATS_SCHEMA, enrich_winner_stats, validate_confirmation_stats, validate_winner_stats, winner_stats_from_snapshot
 from .queue import SECONDS_PER_DAY
 from .sampling import SEED_BITS
 from .seams import ObjectStore
 from .state import ABANDONED, load
-from .types import CAP, DUPLICATE, ERROR, FAIL, NO_DECISION, NOT_RUN, NOT_SCORED, NOT_TRAINED, NULL_MODEL, NULL_UPDATE, PASS, SKIP, HeadManifest, HeadVersion
+from .types import CAP, DUPLICATE, ERROR, FAIL, NO_DECISION, NOT_RUN, NOT_SCORED, NOT_TRAINED, NULL_MODEL, NULL_UPDATE, PASS, SKIP, TIMED_OUT, HeadManifest, HeadVersion
 from .worker import AT_THE_LEASE_S, LocalRunner
 
 REPO = "https://github.com/AffineFoundation/affine"
@@ -90,14 +92,34 @@ REBUILD_COST = (
     "time of one weight shape). `--device cuda:0` runs the product on a GPU; that time is not measured."
 )
 LORA_TABLE = "<batches of the round>"  # what llms.txt prints for --max-loras
-# Worked arithmetic for the train-cost rule, not a per-installation contract value.
-# The current contract's cap and the bounds table remain the authority for a miner.
-TRAIN_COST_EXAMPLE = (
-    "Worked example of the live cap 22,130,000: with steps=16 the token budget is 1,383,125 (integer floor). "
-    "Official check --tokenizer rejects a large/long mixed-reward batch whose steps × kept trained tokens exceeds "
-    "that cap, even if the same file would pass at default steps=1. Do not add long rollouts for KL margin without "
-    "rechecking train_cost with your chosen steps."
-)
+HOUR_S = 60 * 60  # a unit, not a limit: the limit is always params.train_time_budget_s
+EXAMPLE_STEPS = 16  # the steps of the worked train-cost example
+
+
+def train_time_rule(params: Params) -> str:
+    """The training-time rule in one sentence, from ``params`` alone (worker.LocalRunner._train)."""
+    budget = params.train_time_budget_s
+    inside = "the hour" if budget == HOUR_S else f"those {show(budget / 60)} minutes"
+    return (
+        f"Your batch must finish training on a single B300 within {show(budget / 60)} minutes (counted from the start of the "
+        f"lease) or it fails: the entry is charged, cannot win and is not paid (status `{TIMED_OUT}`). Everything inside "
+        f"{inside} is up to you (data, steps, learning rate, batching, optimizer settings), within the stated format limits."
+    )
+
+
+def train_cost_example(params: Params) -> str:
+    """Worked arithmetic for the train-cost rule, from the cap in ``params``; empty when there is no cap."""
+    cap = params.max_train_token_steps
+    if cap <= 0:
+        return ""
+    return (
+        f"Worked example of the cap {cap:,}: with steps={EXAMPLE_STEPS} the token budget is {cap // EXAMPLE_STEPS:,} (integer floor). "
+        "Official check --tokenizer rejects a large/long mixed-reward batch whose steps × kept trained tokens exceeds "
+        "that cap, even if the same file would pass at default steps=1. Do not add long rollouts for KL margin without "
+        "rechecking train_cost with your chosen steps."
+    )
+
+
 LOCAL_INSTALL = (
     "In a clean Python 3.12 venv, `python -m pip install -e './v2[gpu,envs,r2]'`. "
     "If an old torch pin conflicts, use a clean venv: `vllm==0.32.0` requires torch 2.13."
@@ -107,7 +129,7 @@ LOCAL_OPTIONS = ("--host", "--port")  # options of the vLLM server that llms.txt
 # Two texts of modules that the publisher may not import: the training job needs torch and the grader needs sympy,
 # and the publisher runs with the standard library alone. Each is typed here; a test compares it with its source.
 OPTIMIZER = "adam, fresh per LoRA, betas 0.9/0.999, eps from recipe (default 1e-8), weight decay 0"  # gpu/train_job.py
-GRADER_VERSION = "math-verify-0.9.0+lenient-v1"  # envs/math_grader.py
+GRADER_VERSION = "math-verify-0.9.0+lenient-v3"  # envs/math_grader.py
 RETIRED_KING_Z_BAR = 1.5
 # A measured planning example, not a guarantee of a miner's sample.
 SAMPLING_GUIDANCE = ("With 2 rollouts per prompt, one official-head sample of 960 prompts produced 97 mixed-reward groups, a yield of about 10%; "
@@ -176,6 +198,7 @@ RULE_CHANGELOG = (
     "- 2026-11-25 / miner walkthrough / scattered stale guidance → live-pool, reserve, checking, upload, confirmation and payout walkthrough in llms.txt and the miner quickstarts.",
     "- 2026-11-25 / miner-visible v4 edges / `check --grade` now uses the full verified live catalog including `gen:`; public params visibly show `max_stages` and the `sft_weight` default without changing hashes; older checkers name the upgrade command and `from_public_dict` tolerates future bounds; mining.json publication lag is shortened on the producer and at the end of site pull.",
     "- 2026-11-27 / `rotation_rule` / `info` → `info-guard` (`affine-pool-rotation-v3`): a candidate enters the active pool only with a recorded pool-quality guard PASS in the sealed public guard ledger; earlier rounds replay under their own rule versions.",
+    "- 2026-12-04 / trainer options / none → optional `length_penalty`, `target_len`, `warmup_steps`, `lr_decay`, `min_lr_ratio` and `pack` in top-level or v4 stage `train`, each usable only while its MinerBound is published; at their defaults training is unchanged, and the validator-owned `pack_max_tokens` budget is not miner-settable.",
 )
 
 V4_RULE_CHANGELOG = (
@@ -273,6 +296,13 @@ RECIPE_NOTES = {
     "steps": "epochs (full passes) over the batch or each v4 stage; each pass makes `minibatches` updates",
     "minibatches": "updates in each pass; 1 = one update from all rows of your batch or v4 stage",
     "sft_weight": "multiplier of each v4 supervised trace's token-mean cross-entropy",
+    "length_penalty": "length shaping of GRPO rewards in training only (formula below); off at the default",
+    "target_len": "output tokens a GRPO rollout may have before `length_penalty` shapes its reward",
+    "warmup_steps": "optimizer updates of linear warmup at the start of each optimizer (each v4 stage has its own); none at the default",
+    "lr_decay": "learning-rate decay after warmup, per optimizer: constant, cosine or linear",
+    "min_lr_ratio": "decay floor as a share of `lora_lr`, reached at the last update of an optimizer",
+    "pack": "on: run rows in length-sorted right-padded micro-batches; speed only, the same math within float tolerance",
+    "pack_max_tokens": "validator-owned token budget of one packed micro-batch, padding counted; unset = `train_max_context_tokens`",
     "lora_lr": "learning rate of each update",
     "adam_eps": "epsilon of each Adam update; larger values damp small-gradient weights",
     "max_grad_norm": "gradient clip of each update; it does not cap the size of an update (the training procedure, below)",
@@ -365,6 +395,8 @@ def reflow(lines: Iterable[str], width: int = 112) -> list[str]:
 
 def bound_text(bound: MinerBound) -> str:
     """The allowed values of one miner-settable field, in words."""
+    if bound.choices and bound.scalar:
+        return "one of: " + ", ".join(bound.choices)
     if bound.choices:
         needs = [f"; a list with {name} must hold {needed} too" for name, needed in TARGET_MODULE_NEEDS if name in bound.choices]
         return "a list: a non-empty subset of " + ", ".join(bound.choices) + "".join(needs)
@@ -419,6 +451,89 @@ def kl_rule(params: Params) -> str:
     return " ".join(rules) + " The public round output publishes every entry's kl_seq, kl_seq_se, kl_tok, kl_k and kl_tokens."
 
 
+TRAINER_OPTION_RULES = {
+    "where": "top-level train or a v4 stage train; each stage has a fresh Adam, so the schedule and the length shaping are per stage",
+    "usable": "a key is usable only while its MinerBound is published in miner_settable",
+    "length_shaping": (
+        "shaped = reward - length_penalty * max(0, L - target_len) / target_len, applied to GRPO rewards before group "
+        "advantages, in training only; L = output tokens as tokenized for training, before any training cut; the scorer "
+        "is unchanged; admission's signal and trainable-row checks use the official rewards; SFT rows are not shaped"
+    ),
+    "lr_schedule": (
+        "per optimizer, total updates = steps * min(minibatches, active rows); warmup update u < warmup_steps uses "
+        "lora_lr * (u + 1) / warmup_steps; the remaining D updates decay to floor = lora_lr * min_lr_ratio at the last, "
+        "with p = k / (D - 1): linear lora_lr - (lora_lr - floor) * p, cosine floor + (lora_lr - floor) * (1 + cos(pi p)) / 2, "
+        "constant lora_lr; one remaining update uses lora_lr"
+    ),
+    "pack": (
+        "speed only: the same math within float tolerance, and 0 reproduces the unpacked path exactly; 1 runs "
+        "length-sorted right-padded micro-batches, exact by causality, of at most pack_max_tokens tokens each, padding counted"
+    ),
+    "pack_max_tokens_rule": "validator-owned, not miner-settable; 0 = train_max_context_tokens",
+    "sft": "the SFT mix is unchanged",
+}
+
+
+def trainer_options_contract(params: Params) -> dict[str, Any]:
+    """The trainer options in machine-readable form: the rules, the recipe defaults and which keys are published."""
+    recipe = params.recipe
+    return {
+        "keys": list(TRAINER_OPTION_KEYS),
+        "published": [key for key in TRAINER_OPTION_KEYS if recipe.bound(key) is not None],
+        "defaults": {key: to_jsonable(getattr(recipe, key)) for key in TRAINER_OPTION_KEYS},
+        "pack_max_tokens": recipe.pack_budget,
+        **TRAINER_OPTION_RULES,
+    }
+
+
+def _trainer_option_lines(params: Params) -> list[str]:
+    """What the trainer does with each published trainer option. A key with no published bound gets no bound text."""
+    recipe = params.recipe
+    published = [key for key in TRAINER_OPTION_KEYS if recipe.bound(key) is not None]
+    if not published:
+        return [
+            "- Trainer options (" + ", ".join(f"`{key}`" for key in TRAINER_OPTION_KEYS) + ") are in the stage allowlist,",
+            "  but this recipe publishes no MinerBound for them, so a file may not set them at either level.",
+        ]
+
+    def bound_of(key: str) -> str:
+        return f"Allowed: {bound_text(recipe.bound(key))}. Default: {show(getattr(recipe, key))}."
+
+    lines = [
+        "- Trainer options. The keys " + ", ".join(f"`{key}`" for key in published) + " may go in top-level `train` or",
+        "  in a v4 stage `train`. Each stage has a fresh Adam, so the schedule and the length shaping are per stage.",
+        "  At their defaults the trainer runs exactly as without them. The SFT mix is unchanged.",
+    ]
+    if "length_penalty" in published or "target_len" in published:
+        lines += [
+            "- Length shaping (`length_penalty`, `target_len`): shaped = reward - `length_penalty` * max(0, L - `target_len`)",
+            "  / `target_len`. L is the count of output tokens as tokenized for training, before any training cut. It is",
+            "  applied to GRPO rewards before the group advantages, in training only. The scorer is unchanged, and",
+            "  admission's signal and trainable-row checks use the official rewards. SFT rows are not shaped.",
+        ]
+        lines += [f"  `{key}`: {bound_of(key)}" for key in ("length_penalty", "target_len") if key in published]
+    schedule = [key for key in ("warmup_steps", "lr_decay", "min_lr_ratio") if key in published]
+    if schedule:
+        lines += [
+            "- Learning-rate schedule (`warmup_steps`, `lr_decay`, `min_lr_ratio`), for each optimizer: total updates =",
+            "  `steps` * min(`minibatches`, active rows). Warmup: update u (from 0) below `warmup_steps` uses",
+            "  `lora_lr` * (u + 1) / `warmup_steps`. Decay runs over the remaining D updates of that stage's optimizer and",
+            "  reaches the floor `lora_lr` * `min_lr_ratio` at the last update, with p = k / (D - 1) for the k-th of them",
+            "  (from 0). Linear: `lora_lr` - (`lora_lr` - floor) * p. Cosine: floor + (`lora_lr` - floor) * (1 + cos(pi p)) / 2.",
+            "  Constant keeps `lora_lr`. One remaining update uses `lora_lr`.",
+        ]
+        lines += [f"  `{key}`: {bound_of(key)}" for key in schedule]
+    if "pack" in published:
+        lines += [
+            "- `pack` changes speed only: the same math within float tolerance, and the default 0 reproduces the unpacked",
+            "  path exactly. With 1 the trainer runs length-sorted right-padded micro-batches, exact by causality. The",
+            f"  budget of one micro-batch is the validator-owned `pack_max_tokens` ({recipe.pack_budget} tokens, padding",
+            "  counted; 0 means `train_max_context_tokens`). A miner may not set it.",
+            f"  `pack`: {bound_of('pack')}",
+        ]
+    return lines
+
+
 def contract(params: Params, public_url: str, links_url: str = "") -> dict[str, Any]:
     """The fixed rules in machine-readable form. Everything is derived from ``params`` and the two public addresses."""
     recipe = params.recipe
@@ -450,9 +565,14 @@ def contract(params: Params, public_url: str, links_url: str = "") -> dict[str, 
             "sft_weight": "token-mean cross-entropy multiplier; stage train may set it only when its opt-in MinerBound is published",
             "sft_official_verification": "each SFT prompt must be known to the official grader and its output must have official reward exactly 1",
             "stage_train_keys": sorted(STAGE_TRAIN_KEYS),
+            "trainer_options": trainer_options_contract(params),
+            "train_time_budget_s": params.train_time_budget_s,
+            "train_time_counted_from": "the start of the lease",
+            "train_timeout_status": TIMED_OUT,
+            "train_time_rule": train_time_rule(params),
         },
         "training_time_floor": (
-            None if params.train_tokens_per_s_floor <= 0 else {
+            None if params.train_tokens_per_s_floor <= 0 or params.max_train_token_steps <= 0 else {
                 "enabled": True,
                 "train_tokens_per_s_floor": params.train_tokens_per_s_floor,
                 "minimum_seconds": math.ceil(params.max_train_token_steps / params.train_tokens_per_s_floor),
@@ -519,7 +639,8 @@ def contract(params: Params, public_url: str, links_url: str = "") -> dict[str, 
             "public_round_fields": ["parent_outcomes", "parent_error", "confirmation"],
             "confirmation_fields": ["parent_version_id", "pending_round_id", "pending_uid", "new_version_id", "delta", "se", "z", "new_pass_rate", "old_pass_rate", "new_head_pass_rate", "old_head_pass_rate", "n_tasks", "excluded_training_prompts", "confirmed", "paid", "payout_status", "reason"]
                 + (["merged"] if params.merge_after_confirm else []),
-            **({"merge_rule": "after_confirmation", "merge_explanation": MERGE_AFTER_CONFIRM_EXPLANATION} if params.merge_after_confirm else {}),
+            **({"merge_rule": "after_confirmation", "merge_explanation": MERGE_AFTER_CONFIRM_EXPLANATION,
+                "no_decision_retest_max": REARM_MAX} if params.merge_after_confirm else {}),
         } if params.confirm_next_round else {"enabled": False, "payout": "historical immediate apply-and-pay; no parent slot or training-prompt exclusion"},
         "null_model": NULL_MODEL,
         "generator_task_check": copy.deepcopy(GENERATOR_TASK_CHECK),
@@ -628,7 +749,9 @@ def _v4_recipe_lines(params: Params) -> list[str]:
         "- A stage's `train` allowlist is " + ", ".join(stage_keys) + ". Keys outside this list, including",
         "  `rank`, `alpha`, `target_modules`, `global_norm_cap` and `dropout`, belong at top level where their bounds",
         "  permit them, never in a stage. Every stage value must also have a published MinerBound; in this recipe the",
-        "  usable stage keys are " + ", ".join(usable) + ".",
+        "  usable stage keys are " + ", ".join(usable) + ". The trainer options (`length_penalty`, `target_len`,",
+        "  `warmup_steps`, `lr_decay`, `min_lr_ratio`, `pack`) resolve per stage: each stage's fresh Adam starts its own",
+        "  warmup and decay, and its own length shaping.",
         "- `steps` means epochs: full passes over that stage's trainable rows, not gradient-update counts. Each pass",
         "  has `minibatches` updates (fewer when fewer active rows train). Per-stage cost is",
         "  `steps * (grpo_tokens + sft_tokens) + grpo_tokens`; the added GRPO tokens are its q_old rescoring pass.",
@@ -692,7 +815,8 @@ def _v4_file_lines(params: Params) -> list[str]:
 
 
 def _training_time_floor_lines(params: Params) -> list[str]:
-    if params.train_tokens_per_s_floor <= 0:
+    # With no cost cap there is nothing to reserve time for: the floor would be 0 seconds, so it is not shown.
+    if params.train_tokens_per_s_floor <= 0 or params.max_train_token_steps <= 0:
         return []
     minimum = math.ceil(params.max_train_token_steps / params.train_tokens_per_s_floor)
     return [
@@ -751,8 +875,10 @@ def _recipe_lines(params: Params) -> list[str]:
         "current head. `recipe_id` is the sha256 of the canonical JSON (sorted keys, no spaces) of the recipe object in",
         "mining.json (`params.recipe`). A new recipe gets a new id, and it is shown here before the next round starts.",
         "The canonical hashed/stored object omits `minibatches` while the value is 1, `adam_eps` while it is the",
-        "default 1e-8, and `sft_weight` while it is the default 1. The public snapshot visibly includes those effective",
-        "`sft_weight` and `max_stages` defaults; decoding it restores the same canonical object and hashes.",
+        "default 1e-8, `sft_weight` while it is the default 1, and the trainer options `length_penalty`, `target_len`,",
+        "`warmup_steps`, `lr_decay`, `min_lr_ratio`, `pack` and `pack_max_tokens` while each is at its default. The",
+        "public snapshot visibly includes the effective `sft_weight` and `max_stages` defaults and the default of each",
+        "published trainer option; decoding it restores the same canonical object and hashes.",
         "",
         *table(("field", "value", "meaning"), rows),
         "",
@@ -774,8 +900,8 @@ def _recipe_lines(params: Params) -> list[str]:
         "",
         *table(("key", "default", "allowed"), settable),
         "",
-        "- These are the bounds for launch. The bounds are part of the recipe: a change of a bound gives a new",
-        "  `recipe_id`.",
+        "- The bounds are part of the recipe: a change of a bound gives a new `recipe_id`.",
+        *textwrap.wrap("- " + train_time_rule(params), width=118, subsequent_indent="  "),
         "- `decided` means the bound is frozen into `recipe_id`, not that you cannot set the value. You may still set",
         "  `minibatches`, `rank`, `global_norm_cap` and every other field anywhere in its published range above. These",
         "  bounds, not the decided flag alone, are the authority. A bound not yet frozen still leaves the value yours",
@@ -813,6 +939,7 @@ def _recipe_lines(params: Params) -> list[str]:
         f"- Train caps: a rollout above `train_max_output_tokens` ({recipe.train_max_output_tokens}) or",
         f"  `train_max_context_tokens` ({recipe.train_max_context_tokens}, prompt + output) is truncated, not rejected. The",
         "  train report counts the truncated rollouts. A rollout with no output token left is dropped and counted.",
+        *_trainer_option_lines(params),
         "",
         *_training_lines(params),
         *_v4_recipe_lines(params),
@@ -832,6 +959,17 @@ def _training_lines(params: Params) -> list[str]:
         if params.train_seed_scope == "round"
         else "the same file with the same round seed gets the same A and the same minibatch orders"
     )
+    schedule_text = (
+        "The learning rate of each update follows the schedule of `warmup_steps`, `lr_decay` and `min_lr_ratio` (above)."
+        if any(recipe.bound(key) is not None or getattr(recipe, key) != getattr(Recipe, key)
+               for key in ("warmup_steps", "lr_decay", "min_lr_ratio"))
+        else "The learning rate has no schedule."
+    )
+    shaping_text = []
+    if recipe.bound("length_penalty") is not None or recipe.length_penalty:
+        shaping_text.append("  With length shaping (`length_penalty` above 0, above) the GRPO rewards are shaped before the group means.")
+    if recipe.bound("pack") is not None or recipe.pack:
+        shaping_text.append("  The packed micro-batches of `pack` 1 change how rows run on a GPU, not the loss or the updates.")
     return [
         "### The training procedure",
         "",
@@ -857,6 +995,7 @@ def _training_lines(params: Params) -> list[str]:
         "- Rows: one row for each rollout of the groups that the file check keeps (section 5), in file order. The",
         "  advantage of a row is its reward minus the mean reward of its group (`group_size`, above). The trainer does",
         "  nothing else to it: no division by a standard deviation and no clip.",
+        *shaping_text,
         "- Tokens of a row. Start from the stored `prompt` field and strip a leading official instruction + blank line",
         "  if present. Render system = the official instruction (section 6), user = the problem; then apply the head's",
         "  chat template with `add_generation_prompt=True`, `tokenize=False` and `enable_thinking=True`, followed by",
@@ -896,8 +1035,8 @@ def _training_lines(params: Params) -> list[str]:
         f"- Steps: {recipe.steps} (`steps`). Minibatches: {recipe.minibatches} (`minibatches`). One step is one pass over all rows that train.",
         "  With one minibatch a pass ends with one update, from all rows. The gradient of the loss of an update, over all A",
         f"  and B together, is clipped to the norm {show(recipe.max_grad_norm)} (`max_grad_norm`). Then comes the update, with the learning",
-        f"  rate {show(recipe.lora_lr)} (`lora_lr`) and epsilon {show(recipe.adam_eps)} (`adam_eps`). The optimizer: {OPTIMIZER}. The learning rate has no",
-        f"  schedule. A gradient that is not finite stops the training: `{SKIP}`.",
+        f"  rate {show(recipe.lora_lr)} (`lora_lr`) and epsilon {show(recipe.adam_eps)} (`adam_eps`). The optimizer: {OPTIMIZER}. {schedule_text}",
+        f"  A gradient that is not finite stops the training: `{SKIP}`.",
         "- The clip does not cap the size of an update. Adam divides each gradient value by its own running size. So",
         "  with the default epsilon the first update moves each weight that has a gradient by about `lora_lr`, whatever",
         "  the norm of the gradient",
@@ -927,7 +1066,8 @@ def _training_lines(params: Params) -> list[str]:
         "  `step_norm_before_cap`. With more than one minibatch the recipe values hold `minibatches` too. `lora_hash` is the",
         "  id of this file set (section 9).",
         f"- A failure of the box in a training (not of the batch) is tried again: at most {BOX_TRIES} tries in all, inside the",
-        f"  training time. Then the entry is `{NO_DECISION}` (section 4).",
+        f"  training time. Then the entry is `{NO_DECISION}` (section 4). A training still running at the end of the",
+        f"  training time is not a failure of the box: see `{TIMED_OUT}` (section 3).",
         f"- What a training of your own repeats: with the same round seed, {seed_repeat}. The trained B can differ",
         "  between two machines, and between two runs on one machine; no run has measured by how much. The tests of",
         "  the code run this training on a CPU, on a very small model. The box runs it on GPUs.",
@@ -957,16 +1097,16 @@ def _round_time_lines(params: Params) -> list[str]:
         f"- Training time: the first {show(train_end / 60)} minutes. Batches train longest-expected-first, with queue order breaking ties.",
         "  Each batch trains on one GPU, up to one training job per GPU at a time; any remaining batch waits for a free GPU.",
         *_training_time_floor_lines(params),
-        "- At the end of the training time no new training starts, and each training that still runs is stopped. Such",
-        f"  a batch is `{NOT_TRAINED}`: you are not charged, your seat is first in the next round, and no failure is counted",
-        "  for the seat. Each GPU starts scoring when its own training is done or stopped; other GPUs may still train.",
-        "- One exception: a batch that started at the lease had the whole training time. If the first try of its",
-        f"  training did not finish in that time, that is a failure of ours: `{NO_DECISION}`. Section 4 says when such a",
-        "  failure is counted for the seat. If a try of its training failed before (a failure of the box) and a later try",
-        f"  is stopped at the end of the training time, the batch is `{NOT_TRAINED}` as above: the box took a part of its time.",
-        f"- The box can start its work on a round later than {AT_THE_LEASE_S} s after the start of the lease, for example when the",
-        "  validator's program started again in the round. Then no batch had the whole training time: a batch that",
-        f"  does not finish is `{NOT_TRAINED}` as above, and no failure is counted for the seat.",
+        *textwrap.wrap("- " + train_time_rule(params), width=118, subsequent_indent="  "),
+        "- At the end of the training time no new training starts, and each training that still runs is stopped. A batch",
+        "  that started at the lease had the whole training time. If the first try of its training is still running at",
+        f"  the end, the batch is `{TIMED_OUT}` as above. Each GPU starts scoring when its own training is done or stopped;",
+        "  other GPUs may still train.",
+        f"- A batch that the box gave less time is `{NOT_TRAINED}`: you are not charged, your seat is first in the next round,",
+        "  and no failure is counted for the seat. This is the case when the training time ended before the batch could",
+        "  start, when a try of its training failed before (a failure of the box) and a later try is stopped at the end",
+        f"  of the training time, and when the box started its work on the round later than {AT_THE_LEASE_S} s after the start",
+        "  of the lease (for example when the validator's program started again in the round).",
         f"- Scoring streams over the draw with no chunk barrier. Null M and every open LoRA answer every task. An open LoRA is a",
         "  LoRA that was not dropped at a look (section 6).",
         "- The stop time cuts every look, the first one too. No rollout may run past the stop time. The common prefix scored",
@@ -1180,19 +1320,20 @@ def _state_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         f"- `{NO_DECISION}`: our infrastructure failed (section 3). You are not charged and you go to the front of the",
         "  queue.",
         "- When the whole round fails on our side (no scores for anyone), every seated batch returns to the front of the queue, is not charged, and the failure is not counted toward max_infra_attempts.",
-        "- A failure is counted for your seat in one case only: your batch had the whole training time of the round",
-        f"  (it started at the lease, and the box started its work on the round at most {AT_THE_LEASE_S} s after the start of the",
-        "  lease), the first try of its training did not finish in that time (section 3), and at least one other batch",
-        "  of the same round finished its training.",
-        f"  Your entry then has the status `{NO_DECISION}` and no scores. When {params.max_infra_attempts} failures",
-        "  are counted for a seat, the seat is held: it takes no turn until the operator releases it. A release also",
-        f"  sets the count to zero. A `{NO_DECISION}` that comes from the scoring (section 6) has scores and is not counted.",
+        *textwrap.wrap(f"- `{TIMED_OUT}`: " + train_time_rule(params) + " Your batch had the whole training time (it started at the"
+                       f" lease, and the box started its work on the round at most {AT_THE_LEASE_S} s after the start of the lease) and"
+                       " the first try of its training was still running at its end (section 3). The entry has no scores. The hotkey's"
+                       " turn is used and the seat does not return to the queue.", width=118, subsequent_indent="  "),
+        f"- Rounds before the `{TIMED_OUT}` status wrote such a batch as `{NO_DECISION}` and counted a failure for the seat;",
+        f"  those records stay as they were. When {params.max_infra_attempts} failures are counted for a seat, the seat is held:",
+        "  it takes no turn until the operator releases it. A release also sets the count to zero. No failure is counted",
+        f"  for a new round. A `{NO_DECISION}` that comes from the scoring (section 6) has scores and is not counted.",
         "- A training job that failed is never counted for your seat: out of memory on the box, a crash of the job,",
         "  any other error of the training. The box tries the training again (section 3). If each try fails, your",
         f"  entry has the status `{NO_DECISION}` and no scores, and its `reason` starts with `training failed`. You are not",
         "  charged and you go to the front of the queue.",
         "- A round with no result: the box failed, not a seat. This is the case when the training failed for at least",
-        "  one batch and finished for no batch, when the box stopped with an error, when its result did not arrive",
+        f"  one batch and no batch finished its training or was `{TIMED_OUT}`, when the box stopped with an error, when its result did not arrive",
         "  before the end of the lease, or when the operator ended the round. Ordinarily nobody is charged, no failure",
         "  is counted for a seat, and each seat of the round goes to the front of the queue. The next round starts",
         f"  {duration(params.apply_retry_s)} after the",
@@ -1201,7 +1342,8 @@ def _state_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         "  entries have no `status`; the `note` is only in the round file. If Stage A already found duplicates, those",
         f"  copies remain charged `{DUPLICATE}` and lose their seats even when every lease fails. Their terminal entries",
         "  are shown; every other seat stays uncharged and goes to the front, and the same retry delay applies.",
-        f"- A round that has a result also gets the outcome `{NO_DECISION}` when none of its entries was charged. Each entry",
+        f"- A round that has a result also gets the outcome `{NO_DECISION}` when none of its entries was charged. A round whose",
+        f"  charged entries are all `{TIMED_OUT}` has the outcome `null`: the head stays and nobody is paid. Each entry",
         "  then has a `status`, and the status of your entry says what applies to your seat.",
         f"- `{NOT_TRAINED}`: the training time of the round ended before your batch was trained (section 3). You are not",
         "  charged and you go to the front of the queue. It is not counted as a failure, so it never holds a seat.",
@@ -1328,16 +1470,16 @@ def _file_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         "  (the end-of-turn token). An output as long as the room or longer counts the room. A GRPO rollout with advantage",
         "  0 counts 0. Thus v1-v3 compare `max_train_token_steps` with `steps x tokens`, summed over the kept training",
         "  rows; v4 uses the formula above for each stage and sums those costs.",
-        *textwrap.wrap("- " + TRAIN_COST_EXAMPLE, width=118, subsequent_indent="  "),
+        *(textwrap.wrap("- " + train_cost_example(params), width=118, subsequent_indent="  ") if params.max_train_token_steps > 0 else []),
         *cost_cap,
-        f"- Two limits keep the training of a round short: the training time of the round ({show(params.train_time_budget_s / 60)} minutes for",
-        f"  all batches, section 3) and this cost cap for one file ({f'{show(params.max_train_token_steps)} token-steps' if params.max_train_token_steps > 0 else 'no cap now'}).",
+        *textwrap.wrap("- " + train_time_rule(params) + (f" The cost cap above ({show(params.max_train_token_steps)} token-steps) also"
+                       " applies to one file." if params.max_train_token_steps > 0 else ""), width=118, subsequent_indent="  "),
         "- The cost does not count `minibatches`; more minibatches mean more updates at the same token cost. The v4",
         "  formula includes GRPO's q_old rescoring pass. Each update also has a fixed cost",
         f"  of its own, about {show(UPDATE_COST_S)} s. That number is an estimate and not a measured value. So steps x minibatches",
         f"  updates add about {show(UPDATE_COST_S)} s x steps x minibatches to the training of your file, and no rule of the file check",
-        "  counts that time. A training that still runs at the end of the training time is stopped, and the batch is not",
-        "  judged in that round (section 3). Keep a margin of your own when you set `minibatches` high.",
+        "  counts that time. A training that still runs at the end of the training time is stopped, and the batch is",
+        f"  `{TIMED_OUT}` (section 3). Keep a margin of your own when you set `minibatches` high.",
         "- Nothing is repaired or clamped. The first rule that fails makes the whole file invalid.",
         "- Check a file before you upload it, with the same code as the validator:",
         "  `python v2/miner/affine_miner.py check --mining-json mining.json --hotkey <ss58> batch.json`. Add",
@@ -1464,10 +1606,10 @@ def _upload_lines(contract_block: Mapping[str, Any]) -> list[str]:
         f"  opens it. The links job runs every minute. Each link works for {show(upload['link_ttl_seconds'] / 3600)} hours.",
         f"  The live index {upload['index']} gives the authoritative `reissue_every_seconds`.",
         "- A new registration gets its sealed link within about 5 minutes of the registration showing on chain (after",
-        "  activation), also while a round is open. The validator checks the waiting files once per round, right after",
-        "  the previous round closes and registrations are synced (`queue.files_checked_at` in mining.json); a file must",
-        "  be uploaded before that check to be judged for the next round. A file uploaded after the check waits for the",
-        "  next round's check.",
+        "  activation), also while a round is open. The public queue is re-checked about every five minutes, including",
+        "  while a round is RUNNING (`queue.files_checked_at` in mining.json), so a mid-round registration with a valid",
+        "  file becomes visible then. The file that is trained is the file stored when a round takes your entry, at open.",
+        "  Upload before that open check to be judged for the next round.",
         "- You have a link while your hotkey is registered, has the activation, and its queue entry is not evaluated",
         "  yet. You may upload again as often as you like. Each upload replaces the file before. The file that is",
         "  stored when a round takes your entry is the file that is trained.",
@@ -1528,8 +1670,9 @@ def _onboarding_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         "   skips this diagnostic. A fetch failure or pool finding never changes `valid`, rejects a batch or changes validator admission.",
         "4. **PUT to your sealed link.** Open it with the section-5 command, keep the resulting URL secret, and upload the file bytes",
         "   with `Content-Type: application/octet-stream`. The official `upload` command performs the same check and PUT.",
-        "5. **Read file verdicts by phase.** Waiting-file checks occur at round open and while IDLE, not during a RUNNING round.",
-        "   A mid-round verdict belongs to the previous snapshot: `queue.files_checked_at` and each row's `checked_at` identify it.",
+        "5. **Read file verdicts by timestamp.** The public queue is re-checked about every five minutes, including during",
+        "   a RUNNING round, and again when a round takes its entries. `queue.files_checked_at` and each row's `checked_at`",
+        "   identify the snapshot. A mid-round check is for visibility; the open check is the one that picks the entries.",
         "6. **One entry per hotkey per round; no coldkey seat limit.** A charged hotkey needs a new hotkey/registration for another turn.",
         f"7. **Crown gate.** The eligible highest-delta candidate needs the published tie tolerance and {crown}.",
         f"8. **Confirm before payment.** {confirmation}",
@@ -1938,9 +2081,11 @@ def _confirmation_record_lines(doc: Mapping[str, Any], params: Params) -> list[s
         "After-the-fact record: each applied crown, its original paired z and delta, and the fresh paired test in the next round",
         "that decides payment. A crown is paid only if that test passes.",
         "Crowns before the confirmation rule are omitted. `pending` has no next-round test yet; `no_decision` means that test",
-        "could not run for an infrastructure reason, so it is unpaid and has null confirmation z/delta. Bands, cumulative rows",
-        "and the total rate include only completed paid/unpaid tests. A crown that is no longer in the current paid window still",
-        "has `paid=true`: this records the result of its test, not a separate or new payout rule.",
+        "could not run for an infrastructure reason and nothing was scored, so it is unpaid and has null confirmation z/delta.",
+        *([f"Such a crown can be re-armed for a later round, up to {REARM_MAX} times in total per crown; a re-armed crown shows as",
+           "`pending` again."] if params.merge_after_confirm else []),
+        "Bands, cumulative rows and the total rate include only completed paid/unpaid tests. A crown that is no longer in the",
+        "current paid window still has `paid=true`: this records the result of its test, not a separate or new payout rule.",
         "",
         *band_table(stats.get("bands") or []),
         "",
@@ -2050,8 +2195,13 @@ def _judging_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
                ". Exact ties and losses fail. SE and diagnostic z are published, but neither is a threshold."),
             "  Missing parent files or parent-scoring failures are unpaid",
             *([
-                "  no_decision, not confirmation and not a round failure. A failed or undecided crown is discarded and never touches the head;",
-                "  it is never re-tested. A confirmed crown's candidate becomes the head at its confirmation (head.json, mining.json head_chain).",
+                "  no_decision, not confirmation and not a round failure. A crown that fails its confirmation (a scored test that does not",
+                "  pass, or a `failed:` check) is discarded and never touches the head. When an infrastructure failure of the validator",
+                "  leaves the confirming round itself with no decision and no task scored, the crown is unpaid, re-armed and re-tested in",
+                f"  a following round, up to {REARM_MAX} times in total per crown. It is re-tested on the unchanged head only; if the head",
+                "  moved it is discarded. An undecided crown that is not re-armed, or is undecided after its last allowed retry, is",
+                "  discarded unpaid. The head never takes a crown until its confirmation passes; no_decision stays unpaid unless a later retry",
+                "  confirms. A confirmed crown's candidate becomes the head at its confirmation (head.json, mining.json head_chain).",
                 "  A crown that was folded into the head before this rule (a legacy pending crown) and then fails or has no decision is reverted:",
                 "  the head goes back to that crown's parent while the crown is still the head tip.",
                 "  The previous pending crown resolves first; then round r+1's own winner (z > z_crown against the unchanged head) becomes the",
@@ -2250,9 +2400,13 @@ def _replicate_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         "- **The file check does NOT train and does NOT measure `kl_seq` or `kl_tok`; a passing file check is NOT a passing KL",
         "  gate.** Use `replicate run` above for the trained merged candidate and full live gate. The official floors",
         "  are `params.min_kl_seq` and `params.min_kl_tok`, not fixed numbers in the miner tool.",
-        "- **Training cost:** `max_train_token_steps = steps x tokens`, summed over kept training rows; minibatches do",
-        "  NOT multiply it. Worked example: cap 22,130,000 with steps=16 gives 1,383,125 tokens (integer floor). A bound's",
-        "  `decided` flag freezes the bound into `recipe_id`; you may still choose its value within the published range.",
+        *(["- **Training cost:** `max_train_token_steps = steps x tokens`, summed over kept training rows; minibatches do",
+           f"  NOT multiply it. Worked example: cap {params.max_train_token_steps:,} with steps={EXAMPLE_STEPS} gives"
+           f" {params.max_train_token_steps // EXAMPLE_STEPS:,} tokens (integer floor)."] if params.max_train_token_steps > 0 else
+          ["- **Training time:** there is no cost cap (`max_train_token_steps` is 0)."]),
+        *textwrap.wrap("  " + train_time_rule(params) + " A bound's `decided` flag freezes the bound into `recipe_id`; you may"
+                       " still choose its value within the published range.",
+                       width=118, subsequent_indent="  "),
         "- What differs from the box. The report of `run` names each difference under `differences`. Your install:",
         "  the list of the packages of the box, with their versions, is not published, so in practice your install has",
         "  another digest than the pinned one, and its versions of torch and vLLM can differ. The number of GPUs, when it is not",

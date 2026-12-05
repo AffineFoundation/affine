@@ -48,7 +48,7 @@ The live parameters in `mining.json.params` override this guide. Read [`docs/MIN
 
    The PUT is `application/octet-stream`. A later upload replaces your stored file until your entry is frozen.
 
-6. **Interpret file verdicts by phase and timestamp.** Waiting files are checked while the validator is **IDLE (no round is open)**, and valid files are checked again when a round takes its entries. The validator does **not** read waiting files while a round is **RUNNING**. A mid-round verdict is the previous snapshot: match `batch_sha256` and `checked_at` to your bytes rather than treating it as a fresh check. The authoritative fields are `mining.json.phase`, `queue.files_checked_at`, and `queue.files.verdicts`.
+6. **Interpret file verdicts by timestamp.** The public queue is re-checked about every five minutes, including while a round is **RUNNING**, and again when a round takes its entries. A mid-round check is for visibility (a registration or a new file can show up then). The open check is the one that picks the entries. Match `batch_sha256` and `checked_at` to your bytes. The authoritative fields are `mining.json.phase`, `queue.files_checked_at`, and `queue.files.verdicts`.
 
 7. **Compete for a crown.** Among otherwise eligible candidates, the highest delta wins; the current symmetric crown gate also requires delta above the published tie tolerance and **strict `z > crown bar`**. The crown bar is `params.z_crown` when that value is present and not null, and `params.z_bar` otherwise. Both are live parameters and can change. Derive them with the stdlib snippet below rather than copying a number into your tooling.
 
@@ -244,7 +244,7 @@ open:       python -m sn120_v2.links open --hotkey HOTKEY --key SEED_FILE --link
 
 The public sealed file is `https://affine.io/ff/links/<hotkey>.json`. Only your hotkey can decrypt it. Never print, save in the repository, or share the presigned PUT URL; the command substitution in step 5 passes it directly to the upload helper through `AFFINE_PUT_URL`.
 
-The public queue is a verdict/status view, not an instant file-watching API. In IDLE it is refreshed while no round is open. During RUNNING, verdicts remain those of the previous check snapshot. Match `file_verdict`, `batch_sha256` and `checked_at`; `queue.files_checked_at` identifies the whole snapshot. Run the local official checker to diagnose your own current bytes.
+The public queue is a verdict/status view, not an instant file-watching API. It is refreshed about every five minutes, including during RUNNING, and again when a round takes its entries. Match `file_verdict`, `batch_sha256` and `checked_at`; `queue.files_checked_at` identifies the whole snapshot. Run the local official checker to diagnose your own current bytes.
 
 **Only crowned/applied winner batches and their winner training values become public.** Loser, waiting and invalid batch bodies—including prompts, outputs, rewards and training values—are never published. Public queue/status metadata such as hashes, verdicts and check times is not publication of those batch bodies.
 

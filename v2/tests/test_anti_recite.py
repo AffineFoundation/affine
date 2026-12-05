@@ -132,8 +132,17 @@ def test_stored_production_params_files_keep_their_hash():
             params = load_params(path)
         except Exception:
             continue
-        assert "recite_max_share" not in params.to_dict() and "max_kl_tok" not in params.to_dict()
+        # The one-hour files copy the live params, which already set recite_max_share and max_kl_tok; so does the
+        # trainer-options file, a copy of train100m with six more miner bounds and its code digest.
+        if not any(name in path.name for name in ("train1h", "train100m", "trainer_options")):
+            assert "recite_max_share" not in params.to_dict() and "max_kl_tok" not in params.to_dict()
         assert Params.from_dict(params.to_dict()).params_hash == params.params_hash
+    # The trainer options are left out at their defaults: adding them changed no stored recipe.
+    assert load_params(root / "train100m_params.json").recipe_id == "4e7a7c0ba0975f96acc690cff5e9087d3dc19d7acf5cde3876d47453770b03b1"
+    options = load_params(root / "trainer_options_params.json")
+    base = load_params(root / "train100m_params.json")
+    assert (options.recite_max_share, options.max_kl_tok) == (base.recite_max_share, base.max_kl_tok)
+    assert options.params_hash == Params.from_dict(options.to_dict()).params_hash
 
 
 # ---- decision ----

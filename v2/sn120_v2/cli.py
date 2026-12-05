@@ -6,6 +6,9 @@
   run         the round loop
   status      read-only summary; with ``--stack`` also the count of queued files per verdict rule
   publish     read-only for the journal: write llms.txt and mining.json again
+  refresh-public-queue  read-only for the journal (never takes the lock): re-check waiting
+              files, including mid-round registrations still only on chain, and publish the
+              public queue; safe while a round is RUNNING
   checkpoint  read-only for the journal: with a stack that keeps the folded weight files on the box, upload the
               full files of the last folded head now and mark it as a checkpoint (``run`` can go on)
   round       print the summary of a closed round as a short text to paste
@@ -342,6 +345,48 @@ def cmd_publish(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_refresh_public_queue(args: argparse.Namespace) -> int:
+    """Rebuild the public queue from a lock-free journal load and publish it.
+
+    Safe while ``run`` holds the journal. Mid-round chain registrations are
+    previewed in memory only; the journal is not synced here.
+    """
+    from .irt import IRTSampler
+    from .queue_refresh import cache_path, load_journal, refresh
+
+    context, stack = open_stack(args, "refresh-public-queue")
+    if stack.publisher is None or stack.admission is None:
+        raise ConfigError("this stack has no publisher or admission")
+    params = context.params
+
+    def once() -> dict:
+        current = load_journal(context.state_dir)
+        current_params = current.params or params
+        current_chain = stack.chain() if stack.chain is not None else None
+        current_irt = stack.sampler.public_snapshot() if isinstance(getattr(stack, "sampler", None), IRTSampler) else None
+        report = refresh(
+            state=current, params=current_params, admission=stack.admission, now=now(),
+            chain=current_chain, head=stack.head, publisher=stack.publisher,
+            cache=cache_path(context.state_dir), irt_snapshot=current_irt, publish=True,
+        )
+        shown = {key: report[key] for key in (
+            "published", "phase", "round_id", "files_checked_at", "length", "valid_files", "preview_added"
+        )}
+        print(json.dumps(shown, indent=2), flush=True)
+        return shown
+
+    if getattr(args, "loop", False):
+        interval = float(args.interval)
+        while True:
+            try:
+                once()
+            except Exception as exc:  # a single failed pass must not stop the sidecar
+                print(f"refresh-public-queue: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+            time.sleep(interval)
+    once()
+    return 0
+
+
 def resolve_head(state: State, given: str) -> str:
     """A head version id from its full 64-hex form or a unique prefix of at least 12 hex characters."""
     given = given.strip().lower()
@@ -384,6 +429,43 @@ def cmd_revert_head(args: argparse.Namespace) -> int:
         manifest = controller.revert_head(target, args.reason, now())
         report["head_version_id"] = manifest.head.version_id
         report["store_pointer"] = (stack.store.exists(layout.CURRENT) and stack.store.get(layout.CURRENT) == manifest.to_json())
+    print(json.dumps(report, indent=2))
+    return 0
+
+
+def cmd_rearm_confirmation(args: argparse.Namespace) -> int:
+    """Operator: put back the deferred crown that a no_decision confirmation dropped. Idle only; nothing is paid here."""
+    from .state import rearm_batch_refusal, rearm_refusal
+
+    if not args.reason.strip():
+        raise V2Error("--reason must not be empty")
+    state, _, stack = read_state(args, "rearm-confirmation")  # the dry run and refusals never take over the journal
+    refusal = rearm_refusal(state, args.round)
+    record = next((record for record in reversed(state.rounds) if record.round_id == args.round), None)
+    pending = record.parent.pending if record is not None and record.parent is not None else None
+    batch = rearm_batch_refusal(stack.store, pending) if stack is not None and pending is not None else None
+    report: dict[str, Any] = {
+        "dry_run": bool(args.dry_run),
+        "confirmation_round_id": args.round,
+        "accepted": not refusal and not batch,
+        "refusal": refusal or batch or "",
+        "crown_round_id": pending.crown_round_id if pending is not None else None,
+        "new_version_id": pending.new_version_id[:12] if pending is not None else None,
+        "batch_sha256_check": None if batch is None else ("ok" if not batch else "failed"),
+        "head_version_id": state.head.version_id,
+    }
+    if args.dry_run:
+        print(json.dumps(report, indent=2))
+        return 0
+    if refusal:
+        raise V2Error(refusal)
+    controller, stack = open_controller(args, "rearm-confirmation")
+    rearmed = controller.rearm_confirmation(args.round, args.reason, now())
+    state = controller.state
+    report |= {"accepted": True, "refusal": "", "batch_sha256_check": "ok", "phase": phase(state),
+               "pending_king": {"crown_round_id": rearmed.crown_round_id, "new_version_id": rearmed.new_version_id[:12],
+                                "parent_version_id": rearmed.parent_version_id[:12]},
+               "head_version_id": state.head.version_id}
     print(json.dumps(report, indent=2))
     return 0
 
@@ -699,6 +781,9 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--idle-sleep", type=float, default=30.0, help="seconds between polls when nothing is ready")
     command("status", cmd_status, stack=False)
     command("publish", cmd_publish, stack=True)
+    refresh = command("refresh-public-queue", cmd_refresh_public_queue, stack=True)
+    refresh.add_argument("--loop", action="store_true", help="keep running: check again every --interval seconds (build the stack once)")
+    refresh.add_argument("--interval", type=float, default=300, help="seconds between checks with --loop (default 300)")
     command("checkpoint", cmd_checkpoint, stack=True)
     one = command("round", cmd_round, stack=True)
     one.add_argument("--round", help="round id, such as r000001 (default: the last closed round)")
@@ -724,6 +809,10 @@ def main(argv: list[str] | None = None) -> int:
     back.add_argument("--to", required=True, help="version id of a folded ancestor head (64 hex, or a unique prefix of at least 12)")
     back.add_argument("--reason", required=True, help="why the head goes back; the journal record and the head chain keep this text")
     back.add_argument("--dry-run", "--dryrun", dest="dry_run", action="store_true", help="print what would change; write nothing")
+    rearm = command("rearm-confirmation", cmd_rearm_confirmation, stack=True)
+    rearm.add_argument("--round", required=True, help="the closed round whose confirmation of a deferred crown was a no_decision")
+    rearm.add_argument("--reason", required=True, help="why the crown is re-armed; the journal record keeps this text")
+    rearm.add_argument("--dry-run", "--dryrun", dest="dry_run", action="store_true", help="print whether it would be accepted; write nothing")
     retag = command("retag-irt", cmd_retag_irt, stack=True)
     retag.add_argument("--to", required=True, help="known head version id (64 hex, or a unique prefix of at least 12)")
     retag.add_argument("--dry-run", "--dryrun", dest="dry_run", action="store_true", help="print current and target IRT tags and the would-be snapshot id; write nothing")

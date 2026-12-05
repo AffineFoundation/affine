@@ -30,7 +30,8 @@ from .rotation import (
     Rotation, extends_guard, extends_guard_bytes, fold_ledger, rotate, rotate_info,
 )
 from .seams import ObjectStore
-from .state import ABANDONED, NO_DECISION, State
+from .state import ABANDONED, NO_DECISION, NULL, State
+from .types import LOST, NULL_UPDATE, TIMED_OUT, WINNER
 
 
 def load_active(store: ObjectStore, sha: str) -> tuple[str, ...]:
@@ -374,7 +375,15 @@ def unscored_rotation(previous: Rotation | None, snapshot: Mapping[str, Any], re
         raise VerifyError("unscored rotation replay needs its round close record")
     outcome = record.get("outcome") if isinstance(record, Mapping) else getattr(record, "outcome", None)
     round_id = record.get("round_id") if isinstance(record, Mapping) else getattr(record, "round_id", None)
-    return round_id == previous.round_id and outcome in (NO_DECISION, ABANDONED)
+    if round_id != previous.round_id:
+        return False
+    if outcome in (NO_DECISION, ABANDONED):
+        return True
+    # A null round whose batches timed out and none was scored (controller._close): no ledger was folded. Rounds
+    # without a timed_out entry never match, so the replay of older rounds is unchanged.
+    entries = record.get("entries") or () if isinstance(record, Mapping) else (record.decision.entries if getattr(record, "decision", None) else ())
+    statuses = {entry.get("status") if isinstance(entry, Mapping) else entry.status for entry in entries}
+    return outcome == NULL and TIMED_OUT in statuses and not statuses & {WINNER, LOST, NULL_UPDATE}
 
 
 def pool_summary(rotation: Rotation, opened_at: int = 0) -> dict[str, Any]:

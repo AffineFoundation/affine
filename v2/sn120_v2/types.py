@@ -35,8 +35,13 @@ SKIP = "skip"  # the frozen batch failed a check: not charged, keeps its place
 NOT_TRAINED = "not_trained"  # the round's training time ended first: not charged, front of the queue, no failure counted
 NOT_SCORED = "not_scored"  # the round's time limit came before the first look: not charged, front of the queue, no failure counted
 # Start of the reason of the one box failure that is counted for a seat. The controller reads it in the box result.
+# Boxes no longer write it (a batch that had the whole training time and did not finish is TIMED_OUT); journals from
+# before keep it, and ``EntryResult.counted_for_seat`` still reads it, so their replay is unchanged.
 OUT_OF_TIME = "this batch had the whole training time of the round"
-# Status of one entry in a round decision (NO_DECISION, SKIP, NOT_TRAINED and NOT_SCORED also apply).
+# The batch had the whole training time from the lease in its first try and was still training when that time ended:
+# the miner's fault. Charged, cannot win, not paid. Both an entry status and a decision status.
+TIMED_OUT = "timed_out"
+# Status of one entry in a round decision (NO_DECISION, SKIP, NOT_TRAINED, NOT_SCORED and TIMED_OUT also apply).
 WINNER = "winner"
 LOST = "lost"
 DUPLICATE = "duplicate"  # a copy of an earlier entry or past king: charged, cannot win
@@ -504,7 +509,7 @@ class EntryResult(Record):
     """What a box reports for one entry."""
 
     queue_pos: int
-    status: str  # SCORED, NO_DECISION, SKIP, NOT_TRAINED or NOT_SCORED
+    status: str  # SCORED, NO_DECISION, SKIP, NOT_TRAINED, NOT_SCORED or TIMED_OUT
     reason: str = ""
     lora: LoRAArtifact | None = None
     outcomes: tuple[str, ...] = ()  # one string per sample index over the round's task order
@@ -520,7 +525,7 @@ class EntryResult(Record):
     kl_tokens: int | None = None
 
     def __post_init__(self) -> None:
-        _need(self.status in (SCORED, NO_DECISION, SKIP, NOT_TRAINED, NOT_SCORED), f"unknown entry status {self.status!r}")
+        _need(self.status in (SCORED, NO_DECISION, SKIP, NOT_TRAINED, NOT_SCORED, TIMED_OUT), f"unknown entry status {self.status!r}")
         _need((self.status == SCORED) == (self.lora is not None), "exactly the scored entries carry a LoRA")
         _need(self.status == SCORED or bool(self.reason), "a no_decision or skip entry must give a reason")
         check_kl(self, "entry")
@@ -531,6 +536,7 @@ class EntryResult(Record):
 
         A training job that failed is never counted: out of memory, a crash of the job, any other error.
         The box cannot tell whether the box or the file caused it, so the seat does not pay for it.
+        Only results from before ``TIMED_OUT`` carry this reason; a timed-out entry is charged, not counted.
         """
         return self.status == NO_DECISION and self.reason.startswith(OUT_OF_TIME)
 
@@ -607,7 +613,7 @@ class EntryDecision(Record):
     hotkey: str
     registration_block: int
     batch_sha256: str
-    status: str  # WINNER, LOST, DUPLICATE, NULL_UPDATE, NO_DECISION, SKIP, NOT_TRAINED or NOT_SCORED
+    status: str  # WINNER, LOST, DUPLICATE, NULL_UPDATE, TIMED_OUT, NO_DECISION, SKIP, NOT_TRAINED or NOT_SCORED
     reason: str = ""
     lora_hash: str = ""
     score: Score | None = None
@@ -619,13 +625,13 @@ class EntryDecision(Record):
     kl_tokens: int | None = None
 
     def __post_init__(self) -> None:
-        _need(self.status in (WINNER, LOST, DUPLICATE, NULL_UPDATE, NO_DECISION, SKIP, NOT_TRAINED, NOT_SCORED), f"unknown decision status {self.status!r}")
+        _need(self.status in (WINNER, LOST, DUPLICATE, NULL_UPDATE, TIMED_OUT, NO_DECISION, SKIP, NOT_TRAINED, NOT_SCORED), f"unknown decision status {self.status!r}")
         check_kl(self, "decision")
 
     @property
     def charged(self) -> bool:
-        """True when the entry's registration is used up, including a copy or a null update."""
-        return self.status in (WINNER, LOST, DUPLICATE, NULL_UPDATE)
+        """True when the entry's registration is used up, including a copy, a null update or a timed-out batch."""
+        return self.status in (WINNER, LOST, DUPLICATE, NULL_UPDATE, TIMED_OUT)
 
 
 @dataclass(frozen=True)
