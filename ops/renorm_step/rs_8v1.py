@@ -14,9 +14,9 @@ GC = RA / '20261026-promotion-gate/code'; FFR = RA / '20261030-free-file/release
 H = '87fa740811e75e4c221258ce6cf2d8cb1db1519d69aa0a65b42cb5fddea5a499'
 W.mkdir(parents=True, exist_ok=True)
 def log(m):
-    line = '%s %s' % (time.strftime('%H:%M:%S CR', time.gmtime(time.time() - 6 * 3600)), m)
+    line = '%s %s' % (time.strftime('%H:%M:%S UTC', time.gmtime(time.time())), m)
     print(line, flush=True); open(W / 'log.txt', 'a').write(line + '\n')
-def prog(m): open(RS / 'PROGRESS.md', 'a').write('- %s CR: 8v1 e%d: %s\n' % (time.strftime('%H:%M', time.gmtime(time.time() - 6 * 3600)), E, m))
+def prog(m): open(RS / 'PROGRESS.md', 'a').write('- %s UTC: 8v1 e%d: %s\n' % (time.strftime('%H:%M', time.gmtime(time.time())), E, m))
 def pod(cmd, inp=None, timeout=600):
     return subprocess.run([TP, cmd], input=inp, capture_output=True, timeout=timeout)
 def result(verdict, **kw):

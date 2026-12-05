@@ -175,7 +175,7 @@ def main():
         L.load_caps()[1].URL, ' '.join('%s %d' % kv for kv in n.items()))
     print(head, file=out)
     if a.json:
-        (sys.stdout.write if a.json == '-' else Path(a.json).write_text)(json.dumps(dict(version='sn120-caps-check-v1', at=time.time(), at_cr=time.strftime('%Y-%m-%d %H:%M:%S CR', time.gmtime(time.time() - 21600)),
+        (sys.stdout.write if a.json == '-' else Path(a.json).write_text)(json.dumps(dict(version='sn120-caps-check-v1', at=time.time(), at_utc=time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(time.time())),
                                                 caps={k: C[k] for k in ('max_output_tokens', 'max_context_tokens', 'overlong_soft_start', 'overlong_max_tokens')},
                                                 summary=n, rows=rows), indent=None if a.json == '-' else 1, default=str) + '\n')
     sys.exit(1 if n['FAIL'] else 2 if n['ERROR'] else 0)

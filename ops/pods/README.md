@@ -47,7 +47,7 @@ Watch timer, every 5 min. It only runs `status` and never rents:
   - Pods are rented with `--no-volume-encryption`. Everything goes on plain disk, per STANDING-RULES.
 - **Revert:** every edited host file is backed up first. Run `bash ~/subnet120-rewrite/state/pods/runs/<ts>-<role>/revert.sh` (the new pod is kept).
 
-## Hourly health routine (Jacob 2026-11-02 10:34 CR: rent replacements without asking)
+## Hourly health routine (Jacob 2026-11-02 16:34:00 UTC: rent replacements without asking)
 
 1. Read `~/subnet120-rewrite/state/pods/status.json`. Run `replace_pod.py status` first if it is older than 10 min.
 2. For each role whose `state` is `gone`, `down` or `dead`, follow `action`:

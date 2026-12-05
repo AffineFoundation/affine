@@ -9,22 +9,22 @@ from pathlib import Path
 B = Path('/home/const/subnet120-rewrite/state/root-audits/20261101-baseline-switch'); GS = Path(os.environ.get('HG_GATE_STATE', '/home/const/subnet120-rewrite/state/root-audits/20261026-promotion-gate/state'))
 LE = Path('/home/const/subnet120-rewrite/state/mimo-mainnet-v1/epochs'); H = GS / 'heldout'; STALL = 2100
 T0 = float(sys.argv[1]) if len(sys.argv) > 1 else time.time(); END = T0 + 3600 * float(os.environ.get('WD_HOURS', '72'))
-os.environ['XDG_RUNTIME_DIR'] = '/run/user/%d' % os.getuid(); os.environ['TZ'] = 'America/Costa_Rica'; time.tzset()
+os.environ['XDG_RUNTIME_DIR'] = '/run/user/%d' % os.getuid(); os.environ['TZ'] = 'UTC'; time.tzset()
 def rj(p):
     try: return json.load(open(p))
     except Exception: return None
 def log(msg):
-    with open(B / 'state' / 'watchdog.log', 'a') as f: f.write('%s %s\n' % (time.strftime('%Y-%m-%d %H:%M:%S CR'), msg))
+    with open(B / 'state' / 'watchdog.log', 'a') as f: f.write('%s %s\n' % (time.strftime('%Y-%m-%d %H:%M:%S UTC'), msg))
 def revert(why):
     log('TRIGGER%s: %s' % (' (WD_DRY test, no revert)' if os.environ.get('WD_DRY') == '1' else '', why))
     if os.environ.get('WD_DRY') == '1': print('WOULD REVERT:', why); sys.exit(2)
-    with open(B / 'PROGRESS.md', 'a') as f: f.write('- %s: prior-v1 watchdog TRIGGER -> revert: %s\n' % (time.strftime('%H:%M CR'), why))
+    with open(B / 'PROGRESS.md', 'a') as f: f.write('- %s: prior-v1 watchdog TRIGGER -> revert: %s\n' % (time.strftime('%H:%M UTC'), why))
     subprocess.run(['bash', str(B / 'code' / 'activate_baseline.sh')], env=dict(os.environ, MODE='revert', WHY='watchdog: ' + why, FROM_WATCHDOG='1'), timeout=900)
     sys.exit(0)
 inactive = 0; log('start T0=%d' % T0)
 while time.time() < END:
     if (B / 'state' / 'REVERTED').exists(): log('REVERTED marker present: exit'); break
-    now = time.time(); st = dict(at_cr=time.strftime('%Y-%m-%d %H:%M:%S CR'), t0=T0)
+    now = time.time(); st = dict(at_utc=time.strftime('%Y-%m-%d %H:%M:%S UTC'), t0=T0)
     if os.environ.get('WD_DRY') != '1':
         a = subprocess.run(['systemctl', '--user', 'is-active', 'affine-promotion-gate'], capture_output=True, text=True).stdout.strip()
         inactive = 0 if a == 'active' else inactive + 1
@@ -51,7 +51,7 @@ while time.time() < END:
         r = rj(p / 'ROUND.private.json') or {}
         if r.get('baseline') != 'prior-v1' or r.get('opened_at', 0) < T0: continue
         closed = (p / 'CLOSED.json').exists(); b = rj(p / 'BASELINE.private.json'); btl = rj(p / 'BASELINE-TIMELINE.json') or {}
-        row = dict(id=r['id'], opened_cr=r.get('opened_at_cr'), closed=closed, drawn=r.get('n') if r.get('ids') is not None else None,
+        row = dict(id=r['id'], opened_utc=r.get('opened_at_utc'), closed=closed, drawn=r.get('n') if r.get('ids') is not None else None,
                    target_block=r.get('target_block'), baseline_done=bool(b), last_progress_min=(round((now - btl['last_progress']) / 60, 1) if btl.get('last_progress') else None))
         if not closed:
             dl = r.get('deadline')

@@ -50,7 +50,7 @@ def llms(s, fe):
             '  counts the same instead of every rollout). The step direction is always g_t / ||g_t||.\n', 'llms')
     s = s.replace('- the trainer v8.3.3j host + engine;', '- the trainer v8.3.3l host + engine;')
     s = s.replace('miner/validator/trainer-v833j + engine/. kit/train_step.py', 'miner/validator/trainer-v833l + engine/. kit/train_step.py')
-    s, n = re.subn(r'Last updated: [0-9-]+ [0-9:]+ CR \(UTC-6\)\.', 'Last updated: %s CR (UTC-6).' % time.strftime('%Y-%m-%d %H:%M', time.gmtime(time.time() - 6 * 3600)), s, count=1)
+    s, n = re.subn(r'Last updated: [0-9-]+ [0-9:]+ (?:CR \(UTC-6\)|UTC)\.', 'Last updated: %s UTC.' % time.strftime('%Y-%m-%d %H:%M', time.gmtime(time.time())), s, count=1)
     if n != 1: raise SystemExit('llms: Last updated anchor')
     return s
 def recipe(s, fe):

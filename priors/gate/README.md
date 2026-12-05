@@ -1,13 +1,13 @@
-# SN120 gate baseline prior-v1 (LIVE from 2026-11-01 17:14 CR, epoch 497 (first round r20261101T231445Z-fb048812))
+# SN120 gate baseline prior-v1 (LIVE from 2026-11-01 23:14:00 UTC, epoch 497 (first round r20261101T231445Z-fb048812))
 
-Jacob 2026-11-01 14:23-14:26 CR (pt1019u): switch the held-out gate's baseline to the prior-table design. This directory is the
-code of the live gate baseline since 2026-11-01 17:14 CR, epoch 497 (first round r20261101T231445Z-fb048812) (before: ivw-v2, uniform draw from the 7,496 MATH tasks, selection block,
+Jacob 2026-11-01 20:23:00-20:26:00 UTC (pt1019u): switch the held-out gate's baseline to the prior-table design. This directory is the
+code of the live gate baseline since 2026-11-01 23:14:00 UTC, epoch 497 (first round r20261101T231445Z-fb048812) (before: ivw-v2, uniform draw from the 7,496 MATH tasks, selection block,
 inverse-variance weights). It was switched in one step at an epoch boundary (`activate_baseline.sh`); see https://affine.io/llms.txt
 sections 5-7.
 
 ## The rule (`../baseline_v1.py`)
 
-- One round per head. Pool: the public gate pool (affine_math + dapo, `miner/data/gate-pool-v2.jsonl` = v1 + the hard-v1 slice, from the flag change of 2026-11-05 13:43 CR (epoch 767): the first round opened on the next new head; `gate-pool-v1.jsonl` before).
+- One round per head. Pool: the public gate pool (affine_math + dapo, `miner/data/gate-pool-v2.jsonl` = v1 + the hard-v1 slice, from the flag change of 2026-11-05 19:43:00 UTC (epoch 767): the first round opened on the next new head; `gate-pool-v1.jsonl` before).
 - Prior (from `priors/`, code public, table values private): per task s/n = the current head's solved/sampled counts from the
   prior sampler pod, x0.5 on every head change, unsampled tasks start at their env average; posterior Beta(s+1, n-s+1).
 - Inclusion probability pi_i proportional to sqrt(E[p_i(1-p_i)]), mixed with a 10 % uniform floor, capped at 0.10, expected size N = 500.

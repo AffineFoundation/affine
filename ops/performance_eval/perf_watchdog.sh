@@ -8,7 +8,7 @@ for pair in "affine-perf-eval:calm-orbit-ef" "affine-perf-eval-2:eager-wolf-98";
   systemctl --user is-enabled --quiet $u || continue
   hb=$(cut -d. -f1 $S/heartbeat-$p 2>/dev/null); hb=${hb:-0}
   if ! systemctl --user is-active --quiet $u || [ $((now-hb)) -gt 600 ]; then
-    echo "$(TZ=America/Costa_Rica date '+%F %T CR') restart $u (active=$(systemctl --user is-active $u) hb_age=$((now-hb))s)" >> $L
+    echo "$(TZ=UTC date '+%F %T UTC') restart $u (active=$(systemctl --user is-active $u) hb_age=$((now-hb))s)" >> $L
     systemctl --user restart $u
   fi
 done

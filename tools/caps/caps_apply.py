@@ -33,7 +33,7 @@ CAPS_STATE = Path(CS.REPO) / 'state/caps'
 UNITS_AFTER = ['affine-ff', 'affine-mining-discovery', 'affine-training-params', 'affine-k1-transparency']
 
 
-def cr(t=None): return time.strftime('%Y-%m-%d %H:%M:%S CR', time.gmtime((t or time.time()) - 21600))
+def utc(t=None): return time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(t or time.time()))
 def say(*a): print(*a, flush=True)
 def sh(*cmd, check=True): return subprocess.run(cmd, capture_output=True, text=True, check=check).stdout
 
@@ -185,7 +185,7 @@ def main():
         say('plan: %d host/pod file(s) would change (nothing written; --apply rolls out at an epoch boundary)' % n); return
     ts = time.strftime('%Y%m%dT%H%M%SZ', time.gmtime()); D = CAPS_STATE / ('apply-' + ts); bdir = D / 'backup'; bdir.mkdir(parents=True)
     LOGF = D / 'apply.log'
-    def log(m): line = '%s %s' % (cr(), m); say(line); LOGF.open('a').write(line + '\n')
+    def log(m): line = '%s %s' % (utc(), m); say(line); LOGF.open('a').write(line + '\n')
     prev = json.loads((CAPS_STATE / 'ACTIVE.json').read_text()) if (CAPS_STATE / 'ACTIVE.json').exists() else {}
     old_cap = int(prev.get('max_output_tokens') or json.loads(Path(CS.RA + '/20261023-toploc-credit-train-gate/staged/PROMOTION-GATE.json').read_text())['heldout']['prior_v1']['max_tokens'])
     log('apply: max_output %d (was %d), %d file(s) to change' % (C['max_output_tokens'], old_cap, n))
@@ -227,7 +227,7 @@ def main():
                        capture_output=True, text=True)
     log('caps_check rc=%d: %s' % (v.returncode, v.stdout.strip().splitlines()[-1] if v.stdout.strip() else v.stderr[-300:]))
     (CAPS_STATE / 'ACTIVE.json').write_text(json.dumps(dict(version='sn120-caps-active-v1', max_output_tokens=C['max_output_tokens'],
-                                                            max_context_tokens=C['max_context_tokens'], applied_at=time.time(), applied_cr=cr(),
+                                                            max_context_tokens=C['max_context_tokens'], applied_at=time.time(), applied_utc=utc(),
                                                             apply_dir=str(D), check_rc=v.returncode), indent=1) + '\n')
     say('REVERT: bash %s' % (D / 'REVERT.sh'))
     sys.exit(0 if v.returncode == 0 else 2)

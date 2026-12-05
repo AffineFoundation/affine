@@ -12,8 +12,8 @@ TSH = RA / '20261026-rollback-189de412/scripts/rssh.sh'; PODLOG = '/workspace/af
 FROM, OFF, UNTIL = int(os.environ['FROM']), int(os.environ.get('OFF', '0')), int(os.environ['UNTIL'])
 STALL = 60 * float(os.environ.get('STALL_MIN', '90')); LOG = AV / 'watchdog.log'
 def log(**k):
-    # host clock is UTC: CR = UTC-6 (caps-v1 fix; time.localtime() stamped UTC as CR)
-    k['at_cr'] = time.strftime('%Y-%m-%d %H:%M:%S CR', time.gmtime(time.time() - 6 * 3600)); LOG.open('a').write(json.dumps(k) + '\n'); print(json.dumps(k), flush=True)
+    # Host clock is UTC (caps-v1 fix).
+    k['at_utc'] = time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(time.time())); LOG.open('a').write(json.dumps(k) + '\n'); print(json.dumps(k), flush=True)
 def jl(p):
     try: return json.loads(Path(p).read_text())
     except Exception: return None

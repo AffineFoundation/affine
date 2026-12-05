@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SN120 legacy-off (RA/20261030-free-file): after the old-format cutoff, stop the old-format machinery by its existing
-# no-restart switches. Staged 2026-10-30 ~19:50 CR, NOT applied. Changes only two flag files (backed up first):
+# no-restart switches. Staged 2026-10-30 ~01:50:00 UTC, NOT applied. Changes only two flag files (backed up first):
 #   staged/FF.json                  legacy_capture=false  -> ff_lifecycle._capture returns {} (no old commitments collected)
 #   staged/EPOCH-TIME-LIFECYCLE.json seal_pregrade=false, seal_prefetch=false, capture_put_fanout=false, dual_extended=false
 #                                   (v829n pregrade/regrade, v829k seal prefetch, v829n capture fan-out, v829u dual-accept)
@@ -15,8 +15,8 @@ RA=/home/const/subnet120-rewrite/state/root-audits; D=$RA/20261030-free-file; AV
 S=$RA/20261023-toploc-credit-train-gate/staged; FF=$S/FF.json; LO=$S/EPOCH-TIME-LIFECYCLE.json
 E=/home/const/subnet120-rewrite/state/mimo-mainnet-v1/epochs; PY=/home/const/subnet120-rewrite/.venv/bin/python
 CUTOFF=1793437200
-cr(){ TZ=America/Costa_Rica date "+%H:%M CR"; }
-prog(){ echo "- $(cr): legacy_off $MODE: $*" >> $D/PROGRESS.md; echo "$*"; }
+utc() { TZ=UTC date "+%H:%M UTC"; }
+prog(){ echo "- $(utc): legacy_off $MODE: $*" >> $D/PROGRESS.md; echo "$*"; }
 check(){ $PY - "$E" "$CUTOFF" <<'PY'
 import json, os, sys, time, subprocess
 E, cut = sys.argv[1], int(sys.argv[2]); bad = []
@@ -49,8 +49,8 @@ check) check ;;
 apply)
   check || { prog "not applied (preconditions)"; exit 1; }
   B=$AV/legacy-off-backup-$(date -u +%Y%m%dT%H%M%SZ); mkdir -m 700 $B; cp -a $FF $LO $B/; echo $B > $AV/LEGACY-OFF-LAST-BACKUP
-  jset $FF legacy_capture=false "legacy_off_at_cr=\"$(cr)\""
-  jset $LO seal_pregrade=false seal_prefetch=false capture_put_fanout=false dual_extended=false "legacy_off_at_cr=\"$(cr)\""
+  jset $FF legacy_capture=false "legacy_off_at_utc=\"$(utc)\""
+  jset $LO seal_pregrade=false seal_prefetch=false capture_put_fanout=false dual_extended=false "legacy_off_at_utc=\"$(utc)\""
   prog "applied (backup $B). Watch the next 2 epochs: each must seal, select, finalize in < 30 min; else MODE=revert" ;;
 revert)
   B=$(cat $AV/LEGACY-OFF-LAST-BACKUP); cp -a $B/FF.json $FF; cp -a $B/EPOCH-TIME-LIFECYCLE.json $LO

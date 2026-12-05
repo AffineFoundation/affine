@@ -15,7 +15,7 @@ def edit(n, pairs):
         if c != 1: raise SystemExit('%s: anchor count %d: %r' % (n, c, o[:100]))
         s = s.replace(o, nw)
     p.write_text(s)
-DOC = ('  * knobs (trainer v8.3.3l, Jacob 2026-11-02 11:19 CR): optional "train" keys, each defaulting to today\'s trainer: lr_scale_attn /\n'
+DOC = ('  * knobs (trainer v8.3.3l, Jacob 2026-11-02 17:19:00 UTC): optional "train" keys, each defaulting to today\'s trainer: lr_scale_attn /\n'
        '    lr_scale_mlp / lr_scale_embed / lr_scale_lm_head / lr_scale_early / lr_scale_late [0, 2] (1), adam_eps [1e-10, 1e-3] (1e-8),\n'
        '    weight_decay [0, 0.05] (0.01), clamp_mode per_tensor|global_norm|both (per_tensor), global_norm_cap [0.005, 1] (1),\n'
        '    loss_agg seq_mean|token_mean (seq_mean), adv_center mean|none|group_norm (mean), adv_clip [0.1, 100] (none). Out of range,\n'

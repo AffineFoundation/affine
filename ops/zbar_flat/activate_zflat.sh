@@ -1,18 +1,18 @@
 #!/usr/bin/bash
-# SN120 z bar FIXED at 1.00 (RA/20261102-zbar-flat; Jacob 2026-11-02 08:20 CR, pt1055u): removes the time-relaxed bar
+# SN120 z bar FIXED at 1.00 (RA/20261102-zbar-flat; Jacob 2026-11-02 14:20:00 UTC, pt1055u): removes the time-relaxed bar
 # (E513 steps, E514+ linear drop max(0.25, 1 - 0.75 h/12)); every decision from the next quiet gap on uses z > 1.00.
 # Files: CODE/{baseline_v1,prior_gate,gate_ledger,training_params}.py (+ public copies), WEB/k1.js (anchored patch) + index.html
 # cache tag, flag heldout.prior_v1 (bar_z 1.0, schedule removed), WEB/llms.txt.
 #   (default) AFTER_EPOCH=<e>: wait for DECISION e and a quiet gap, back up, install, restart gate/ledger/training-params,
 #             60 s health check (else revert), stop affine-zlin-watchdog (its checks assume the relaxed bar), start affine-zflat-watchdog.
 #   MODE=revert WHY="...": back to the linear drop (code from the backup, flag keys back, k1.js/llms.txt text back), restart.
-set -u; export XDG_RUNTIME_DIR=/run/user/$(id -u) TZ=America/Costa_Rica
+set -u; export XDG_RUNTIME_DIR=/run/user/$(id -u) TZ=UTC
 RA=/home/const/subnet120-rewrite/state/root-audits; B=$RA/20261102-zbar-flat; C=$B/code
 GS=$RA/20261026-promotion-gate/state; FLAG=$RA/20261023-toploc-credit-train-gate/staged/PROMOTION-GATE.json
 CODE=$RA/20261026-promotion-gate/code; WEB=/home/const/subnet120/affine/website; LE=/home/const/subnet120-rewrite/state/mimo-mainnet-v1/epochs
 PY=/home/const/subnet120-rewrite/.venv/bin/python; LOGF=$B/state/activate.log; FILES="baseline_v1.py prior_gate.py gate_ledger.py training_params.py"
-say(){ echo "$(date -u +%FT%TZ) $(date '+%T CR') $*" | tee -a $LOGF; }
-prog(){ echo "- $(date '+%H:%M CR'): activate_zflat: $*" >> $B/PROGRESS.md; }
+say(){ echo "$(date -u +%FT%TZ) $(date '+%T UTC') $*" | tee -a $LOGF; }
+prog(){ echo "- $(date '+%H:%M UTC'): activate_zflat: $*" >> $B/PROGRESS.md; }
 restart_all(){ systemctl --user restart affine-promotion-gate; systemctl --user restart affine-training-params affine-gate-ledger; sleep 5; }
 revert(){
   WHY=$1; BK=$(cat $B/state/LAST-BACKUP); E=$(cat $B/state/FROM_EPOCH)

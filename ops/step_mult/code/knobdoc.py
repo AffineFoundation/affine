@@ -1,7 +1,7 @@
 """RA/20261102-step-mult: one public description of the optional affine-batch-v2 train fields (v8.3.3l), used by every doc
 generator (mining.json, training.json, llms.txt, step-recipe, replay README, GitHub miner kit). Ranges/defaults = knobspec.KNOB_SPEC."""
 import os
-# step_mult accepted values (env SM_ALLOWED, e.g. "1,2,4"; Jacob 2026-11-02 11:48 CR: m in {1,2,4}). "1" -> field reserved.
+# step_mult accepted values (env SM_ALLOWED, e.g. "1,2,4"; Jacob 2026-11-02 17:48:00 UTC: m in {1,2,4}). "1" -> field reserved.
 SM_ALLOWED = tuple(sorted({int(x) for x in os.environ.get('SM_ALLOWED', '1').split(',')}))
 assert SM_ALLOWED[0] == 1 and set(SM_ALLOWED) <= set(range(1, 9)), SM_ALLOWED
 SM_MAX = max(SM_ALLOWED)

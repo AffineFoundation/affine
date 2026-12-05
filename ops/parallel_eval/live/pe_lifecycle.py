@@ -8,7 +8,7 @@ PE live per epoch e (head H = current checkpoint):
      authorization) for the PE controller to dispatch; head stays H (no-update 'pe-pending-e<e>-<C>-kept-<H>').
   3. a GREEN ready to apply on base H (APPLY-READY, green-time order, staleness<=2) replaces this epoch's result:
      'updated' -> that checkpoint (fresh: the candidate's own signed authorization, input_checkpoint == H).
-     fresh-only phase 1 (Jacob 2026-11-07 07:27 CR): stale GREENs are merge_blocked by the controller (credited, never offered).
+     fresh-only phase 1 (Jacob 2026-11-07 13:27:00 UTC): stale GREENs are merge_blocked by the controller (credited, never offered).
 """
 import json, os, time
 from pathlib import Path

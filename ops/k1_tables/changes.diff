@@ -1,5 +1,5 @@
---- /workspace/k1tables/index.html	2026-11-02 11:25:39.544868051 -0600
-+++ /workspace/k1tables/new/index.html	2026-11-02 11:34:12.187976185 -0600
+--- /workspace/k1tables/index.html	2026-11-02 17:25:39.544868 +0000
++++ /workspace/k1tables/new/index.html	2026-11-02 17:34:12.187976 +0000
 @@ -5,9 +5,9 @@
  <meta name="theme-color" content="#000000">
  <meta name="color-scheme" content="dark light">
@@ -53,8 +53,8 @@
  </main>
  <footer><span class="footer-identity"><span class="footer-brand">Affine</span><span aria-hidden="true">·</span><span>Subnet 120</span></span><div class="footer-actions"><span id="connection" role="status">Connecting</span><button id="copy-view" type="button" aria-label="Copy link to this view">Copy view</button><span id="copy-view-status" class="sr-only" role="status"></span></div></footer>
  <noscript><p class="noscript">Enable JavaScript to view measurements, or read <a href="/llms.txt">llms.txt</a>.</p></noscript>
---- /workspace/k1tables/k1.js	2026-11-02 11:25:38.236869432 -0600
-+++ /workspace/k1tables/new/k1.js	2026-11-02 11:32:29.424296383 -0600
+--- /workspace/k1tables/k1.js	2026-11-02 17:25:38.236869 +0000
++++ /workspace/k1tables/new/k1.js	2026-11-02 17:32:29.424296 +0000
 @@ -1,4 +1,4 @@
 -/* K=1 per-registration dashboard tiles, 2026-10-28 (Jacob t759u). Data: /k1.json, /scores.json, /mining.json. No other endpoint changes. */
 +/* K=1 per-registration dashboard tiles, 2026-10-28 (Jacob t759u); the four table tiles live in k1-tables.js since pt1100u. Data: /k1.json, /scores.json, /mining.json. No other endpoint changes. */
@@ -64,7 +64,7 @@
 @@ -65,21 +65,7 @@
     (HK?`<div><dt>Hotkeys</dt><dd>${esc(q.hotkeys_unserved??'—')}<small>unserved · ${esc(q.hotkeys_served??'—')} served</small></dd></div>`:`<div><dt>Registrations</dt><dd>${esc(q.registrations_unserved??'—')}<small>unserved · ${esc(q.registrations_served??'—')} served</small></dd></div>`)+
     `<div><dt>Payees</dt><dd>${payees.length}<small>of 10 · 1/N each</small></dd></div>`+
-    '</dl><p class="k1-rule">'+RULE+'GREEN = held-out z &gt; 1 and cap-hit &lt; 20%; the last 10 distinct GREEN UIDs share the weight. <a href="/llms.txt">Rules</a> · <a href="/k1.json">k1.json</a></p>'+(mining.batch_file?'<p class="k1-rule"><strong>Mine:</strong> upload one batch file ('+esc(mining.batch_file.format)+': prompts, your rollouts, your rewards) to your private per-hotkey object, any time. Format, rules and upload: <a href="/mining.json">mining.json</a> → batch_file · helper <a href="/ff/affine_batch.py">affine_batch.py</a> · <a href="/ff/status.json">file checks</a>'+(mining.old_format_cutoff&&Date.now()/1000<mining.old_format_cutoff.at_unix?' · old-format batches trained until '+esc(mining.old_format_cutoff.at_cr):'')+'</p>':''));
+    '</dl><p class="k1-rule">'+RULE+'GREEN = held-out z &gt; 1 and cap-hit &lt; 20%; the last 10 distinct GREEN UIDs share the weight. <a href="/llms.txt">Rules</a> · <a href="/k1.json">k1.json</a></p>'+(mining.batch_file?'<p class="k1-rule"><strong>Mine:</strong> upload one batch file ('+esc(mining.batch_file.format)+': prompts, your rollouts, your rewards) to your private per-hotkey object, any time. Format, rules and upload: <a href="/mining.json">mining.json</a> → batch_file · helper <a href="/ff/affine_batch.py">affine_batch.py</a> · <a href="/ff/status.json">file checks</a>'+(mining.old_format_cutoff&&Date.now()/1000<mining.old_format_cutoff.at_unix?' · old-format batches trained until '+esc(mining.old_format_cutoff.at_utc):'')+'</p>':''));
 -  // 2. next in line
 -  const qu=tile('panel-k1-queue','Next in line');qu.querySelector('.reading').textContent=q.queue_length??'—';
 -  qu.querySelector('.flip-table-wrap')?.remove();
@@ -100,7 +100,7 @@
 -  const tt=tile('panel-k1-turns','Turns','k1-wide');tt.querySelector('.reading').textContent=turns.length;tt.querySelector('.flip-table-wrap')?.remove();
 -  tt.insertAdjacentHTML('beforeend','<div class="flip-table-wrap"><table class="flip-table"><thead><tr><th class="num">Epoch</th><th class="num">UID</th><th>Hotkey</th><th class="num">Reg block</th><th>Rule</th><th class="num">Skipped</th><th class="num">Tasks</th><th class="num">Rollouts</th><th class="num">Head pass</th><th class="num">Cand pass</th><th class="num">z</th><th class="num">Cap-hit</th><th>Verdict</th><th>Head → candidate</th><th>Decided</th></tr></thead><tbody>'+
 -   turns.slice().reverse().map(t=>t.status!=='turn'?`<tr><td class="num">E${t.epoch_index}</td><td colspan="4">${esc(t.reason||'no turn')}</td><td class="num">${esc(t.skipped_not_ready??'—')}</td><td colspan="7"></td><td>${pill('skip')}</td><td></td></tr>`:
--   `<tr><td class="num">E${t.epoch_index}</td><td class="num">${esc(t.uid)}</td><td class="k1-hash" title="${esc(t.hotkey)}">${hk(t.hotkey)}</td><td class="num">${esc(t.reg_block??'—')}</td><td class="k1-hash">${esc({'hotkey-registration-once':'hotkey + reg once','hotkey-once':'per hotkey','registration-once':'per registration','fewest-turns':'fewest-turns'}[t.queue_rule]||esc(t.queue_rule||'—'))}</td><td class="num">${esc(t.skipped_not_ready??'—')}</td><td class="num">${esc(t.tasks)}</td><td class="num">${esc(t.rollouts)}</td><td class="num">${pct(t.h_pass)}</td><td class="num">${pct(t.c_pass)}</td><td class="num">${fz(t.z)}</td><td class="num">${pct(t.cap)}</td><td>${pill(t.verdict)}</td><td class="k1-hash">${sh(t.head)} → ${sh(t.candidate)}</td><td class="k1-hash">${esc((t.decided_at_cr||'').replace(' CR (UTC-6)','').slice(5))}</td></tr>`).join('')+
+-   `<tr><td class="num">E${t.epoch_index}</td><td class="num">${esc(t.uid)}</td><td class="k1-hash" title="${esc(t.hotkey)}">${hk(t.hotkey)}</td><td class="num">${esc(t.reg_block??'—')}</td><td class="k1-hash">${esc({'hotkey-registration-once':'hotkey + reg once','hotkey-once':'per hotkey','registration-once':'per registration','fewest-turns':'fewest-turns'}[t.queue_rule]||esc(t.queue_rule||'—'))}</td><td class="num">${esc(t.skipped_not_ready??'—')}</td><td class="num">${esc(t.tasks)}</td><td class="num">${esc(t.rollouts)}</td><td class="num">${pct(t.h_pass)}</td><td class="num">${pct(t.c_pass)}</td><td class="num">${fz(t.z)}</td><td class="num">${pct(t.cap)}</td><td>${pill(t.verdict)}</td><td class="k1-hash">${sh(t.head)} → ${sh(t.candidate)}</td><td class="k1-hash">${esc((t.decided_at_utc||'').replace(' UTC','').slice(5))}</td></tr>`).join('')+
 -   '</tbody></table></div>');
    // place tiles: status first, then charts, then tables; ahead of existing tiles
 -  st.remove();/* pt931u 2026-10-31: K=1 network text tile removed from the page */for(const s of [gz,pr,bs,lt,qu,pa,li,tt]){if(s.parentNode!==main||s.dataset.placed!=='1'){anchor&&anchor!==s?anchor.before(s):main.append(s);s.dataset.placed='1';}}

@@ -12,7 +12,7 @@ FROM, TO = int(os.environ.get('FROM', 276)), int(os.environ.get('TO', 278))
 def pod(p, cmd, t=60):
     try: return subprocess.run([D + '/pod.sh', p, cmd], capture_output=True, text=True, timeout=t).stdout.strip()
     except Exception: return ''
-def prog(m): open(D + '/PROGRESS.md', 'a').write('- %s: watchdog_pd: %s\n' % (time.strftime('%H:%M:%S CR', time.gmtime(time.time() - 6 * 3600)), m))
+def prog(m): open(D + '/PROGRESS.md', 'a').write('- %s: watchdog_pd: %s\n' % (time.strftime('%H:%M:%S UTC', time.gmtime(time.time())), m))
 rev = set()
 def revert(pdn, item, why):
     if (pdn, item) in rev: return

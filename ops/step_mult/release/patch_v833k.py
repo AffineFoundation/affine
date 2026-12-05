@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """RA/20261102-step-mult: trainer host v8.3.3j -> v8.3.3k (optional per-turn step multiplier train.step_mult from a free-file dispatch).
-duongna (#120, 2026-11-02 09:42 CR): "a step multiplier m (e.g. 1-8, default 1) that scales both the lr and the per-tensor norm cap";
-Jacob 2026-11-02 10:19 CR: "lets do this exactly like dou suggests and add a new hparam to the submission format".
+duongna (#120, 2026-11-02 15:42:00 UTC): "a step multiplier m (e.g. 1-8, default 1) that scales both the lr and the per-tensor norm cap";
+Jacob 2026-11-02 16:19:00 UTC: "lets do this exactly like dou suggests and add a new hparam to the submission format".
 Usage: patch_v833k.py <host dir>   (edits mimo_host_trainer_v83.py and ff_trainer.py in place; every anchor must match exactly once)."""
 import sys
 from pathlib import Path
@@ -21,7 +21,7 @@ def patch(name, edits):
 patch('mimo_host_trainer_v83.py', [
 ('v8.3.3j = v8.3.3i + per-turn training params (lr, kl)',
  'v8.3.3k = v8.3.3j + optional per-turn step multiplier k = train.step_mult (integer 1..8, default 1) from a free-file dispatch\n'
- '  (duongna #120 proposal, Jacob 2026-11-02 10:19 CR, RA/20261102-step-mult): the whole per-tensor step is multiplied by k, i.e. lr and the\n'
+ '  (duongna #120 proposal, Jacob 2026-11-02 16:19:00 UTC, RA/20261102-step-mult): the whole per-tensor step is multiplied by k, i.e. lr and the\n'
  '  per-tensor cap are scaled together; one gradient, one step, same trainer time. k = 1 (or no step_mult) runs the exact v8.3.3j step.\n'
  'v8.3.3j = v8.3.3i + per-turn training params (lr, kl)'),
 ('''TURN = dict(lr_multiplier=1.0, last=None)      # set only by train_update_v833j around one update''',

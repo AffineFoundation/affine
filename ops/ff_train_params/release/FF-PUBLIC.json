@@ -1,11 +1,10 @@
 {
  "protocol": "free-file affine-batch-v1 / affine-batch-v2 (v2 from 2026-10-31: optional per-turn lr and kl)",
- "notice_before_cutoff": "New: upload ONE batch file (prompts, your rollouts, your rewards) to your private per-hotkey object; no client, no epochs, no commitments. See batch_file. Old-format (client) batches are still trained until the cutoff 2026-10-31 03:00 CR (UTC-6) = 09:00 UTC (old_format_cutoff).",
+ "notice_before_cutoff": "New: upload ONE batch file (prompts, your rollouts, your rewards) to your private per-hotkey object; no client, no epochs, no commitments. See batch_file. Old-format (client) batches are still trained until the cutoff 2026-10-31 09:00 UTC (old_format_cutoff).",
  "notice_after_cutoff": "Upload ONE batch file (prompts, your rollouts, your rewards) to your private per-hotkey object; at your turn it is copied, format-checked and trained. See batch_file. New (2026-10-31): an affine-batch-v2 file may set the turn's lr and kl (batch_file.train).",
  "old_format_cutoff": {
   "at_unix": 1793437200,
   "at_utc": "2026-10-31T09:00:00Z",
-  "at_cr": "2026-10-31 03:00 CR (UTC-6)",
   "rule": "Until this time a queue member without a valid batch file but with a ready old-format batch (old client, signed opening) is trained the old way. From this time only batch files are trained; old-format batches are ignored."
  },
  "batch_file": {

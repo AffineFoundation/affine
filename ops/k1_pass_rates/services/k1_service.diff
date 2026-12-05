@@ -41,7 +41,7 @@
 @@ -213,6 +244,7 @@
              rec.update(verdict=v or ('timeout-promote' if pg.get('decision') == 'timeout-promote' else 'pending'),
                         candidate=dec.get('candidate'), z=ev.get('z'), n=ev.get('n'), cap=ev.get('c_cap_rate'),
-                        h_pass=ev.get('h_pass'), c_pass=ev.get('c_pass'), decided_at_cr=dec.get('decided_at_cr'))
+                        h_pass=ev.get('h_pass'), c_pass=ev.get('c_pass'), decided_at_utc=dec.get('decided_at_utc'))
 +            rec.update(pass_rates(e, dec, ev))   # 20261031 pt904u: pass rates for the held-out gate format too
              # t764u transparency: the trained task indices (filtered signed dispatch) + post-decision public artifacts
              kd = rj(d / 'TRAIN-DISPATCH-K1.json') or {}

@@ -15,7 +15,7 @@ PR = RA / '20261031-performance-eval/state/results'
 FROM, UNTIL = int(os.environ['FROM']), int(os.environ['UNTIL']); NSIG = float(os.environ.get('NSIG', '3'))
 LOG = AV / 'watchdog.log'
 def log(**k):
-    k['at_cr'] = time.strftime('%Y-%m-%d %H:%M:%S CR', time.localtime()); LOG.open('a').write(json.dumps(k) + '\n'); print(json.dumps(k), flush=True)
+    k['at_utc'] = time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime()); LOG.open('a').write(json.dumps(k) + '\n'); print(json.dumps(k), flush=True)
 def jl(p):
     try: return json.loads(Path(p).read_text())
     except Exception: return None

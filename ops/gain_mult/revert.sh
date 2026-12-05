@@ -15,5 +15,5 @@ cp -p $B/controller.py /home/const/subnet120-rewrite/priors/controller.py
 cp -p $B/controller.json $RA/20261101-prior-table/controller.json
 cp -p $B/llms.txt $W/llms.txt
 systemctl --user restart affine-k1.service affine-training-params.service affine-prior-table.service
-echo "- $(TZ=America/Costa_Rica date +%H:%M) CR: REVERTED (revert.sh): k1_service/training_params/controller/controller.json/llms.txt restored from $B; timer disabled; config enabled=false" >> $G/PROGRESS.md
+echo "- $(TZ=UTC date +%H:%M) UTC: REVERTED (revert.sh): k1_service/training_params/controller/controller.json/llms.txt restored from $B; timer disabled; config enabled=false" >> $G/PROGRESS.md
 echo reverted; echo "then on GitHub: git revert the gain-mult commit"

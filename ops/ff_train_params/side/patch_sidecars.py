@@ -39,7 +39,7 @@ def tp_recent(start, n=20):
 
 
 def train_params_public(d):
-    """Jacob 2026-10-31 07:08 CR (pt902u), RA/20261031-ff-train-params: optional miner lr / kl in affine-batch-v2 files."""
+    """Jacob 2026-10-31 13:08:00 UTC (pt902u), RA/20261031-ff-train-params: optional miner lr / kl in affine-batch-v2 files."""
     f = rj(TP_FLAG) if TP_FLAG.exists() else {}
     if f.get('enabled') is not True:
         return d

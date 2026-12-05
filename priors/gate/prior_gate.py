@@ -43,8 +43,8 @@ EPD = Path('/home/const/subnet120-rewrite/state/root-audits/20261026-promotion-g
 FLAGP = Path('/home/const/subnet120-rewrite/state/root-audits/20261023-toploc-credit-train-gate/staged/PROMOTION-GATE.json')
 
 
-def _crs(t, fmt='%Y-%m-%d %H:%M:%S CR'):
-    return time.strftime(fmt, time.gmtime(float(t) - 6 * 3600))   # Costa Rica = UTC-6, no DST
+def _utc(t, fmt='%Y-%m-%d %H:%M:%S UTC'):
+    return time.strftime(fmt, time.gmtime(float(t)))   # UTC, no DST
 
 
 def _ctx(pv):
@@ -69,7 +69,7 @@ def _mt(pv):
 
 
 def z_bar_for(pv):
-    """The z bar: fixed at bar_z (1.00) for every decision from E553 (Jacob 2026-11-02 08:20 CR)."""
+    """The z bar: fixed at bar_z (1.00) for every decision from E553 (Jacob 2026-11-02 14:20:00 UTC)."""
     return dict(value=float(pv.get('bar_z', 1.0)), kind='fixed', from_epoch=553)
 
 
@@ -80,7 +80,7 @@ def z_bar_public(now=None):
     now = time.time() if now is None else now; v = float(pv.get('bar_z', 1.0))
     return dict(current=v, kind='fixed', from_epoch=553, rule='GREEN needs z > %.2f (fixed).' % v,
                 history='Fixed at z > 1.00 from E553; E513-E552 used a time-relaxed bar; the exact bar of every decision: entries[].thresholds.z_min.',
-                computed_at=now, computed_at_cr=_crs(now, '%Y-%m-%d %H:%M:%S CR (UTC-6)'))
+                computed_at=now)
 
 
 def pv_of(f) -> dict:
@@ -187,12 +187,12 @@ def settings_public(pv):
 def public_commit(r) -> dict:
     pv = r['cfg']
     return dict(schema=BV.ROUND_SCHEMA, baseline='prior-v1', round_id=r['id'], head=r['head'], opened_at=r['opened_at'],
-                opened_at_cr=r['opened_at_cr'], opened_epoch=r['opened_epoch'], env=pv['probe_env'], set_size=r.get('n'),
+                opened_epoch=r['opened_epoch'], env=pv['probe_env'], set_size=r.get('n'),
                 pool=dict(r['pool'], url=pv['pool_url']), secret_commitment=r['secret_commitment'],
                 commitment=r.get('draw_commitment') or r['secret_commitment'], upload_deadline=r.get('deadline'),
-                target_block=r.get('target_block'), target_block_fixed_at_cr=r.get('target_fixed_at_cr'),
+                target_block=r.get('target_block'), target_block_fixed_at=r.get('target_fixed_at'),
                 draw=dict(done=bool(r.get('ids') is not None), n=r.get('n'), expected_n=r.get('expected_n'),
-                          draw_commitment=r.get('draw_commitment'), drawn_at_cr=r.get('drawn_at_cr')),
+                          draw_commitment=r.get('draw_commitment'), drawn_at=r.get('drawn_at')),
                 table_snapshot_sha256=r['table']['sha256'], k_cand=pv['k_cand'], bar_z=pv['bar_z'], z_inclusive=pv['z_inclusive'],
                 settings=settings_public(pv), rule=rule_for(pv),
                 weighting=r.get('weighting') or 'prior-v1', irt=(r.get('irt_public') if r.get('weighting') == 'irt-info' else None))
@@ -202,7 +202,7 @@ def public_params(h: dict, cur) -> dict:
     """mining.json promotion_gate.heldout block when the prior-v1 baseline is on."""
     pv = _merge(h)
     keep = ('round_id', 'head', 'set_size', 'pool', 'env', 'commitment', 'secret_commitment', 'target_block', 'draw', 'opened_at',
-            'opened_at_cr', 'opened_epoch', 'baseline', 'k_cand', 'bar_z', 'z_inclusive', 'settings', 'status', 'rule', 'weighting', 'irt')
+            'opened_epoch', 'baseline', 'k_cand', 'bar_z', 'z_inclusive', 'settings', 'status', 'rule', 'weighting', 'irt')
     return dict(baseline='prior-v1', from_epoch=h.get('from_epoch'), settings_next_round=settings_public(pv),
                 pool=dict(url=pv['pool_url'], manifest=pv['pool_url'].replace('.jsonl', '.manifest.json')),
                 code=dict(baseline='https://github.com/AffineFoundation/affine/blob/main/priors/baseline_v1.py',
@@ -221,7 +221,7 @@ def public_params(h: dict, cur) -> dict:
                 current_round=({k: cur.get(k) for k in keep} if isinstance(cur, dict) else None),
                 rounds='https://affine.io/gate/heldout/index.json', current='https://affine.io/gate/heldout/current.json', rule=rule_for(pv),
                 z_bar=z_bar_public(),
-                # 20261106-e815-timeout (Jacob 12:36 CR)
+                # 20261106-e815-timeout (Jacob 18:36:00 UTC)
                 fail_closed_s=int(h.get('fail_closed_s') or 2400),
                 fetch_fail_closed_s=int(h.get('fetch_fail_closed_s') or 900),
                 no_decision=dict(
@@ -231,7 +231,7 @@ def public_params(h: dict, cur) -> dict:
                           'deadline is timed from TIMELINE.run_start (fail_closed_s seconds); fetch time is excluded '
                           '(fetch_fail_closed_s caps a hung fetch). decision field stays red for lifecycle compatibility; '
                           'chart_status/no_decision flag marks it. A real scored RED/GREEN still consumes the turn.'),
-                    authorized='Jacob 2026-11-06 12:36 CR'))
+                    authorized='Jacob 2026-11-06 18:36:00 UTC'))
 
 
 # ------------------------------------------------------------------ round open + draw
@@ -296,7 +296,7 @@ def irt_round(S, pv, H, rows, snap_path):
     th = max(-4.0, min(4.0, th))
     score = BV.irt_score(rows, ab, th, float(P['a_median']), k['a_shrink'], k['a_lo'], k['a_hi'])
     if not all(math.isfinite(x) and x >= 0 for x in score) or sum(score) <= 0: raise RuntimeError('irt score not finite/positive')
-    rec = dict(params=pv['irt_params'], params_sha256=sha, fit=P.get('fit'), fitted_at_cr=P.get('fitted_at_cr'), theta=th, theta_se=se,
+    rec = dict(params=pv['irt_params'], params_sha256=sha, fit=P.get('fit'), fitted_at_utc=P.get('fitted_at_utc'), theta=th, theta_se=se,
                theta_source=how, theta_rollouts=nroll, theta_sources=src, a_median=P['a_median'], knobs=k)
     S.log(event='prior_irt_theta', head=H[:12], theta=round(th, 4), se=(round(se, 4) if se else None), rollouts=nroll, source=how)
     return rec, score
@@ -314,7 +314,7 @@ def open_round(S, f, H, e, reason, prev=None):
             irt, score = irt_round(S, pv, H, rows, snap['path'])
             pi = BV.inclusion_from(rows, score, int(pv['N']), float(pv['floor']), float(pv['cap']), pv['shares'])
             weighting = 'irt-info'
-            irt_pub = dict(params_sha256=irt['params_sha256'], fitted_at_cr=irt['fitted_at_cr'], fit=irt['fit'],
+            irt_pub = dict(params_sha256=irt['params_sha256'], fitted_at_utc=irt['fitted_at_utc'], fit=irt['fit'],
                            theta_source=irt['theta_source'], method='sqrt(2PL Fisher information) at the head ability; values private')
         except Exception as ex:
             irt = dict(failed=repr(ex)[:300]); pi = None
@@ -325,7 +325,7 @@ def open_round(S, f, H, e, reason, prev=None):
                                      weighting=weighting), 0o600)
     frozen = {k: v for k, v in pv.items() if k not in ('table', 'rpc')}
     r = dict(schema=BV.ROUND_SCHEMA, baseline='prior-v1', id=rid, secret=secret, secret_commitment=BV.secret_commitment(secret),
-             head=H, opened_at=now, opened_at_cr=S.cr(now), opened_epoch=e, reason=reason, previous=(prev or {}).get('id'),
+             head=H, opened_at=now, opened_at_utc=S.utc(now), opened_epoch=e, reason=reason, previous=(prev or {}).get('id'),
              deadline=_deadline(S, e), target_block=None, block_hash=None, seed=None, ids=None, indices=None, n=None,
              expected_n=round(sum(pi.values()), 2), cfg=frozen, k_cand=int(pv['k_cand']), bar_z=float(pv['bar_z']),
              z_inclusive=bool(pv['z_inclusive']), env=pv['probe_env'],
@@ -349,7 +349,7 @@ def ensure_draw(S, r) -> bool:
     if r.get('target_block') is None:
         if r.get('deadline') and now < float(r['deadline']): return False
         fin = finalized_number(urls)
-        r.update(target_block=fin + int(pv['block_delay']), target_fixed_at=now, target_fixed_at_cr=S.cr(now), finalized_at_fix=fin)
+        r.update(target_block=fin + int(pv['block_delay']), target_fixed_at=now, target_fixed_at_utc=S.utc(now), finalized_at_fix=fin)
         _save(S, r); S.log(event='prior_target_block', round=r['id'], block=r['target_block'], finalized=fin)
         return False
     if finalized_number(urls) < int(r['target_block']): return False
@@ -359,7 +359,7 @@ def ensure_draw(S, r) -> bool:
     pv_ = S.rj(S.rounds().d(r['id']) / 'PI.private.json')
     ids = BV.draw(pv_['pi'], seed)
     r.update(block_hash=bh, seed=seed, ids=ids, indices=[BV.probe_index(t, pv) for t in ids], n=len(ids), drawn_at=time.time(),
-             drawn_at_cr=S.cr(), draw_commitment=BV.draw_commitment(seed, ids),
+             drawn_at_utc=S.utc(), draw_commitment=BV.draw_commitment(seed, ids),
              per_env_drawn={e: sum(1 for t in ids if pv_['env'][t] == e) for e in sorted(set(pv_['env'].values()))})
     _save(S, r); S.log(event='prior_drawn', round=r['id'], n=len(ids), block=r['target_block'], per_env=r['per_env_drawn'])
     return True
@@ -382,12 +382,12 @@ def hook_sample(S, e, H, f, d, sp):
         prev = R.get(R.all_ids()[-1]) if R.all_ids() else None
         r = open_round(S, f, H, e, 'first prior-v1 round' if not is_prior(prev) else 'new head %s' % H[:12], prev)
     if not ensure_draw(S, r): return None
-    s = dict(version=S.G.VERSION, epoch=e, head=H, seed=r['seed'], indices=r['indices'], drawn_at=r['drawn_at'], drawn_at_cr=r['drawn_at_cr'],
+    s = dict(version=S.G.VERSION, epoch=e, head=H, seed=r['seed'], indices=r['indices'], drawn_at=r['drawn_at'], drawn_at_utc=r['drawn_at_utc'],
              heldout=True, prior_v1=True, round_id=r['id'])
     S.wj(sp, s, 0o600)
     S.wj(d / 'COMMIT.json', dict(version=S.G.VERSION, epoch=e, head=H, sample_size=r['n'], commitment=r['draw_commitment'],
                                  secret_commitment=r['secret_commitment'], target_block=r['target_block'], drawn_at=r['drawn_at'],
-                                 drawn_at_cr=r['drawn_at_cr'], heldout_round=r['id'], baseline='prior-v1',
+                                 drawn_at_utc=r['drawn_at_utc'], heldout_round=r['id'], baseline='prior-v1',
                                  rule='PRIOR-V1 ROUND %s: draw_commitment = sha256(VERSION|seed|comma-joined sorted task ids), seed = '
                                       'sha256(VERSION|seed|secret|B|hash(B)); secret_commitment published at round open, B before it existed. '
                                       'Secret, block, seed and task ids are revealed when the round closes at '
@@ -412,7 +412,7 @@ def ensure_baseline(S, e, r, f, per_turn: bool):
     if isinstance(cur, dict) and cur.get('who') and time.time() - float(cur.get('at', 0)) < 180:
         return 'waiting-pod(%s)' % cur.get('who')
     now = time.time()
-    btl = S.rj(btp) or dict(candidate=H, head=H, files=S.ckpt_files(H), start=now, start_cr=S.cr(now), blocks={}, last_progress=now)
+    btl = S.rj(btp) or dict(candidate=H, head=H, files=S.ckpt_files(H), start=now, start_utc=S.utc(now), blocks={}, last_progress=now)
     S.busy(True, epoch=e, candidate=H, stage='prior-baseline', round=rid)
     f2 = dict(f, env=pv['probe_env'])
     cx = S.ensure_pod_ctx(_mt(pv), rid)   # make sure the probe pod context holds prompt + max_tokens before serving H
@@ -469,7 +469,7 @@ def ensure_baseline(S, e, r, f, per_turn: bool):
     b = dict(schema=BV.ROUND_SCHEMA, round=rid, head=H, epoch=(e if per_turn else None), per_task=per_task, tasks=len(per_task),
              rollouts_per_task=kb * nb, head_pass_raw=hp, plan_seeds=[BV.plan_seed(r['seed'], bi) for bi in range(nb)],
              settings=_baseline_settings(S.round_settings(), pv), fingerprint=S.pod_fingerprint(), source='prior-v1-head-baseline', max_tokens=_mt(pv),
-             timing=dict(total_s=round(btl['done'] - btl['start'], 1)), done_at=btl['done'], done_at_cr=S.cr(btl['done']))
+             timing=dict(total_s=round(btl['done'] - btl['start'], 1)), done_at=btl['done'], done_at_utc=S.utc(btl['done']))
     b['settings_hash'] = HO.settings_hash(b['settings'])
     S.wj(btp, btl); S.wj(bp, b, 0o600)
     S.log(event='prior_baseline_done', round=rid, epoch=e, tasks=len(per_task), head_pass_raw=round(hp, 4), total_s=b['timing']['total_s'])
@@ -571,8 +571,8 @@ def process_epoch(S, e, s, f):
                                           plan_seed=tl.get('plan_seed') or pseed, k=kp['k'], heldout_round=rid, prior_v1=True))
     S.wj(d / 'H-PROBE.private.json', dict(head=H, per_task={str(BV.probe_index(t, pv)): v for t, v in bl.items()}, k=b.get('rollouts_per_task'),
                                           seeded=True, source='prior-v1-head-baseline', heldout_round=rid, plan_seeds=b.get('plan_seeds'),
-                                          tasks=len(bl), baseline_done_at_cr=b.get('done_at_cr'), prior_v1=True))
-    dec.update(version=S.G.VERSION, epoch=e, head=H, candidate=C, mode=S.mode(f), decided_at=time.time(), decided_at_cr=S.cr(),
+                                          tasks=len(bl), baseline_done_at_utc=b.get('done_at_utc'), prior_v1=True))
+    dec.update(version=S.G.VERSION, epoch=e, head=H, candidate=C, mode=S.mode(f), decided_at=time.time(), decided_at_utc=S.utc(),
                batch_tasks=None, early_staged=bool(tl.get('early')), delta_rc=tl.get('delta_rc'),
                timing=dict(result_to_decision_s=round(time.time() - tl['result_mtime'], 1), h_wait_s=round(tl['h_ready'] - tl['result_seen'], 1),
                            fetch_s=round(tl.get('fetched', tl['h_ready']) - tl.get('fetch_start', tl.get('fetched', tl['h_ready'])), 1),
@@ -584,7 +584,7 @@ def process_epoch(S, e, s, f):
                                  'fresh this turn' if per_turn else 'once per round')),
                heldout=dict(round_id=rid, baseline='prior-v1', max_tokens=_mt(pv), set_size=r['n'], bar_z=zbar, z_inclusive=bool(pv['z_inclusive']),
                             k_cand=kp['k'], head_rollouts=b.get('rollouts_per_task'), scoring_mode=pv['scoring_mode'], tau_run=tau, sigma_run_floor=float(pv['sigma_run_floor']),
-                            baseline_done_at_cr=b.get('done_at_cr'), scoring=BV.VERSION, settings_hash=b.get('settings_hash')))
+                            baseline_done_at_utc=b.get('done_at_utc'), scoring=BV.VERSION, settings_hash=b.get('settings_hash')))
     BV.assert_public(dict(evaluated=dec['evaluated'], reasons=dec['reasons'], heldout=dec['heldout']), True)
     S.wj(tlp, tl); S.wj(d / 'EVALUATED.private.json', dict(evaluated=dec['evaluated'], drawn=len(drawn)), 0o600); S.wj(dp, dec, 0o600)
     R.turn_add(rid, dict(epoch=e, candidate=C, decision=dec['decision'], z=dec['evaluated']['z'], plan_seed=pseed, batch=[],

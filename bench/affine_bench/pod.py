@@ -11,7 +11,7 @@ from . import config as C
 
 LIUM = os.path.expanduser("~/.lium/bin/lium")
 NAME = os.environ.get("BENCH_POD_NAME", "affine-bench-1")
-MAX_PRICE = float(os.environ.get("BENCH_MAX_PRICE") or "inf")  # no $/h cap (Jacob 2026-11-03 09:23 CR); BENCH_MAX_PRICE sets one
+MAX_PRICE = float(os.environ.get("BENCH_MAX_PRICE") or "inf")  # no $/h cap (Jacob 2026-11-03 15:23:00 UTC); BENCH_MAX_PRICE sets one
 GPU_PREF = os.environ.get("BENCH_GPU_PREF", "B300:8 B200:8 H200:8 H100:8")  # rent.sh walks this best-first
 NO_OFFER_RETRY_S = float(os.environ.get("BENCH_NO_OFFER_RETRY_S", "300"))
 MAX_RENTS_PER_DAY = int(os.environ.get("BENCH_MAX_RENTS_PER_DAY", "8"))

@@ -1,6 +1,6 @@
 # SN120 probe grade-stall fix (2026-11-01; Jacob: condition for the next gate switch)
 
-Incident (2026-11-01 13:31-14:06 CR): round r20261101T193112Z-32fa9510 head baseline block 0 (2000 tasks x k4): 8000 samples
+Incident (2026-11-01 19:31:00-20:06:00 UTC): round r20261101T193112Z-32fa9510 head baseline block 0 (2000 tasks x k4): 8000 samples
 generated, 7996 graded, then one grade-pool worker on the probe pod died: math_verify's SIGALRM
 `TimeoutException` (a BaseException) escaped sympy inside the lenient grader (`except Exception` does not catch it).
 multiprocessing.Pool silently replaced the worker and lost that task, so probe_worker waited forever with its pid alive; the gate
@@ -44,10 +44,10 @@ guards the first round on the new code (auto-revert on gate errors / inactive / 
 stall; it closes that round so no round changes code mid-way). Manual revert: `WHY=... python3 stallfix.py revert`.
 
 ## Live (2026-11-01)
-- Installed 15:59:50 CR right after the e491 GREEN closed round r20261101T203403Z-1ba515be (no open round; gate stopped ~7 s).
-- First round on the new code r20261101T220024Z-394279d5 (opened 16:00:24 CR at e493; n 2000 / k_cand 8 / pooled sigma_run
+- Installed 21:59:50 UTC right after the e491 GREEN closed round r20261101T203403Z-1ba515be (no open round; gate stopped ~7 s).
+- First round on the new code r20261101T220024Z-394279d5 (opened 22:00:24 UTC at e493; n 2000 / k_cand 8 / pooled sigma_run
   unchanged): head baseline 733.5 s (block 0: 2000 tasks / 8000 samples in 426 s, blocks 1-3: 235 kept tasks each), no
-  supervisor events; e493 decided RED z -0.213 at 16:27 CR (k_cand 8, result->decision 346.5 s). Levers watchdog untouched.
+  supervisor events; e493 decided RED z -0.213 at 22:27:00 UTC (k_cand 8, result->decision 346.5 s). Levers watchdog untouched.
 - The stale idle worker of the stalled round (pid 2977240 + 161 pool children) was cleaned up with
   `podctl finalize-run heldout-32fa9510-H-b0-k4 30` (closed round, result never used).
 - Revert: `WHY=... python3 stallfix.py revert` (restores backups/sf-20261101T215942Z + the pod probe_worker.py.bak-pre-stallfix-*),

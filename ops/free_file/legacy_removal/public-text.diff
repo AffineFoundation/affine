@@ -4,7 +4,7 @@
          cap = ((result.get('training') or {}).get('batch_cap') or {}).get('max_tasks_per_miner')
          if type(cap) is int: result['max_tasks_per_miner'] = cap
          result['notice'] = ff['notice_after_cutoff']
-+        # legacy removal 20261031 (Jacob 07:03 CR): after the cutoff the old-format cutoff/notice are not published
++        # legacy removal 20261031 (Jacob 13:03:00 UTC): after the cutoff the old-format cutoff/notice are not published
 +        for k in ('old_format_cutoff', 'old_format_notice'):
 +            result.pop(k, None)
      else:   # the epoch status/notice below only concern old-format batches; batch files can be uploaded at any time
@@ -16,7 +16,7 @@
  {
 - "protocol": "free-file affine-batch-v1 (from 2026-10-30; old-format submissions close at the cutoff)",
 + "protocol": "free-file affine-batch-v1",
-  "notice_before_cutoff": "New: upload ONE batch file (prompts, your rollouts, your rewards) to your private per-hotkey object; no client, no epochs, no commitments. See batch_file. Old-format (client) batches are still trained until the cutoff 2026-10-31 03:00 CR (UTC-6) = 09:00 UTC (old_format_cutoff).",
+  "notice_before_cutoff": "New: upload ONE batch file (prompts, your rollouts, your rewards) to your private per-hotkey object; no client, no epochs, no commitments. See batch_file. Old-format (client) batches are still trained until the cutoff 2026-10-31 09:00 UTC (old_format_cutoff).",
 - "notice_after_cutoff": "Upload ONE batch file (prompts, your rollouts, your rewards) to your private per-hotkey object; at your turn it is copied, format-checked and trained. See batch_file. Old-format submissions closed 2026-10-31 09:00 UTC.",
 + "notice_after_cutoff": "Upload ONE batch file (prompts, your rollouts, your rewards) to your private per-hotkey object; at your turn it is copied, format-checked and trained. See batch_file.",
   "old_format_cutoff": {

@@ -13,9 +13,9 @@ REPO=/home/const/subnet120-rewrite; RA=$REPO/state/root-audits; D=$RA/20261103-g
 STATE=$REPO/state/mimo-mainnet-v1; PY=$REPO/.venv/bin/python; W=/home/const/subnet120/affine/website
 G=$RA/20261102-gain-mult; GA=$RA/archived/20261102-gain-mult; UD=/home/const/.config/systemd/user
 CTL=$RA/20261101-prior-table/logs/controller.log
-LOG=$D/activate.log; cr(){ TZ=America/Costa_Rica date "+%H:%M:%S CR"; }
-log(){ echo "$(date -u +%FT%TZ) $(cr) [$MODE] $*" | tee -a "$LOG"; }
-prog(){ echo "- $(TZ=America/Costa_Rica date '+%Y-%m-%d %H:%M CR'): activate_removal $MODE: $*" >> "$D/PROGRESS.md"; }
+LOG=$D/activate.log; utc() { TZ=UTC date "+%H:%M:%S UTC"; }
+log(){ echo "$(date -u +%FT%TZ) $(utc) [$MODE] $*" | tee -a "$LOG"; }
+prog(){ echo "- $(TZ=UTC date '+%Y-%m-%d %H:%M UTC'): activate_removal $MODE: $*" >> "$D/PROGRESS.md"; }
 die(){ log "ABORT: $*"; prog "ABORT: $*"; exit 1; }
 declare -A INST=(
   [$RA/20261027-k1-per-uid/code/k1_service.py]=$STG/k1_service.py
@@ -64,7 +64,7 @@ switch)
   log "installed: ${!INST[*]}"
   mkdir -p $RA/archived && mv $G $GA && chmod a-x $GA/code/activate.sh $GA/revert.sh
   cat > $GA/ARCHIVED.md <<NOTE
-# ARCHIVED $(TZ=America/Costa_Rica date '+%Y-%m-%d %H:%M CR') (activation epoch e$EP)
+# ARCHIVED $(TZ=UTC date '+%Y-%m-%d %H:%M UTC') (activation epoch e$EP)
 The king gain multiplier was removed (Jacob t1150u/pt1150u: "I think we should remove the multiplier it just adds complexity").
 Every payee is back to the equal 1/N split (k1-last10-green-equal-v1); the prior parent_hold is gone; mining.json no longer has
 training.k1.king_gain_multiplier. Do not run code/activate.sh or revert.sh here (both made non-executable).

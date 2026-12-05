@@ -8,21 +8,21 @@ from pathlib import Path
 VL = Path('/home/const/subnet120-rewrite/state/root-audits/20261031-variance-levers'); GS = Path('/home/const/subnet120-rewrite/state/root-audits/20261026-promotion-gate/state')
 LE = Path('/home/const/subnet120-rewrite/state/mimo-mainnet-v1/epochs'); H = GS / 'heldout'
 T0 = float(sys.argv[1]) if len(sys.argv) > 1 else time.time(); END = T0 + 86400
-os.environ['XDG_RUNTIME_DIR'] = '/run/user/%d' % os.getuid(); os.environ['TZ'] = 'America/Costa_Rica'; time.tzset()
+os.environ['XDG_RUNTIME_DIR'] = '/run/user/%d' % os.getuid(); os.environ['TZ'] = 'UTC'; time.tzset()
 def rj(p):
     try: return json.load(open(p))
     except Exception: return None
 def log(msg):
-    with open(VL / 'state' / 'watchdog.log', 'a') as f: f.write('%s %s\n' % (time.strftime('%Y-%m-%d %H:%M:%S CR'), msg))
+    with open(VL / 'state' / 'watchdog.log', 'a') as f: f.write('%s %s\n' % (time.strftime('%Y-%m-%d %H:%M:%S UTC'), msg))
 def revert(why):
     log('TRIGGER: ' + why)
-    with open(VL / 'PROGRESS.md', 'a') as f: f.write('- %s: watchdog TRIGGER -> revert: %s\n' % (time.strftime('%H:%M CR'), why))
+    with open(VL / 'PROGRESS.md', 'a') as f: f.write('- %s: watchdog TRIGGER -> revert: %s\n' % (time.strftime('%H:%M UTC'), why))
     subprocess.run(['bash', str(VL / 'activate_levers.sh')], env=dict(os.environ, MODE='revert', WHY='watchdog: ' + why), timeout=600)
     sys.exit(0)
 inactive = 0; log('start T0=%d' % T0)
 while time.time() < END:
     if (VL / 'state' / 'REVERTED').exists(): log('REVERTED marker present: exit'); break
-    now = time.time(); st = dict(at_cr=time.strftime('%Y-%m-%d %H:%M:%S CR'), t0=T0)
+    now = time.time(); st = dict(at_utc=time.strftime('%Y-%m-%d %H:%M:%S UTC'), t0=T0)
     a = subprocess.run(['systemctl', '--user', 'is-active', 'affine-promotion-gate'], capture_output=True, text=True).stdout.strip()
     inactive = 0 if a == 'active' else inactive + 1
     if inactive >= 3: revert('gate service %s for >= 90 s' % a)
@@ -49,7 +49,7 @@ while time.time() < END:
         r = rj(p / 'ROUND.private.json') or {}
         if not isinstance(r.get('sigma_run_policy'), dict) or r.get('opened_at', 0) < T0: continue
         b = rj(p / 'BASELINE.private.json'); closed = (p / 'CLOSED.json').exists(); pol = r['sigma_run_policy']
-        row = dict(id=r['id'], n=r['n'], k_cand=r['k_cand'], sigma_value=pol.get('value'), opened_cr=r['opened_at_cr'], closed=closed,
+        row = dict(id=r['id'], n=r['n'], k_cand=r['k_cand'], sigma_value=pol.get('value'), opened_utc=r['opened_at_utc'], closed=closed,
                    baseline_s=((b or {}).get('timing') or {}).get('total_s'), kept=len((b or {}).get('kept') or []) or None, turns=[])
         if not b and not closed and now - r['opened_at'] > 2100: revert('new round %s baseline not done %d min after open' % (r['id'], (now - r['opened_at']) / 60))
         for l in lines:

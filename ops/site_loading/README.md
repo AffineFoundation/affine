@@ -33,7 +33,7 @@
 `~/subnet120-rewrite/state/bench-results/site-backup/20261102T154146Z/revert.sh` on affinevalidator (restores the 10 files and the
 Caddyfile, removes load.js/load.css, validates and reloads Caddy).
 
-## v2 - speed (Jacob pt1076u, 2026-11-02 ~10:00 CR)
+## v2 - speed (Jacob pt1076u, 2026-11-02 ~16:00:00 UTC)
 "The website is now a lot slower to load."
 - Cause: the v1 reveal animated every chart for ~450 ms plus point/bar delays and stagger (up to ~0.8 s after the data
   had arrived), over a shimmering skeleton, so charts looked finished much later than before even though the data

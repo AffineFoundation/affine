@@ -8,7 +8,7 @@
 +
 +
 +def open_grants(chain, ts):
-+    """K1-GRANTS (Jacob 2026-10-30 19:30 CR), same rule as ff_lifecycle.open_grants/grant_rows: one fresh free-file turn per granted
++    """K1-GRANTS (Jacob 2026-10-31 01:30:00 UTC), same rule as ff_lifecycle.open_grants/grant_rows: one fresh free-file turn per granted
 +    hotkey, ahead of the queue, oldest RED epoch first; used only by a real turn (not by a skip); hotkey must be registered now."""
 +    g = rj(GRANTS) or {}
 +    if g.get('enabled') is not True: return []
@@ -35,7 +35,7 @@
                      for i, (b, u, hk, n) in enumerate(rows)]
          return [dict(position=i, uid=u, hotkey=hk, registration_block=b, turns=0, last_seal_tasks=n, ready_last_seal=n >= min_tasks)
 @@ -243,7 +261,7 @@
-                 generated_at=now, generated_at_cr=cr(now), netuid=NETUID,
+                 generated_at=now, generated_at_utc=utc(now), netuid=NETUID,
                  formula=dict(version='k1-last10-green-equal-v1',
                               text=('K=1 per-UID turns (Jacob t712u 2026-10-27). Each epoch trains one UID\'s batch. A turn whose candidate '
 -                                   'passes the promotion gate (GREEN: paired z > 0 strict and cap-hit < 0.20) earns. Weight = 1/N to each of '
@@ -51,7 +51,7 @@
 -                    hotkeys_unserved=len({r['hotkey'] for r in q}), hotkeys_served=len(shk), served_hotkeys=shk,
 +                    registrations_unserved=len([r for r in q if not r.get('grant')]), registrations_served=len(fs) + len(lg),
 +                    grants=[r for r in q if r.get('grant')],
-+                    grants_rule='Jacob 2026-10-30 19:30 CR: each hotkey whose turn since the held-out gate went live (e275) was RED with 0 < weighted_z <= 1.00 '
++                    grants_rule='Jacob 2026-10-31 01:30:00 UTC: each hotkey whose turn since the held-out gate went live (e275) was RED with 0 < weighted_z <= 1.00 '
 +                                'gets ONE fresh free-file turn, ahead of the queue (oldest RED epoch first). It is used only by a real turn: a missing or '
 +                                'invalid file is a skip and the grant stays open. The hotkey must still be registered. next lists granted hotkeys only '
 +                                'while their file is valid.',
@@ -126,7 +126,7 @@
 @@ -176,9 +187,8 @@
          if ent['decision'] == 'red' and (e, ent['candidate']) not in rseen:
              append(REJECTED, private_reject(e, ent), 0o600); rseen.add((e, ent['candidate']))
-     doc = dict(version=VERSION, updated_at=time.time(), updated_at_cr=cr(time.time()),
+     doc = dict(version=VERSION, updated_at=time.time(), updated_at_utc=utc(time.time()),
 -               rule='Candidate promoted only if its net is positive: paired z (candidate vs head, k=1) > 0, i.e. candidate pass rate > head pass rate (from E168; >= -1.5 for E154-E167, > -1 for E152-E153), and candidate cap-hit rate < 0.20 on a private '
 -                    'sample of 1000 affine_math probe tasks minus the epoch batch (>= 200 tasks). RED = rejected: discarded, next '
 -                    'epoch mines from the head again. ' + SCORE_RULE() + ' Append-only; the sample seed and task ids are revealed after each decision at https://affine.io/gate/reveal/.'

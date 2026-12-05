@@ -117,7 +117,7 @@ def heldout_se(h):
     # gate noise floor (Jacob pt900u, 2026-10-31): how the held-out SE is built, read from PROMOTION-GATE.json "heldout"
     return dict(formula='weighted_z = gain / SE ; SE = sqrt(se_task^2 + sigma_run^2 * (1 + 1/3))',
                 se_task='empirical per-task standard error of the weighted gain: sqrt(sum w^2 g^2) / sum w',
-                sigma_run=('run-to-run noise of the head. Rounds opened after 2026-11-01 14:19 CR (variance levers, Jacob 2026-10-31): POOLED over '
+                sigma_run=('run-to-run noise of the head. Rounds opened after 2026-11-01 20:19:00 UTC (variance levers, Jacob 2026-10-31): POOLED over '
                            'the last %d finished rounds (each round: between-run variance of the 3 replicate head runs\' weighted means minus '
                            'their within-run sampling variance; df-weighted mean over rounds, floored at 0), frozen when the round opens and '
                            'published as sigma_run in the round record (current.json); used as max(sigma_run_floor, pooled). Older rounds: '
@@ -135,7 +135,7 @@ def heldout_public():
     except Exception: cur = None
     if h.get('baseline') == 'prior-v1':   # prior-v1 baseline (RA/20261101-baseline-switch)
         import prior_gate as _PG; return dict(_PG.public_params(h, cur), bar_z=h.get('bar_z', 1.0), z_inclusive=h.get('z_inclusive', False))
-    keep = ('round_id', 'head', 'set_size', 'pool', 'env', 'commitment', 'opened_at', 'opened_at_cr', 'opened_epoch', 'baseline', 'k_cand',
+    keep = ('round_id', 'head', 'set_size', 'pool', 'env', 'commitment', 'opened_at', 'opened_epoch', 'baseline', 'k_cand',
             'bar_z', 'z_inclusive', 'sigma_run', 'status', 'rule')
     return dict(from_epoch=h.get('from_epoch'), bar_z=h.get('bar_z', 1.0), z_inclusive=h.get('z_inclusive', False), se=heldout_se(h),
                 set_size_next_round=h.get('n', 1000), k_cand_next_round=h.get('k_cand', 4), head_rollouts_per_kept_task=12,
@@ -143,7 +143,7 @@ def heldout_public():
                 rounds='https://affine.io/gate/heldout/index.json', current='https://affine.io/gate/heldout/current.json',
                 rule=('one secret set of set_size tasks per head (a round); the head is scored once per round: a selection run (4 rollouts '
                       'per task on all of the set) locks the kept tasks (0 < solved < 4), then 12 rollouts per kept task give p_i; every '
-                      'candidate of the round is scored on the kept tasks minus its own batch tasks (k_cand rollouts per task: 8 in rounds opened after 2026-11-01 14:19 CR, 4 before; for j < 4 the same request seeds '
+                      'candidate of the round is scored on the kept tasks minus its own batch tasks (k_cand rollouts per task: 8 in rounds opened after 2026-11-01 20:19:00 UTC, 4 before; for j < 4 the same request seeds '
                       'as the head, CRN) by inverse-variance-weighted gain over p_i and promoted only if gain > 0, z > bar_z and estimated '
                       'cap-hit < 0.20. Only the commitment is public while the round is open; a round is revealed only if a GREEN closed it, '
                       'and then only the GREEN turn (seed, task ids, the head baseline and the GREEN candidate per-task grades) at '
@@ -528,7 +528,7 @@ def tp_recent(start, n=20):
 
 
 def train_params_public(d):
-    """Jacob 2026-10-31 07:08 CR (pt902u), RA/20261031-ff-train-params: optional miner lr / kl in affine-batch-v2 files."""
+    """Jacob 2026-10-31 13:08:00 UTC (pt902u), RA/20261031-ff-train-params: optional miner lr / kl in affine-batch-v2 files."""
     f = rj(TP_FLAG) if TP_FLAG.exists() else {}
     if f.get('enabled') is not True:
         return d
@@ -555,8 +555,26 @@ def train_params_public(d):
     return d
 
 
+def public_json(value):
+    if isinstance(value, dict):
+        out = {k: public_json(v) for k, v in value.items() if not str(k).endswith('_cr')}
+        for k, v in value.items():
+            if str(k).endswith('_at_cr') and str(k)[:-3] not in value:
+                out[str(k)[:-3]] = public_json(v)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [public_json(v) for v in value]
+    if isinstance(value, str):
+        import re
+        from datetime import datetime, timedelta, timezone
+        m = re.fullmatch(r'(\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?::\d{2})?) CR \(UTC-6\)', value)
+        if m:
+            return int(datetime.fromisoformat(m[1]).replace(tzinfo=timezone(timedelta(hours=-6))).timestamp())
+    return value
+
+
 def write():
-    d = build()
+    d = public_json(build())
     s = json.dumps(d, sort_keys=True)
     # guard the seed_hex KEY, not the word: the public held-out rule text mentions seed_hex (feed was stale from 18:54Z 2026-10-30)
     for bad in ('"seed_hex":', 'SAMPLE', 'private', 'r2.cloudflarestorage', 'X-Amz'):
