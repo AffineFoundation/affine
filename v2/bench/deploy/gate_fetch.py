@@ -18,8 +18,8 @@ try:
     def size_of(url):
         req = urllib.request.Request(url, headers={'Range': 'bytes=0-0'})
         with urllib.request.urlopen(req, timeout=120) as r:
-            cr = r.headers.get('Content-Range')
-            return int(cr.split('/')[-1]) if cr else int(r.headers.get('Content-Length'))
+            utc = r.headers.get('Content-Range')
+            return int(utc.split('/')[-1]) if utc else int(r.headers.get('Content-Length'))
     jobs = []
     for name in sorted(desc['files']):
         out = os.path.join(tmp, name)

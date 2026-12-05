@@ -1,6 +1,6 @@
 diff -ru -x curves.json -x '*.json' new/baseline/index.html new2/baseline/index.html
---- new/baseline/index.html	2026-11-02 09:39:45.153306489 -0600
-+++ new2/baseline/index.html	2026-11-02 09:58:15.647774856 -0600
+--- new/baseline/index.html	2026-11-02 15:39:45.153306489 +0000
++++ new2/baseline/index.html	2026-11-02 15:58:15.647774856 +0000
 @@ -14,8 +14,8 @@
  <link rel="stylesheet" href="/network.css?v=20261020-video-nav">
  <link rel="stylesheet" href="/k1.css?v=20261029-grid2">
@@ -13,8 +13,8 @@ diff -ru -x curves.json -x '*.json' new/baseline/index.html new2/baseline/index.
  </head>
  <body>
 diff -ru -x curves.json -x '*.json' new/index.html new2/index.html
---- new/index.html	2026-11-02 09:43:13.105028418 -0600
-+++ new2/index.html	2026-11-02 09:58:15.647774856 -0600
+--- new/index.html	2026-11-02 15:43:13.105028418 +0000
++++ new2/index.html	2026-11-02 15:58:15.647774856 +0000
 @@ -7,7 +7,7 @@
  <script>try{const theme=localStorage.getItem("affine:theme");if(theme==="light")document.documentElement.dataset.theme=theme;}catch{}if(document.documentElement.dataset.theme==="light")document.querySelector('meta[name="theme-color"]').content="#ffffff";</script>
  <meta name="description" content="Affine subnet 120: K=1 per-UID turns, gate z and pass rates, batches, queue, payees, head lineage, turn ledger and registration cost.">
@@ -47,8 +47,8 @@ diff -ru -x curves.json -x '*.json' new/index.html new2/index.html
  </head>
  <body>
 diff -ru -x curves.json -x '*.json' new/load.css new2/load.css
---- new/load.css	2026-11-02 09:39:45.157306483 -0600
-+++ new2/load.css	2026-11-02 09:58:15.651774849 -0600
+--- new/load.css	2026-11-02 15:39:45.157306483 +0000
++++ new2/load.css	2026-11-02 15:58:15.651774849 +0000
 @@ -1,34 +1,16 @@
 -/* Load sequence (Jacob pt1070u 2026-11-02): every chart tile is in the HTML at its final size with its title and legend,
 -   the plot area shows faint placeholder gridlines + a subtle shimmer, and the data fades/draws in once (~450 ms) when it arrives.
@@ -93,8 +93,8 @@ diff -ru -x curves.json -x '*.json' new/load.css new2/load.css
  /* these two legends live in the (hidden) tile details; keep them out of the plot's height from the first paint */
  #main>#panel-k1-batch>.legend,#main>#panel-regcost>.legend{display:none!important}
 diff -ru -x curves.json -x '*.json' new/load.js new2/load.js
---- new/load.js	2026-11-02 09:39:09.749353170 -0600
-+++ new2/load.js	2026-11-02 09:58:15.651774849 -0600
+--- new/load.js	2026-11-02 15:39:09.749353170 +0000
++++ new2/load.js	2026-11-02 15:58:15.651774849 +0000
 @@ -1,56 +1,26 @@
 -/* Load sequence (Jacob pt1070u 2026-11-02). Shapes first, data second:
 -   - the tiles are already in the HTML at their final size (title, legend, placeholder gridlines + shimmer: class afx afx-wait);
@@ -174,8 +174,8 @@ diff -ru -x curves.json -x '*.json' new/load.js new2/load.js
 + setTimeout(()=>{for(const w of document.querySelectorAll('.afx-wait'))w.classList.remove('afx-wait','afx');},15000);
  })();
 diff -ru -x curves.json -x '*.json' new/regcost.js new2/regcost.js
---- new/regcost.js	2026-11-02 09:39:09.729353196 -0600
-+++ new2/regcost.js	2026-11-02 09:58:15.639774867 -0600
+--- new/regcost.js	2026-11-02 15:39:09.729353196 +0000
++++ new2/regcost.js	2026-11-02 15:58:15.639774867 +0000
 @@ -20,7 +20,7 @@
   const tiles=DEF.map(d=>{const s=document.getElementById(d.id)||document.createElement('section');/* pt1070u: adopt the shell in index.html */s.id=d.id;s.className='site-panel k1-tile rc-tile';s.setAttribute('aria-labelledby',d.id+'-t');
    s.innerHTML=`<div class="section-heading"><h2 id="${d.id}-t" title="${esc(d.tip)}">${esc(d.title)}</h2><div class="measurement-reading"><span class="reading">—</span></div></div><div class="chart-wrap k1-chart"></div><div class="legend chart-legend rc-legend"></div>`;
@@ -199,8 +199,8 @@ diff -ru -x curves.json -x '*.json' new/regcost.js new2/regcost.js
   let rt;const re=()=>{clearTimeout(rt);rt=setTimeout(drawAll,150);};window.addEventListener('resize',re);window.addEventListener('affine:chart-resize',re);
  })();
 diff -ru -x curves.json -x '*.json' new/timing.js new2/timing.js
---- new/timing.js	2026-11-02 09:39:09.729353196 -0600
-+++ new2/timing.js	2026-11-02 09:57:54.887804021 -0600
+--- new/timing.js	2026-11-02 15:39:09.729353196 +0000
++++ new2/timing.js	2026-11-02 15:57:54.887804021 +0000
 @@ -57,7 +57,9 @@
    const lg=tile.querySelector('.legend');lg.innerHTML=PH.map((p,k)=>used[k]?`<span title="${esc(p[2])}"><i class="swatch" style="background:var(${p[1]})"></i>${esc(p[0])}</span>`:'').join('');
   }
@@ -213,8 +213,8 @@ diff -ru -x curves.json -x '*.json' new/timing.js new2/timing.js
   new MutationObserver(()=>{if(!tile.isConnected&&place())draw();}).observe(main,{childList:true});
   let rt;window.addEventListener('resize',()=>{clearTimeout(rt);rt=setTimeout(draw,250);});
 diff -ru -x curves.json -x '*.json' new/top.js new2/top.js
---- new/top.js	2026-11-02 09:39:09.729353196 -0600
-+++ new2/top.js	2026-11-02 09:57:54.887804021 -0600
+--- new/top.js	2026-11-02 15:39:09.729353196 +0000
++++ new2/top.js	2026-11-02 15:57:54.887804021 +0000
 @@ -14,7 +14,7 @@
    }catch{if(c){c.dataset.state='unavailable';c.textContent='Chain data · unavailable · retrying';}}
   }

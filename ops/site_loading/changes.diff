@@ -1,6 +1,6 @@
 diff -ru -x curves.json -x '*.css' orig/baseline/baseline.js new/baseline/baseline.js
---- website/baseline/baseline.js	2026-11-02 09:13:02.000000000 -0600
-+++ website/baseline/baseline.js	2026-11-02 09:39:09.729353196 -0600
+--- website/baseline/baseline.js	2026-11-02 15:13:02.000000000 +0000
++++ website/baseline/baseline.js	2026-11-02 15:39:09.729353196 +0000
 @@ -61,7 +61,7 @@
    $('bl-stats').textContent=`${D.baseline} · live since E${D.since_epoch} · ${fmt(D.n_tasks)} tasks · mean pass rate ${D.mean_pass.toFixed(2)} · ~${fmt(D.per_round)} drawn per round (uniform would be ${D.uniform_pct.toFixed(1)}% each)`;
    if(D.updated)$('bl-updated').textContent='Updated '+new Date(D.updated.replace('Z',':00Z')).toLocaleString('en-US',{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',timeZoneName:'short'});
@@ -11,8 +11,8 @@ diff -ru -x curves.json -x '*.css' orig/baseline/baseline.js new/baseline/baseli
   let t;window.addEventListener('resize',()=>{clearTimeout(t);t=setTimeout(draw,120);});
   window.addEventListener('affine:theme',draw);
 diff -ru -x curves.json -x '*.css' orig/baseline/index.html new/baseline/index.html
---- website/baseline/index.html	2026-11-02 09:14:28.000000000 -0600
-+++ website/baseline/index.html	2026-11-02 09:39:45.153306489 -0600
+--- website/baseline/index.html	2026-11-02 15:14:28.000000000 +0000
++++ website/baseline/index.html	2026-11-02 15:39:45.153306489 +0000
 @@ -6,6 +6,7 @@
  <meta name="color-scheme" content="dark light">
  <script>try{const theme=localStorage.getItem("affine:theme");if(theme==="light")document.documentElement.dataset.theme=theme;}catch{}if(document.documentElement.dataset.theme==="light")document.querySelector('meta[name="theme-color"]').content="#ffffff";</script>
@@ -48,8 +48,8 @@ diff -ru -x curves.json -x '*.css' orig/baseline/index.html new/baseline/index.h
  </section>
  <section id="bl-how" class="bl-tile bl-how" aria-labelledby="bl-how-t">
 diff -ru -x curves.json -x '*.css' orig/bench.js new/bench.js
---- website/bench.js	2026-11-02 06:49:05.000000000 -0600
-+++ website/bench.js	2026-11-02 09:43:06.253037671 -0600
+--- website/bench.js	2026-11-02 12:49:05.000000000 +0000
++++ website/bench.js	2026-11-02 15:43:06.253037671 +0000
 @@ -98,12 +98,12 @@
     h.addEventListener('mouseleave',()=>{tp.hidden=true;hl.setAttribute('visibility','hidden');});svg.append(h);});
   }
@@ -66,8 +66,8 @@ diff -ru -x curves.json -x '*.css' orig/bench.js new/bench.js
   load();setInterval(load,120000);
  })();
 diff -ru -x curves.json -x '*.css' orig/index.html new/index.html
---- website/index.html	2026-11-02 08:36:08.000000000 -0600
-+++ website/index.html	2026-11-02 09:43:13.105028418 -0600
+--- website/index.html	2026-11-02 14:36:08.000000000 +0000
++++ website/index.html	2026-11-02 15:43:13.105028418 +0000
 @@ -7,6 +7,7 @@
  <script>try{const theme=localStorage.getItem("affine:theme");if(theme==="light")document.documentElement.dataset.theme=theme;}catch{}if(document.documentElement.dataset.theme==="light")document.querySelector('meta[name="theme-color"]').content="#ffffff";</script>
  <meta name="description" content="Affine subnet 120: K=1 per-UID turns, gate z and pass rates, batches, queue, payees, head lineage, turn ledger and registration cost.">
@@ -123,8 +123,8 @@ diff -ru -x curves.json -x '*.css' orig/index.html new/index.html
  <footer><span class="footer-identity"><span class="footer-brand">Affine</span><span aria-hidden="true">·</span><span>Subnet 120</span></span><div class="footer-actions"><span id="connection" role="status">Connecting</span><button id="copy-view" type="button" aria-label="Copy link to this view">Copy view</button><span id="copy-view-status" class="sr-only" role="status"></span></div></footer>
  <noscript><p class="noscript">Enable JavaScript to view measurements, or read <a href="/llms.txt">llms.txt</a>.</p></noscript>
 diff -ru -x curves.json -x '*.css' orig/k1.js new/k1.js
---- website/k1.js	2026-11-02 08:36:08.000000000 -0600
-+++ website/k1.js	2026-11-02 09:39:09.729353196 -0600
+--- website/k1.js	2026-11-02 14:36:08.000000000 +0000
++++ website/k1.js	2026-11-02 15:39:09.729353196 +0000
 @@ -190,11 +190,13 @@
    a.querySelector('h2').title='Commitment = sha256(version|seed|ids) matches the hash published when the epoch opened and the ids are the draw the seed implies. Verdict recomputed = gate_core.decide on the revealed per-task grades gives the published verdict. Replay = our one-GPU replay of the step vs the published candidate (bf16 elements that differ, max abs difference).';
    const tt=document.getElementById('panel-k1-turns');if(tt&&tt.nextElementSibling!==a)tt.after(a);
@@ -144,8 +144,8 @@ diff -ru -x curves.json -x '*.css' orig/k1.js new/k1.js
  })();
 Only in new: load.js
 diff -ru -x curves.json -x '*.css' orig/network-desktop.js new/network-desktop.js
---- website/network-desktop.js	2026-10-21 20:18:28.000000000 -0600
-+++ website/network-desktop.js	2026-11-02 09:40:46.381225263 -0600
+--- website/network-desktop.js	2026-10-22 02:18:28.000000000 +0000
++++ website/network-desktop.js	2026-11-02 15:40:46.381225263 +0000
 @@ -1,7 +1,7 @@
  /* Layout only: every graph is rendered by the shared phone chart code. */
  (()=>{
@@ -156,8 +156,8 @@ diff -ru -x curves.json -x '*.css' orig/network-desktop.js new/network-desktop.j
   function fit(){
    for(const reading of readings){
 diff -ru -x curves.json -x '*.css' orig/perf.js new/perf.js
---- website/perf.js	2026-11-01 09:20:45.000000000 -0600
-+++ website/perf.js	2026-11-02 09:39:09.725353201 -0600
+--- website/perf.js	2026-11-01 15:20:45.000000000 +0000
++++ website/perf.js	2026-11-02 15:39:09.725353201 +0000
 @@ -53,7 +53,7 @@
    at(e0,'start',P.l);if(e1!==e0&&pts.length>1)at(e1,'end',W-P.r);
   }
@@ -168,11 +168,11 @@ diff -ru -x curves.json -x '*.css' orig/perf.js new/perf.js
   load();setInterval(load,120000);
   let rt;const re=()=>{clearTimeout(rt);rt=setTimeout(()=>data&&draw(data),150);};window.addEventListener('resize',re);
 diff -ru -x curves.json -x '*.css' orig/regcost.js new/regcost.js
---- website/regcost.js	2026-11-01 09:12:59.000000000 -0600
-+++ website/regcost.js	2026-11-02 09:39:09.729353196 -0600
+--- website/regcost.js	2026-11-01 15:12:59.000000000 +0000
++++ website/regcost.js	2026-11-02 15:39:09.729353196 +0000
 @@ -17,7 +17,7 @@
    {id:'panel-regcost',key:'sn120',title:'SN120 registration cost',color:'--incentive',span:7,band:true,
-    tip:'Burn in TAO to register one UID (hotkey) on subnet 120, over time. Line: value at the end of each hour; faint band: the hourly high-low range (the burn steps up after registrations and decays back toward the floor). Source: TaoMarketCap public API (subnet burn chart + current subnet snapshot), refreshed hourly into /reg-cost.json. Times in Costa Rica time.'}];
+    tip:'Burn in TAO to register one UID (hotkey) on subnet 120, over time. Line: value at the end of each hour; faint band: the hourly high-low range (the burn steps up after registrations and decays back toward the floor). Source: TaoMarketCap public API (subnet burn chart + current subnet snapshot), refreshed hourly into /reg-cost.json. Times in UTC time.'}];
   let doc=null;
 - const tiles=DEF.map(d=>{const s=document.createElement('section');s.id=d.id;s.className='site-panel k1-tile rc-tile';s.setAttribute('aria-labelledby',d.id+'-t');
 + const tiles=DEF.map(d=>{const s=document.getElementById(d.id)||document.createElement('section');/* pt1070u: adopt the shell in index.html */s.id=d.id;s.className='site-panel k1-tile rc-tile';s.setAttribute('aria-labelledby',d.id+'-t');
@@ -189,8 +189,8 @@ diff -ru -x curves.json -x '*.css' orig/regcost.js new/regcost.js
   new MutationObserver(()=>{if(tiles.some(t=>!t.isConnected)&&place())drawAll();}).observe(main,{childList:true});
   let rt;const re=()=>{clearTimeout(rt);rt=setTimeout(drawAll,150);};window.addEventListener('resize',re);window.addEventListener('affine:chart-resize',re);
 diff -ru -x curves.json -x '*.css' orig/timing.js new/timing.js
---- website/timing.js	2026-10-29 12:22:04.000000000 -0600
-+++ website/timing.js	2026-11-02 09:39:09.729353196 -0600
+--- website/timing.js	2026-10-29 18:22:04.000000000 +0000
++++ website/timing.js	2026-11-02 15:39:09.729353196 +0000
 @@ -14,7 +14,8 @@
   const PH=[['Open → seal','--incentive','epoch opened (previous epoch finalized) until the turn batch was sealed; under immediate seal this is the wait for the first ready K=1 batch'],['Prepare','--unchecked','seal until training started (an operator stall shows here)'],
    ['Train','--performance','training run'],['Wait for probe','--muted','training finished until the gate started probing the candidate (probe pod busy, e.g. the new head\'s re-probe)'],['Candidate probe','--accepted','gate probe of the candidate'],['Finalize','--axis','decision and publication']];
@@ -211,8 +211,8 @@ diff -ru -x curves.json -x '*.css' orig/timing.js new/timing.js
   load();setInterval(load,60000);
   new MutationObserver(()=>{if(!tile.isConnected&&place())draw();}).observe(main,{childList:true});
 diff -ru -x curves.json -x '*.css' orig/top.js new/top.js
---- website/top.js	2026-10-29 09:41:56.000000000 -0600
-+++ website/top.js	2026-11-02 09:39:09.729353196 -0600
+--- website/top.js	2026-10-29 15:41:56.000000000 +0000
++++ website/top.js	2026-11-02 15:39:09.729353196 +0000
 @@ -4,7 +4,7 @@
   const $=id=>document.getElementById(id),fin=n=>typeof n==='number'&&Number.isFinite(n);
   const utc=t=>new Date(t*1000).toLocaleString('en-GB',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit',timeZone:'UTC',hour12:false});
@@ -222,8 +222,8 @@ diff -ru -x curves.json -x '*.css' orig/top.js new/top.js
   async function prices(){
    const c=$('connection');
    try{const d=await j('/incentive-live.json'),p=d.incentive_prices||{};
---- /dev/null	2026-10-28 06:15:33.052915681 -0600
-+++ website/load.css	2026-11-02 09:39:45.157306483 -0600
+--- /dev/null	2026-10-28 12:15:33.052915681 +0000
++++ website/load.css	2026-11-02 15:39:45.157306483 +0000
 @@ -0,0 +1,34 @@
 +/* Load sequence (Jacob pt1070u 2026-11-02): every chart tile is in the HTML at its final size with its title and legend,
 +   the plot area shows faint placeholder gridlines + a subtle shimmer, and the data fades/draws in once (~450 ms) when it arrives.

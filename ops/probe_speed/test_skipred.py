@@ -7,7 +7,7 @@ LOG = []; GS.log = lambda **k: LOG.append(k); GS.clear_own_busy = lambda: None
 GS.LIFE = tmp / 'life'; (GS.LIFE / 'epochs' / '301').mkdir(parents=True); (GS.LIFE / 'epochs' / '301' / 'TRAINING-RESULT.json').write_text('{}')
 f = json.load(open('/home/const/subnet120-rewrite/state/root-audits/20261026-promotion-gate/state/PROMOTION-GATE.json')) if os.path.exists('/home/const/subnet120-rewrite/state/root-audits/20261026-promotion-gate/state/PROMOTION-GATE.json') else {}
 f = dict(GS.flag() or {}, **f)
-R = HO.Rounds(tmp / 'heldout', GS.wj, GS.rj, lambda **k: LOG.append(k), GS.cr); GS.ROUNDS = R
+R = HO.Rounds(tmp / 'heldout', GS.wj, GS.rj, lambda **k: LOG.append(k), GS.utc); GS.ROUNDS = R
 import gate_core as G
 H = 'a' * 64; C = 'b' * 64
 r = R.open(G, f, HO.cfg(f), H, 300, 'test'); rid = r['id']

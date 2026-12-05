@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""RA/20261102-12k-everywhere: lifecycle / site files for the 12,288-token output cap (Jacob 2026-11-02 18:48 CR "12 k should be everywhere").
+"""RA/20261102-12k-everywhere: lifecycle / site files for the 12,288-token output cap (Jacob 2026-11-03 00:48 UTC "12 k should be everywhere").
   ff_format.py   MAX_OUTPUT 8192 -> 12288 (incl. the appended EOS), MAX_CONTEXT 12288 -> 16384 (= the gate), LEGACY_CAP 8192: an output of
                  exactly 8192 tokens still counts as length-capped (8K-generated files queued before the switch stay valid and keep their
                  meaning; nothing that was valid becomes invalid).
@@ -14,7 +14,7 @@ def rep(t, old, new, name):
 t = (base / "ff_format.py").read_text()
 t = rep(t, "    a length-capped rollout (stop \"max_tokens\", no EOS); longer is invalid. prompt + output <= MAX_CONTEXT tokens.\n",
         "    a length-capped rollout (stop \"max_tokens\", no EOS); longer is invalid. prompt + output <= MAX_CONTEXT tokens.\n"
-        "  * 12K everywhere (RA/20261102-12k-everywhere, Jacob 2026-11-02 18:48 CR): MAX_OUTPUT 12288 (was 8192), MAX_CONTEXT 16384 (was 12288).\n"
+        "  * 12K everywhere (RA/20261102-12k-everywhere, Jacob 2026-11-03 00:48 UTC): MAX_OUTPUT 12288 (was 8192), MAX_CONTEXT 16384 (was 12288).\n"
         "    Transition: an output of exactly LEGACY_CAP (8192) tokens is still length-capped (an 8K-generated file queued before the switch);\n"
         "    every file valid before stays valid with the same EOS/capped meaning.\n", "ff_format doc")
 t = rep(t, "MAX_OUTPUT = 8192          # output tokens incl. the appended EOS\nMAX_CONTEXT = 12288        # prompt + output tokens\n",

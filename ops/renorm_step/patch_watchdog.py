@@ -8,14 +8,14 @@ def rep(old, new):
     if s.count(old) != 1: raise SystemExit('anchor: ' + old[:60])
     s = s.replace(old, new)
 rep('''Logs to activation/watchdog.log + PROGRESS.md."""''', '''Logs to activation/watchdog.log + PROGRESS.md.
-v8.3.3i (RA/20261031-renorm-step-live, Jacob 2026-10-31 07:00 CR): while RA/20261031-renorm-step-live/activation/ACTIVE.json names trainer
+v8.3.3i (RA/20261031-renorm-step-live, Jacob 2026-10-31 13:00 UTC): while RA/20261031-renorm-step-live/activation/ACTIVE.json names trainer
 v833i (until RS_UNTIL), every epoch >= its from_epoch is also checked and the TRAINER ONLY is reverted v833i -> v833h
 (MODE=revert activate_rs.sh FORCE=1; lifecycle/free-file untouched) on: training job failure (RECOVERY-REQUIRED) or a job running > JOB_LIMIT s,
 a non-finite loss / gradient norm / update norm, an update norm outside [RS_LO, RS_HI] x the v8.3.3h baseline (or update_norm_master off
 raw_update_norm by > 1%), a result not on the normgrad step, or tests/EIGHT-VS-ONE.json verdict "mismatch" (8-GPU turn vs 1-GPU replay).
 Any ff revert first reverts the trainer to v833h. The out-of-support token fraction is logged, never a revert or rejection reason."""''')
-rep('''cr = lambda: time.strftime('%H:%M:%S CR', time.gmtime(time.time() - 6 * 3600))
-''', '''cr = lambda: time.strftime('%H:%M:%S CR', time.gmtime(time.time() - 6 * 3600))
+rep('''utc = lambda: time.strftime('%H:%M:%S UTC', time.gmtime(time.time()))
+''', '''utc = lambda: time.strftime('%H:%M:%S UTC', time.gmtime(time.time()))
 RS = RA / '20261031-renorm-step-live'; RSA = RS / 'activation'
 RS_UNTIL = float(os.environ.get('RS_UNTIL', 0)); RS_BASE = float(os.environ.get('RS_BASE', 0.0224))   # v833h e330-e352: 0.02234-0.02257
 RS_LO, RS_HI = 0.5, 2.0
@@ -23,8 +23,8 @@ rs_seen = set()
 
 
 def rs_log(m):
-    open(RSA / 'watchdog.log', 'a').write(f'{cr()} {m}\\n')
-    open(RS / 'PROGRESS.md', 'a').write(f'- {cr()[:5]} CR: rs-watchdog: {m}\\n')
+    open(RSA / 'watchdog.log', 'a').write(f'{utc()} {m}\\n')
+    open(RS / 'PROGRESS.md', 'a').write(f'- {utc()[:5]} UTC: rs-watchdog: {m}\\n')
 
 
 def rs_active():
@@ -88,8 +88,8 @@ rep('''def revert(why, force=False):
         log(f'(ff window over) not reverting free-file: {why}', True); return
     log(f'REVERT ({why}) force={force}', True)
 ''')
-rep('''log(f'armed FROM=e{FROM} until {time.strftime("%H:%M CR", time.gmtime(UNTIL - 6 * 3600))}', True)''',
-    '''log(f'armed FROM=e{FROM} until {time.strftime("%H:%M CR", time.gmtime(UNTIL - 6 * 3600))}; v833i checks until {time.strftime("%H:%M CR", time.gmtime(RS_UNTIL - 6 * 3600))}', True)''')
+rep('''log(f'armed FROM=e{FROM} until {time.strftime("%H:%M UTC", time.gmtime(UNTIL))}', True)''',
+    '''log(f'armed FROM=e{FROM} until {time.strftime("%H:%M UTC", time.gmtime(UNTIL))}; v833i checks until {time.strftime("%H:%M UTC", time.gmtime(RS_UNTIL))}', True)''')
 rep('''while time.time() < UNTIL:
     time.sleep(30)
 ''', '''while time.time() < max(UNTIL, RS_UNTIL):

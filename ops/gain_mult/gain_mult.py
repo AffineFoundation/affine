@@ -39,8 +39,8 @@ def wj(p, obj, mode):
     os.chmod(tmp, mode); os.replace(tmp, p)
 
 
-def cr(ts=None):
-    return time.strftime('%Y-%m-%d %H:%M CR (UTC-6)', time.gmtime((ts or time.time()) - 6 * 3600))
+def utc(ts=None):
+    return time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(ts or time.time()))
 
 
 def regime_of(t, regimes):
@@ -130,14 +130,14 @@ def main():
     prev = rj(PRIV) or {}
     if gate_cap is not None and int(gate_cap) != int(last_cap):
         why = 'gate prior cap %s != last configured cap regime %s: kept the last state (add a cap_regimes entry to resume)' % (gate_cap, last_cap)
-        doc = dict(prev or dict(kings=[]), frozen=True, frozen_reason=why, checked_at=now, checked_at_cr=cr(now))
+        doc = dict(prev or dict(kings=[]), frozen=True, frozen_reason=why, checked_at=now, checked_at_utc=utc(now))
         rows, ref = doc.get('kings') or [], doc.get('reference') or {}
     else:
         rows, ref = compute(cfg)
-        doc = dict(frozen=False, kings=rows, reference=ref, checked_at=now, checked_at_cr=cr(now))
+        doc = dict(frozen=False, kings=rows, reference=ref, checked_at=now, checked_at_utc=utc(now))
     doc.update(version='sn120-king-gain-mult-v1', activation_epoch=cfg['activation_epoch'], params={k: cfg[k] for k in
-               ('lambda', 'min_shared', 'm_min', 'm_max', 'ref_window', 'se_mult')}, generated_at=now, generated_at_cr=cr(now))
-    pub = dict(version='sn120-king-gain-mult-public-v1', generated_at=now, generated_at_cr=cr(now), enabled=True,
+               ('lambda', 'min_shared', 'm_min', 'm_max', 'ref_window', 'se_mult')}, generated_at=now, generated_at_utc=utc(now))
+    pub = dict(version='sn120-king-gain-mult-public-v1', generated_at=now, enabled=True,
                activation_epoch=cfg['activation_epoch'], lambda_=cfg['lambda'], frozen=doc.get('frozen', False),
                rule=cfg['public_rule'],
                kings=[dict(epoch=r['epoch'], king=r['king'][:12], m=round(float(r['m']), 3), settled=bool(r['settled'])) for r in rows])
@@ -148,7 +148,7 @@ def main():
     wj(PRIV, doc, 0o600)
     wj(PUB, pub, 0o644)
     print(json.dumps(dict(event='gain_mult', kings=[(r['epoch'], round(r['m'], 3), r['settled'], r['n']) for r in rows],
-                          median=ref.get('median'), frozen=doc.get('frozen'), at_cr=cr(now))))
+                          median=ref.get('median'), frozen=doc.get('frozen'), at_utc=utc(now))))
 
 
 if __name__ == '__main__':

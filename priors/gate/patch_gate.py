@@ -7,8 +7,8 @@ import os, sys
 GS = [
     ("import heldout as HO\n",
      "import heldout as HO\nimport prior_gate as PG   # prior-v1 baseline (RA/20261101-baseline-switch): inert unless heldout.baseline == 'prior-v1'\n"),
-    ("ROUNDS = None   # heldout.Rounds, created lazily (needs wj/rj/log/cr below)\n",
-     "ROUNDS = None   # heldout.Rounds, created lazily (needs wj/rj/log/cr below)\ndef SVC(): return sys.modules[__name__]   # prior_gate calls back into this module\n"),
+    ("ROUNDS = None   # heldout.Rounds, created lazily (needs wj/rj/log/utc below)\n",
+     "ROUNDS = None   # heldout.Rounds, created lazily (needs wj/rj/log/utc below)\ndef SVC(): return sys.modules[__name__]   # prior_gate calls back into this module\n"),
     ("def ensure_heldout_sample(e, H, f, d, sp):\n",
      "def ensure_heldout_sample(e, H, f, d, sp):\n    _pg = PG.hook_sample(SVC(), e, H, f, d, sp)   # prior-v1 (PASS = old path)\n    if _pg is not PG.PASS: return _pg\n"),
     ("    d = EP / str(e); dp = d / 'DECISION.json'; c = HO.cfg(f); R = rounds(); rid = s['round_id']; r = R.get(rid)\n",

@@ -5,7 +5,7 @@
 set -euo pipefail; umask 077
 D=/home/const/subnet120-rewrite/state/root-audits/20261030-probe-speed
 PP(){ ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 -o UserKnownHostsFile='<PROBE_POD_KNOWN_HOSTS>' -p '<PROBE_POD_SSH_PORT>' 'root@<PROBE_POD_HOST>' "$@"; }
-prog(){ echo "- $(TZ=America/Costa_Rica date "+%H:%M CR"): activate_ps3 ${MODE:-switch}: $*" >> $D/PROGRESS.md; }
+prog(){ echo "- $(TZ=UTC date "+%H:%M UTC"): activate_ps3 ${MODE:-switch}: $*" >> $D/PROGRESS.md; }
 A=/root/affine-env-probe
 if [[ ${MODE:-switch} == revert ]]; then
   PP "set -e; cp -p $A/probe_worker.py.bak-pre-ps3 $A/probe_worker.py; echo '{\"on\": false}' > $A/GRADE-SETUP-ONCE.json; sha256sum $A/probe_worker.py | cut -c1-16"

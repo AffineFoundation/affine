@@ -4,7 +4,7 @@
    selection is prepared by ff_trainer.prepare (miner rewards used as given, any number of rollouts per group);
    v8211_batched._layout uses each rollout's reward and its group's own size (identical numbers for native groups).
  
-+v8.3.3i = v8.3.3h + optional engine.sgd_direction normgrad + engine.support_renorm (Allan; Jacob 2026-10-31 07:00 CR).
++v8.3.3i = v8.3.3h + optional engine.sgd_direction normgrad + engine.support_renorm (Allan; Jacob 2026-10-31 13:00 UTC).
  v8.3.3f = v8.3.3 + optional engine.sgd_fp32_master (persistent fp32 head master, see FP32_KEYS). Jacob t831u 2026-10-30.
  v8.3.3g = v8.3.3f + execution-only speedups (Jacob pt841u/t847u 2026-10-30, RA/20261030-trainer-speed): same update math and bytes;
    parallel+memoized checkpoint sha256 (v83_dp.install_fast_hash), helper ranks preload KL ref + actor at start, fp32 digests
@@ -12,7 +12,7 @@
      return on
  
  
-+# v8.3.3i (RA/20261031-renorm-step-live; Jacob 2026-10-31 07:00 CR; Allan catoneone/sn120-k1-fixes@230b111). OPTIONAL engine keys;
++# v8.3.3i (RA/20261031-renorm-step-live; Jacob 2026-10-31 13:00 UTC; Allan catoneone/sn120-k1-fixes@230b111). OPTIONAL engine keys;
 +# absent = exact v8.3.3h behaviour.
 +#  sgd_direction 'normgrad' (fresh-adam + sgd_fp32_master only): every tensor keeps the norm of today's capped fresh-AdamW step
 +#     (d_t, r_t, s exactly as fresh-adam, computed from the fp32 head master M_H), only the direction changes from ~sign(g_t) to g_t/||g_t||:

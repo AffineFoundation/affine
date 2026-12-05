@@ -111,11 +111,11 @@ def restore_tick(now=None):
         if e != N or r.get("head") != H or (ed / "TRAINING-JOB.json").exists():
             if s.get("bg") and _pid_alive(s["bg"]["pid"], "restore"):
                 out[e] = "restoring(obsolete-wait)"; continue
-            s.update(state="obsolete", why="current moved (N=%s head=%s) or job exists" % (N, str(H)[:8]), at_cr=cr()); wj(sp, s)
+            s.update(state="obsolete", why="current moved (N=%s head=%s) or job exists" % (N, str(H)[:8]), at_utc=utc()); wj(sp, s)
             ev(event="restore_obsolete", epoch=e); out[e] = "obsolete"; continue
         at = rj(LST / "TRAINER-AT.json") or {}
         if at.get("head") == H:
-            s.update(state="done", note="trainer already on H", at_cr=cr()); wj(sp, s); out[e] = "done(already)"; continue
+            s.update(state="done", note="trainer already on H", at_utc=utc()); wj(sp, s); out[e] = "done(already)"; continue
         bg = s.get("bg")
         if bg:
             if _pid_alive(bg["pid"], "restore") and now - bg["at"] < RESTORE_TIMEOUT_S:
@@ -126,14 +126,14 @@ def restore_tick(now=None):
             rc = None
             try: rc = int(Path(bg["rcf"]).read_text().strip())
             except Exception: pass
-            s["attempts"].append(dict(n=bg["n"], rc=rc, seconds=round(now - bg["at"], 1), at_cr=cr()))
+            s["attempts"].append(dict(n=bg["n"], rc=rc, seconds=round(now - bg["at"], 1), at_utc=utc()))
             s.pop("bg")
             if rc == 0:
-                wj(LST / "TRAINER-AT.json", dict(head=H, epoch=e, why="restored", at=now, at_cr=cr()))
-                s.update(state="done", at_cr=cr()); wj(sp, s); ev(event="restore_done", epoch=e, head=H[:12]); out[e] = "done"; continue
+                wj(LST / "TRAINER-AT.json", dict(head=H, epoch=e, why="restored", at=now, at_utc=utc()))
+                s.update(state="done", at_utc=utc()); wj(sp, s); ev(event="restore_done", epoch=e, head=H[:12]); out[e] = "done"; continue
             ev(event="restore_failed", epoch=e, rc=rc, attempt=bg["n"])
             if len(s["attempts"]) >= RESTORE_MAX_ATTEMPTS:
-                s.update(state="failed", at_cr=cr()); wj(sp, s); out[e] = "failed"; continue
+                s.update(state="failed", at_utc=utc()); wj(sp, s); out[e] = "failed"; continue
             s["retry_at"] = now + RESTORE_BACKOFF_S; wj(sp, s); out[e] = "backoff"; continue
         if now < float(s.get("retry_at") or 0):
             out[e] = "backoff"; continue
@@ -144,8 +144,8 @@ def restore_tick(now=None):
             out[e] = "gate-restore-wait"; continue
         pc = pod_current()
         if pc == H:
-            wj(LST / "TRAINER-AT.json", dict(head=H, epoch=e, why="pod CURRENT already H", at=now, at_cr=cr()))
-            s.update(state="done", note="pod CURRENT already H (no restore needed)", at_cr=cr()); wj(sp, s)
+            wj(LST / "TRAINER-AT.json", dict(head=H, epoch=e, why="pod CURRENT already H", at=now, at_utc=utc()))
+            s.update(state="done", note="pod CURRENT already H (no restore needed)", at_utc=utc()); wj(sp, s)
             ev(event="restore_skip_pod_on_head", epoch=e, head=H[:12]); out[e] = "done(pod-on-H)"; continue
         # (a) keep the pod's freshly trained pending candidate before leaving it
         if at.get("why") == "trained" and at.get("head") and at["head"] != H:
@@ -161,7 +161,7 @@ def restore_tick(now=None):
         # (b) H restorable from the gate keep dir (stage our pe-keep copy there if needed)
         st = pod_keep("stage", H)
         if not st.get("ok"):
-            s.setdefault("stage_errors", []).append(dict(at_cr=cr(), err=st.get("error")))
+            s.setdefault("stage_errors", []).append(dict(at_utc=utc(), err=st.get("error")))
             if len(s["stage_errors"]) >= RESTORE_MAX_ATTEMPTS:
                 s.update(state="failed", why="no restorable keep for H"); wj(sp, s); out[e] = "failed(no-keep)"; continue
             s["retry_at"] = now + RESTORE_BACKOFF_S; wj(sp, s); out[e] = "stage-failed"; continue
@@ -285,12 +285,12 @@ def apply_tick():
                 wj(ap, dict(state="ready", epoch=item["epoch"], candidate=item["candidate"], base_head=item["training_head"],
                             green_at=item["green_at"], checkpoint=pend["checkpoint"], optimizer_step=pend["optimizer_step"],
                             checkpoint_authorization=pend["checkpoint_authorization"],
-                            publication_receipt_sha256=pend.get("publication_receipt_sha256"), kind="fresh", staleness=0, at_cr=cr()))
+                            publication_receipt_sha256=pend.get("publication_receipt_sha256"), kind="fresh", staleness=0, at_utc=utc()))
                 ev(event="apply_ready", epoch=item["epoch"], candidate=item["candidate"][:12])
             out["ready"] = item["epoch"]; break
         if kind == "merge":
             PA.mark(item["candidate"], state="merge_blocked", staleness=s,
-                            why="fresh-only phase 1 (Jacob 2026-11-07 07:27 CR Option B): stale GREEN credited/paid via K1, NOT applied until the trainer-signed merged publication is built")
+                            why="fresh-only phase 1 (Jacob 2026-11-07 13:27 UTC Option B): stale GREEN credited/paid via K1, NOT applied until the trainer-signed merged publication is built")
             ev(event="green_merge_blocked", epoch=item["epoch"], staleness=s); continue
         PA.record_stale(item, s); ev(event="green_stale_overflow", epoch=item["epoch"], staleness=s)
     return out

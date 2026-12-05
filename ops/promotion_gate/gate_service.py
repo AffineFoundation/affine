@@ -35,10 +35,10 @@ PROBE_SSH = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=ye
              '-o', 'UserKnownHostsFile=<PROBE_POD_KNOWN_HOSTS>', '-p', '<PROBE_POD_SSH_PORT>', 'root@<PROBE_POD_HOST>']   # [published copy: pod address redacted]
 if os.environ.get('HG_PROBE_SSH'): PROBE_SSH = json.loads(os.environ['HG_PROBE_SSH'])   # test pod only (e2e); live = the probe pod above
 NO_TRAINER = os.environ.get('HG_NO_TRAINER') == '1'   # e2e: never call the trainer pod (keep / early staging / delta / restore)
-ROUNDS = None   # heldout.Rounds, created lazily (needs wj/rj/log/cr below)
+ROUNDS = None   # heldout.Rounds, created lazily (needs wj/rj/log/utc below)
 REPLAY_T0 = {}   # e2e replay of historical epochs only: {epoch: t} replaces the TRAINING-RESULT mtime (empty on the live path)
 RSSH = '/home/const/subnet120-rewrite/state/root-audits/20261026-rollback-189de412/scripts/rssh.sh'
-# Epoch-time pass (Jacob t696u 2026-10-26 19:35 CR): operator toggles, read every tick; absent/false = original behaviour.
+# Epoch-time pass (Jacob t696u 2026-10-27 01:35 UTC): operator toggles, read every tick; absent/false = original behaviour.
 #   delta: materialize C on the probe pod from H + XOR delta streamed from the trainer pod (R2 fetch stays the fallback)
 #   early: stage (fetch/serve/run) C as soon as the trainer has STAGED it; the DECISION still waits for the lifecycle's
 #          TRAINING-RESULT and requires its candidate id + file hashes to equal the staged ones (else start over).
@@ -67,17 +67,42 @@ DEFAULT_FLAG = dict(enabled=False, shadow=True, sample_size=1000, z_min=-1.0, ca
                     red_credit='zero', pool=7496, env='affine_math', h_wait_seconds=2400, gmu='0.9', fetch_threads=32)
 
 
-def cr(ts=None):
+def utc(ts=None):
     ts = time.time() if ts is None else ts
-    return time.strftime('%Y-%m-%d %H:%M:%S CR (UTC-6)', time.gmtime(ts - 6 * 3600))
+    return time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(ts))
 
 
 def log(**kw):
-    kw['at'] = round(time.time(), 1); kw['at_cr'] = cr(kw['at']); print(json.dumps(kw, default=str), flush=True)
+    kw['at'] = round(time.time(), 1); kw['at_utc'] = utc(kw['at']); print(json.dumps(kw, default=str), flush=True)
+
+
+def public_json(value):
+    if isinstance(value, dict):
+        out = {k: public_json(v) for k, v in value.items() if not str(k).endswith(('_cr', '_at_utc'))}
+        for k, v in value.items():
+            if str(k).endswith(('_at_cr', '_at_utc')):
+                base = str(k).rsplit('_', 1)[0]
+                if base not in value:
+                    out[base] = public_json(v)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [public_json(v) for v in value]
+    if isinstance(value, str):
+        import re
+        from datetime import datetime, timedelta, timezone
+        m = re.fullmatch(r'(\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?::\d{2})?)(?: CR(?: \(UTC-6\))?| UTC)', value)
+        if m:
+            return int(datetime.fromisoformat(m[1]).replace(tzinfo=timezone(timedelta(hours=-6)) if value.endswith(' CR') or ' CR ' in value else timezone.utc).timestamp())
+    return value
 
 
 def wj(path, obj, mode=0o600):
-    path = Path(path); path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path = Path(path)
+    try: path.relative_to(SITE)
+    except ValueError: pass
+    else:
+        if mode & 0o044: obj = public_json(obj)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     t = path.with_name('.' + path.name + '.tmp'); fd = os.open(t, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
     with os.fdopen(fd, 'w') as f: f.write(json.dumps(obj, indent=1, sort_keys=True) + '\n')
     os.chmod(t, mode); os.replace(t, path)
@@ -116,7 +141,7 @@ def podctl_swap(C, gmu, timeout=960):
 
 
 def busy(on, **info):
-    if on: wj(BUSY, dict(at=time.time(), at_cr=cr(), **info), 0o644)
+    if on: wj(BUSY, dict(at=time.time(), at_utc=utc(), **info), 0o644)
     else:
         try: BUSY.unlink()
         except FileNotFoundError: pass
@@ -178,7 +203,7 @@ def ensure_h_probe(e, s, f, kp):
                 standing_cover(dict(id=s['standing_id'], indices=s['indices']), s['head']) >= opts()['standing_min_cover']:
             wj(hp, dict(head=s['head'], per_task=c['per_task'], k=c['k'], seeded=c['seeded'], tasks=len(s['indices']),
                         reused=True, reused_from_epoch=c.get('epoch'), reused_source=c['source'], standing_id=s['standing_id'],
-                        run_s=0.0, serve_s=0.0, fetch_s=0.0, done_at=time.time(), done_at_cr=cr()))
+                        run_s=0.0, serve_s=0.0, fetch_s=0.0, done_at=time.time(), done_at_utc=utc()))
             log(event='k1_head_probe_reused', epoch=e, head=s['head'][:12], id=s['standing_id'], from_epoch=c.get('epoch'), source=c.get('source'))
             return {int(k): v for k, v in c['per_task'].items()}
     H = s['head']; htp = d / 'H-TIMELINE.json'; htl = rj(htp) or dict(candidate=H, files=ckpt_files(H), k=kp['k'], seeded=kp['seeded'], start=time.time())
@@ -196,7 +221,7 @@ def ensure_h_probe(e, s, f, kp):
     wj(hp, dict(head=H, per_task=pt, k=kp['k'], seeded=kp['seeded'], wall=res.get('wall_seconds'), partial=res.get('partial'),
                 tasks=len(s['indices']), run_s=round(htl['run_done'] - htl.get('run_start', htl['run_done']), 1),
                 serve_s=round(htl.get('served', 0) - htl.get('serve_start', htl.get('served', 0)), 1),
-                fetch_s=round(htl.get('fetched', 0) - htl.get('fetch_start', htl.get('fetched', 0)), 1), done_at=time.time(), done_at_cr=cr()))
+                fetch_s=round(htl.get('fetched', 0) - htl.get('fetch_start', htl.get('fetched', 0)), 1), done_at=time.time(), done_at_utc=utc()))
     log(event='k1_head_probe_done', epoch=e, head=H[:12], tasks=len(pt), k=kp['k'], seeded=kp['seeded'], run_s=round(htl['run_done'] - htl.get('run_start', htl['run_done']), 1))
     if s.get('standing'): standing_cache_put(s['standing_id'], H, pt, e, 'head-probe', kp, res.get('partial'))
     return pt
@@ -246,18 +271,18 @@ def standing_cover(ss, H):
 def standing_new(f, reason, old=None):
     seed = os.urandom(32).hex(); idx = G.draw_sample(seed, int(f['pool']), int(f['sample_size']))
     sid = 's' + time.strftime('%Y%m%dT%H%M%SZ', time.gmtime()) + '-' + hashlib.sha256(seed.encode()).hexdigest()[:8]
-    ss = dict(version=G.VERSION, id=sid, seed=seed, indices=idx, drawn_at=time.time(), drawn_at_cr=cr(),
+    ss = dict(version=G.VERSION, id=sid, seed=seed, indices=idx, drawn_at=time.time(), drawn_at_utc=utc(),
               commitment=G.sample_commitment(seed, idx), reason=reason, rotated_from=(old or {}).get('id'))
     (STD / sid).mkdir(parents=True, exist_ok=True)
     wj(STD / sid / 'SAMPLE.private.json', ss, 0o600)
     if old:
-        wj(STD / old['id'] / 'ROTATED.json', dict(id=old['id'], rotated_at=time.time(), rotated_at_cr=cr(), successor=sid, reason=reason), 0o644)
+        wj(STD / old['id'] / 'ROTATED.json', dict(id=old['id'], rotated_at=time.time(), rotated_at_utc=utc(), successor=sid, reason=reason), 0o644)
     wj(STD / 'CURRENT.private.json', ss, 0o600)
     log(event='standing_sample_drawn', id=sid, reason=reason, rotated_from=(old or {}).get('id'))
     return ss
 
 
-HEAD_BASELINE_SOURCES = ('head-probe',)   # permanent guard (Jacob 2026-10-29 18:03 CR, bias e226-e235): a candidate's own probe is never a head baseline
+HEAD_BASELINE_SOURCES = ('head-probe',)   # permanent guard (Jacob 2026-10-30 00:03 UTC, bias e226-e235): a candidate's own probe is never a head baseline
 
 
 def standing_cache_put(sid, H, pt, e, source, kp, partial):
@@ -265,7 +290,7 @@ def standing_cache_put(sid, H, pt, e, source, kp, partial):
         log(event='head_baseline_guard', action='refused-cache', id=sid, head=H[:12], epoch=e, source=source); return False
     if partial or not pt or not (kp and kp.get('seeded')): return False
     wj(standing_cache_path(sid, H), dict(head=H, per_task={str(k): v for k, v in pt.items()}, epoch=e, source=source,
-                                         k=kp['k'], seeded=True, cached_at=time.time(), cached_at_cr=cr()), 0o600)
+                                         k=kp['k'], seeded=True, cached_at=time.time(), cached_at_utc=utc()), 0o600)
     log(event='standing_head_probe_cached', id=sid, head=H[:12], epoch=e, source=source, tasks=len(pt))
     return True
 
@@ -279,12 +304,12 @@ def ensure_standing_sample(e, H, f, d, sp):
     elif standing_cover(ss, H) < o['standing_min_cover'] and (STD / ss['id'] / 'USED.json').exists():
         ss = standing_new(f, 'head %s must be re-probed' % H[:12], ss)   # rotate whenever the head is re-probed anyway
     if not (STD / ss['id'] / 'USED.json').exists():
-        wj(STD / ss['id'] / 'USED.json', dict(id=ss['id'], first_epoch=e, first_head=H, at_cr=cr()), 0o644)
+        wj(STD / ss['id'] / 'USED.json', dict(id=ss['id'], first_epoch=e, first_head=H, at_utc=utc()), 0o644)
     s = dict(version=G.VERSION, epoch=e, head=H, seed=ss['seed'], indices=ss['indices'], drawn_at=ss['drawn_at'],
-             drawn_at_cr=ss['drawn_at_cr'], standing=True, standing_id=ss['id'])
+             drawn_at_utc=ss.get('drawn_at_utc', ss.get('drawn_at_cr')), standing=True, standing_id=ss['id'])
     wj(sp, s, 0o600)
     wj(d / 'COMMIT.json', dict(version=G.VERSION, epoch=e, head=H, sample_size=len(ss['indices']), commitment=ss['commitment'],
-                               drawn_at=ss['drawn_at'], drawn_at_cr=ss['drawn_at_cr'], standing_id=ss['id'],
+                               drawn_at=ss['drawn_at'], drawn_at_utc=ss.get('drawn_at_utc', ss.get('drawn_at_cr')), standing_id=ss['id'],
                                rule='commitment = sha256(version|seed|comma-joined sorted indices) of the STANDING private sample '
                                     '(reused across turns so the head probe can be reused after RED; rotated every 24 h or when the head '
                                     'must be re-probed). Seed and sample task ids are revealed after rotation at '
@@ -301,10 +326,10 @@ def ensure_sample(e, H, f):
     if opts()['standing']:
         return ensure_standing_sample(e, H, f, d, sp)
     seed = os.urandom(32).hex(); idx = G.draw_sample(seed, int(f['pool']), int(f['sample_size']))
-    s = dict(version=G.VERSION, epoch=e, head=H, seed=seed, indices=idx, drawn_at=time.time(), drawn_at_cr=cr())
+    s = dict(version=G.VERSION, epoch=e, head=H, seed=seed, indices=idx, drawn_at=time.time(), drawn_at_utc=utc())
     wj(sp, s, 0o600)
     wj(d / 'COMMIT.json', dict(version=G.VERSION, epoch=e, head=H, sample_size=len(idx), commitment=G.sample_commitment(seed, idx),
-                               drawn_at=s['drawn_at'], drawn_at_cr=s['drawn_at_cr'],
+                               drawn_at=s['drawn_at'], drawn_at_utc=s['drawn_at_utc'],
                                rule='commitment = sha256(version|seed|comma-joined sorted indices); seed and sample task ids are revealed after DECISION.json at https://affine.io/gate/reveal/<epoch>.json'), 0o644)
     log(event='sample_drawn', epoch=e, head=H[:12], n=len(idx))
     return s
@@ -319,7 +344,7 @@ def ensure_keep(e, H):
     rc, out, err = trainer_pod('python3 /workspace/affine-mimo-trainer-prod/private/promotion-gate/trainer_keep.py keep %s' % H, timeout=900)
     try: res = json.loads(out.strip().splitlines()[-1])
     except Exception: res = dict(ok=False, error=(err or out)[-300:])
-    res.update(rc=rc, tried_at=time.time(), tried_at_cr=cr(), epoch=e)
+    res.update(rc=rc, tried_at=time.time(), tried_at_utc=utc(), epoch=e)
     wj(kp, res); log(event='trainer_keep', epoch=e, head=H[:12], ok=res.get('ok'), info=str(res)[:300])
     return res
 
@@ -341,7 +366,7 @@ def early_candidate(e, H):
     try: k = json.loads(out.strip().splitlines()[-1])
     except Exception: k = {}
     if rc != 0 or not k.get('id') or k.get('input') != H or type(k.get('files')) is not dict: return None
-    k['seen_at'] = time.time(); k['seen_at_cr'] = cr(); wj(ep, k)
+    k['seen_at'] = time.time(); k['seen_at_utc'] = utc(); wj(ep, k)
     log(event='gate_early_candidate', epoch=e, head=H[:12], candidate=k['id'][:12], gen=k.get('gen'), state=k.get('state'))
     return k
 
@@ -509,7 +534,7 @@ def run_candidate(e, C, tasks, seed, f, tl, kp=None, side='C', pseed=None):
 # ---------------- held-out rounds (heldout.py; Jacob pt808u 2026-10-30, steps 1-3) ----------------
 def rounds():
     global ROUNDS
-    if ROUNDS is None: ROUNDS = HO.Rounds(ST / 'heldout', wj, rj, log, cr)
+    if ROUNDS is None: ROUNDS = HO.Rounds(ST / 'heldout', wj, rj, log, utc)
     return ROUNDS
 
 
@@ -526,10 +551,10 @@ def ensure_heldout_sample(e, H, f, d, sp):
         prev = R.get(R.all_ids()[-1]) if R.all_ids() else None
         r = R.open(G, f, c, H, e, 'first round' if not prev else 'new head %s' % H[:12], prev)
     s = dict(version=G.VERSION, epoch=e, head=H, seed=r['seed'], indices=r['indices'], drawn_at=r['opened_at'],
-             drawn_at_cr=r['opened_at_cr'], heldout=True, round_id=r['id'])
+             drawn_at_utc=r.get('opened_at_utc', r.get('opened_at_cr')), heldout=True, round_id=r['id'])
     wj(sp, s, 0o600)
     wj(d / 'COMMIT.json', dict(version=G.VERSION, epoch=e, head=H, sample_size=len(r['indices']), commitment=r['commitment'],
-                               drawn_at=r['opened_at'], drawn_at_cr=r['opened_at_cr'], heldout_round=r['id'],
+                               drawn_at=r['opened_at'], drawn_at_utc=r.get('opened_at_utc', r.get('opened_at_cr')), heldout_round=r['id'],
                                rule='HELD-OUT ROUND %s: commitment = sha256(version|seed|comma-joined sorted indices) of the round\'s secret '
                                     'set (one set per head; reused by every turn of the round). Seed, task ids and all per-task grades of the '
                                     'round are revealed when the round closes (GREEN or head change) at https://affine.io/gate/heldout/<round>.json '
@@ -571,7 +596,7 @@ def ensure_round_baseline(e, r, f):
     if isinstance(cur, dict) and cur.get('who') and time.time() - float(cur.get('at', 0)) < 180:
         return 'waiting-pod(%s)' % cur.get('who')
     btp = bd / 'BASELINE-TIMELINE.json'
-    btl = rj(btp) or dict(candidate=H, head=H, files=ckpt_files(H), start=time.time(), start_cr=cr(), blocks={})
+    btl = rj(btp) or dict(candidate=H, head=H, files=ckpt_files(H), start=time.time(), start_utc=utc(), blocks={})
     busy(True, epoch=e, candidate=H, stage='heldout-baseline', round=rid)
     stage = fetch_and_serve(H, f, btl, None); wj(btp, btl)
     if stage != 'ready': return 'baseline-' + stage
@@ -631,11 +656,11 @@ def ensure_round_baseline(e, r, f):
                          serve_s=round(btl.get('served', btl['start']) - btl.get('serve_start', btl.get('served', btl['start'])), 1),
                          blocks={k: dict(run_s=round(v['done'] - v['start'], 1) if v.get('start') else None, wall=v.get('wall'))
                                  for k, v in btl['blocks'].items()}),
-             done_at=btl['done'], done_at_cr=cr(btl['done']))
+             done_at=btl['done'], done_at_utc=utc(btl['done']))
     b['settings_hash'] = HO.settings_hash(b['settings'])
     wj(btp, btl); wj(bd / 'BASELINE.private.json', b, 0o600)
     wj(bd / 'SETTINGS.json', dict(round=rid, settings=b['settings'], settings_hash=b['settings_hash'], kept_tasks=len(kept),
-                                  rollouts_per_task_p=b['rollouts_per_task'], at_cr=cr()), 0o644)
+                                  rollouts_per_task_p=b['rollouts_per_task'], at_utc=utc()), 0o644)
     log(event='heldout_baseline_done', round=rid, head=H[:12], tasks=len(merged), head_pass=round(hp, 4), total_s=b['timing']['total_s'])
     return merged
 
@@ -645,7 +670,7 @@ def heldout_fail_closed(e, s, cand, f, why):
     dec = dict(version=G.VERSION, epoch=e, head=s['head'], candidate=cand['id'], decision='red', mode=mode(f),
                reasons=['heldout fail-closed: %s' % why], evaluated=dict(z=None, c_cap_rate=None, delta=None),
                z_min=float(c['bar_z']), z_inclusive=bool(c['z_inclusive']), cap_max=float(f['cap_max']), min_tasks=int(f['min_tasks']),
-               decided_at=time.time(), decided_at_cr=cr(), red_credit=f.get('red_credit', 'zero'),
+               decided_at=time.time(), decided_at_utc=utc(), red_credit=f.get('red_credit', 'zero'),
                commitment=(rj(d / 'COMMIT.json') or {}).get('commitment'), heldout=dict(round_id=s['round_id'], fail_closed=True))
     wj(d / 'DECISION.json', dec, 0o600); rounds().turn_add(s['round_id'], dict(epoch=e, candidate=cand['id'], decision='red', fail_closed=why, at=time.time()))
     log(event='heldout_fail_closed', epoch=e, candidate=cand['id'][:12], why=why)
@@ -662,7 +687,7 @@ def skip_red(e, head, C, f, why, rid=None):
     dec = dict(version=G.VERSION, epoch=e, head=head, candidate=C, decision='red', mode=mode(f),
                reasons=['%s -> red (not judged, no promotion)' % why], evaluated=dict(z=None, c_cap_rate=None, delta=None),
                z_min=float(c['bar_z']), z_inclusive=bool(c['z_inclusive']), cap_max=float(f['cap_max']), min_tasks=int(f['min_tasks']),
-               decided_at=time.time(), decided_at_cr=cr(), red_credit=f.get('red_credit', 'zero'),
+               decided_at=time.time(), decided_at_utc=utc(), red_credit=f.get('red_credit', 'zero'),
                commitment=(rj(d / 'COMMIT.json') or {}).get('commitment'), not_judged=True)
     if rid: dec['heldout'] = dict(round_id=rid, not_judged=True)
     wj(d / 'DECISION.json', dec, 0o600)
@@ -735,12 +760,12 @@ def process_heldout_epoch(e, s, f):
                                         plan_seed=tl.get('plan_seed') or pseed, k=kp['k'], heldout_round=rid))
     wj(d / 'H-PROBE.private.json', dict(head=H, per_task=b['per_task'], k=b['rollouts_per_task'], seeded=True, source='heldout-round-baseline',
                                         heldout_round=rid, plan_seeds=b['plan_seeds'], tasks=b['tasks'], run_s=0.0, serve_s=0.0, fetch_s=0.0,
-                                        baseline_done_at_cr=b['done_at_cr']))
+                                        baseline_done_at_utc=b.get('done_at_utc', b.get('done_at_cr'))))
     dec = HO.score_ivw(sel, bl, cpt, kept, batch, env=f['env'], bar_z=float(c['bar_z']), z_inclusive=bool(c['z_inclusive']),
                        cap_max=float(f['cap_max']), min_kept=int(c['min_kept']), set_size=len(s['indices']),
                        sigma_run=max(float(c['sigma_run']), float(bfull.get('sigma_run_est') or 0.0)), n_p_blocks=int(r['blocks']) - 1)
     dec['version'] = G.VERSION
-    dec.update(epoch=e, head=H, candidate=C, mode=mode(f), decided_at=time.time(), decided_at_cr=cr(),
+    dec.update(epoch=e, head=H, candidate=C, mode=mode(f), decided_at=time.time(), decided_at_utc=utc(),
                batch_tasks=len(batch), h_cover=cover, early_staged=bool(tl.get('early')), delta_rc=tl.get('delta_rc'),
                timing=dict(result_to_decision_s=round(time.time() - tl['result_mtime'], 1),
                            h_wait_s=round(tl['h_ready'] - tl['result_seen'], 1),
@@ -752,7 +777,7 @@ def process_heldout_epoch(e, s, f):
                           common_random_numbers=True, crn='candidate request seeds = baseline block 1 request seeds (same plan seed)',
                           h_run_s=0.0, h_serve_s=0.0, h_fetch_s=0.0),
                heldout=dict(round_id=rid, set_size=len(s['indices']), bar_z=float(c['bar_z']), z_inclusive=bool(c['z_inclusive']),
-                            baseline_rollouts_per_task=b['rollouts_per_task'], k_cand=kp['k'], baseline_done_at_cr=b['done_at_cr'],
+                            baseline_rollouts_per_task=b['rollouts_per_task'], k_cand=kp['k'], baseline_done_at_utc=b.get('done_at_utc', b.get('done_at_cr')),
                             scoring='ivw-v2', settings_hash=b.get('settings_hash')))
     pub, priv = HO.redact_decision(dec)
     wj(tlp, tl); wj(d / 'EVALUATED.private.json', priv, 0o600); wj(dp, pub, 0o600)
@@ -769,6 +794,7 @@ _HO_FORBID_OPEN = ('"seed"', '"indices"', '"per_task"', '"sample_indices"', '"he
 
 
 def _ho_write_public(path, doc, open_round):
+    doc = public_json(doc)
     data = json.dumps(doc, indent=1, sort_keys=True)
     if open_round:
         for bad in _HO_FORBID_OPEN:
@@ -794,7 +820,7 @@ def heldout_publish():
         r = R.get(rid); closed = rj(R.d(rid) / 'CLOSED.json'); b = R.baseline(rid); turns = R.turns(rid)
         pubc = R.public_commit(r)
         row = dict(pubc, status=('closed' if closed else 'open'), closed=closed,
-                   baseline=dict(pubc['baseline'], done=bool(b), done_at_cr=(b or {}).get('done_at_cr'), head_pass_on_kept=(b or {}).get('head_pass'),
+                   baseline=dict(pubc['baseline'], done=bool(b), done_at=(b or {}).get('done_at'), head_pass_on_kept=(b or {}).get('head_pass'),
                                  kept_tasks=len((b or {}).get('kept') or []) or None, scoring=(b or {}).get('scoring'),
                                  frozen_settings=(b or {}).get('settings'), settings_hash=(b or {}).get('settings_hash')),
                    turns=[dict(epoch=t.get('epoch'), candidate=t.get('candidate'), decision=t.get('decision'), z=t.get('z')) for t in turns],
@@ -840,7 +866,7 @@ def heldout_publish():
         try: (out / 'current.json').unlink()
         except FileNotFoundError: pass
     idx = [{k: v for k, v in row.items() if k != 'turns'} | dict(turns=len(row['turns'])) for row in rows]
-    _ho_write_public(out / 'index.json', dict(schema=HO.SCHEMA + '-index', updated_at_cr=cr(), current=(R.current() or {}).get('id'),
+    _ho_write_public(out / 'index.json', dict(schema=HO.SCHEMA + '-index', updated_at=time.time(), current=(R.current() or {}).get('id'),
                                               rounds=idx[-200:]), True)
 
 
@@ -927,7 +953,7 @@ def process_epoch(e, f):
         os.replace(d / 'H-PROBE.private.json', d / ('H-PROBE.refused-%d.private.json' % int(time.time()))); busy(False); return 'head-baseline-refused'
     dec = G.decide(hpt, cpt, s['indices'], batch, z_min=float(f['z_min']), cap_max=float(f['cap_max']), min_tasks=int(f['min_tasks']),
                    z_inclusive=bool(f.get('z_inclusive')))
-    dec.update(epoch=e, head=H, candidate=C, mode=mode(f), decided_at=time.time(), decided_at_cr=cr(),
+    dec.update(epoch=e, head=H, candidate=C, mode=mode(f), decided_at=time.time(), decided_at_utc=utc(),
                batch_tasks=len(batch), h_cover=cover,
                early_staged=bool(tl.get('early')), delta_rc=tl.get('delta_rc'),
                timing=dict(result_to_decision_s=round(time.time() - tl['result_mtime'], 1),
@@ -982,7 +1008,7 @@ def ensure_restore(e, f):
         except Exception: tail = ''
         att.pop('bg'); wj(lp, att); ok = rc == 0
         log(event='trainer_restore_done', epoch=e, ok=ok, rc=rc, background=True, seconds=round(time.time() - bg['at'], 1), tail=tail)
-        if ok: wj(d / 'TRAINER-RESTORED.json', dict(epoch=e, head=dec['head'], at=time.time(), at_cr=cr(), background=True), 0o644)
+        if ok: wj(d / 'TRAINER-RESTORED.json', dict(epoch=e, head=dec['head'], at=time.time(), at_utc=utc(), background=True), 0o644)
         return 'restored' if ok else 'restore-failed'
     if time.time() - att['last'] < 90: return 'restore-backoff'
     if opts()['restore_bg']:
@@ -1003,7 +1029,7 @@ def ensure_restore(e, f):
     p = subprocess.run(['bash', str(V / 'code' / 'trainer_restore.sh'), dec['head'], str(e)], capture_output=True, text=True, timeout=2400)
     ok = p.returncode == 0
     log(event='trainer_restore_done', epoch=e, ok=ok, tail=(p.stdout + p.stderr)[-600:])
-    if ok: wj(d / 'TRAINER-RESTORED.json', dict(epoch=e, head=dec['head'], at=time.time(), at_cr=cr()), 0o644)
+    if ok: wj(d / 'TRAINER-RESTORED.json', dict(epoch=e, head=dec['head'], at=time.time(), at_utc=utc()), 0o644)
     return 'restored' if ok else 'restore-failed'
 
 
@@ -1016,17 +1042,17 @@ def publish(cur_epoch, lag=2):
         if not d.name.isdigit(): continue
         e = int(d.name); c = rj(d / 'COMMIT.json')
         if not c: continue
-        ent = dict(epoch=e, head=c['head'], sample_size=c['sample_size'], commitment=c['commitment'], drawn_at_cr=c['drawn_at_cr'])
+        ent = dict(epoch=e, head=c['head'], sample_size=c['sample_size'], commitment=c['commitment'], drawn_at=c.get('drawn_at'))
         if c.get('heldout_round'): ent['heldout_round'] = c['heldout_round']
         dec = rj(d / 'DECISION.json')
         if dec:
             ev = dec.get('evaluated') or {}
-            ent.update(candidate=dec.get('candidate'), decision=dec.get('decision'), mode=dec.get('mode'), decided_at_cr=dec.get('decided_at_cr'),
+            ent.update(candidate=dec.get('candidate'), decision=dec.get('decision'), mode=dec.get('mode'), decided_at=dec.get('decided_at'),
                        paired_tasks=ev.get('n'), head_pass=ev.get('h_pass'), candidate_pass=ev.get('c_pass'), paired_z=ev.get('z'),
                        candidate_cap_rate=ev.get('c_cap_rate'), reasons=dec.get('reasons'), batch_tasks_dropped=dec.get('batch_overlap'))
         # Before DECISION.json only the commitment is public; afterwards the k1 transparency sidecar reveals seed, ids and grades (/gate/reveal/).
         entries.append(ent)
-    wj(SITE / 'index.json', dict(version=G.VERSION, updated_at_cr=cr(), sample_ids_published=('after-rotation (standing sample)' if opts()['standing'] else 'after-decision'),
+    wj(SITE / 'index.json', dict(version=G.VERSION, updated_at=time.time(), sample_ids_published=('after-rotation (standing sample)' if opts()['standing'] else 'after-decision'),
         standing_sample=('From the first epoch whose COMMIT.json carries standing_id: one PRIVATE standing sample is reused across turns, so after a RED the '
                          'head is not re-probed (its cached probe is reused) and a promoted candidate\'s own probe on that sample (same CRN plan seed) '
                          'becomes the new head probe. The standing sample is rotated every 24 h or whenever the head must be re-probed anyway '
@@ -1062,7 +1088,7 @@ def tick():
     if not any_busy: clear_own_busy()
     try: publish(N)
     except Exception as ex: log(event='publish_error', error=str(ex)[:200])
-    wj(ST / 'status.json', dict(at_cr=cr(), mode=m, epoch=N, head=H, state=out), 0o644)
+    wj(ST / 'status.json', dict(at_utc=utc(), mode=m, epoch=N, head=H, state=out), 0o644)
     return out
 
 

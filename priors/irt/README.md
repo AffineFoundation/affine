@@ -1,4 +1,4 @@
-# irt-info: IRT information-weighted baseline draw (live from 2026-11-02 10:31 CR)
+# irt-info: IRT information-weighted baseline draw (live from 2026-11-02 16:31 UTC)
 
 The gate's per-round baseline draw (prior-v1 rounds, `priors/gate/prior_gate.py`) can weight tasks two ways, set by
 `heldout.prior_v1.weighting` in the gate flag and frozen into each round when it opens:
@@ -19,7 +19,7 @@ where the ~500 tasks go (and so the SE).
 - Fit (`fit.py ab 1.0 4 chain`): MAP on every recorded checkpoint x gate-pool task pass/fail (`gather.py`: prior-sampler cells,
   held-out head blocks, epoch head/candidate probes, the A/A noise runs; offline arms excluded). Priors: log a_i ~ N(env mean, 1),
   b_i ~ N(env mean, 4^2). First fit: 365 checkpoints, 19,305 tasks, 3.06M rollouts.
-- Daily refit (`refit.sh`, user timer `affine-irt-refit` 03:30 CR, nice 19 / ionice idle / 4 threads, waits while load >= 16);
+- Daily refit (`refit.sh`, user timer `affine-irt-refit` 09:30 UTC, nice 19 / ionice idle / 4 threads, waits while load >= 16);
   `export_params.py` replaces the live params only if all pool tasks are present, values are finite, the median a is sane and the
   rank correlation of a with the previous params is > 0.5.
 - Head ability theta_h: `baseline_v1.theta_map`, 1-D MAP (N(0, 2^2) prior) of the head's own pass/fail on gate-pool tasks
@@ -42,5 +42,5 @@ the knobs (settings.weighting, a_shrink, a_lo, a_hi, theta_prior_sd).
 
 ## 2026-11-02 stagger
 The 12K max_tokens switch (Jacob pt1084u) was set to land at the same round open. To keep the two effects attributable, the
-weighting was switched off at 11:14 CR (`stagger_arm.sh`): the next round opens with 12K + prior-v1 weighting, and once it has
+weighting was switched off at 17:14 UTC (`stagger_arm.sh`): the next round opens with 12K + prior-v1 weighting, and once it has
 opened the script sets weighting = irt-info again, so the round after it is the first irt-info round.

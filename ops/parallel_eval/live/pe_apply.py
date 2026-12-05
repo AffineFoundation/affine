@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PE stale-GREEN apply (Jacob 2026-11-06 13:55 CR): new_head = current_head + (candidate - candidate_training_head), fp32.
+"""PE stale-GREEN apply (Jacob 2026-11-06 19:55 UTC): new_head = current_head + (candidate - candidate_training_head), fp32.
 - staleness = number of GREENs applied since candidate_training_head became head; apply only if <= STALENESS_MAX (2).
 - GREENs are applied strictly in green-time order (decision finish), one at a time, under a host lock.
 - fresh (staleness 0): new head == candidate exactly (bitwise; same as today's promotion).
@@ -12,7 +12,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 STALENESS_MAX = 2        # merge window Jacob ruled (stale <= 2 would be applied as an fp32 delta once the signed merge exists)
-APPLY_STALENESS_MAX = 0  # FRESH-ONLY phase 1 (Jacob 2026-11-07 07:27 CR, Option B): only staleness 0 is applied; staleness 1-2
+APPLY_STALENESS_MAX = 0  # FRESH-ONLY phase 1 (Jacob 2026-11-07 13:27 UTC, Option B): only staleness 0 is applied; staleness 1-2
                          # -> merge_blocked (GREEN credited + paid via K1, head unchanged) until the trainer-signed merge is built
 _ST_DEFAULT = Path("/home/const/subnet120-rewrite/state/root-audits/20261106-parallel-cutover/state")
 
@@ -21,8 +21,8 @@ def _st():
     return Path(os.environ.get("PE_STATE") or _ST_DEFAULT)
 
 
-def cr(t=None):
-    return time.strftime("%Y-%m-%d %H:%M:%S CR", time.gmtime((t or time.time()) - 21600))
+def utc(t=None):
+    return time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(t or time.time()))
 
 
 def wj(p, o, mode=0o600):
@@ -55,7 +55,7 @@ def set_genesis(head):
     with locked():
         c = chain()
         if c.get("genesis") is None:
-            c["genesis"] = head; c["genesis_at_cr"] = cr(); wj(_st() / "HEAD-CHAIN.json", c)
+            c["genesis"] = head; c["genesis_at_utc"] = utc(); wj(_st() / "HEAD-CHAIN.json", c)
         return c
 
 
@@ -65,8 +65,8 @@ def reset_genesis(head, why):
         c = chain()
         if c["applied"]:
             raise RuntimeError("reset_genesis refused: PE applies exist")
-        c.setdefault("genesis_history", []).append(dict(genesis=c.get("genesis"), replaced_at_cr=cr(), why=why))
-        c["genesis"] = head; c["genesis_at_cr"] = cr(); wj(_st() / "HEAD-CHAIN.json", c)
+        c.setdefault("genesis_history", []).append(dict(genesis=c.get("genesis"), replaced_at_utc=utc(), why=why))
+        c["genesis"] = head; c["genesis_at_utc"] = utc(); wj(_st() / "HEAD-CHAIN.json", c)
         return c
 
 
@@ -92,7 +92,7 @@ def add_green(epoch, candidate, training_head, green_at, files=None, extra=None)
         if any(x["candidate"] == candidate for x in q):
             return False
         q.append(dict(epoch=epoch, candidate=candidate, training_head=training_head, green_at=float(green_at),
-                      green_at_cr=cr(green_at), files=files, state="pending", **(extra or {})))
+                      green_at_utc=utc(green_at), files=files, state="pending", **(extra or {})))
         q.sort(key=lambda x: (x["green_at"], x["epoch"]))
         wj(_st() / "GREENS.json", q)
         return True
@@ -120,7 +120,7 @@ def _mark(candidate, **kw):
 def mark(candidate, **kw):
     """Locked state change for a queued GREEN (wiring-v1: merge_blocked / unrestorable)."""
     with locked():
-        _mark(candidate, resolved_at_cr=cr(), **kw)
+        _mark(candidate, resolved_at_utc=utc(), **kw)
 
 
 def decide_apply(item, c=None):
@@ -147,15 +147,15 @@ def record_applied(item, kind, s, new_head, base_head, merge_info=None):
             raise RuntimeError("green-time order: %d older pending GREEN(s) first" % len(older))
         c["applied"].append(dict(candidate=item["candidate"], epoch=item["epoch"], training_head=item["training_head"],
                                  base_head=base_head, new_head=new_head, kind=kind, staleness=s,
-                                 green_at=item["green_at"], applied_at=time.time(), applied_at_cr=cr(), merge=merge_info))
+                                 green_at=item["green_at"], applied_at=time.time(), applied_at_utc=utc(), merge=merge_info))
         wj(_st() / "HEAD-CHAIN.json", c)
-        _mark(item["candidate"], state="applied", kind=kind, staleness=s, new_head=new_head, applied_at_cr=cr())
+        _mark(item["candidate"], state="applied", kind=kind, staleness=s, new_head=new_head, applied_at_utc=utc())
         return c
 
 
 def record_stale(item, s):
     with locked():
-        _mark(item["candidate"], state="stale_overflow", staleness=s, resolved_at_cr=cr())
+        _mark(item["candidate"], state="stale_overflow", staleness=s, resolved_at_utc=utc())
 
 
 # ---------------- fp32 delta merge on safetensors dirs ----------------

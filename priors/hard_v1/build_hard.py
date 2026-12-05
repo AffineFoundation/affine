@@ -117,10 +117,10 @@ def main(raw, out):
         rep["sources"][k] = v
     rep["decontam_references"] = REFS
     # ---- load
-    cr = pd.read_parquet(f"{raw}/crystal_rewritten.parquet"); i3 = pd.read_parquet(f"{raw}/i3_math.parquet")
+    utc = pd.read_parquet(f"{raw}/crystal_rewritten.parquet"); i3 = pd.read_parquet(f"{raw}/i3_math.parquet")
     items = {"crystal": [], "i3math": []}
-    st = {"crystal": dict(raw=len(cr)), "i3math": dict(raw=len(i3))}
-    for r in cr.itertuples(index=False):
+    st = {"crystal": dict(raw=len(utc)), "i3math": dict(raw=len(i3))}
+    for r in utc.itertuples(index=False):
         if r.source in CRYSTAL_DROP_SOURCES:
             removed.append(dict(src="crystal", src_id=r.id, reason="source_is_benchmark_or_dapo", matched=r.source)); continue
         items["crystal"].append(dict(src="crystal", src_id=r.id, problem=r.problem.strip(), answer=str(int(r.answer)), license=r.license,

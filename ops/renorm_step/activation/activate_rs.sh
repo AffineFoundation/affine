@@ -18,9 +18,9 @@ NEED_GB=192; POD=/workspace/affine-mimo-trainer-prod; OW="$POD/runtime-exact/ven
 TKH=/home/const/.lium/known_hosts/ef2b6085-adae-43e2-8a13-39182a3b3f7a
 SSHO=(-T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -o ServerAliveInterval=20 -o ServerAliveCountMax=6)
 N(){ local i rc; for i in 1 2 3 4 5 6; do ssh "${SSHO[@]}" -o UserKnownHostsFile=$TKH -p 40022 root@8.28.35.244 "$@" && return 0; rc=$?; [[ $rc == 255 ]] || return $rc; sleep 5; done; return 255; }
-cr(){ TZ=America/Costa_Rica date "+%H:%M:%S CR"; }
-LOG=$AV/activate.log; log(){ echo "$(date -u +%FT%TZ) $(cr) [$MODE] $*" | tee -a "$LOG"; }
-prog(){ echo "- $(TZ=America/Costa_Rica date '+%H:%M CR'): activate_rs $MODE: $*" >> "$D/PROGRESS.md"; }
+utc(){ TZ=UTC date "+%H:%M:%S UTC"; }
+LOG=$AV/activate.log; log(){ echo "$(date -u +%FT%TZ) $(utc) [$MODE] $*" | tee -a "$LOG"; }
+prog(){ echo "- $(TZ=UTC date '+%H:%M UTC'): activate_rs $MODE: $*" >> "$D/PROGRESS.md"; }
 die(){ log "ABORT: $*"; prog "ABORT: $*"; exit 1; }
 trainbusy(){ timeout 12 $PY -c "
 import sqlite3;c=sqlite3.connect('file:$STATE/roles.sqlite3?mode=ro',uri=True,timeout=5)
@@ -55,8 +55,8 @@ switch_trainer(){ # FROM_J FROM_S TO_J TO_S install|remove
   if [[ $act == install ]]; then
     local line new; line=$(grep '^ExecStart="/usr/bin/ssh"' "$TD/$H_TC"); new=${line//$H_J --sha256 $H_S/$I_J --sha256 $I_S}
     [[ "$new" != "$line" && "$new" == *"$I_J --sha256 $I_S"* ]] || return 15
-    printf '%s\n%s\n%s\n%s\n%s\n' "# MiMo trainer v8.3.3i (= v8.3.3h + normgrad direction step + support renorm). Jacob 2026-10-31 07:00 CR." \
-      "# Installed by $AV/activate_rs.sh $(cr). Revert: MODE=revert bash $AV/activate_rs.sh" "[Service]" "ExecStart=" "$new" > "$AV/$I_TC"
+    printf '%s\n%s\n%s\n%s\n%s\n' "# MiMo trainer v8.3.3i (= v8.3.3h + normgrad direction step + support renorm). Jacob 2026-10-31 13:00 UTC." \
+      "# Installed by $AV/activate_rs.sh $(utc). Revert: MODE=revert bash $AV/activate_rs.sh" "[Service]" "ExecStart=" "$new" > "$AV/$I_TC"
     install -m 600 "$AV/$I_TC" "$TD/$I_TC"
   else rm -f "$TD/$I_TC"; fi
   systemctl --user daemon-reload
@@ -106,7 +106,7 @@ switch)
     switch_trainer $I_J $I_S $H_J $H_S remove || log "WARNING restore rc=$?"; systemctl --user start affine-mimo-lifecycle.service; die "trainer switch failed rc=$rc (v833h restored)"; fi
   W=$(cur); while [[ -e $E/$W/TRAINING-JOB.json ]]; do W=$((W+1)); done      # first epoch whose job the v833i trainer runs
   systemctl --user start affine-mimo-lifecycle.service; exec 8>&- 9>&-; log "lifecycle started, locks released"
-  echo "{\"from_epoch\": $W, \"trainer\": \"v833i\", \"sha256\": \"$I_S\", \"at\": \"$(cr)\", \"backup\": \"$B\", \"last_v833h_decided_epoch\": $X}" > $AV/ACTIVE.json
+  echo "{\"from_epoch\": $W, \"trainer\": \"v833i\", \"sha256\": \"$I_S\", \"at\": \"$(utc)\", \"backup\": \"$B\", \"last_v833h_decided_epoch\": $X}" > $AV/ACTIVE.json
   prog "LIVE trainer v833i from epoch $W ($I_S); last v833h turn decided: e$X"; log done ;;
 revert)
   [[ -f $TD/$I_TC ]] || { log "v833i drop-in not installed - nothing to revert"; rm -f $AV/ACTIVE.json; exit 0; }

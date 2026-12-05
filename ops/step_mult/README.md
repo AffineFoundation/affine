@@ -1,7 +1,7 @@
 # step_mult + optional train knobs (trainer v8.3.3l)
 
-RA/20261102-step-mult. Jacob 2026-11-02: 10:19 CR "lets do this exactly like dou suggests and add a new hparam to the submission format",
-11:19 CR "ship all of these as optional knobs that start with the defaults we have today", 11:48 CR "bigger steps let's go" (step_mult in {1, 2, 4} if the replay shows no harm; m = 4 did, so {1, 2}).
+RA/20261102-step-mult. Jacob 2026-11-02: 16:19 UTC "lets do this exactly like dou suggests and add a new hparam to the submission format",
+17:19 UTC "ship all of these as optional knobs that start with the defaults we have today", 17:48 UTC "bigger steps let's go" (step_mult in {1, 2, 4} if the replay shows no harm; m = 4 did, so {1, 2}).
 
 ## What changed
 * `affine-batch-v2` `train` accepts `step_mult` (integer: 1 or 2, default 1; 4 held back, see REPLAY.md) and 13 optional knobs (table in

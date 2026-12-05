@@ -108,7 +108,7 @@ as config. Production model/environment selection must be versioned and explicit
   private extracted Python headers, and running CPU-vs-GPU/spot-check tests. Coordinate
   through messages, avoid duplicate builds/edits in prototype area.
 - Previous experimental GPU pod8c416640-e9dd-453a-b78f-ce1d9a866df8 disappeared;
-  confirmed ledger user_initiated removal17:20:20UTC, charge$0.382979. Do not assume
+  confirmed ledger user_initiated removal17:20:20 UTC, charge$0.382979. Do not assume
   it exists. Mock can run CPU with capped4threads. If live operation requires GPU,
   provision one cost-effective suitable Lium pod within user-authorized infrastructure
   scope, record price/id/owner and retain it running (user requested retained pods).
@@ -124,7 +124,7 @@ or erase legacy models/state. User announced previous competition transition max
 Owner-burn timer disabled. New equal-registration transition script
 ops/equal_registration_weights.py and user timer affine-transition-weights.timer
 watch new verified affine2 registrations after block9181759
-(2026-09-30T15:54:34UTC), expiring2026-10-02T15:54:34UTC.
+(2026-09-30T15:54:34 UTC), expiring2026-10-02T15:54:34 UTC.
 Marker ~/.local/state/affine-transition/active makes original validator
 _maybe_set_weights return early while intake/eval continues. Deploy new payout
 writer as SINGLE writer: stop transition timer before live new mechanism starts,

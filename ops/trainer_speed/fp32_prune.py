@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""fp32-master store pruner (RA/20261030-trainer-speed; Jacob standing rule via parent 14:16 CR: keep only the king and the next model
+"""fp32-master store pruner (RA/20261030-trainer-speed; Jacob standing rule via parent 20:16 UTC: keep only the king and the next model
 being checked). Runs on the AV host; read-only towards lifecycle/gate/trainer/publisher; only deletes trainer-pod fp32-master entries.
 After each gate DECISION of epoch e (ledger applied red|green):
   candidate entry X(e) = the store entry written during e's training (mtime between TRAINING-JOB(e) and the decision).
@@ -15,9 +15,9 @@ STORE = '/workspace/affine-mimo-trainer-prod/fp32-master'; ST = AV / 'fp32-prune
 DRY = os.environ.get('DRY') == '1'
 SSH = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=10', '-o',
        'UserKnownHostsFile=/home/const/.lium/known_hosts/ef2b6085-adae-43e2-8a13-39182a3b3f7a', '-p', '40022', 'root@8.28.35.244']
-cr = lambda: time.strftime('%H:%M:%S CR', time.gmtime(time.time() - 6 * 3600))
+utc = lambda: time.strftime('%H:%M:%S UTC', time.gmtime(time.time()))
 def log(**k):
-    k['at_cr'] = cr(); open(AV / 'fp32-prune.log', 'a').write(json.dumps(k, sort_keys=True) + '\n')
+    k['at_utc'] = utc(); open(AV / 'fp32-prune.log', 'a').write(json.dumps(k, sort_keys=True) + '\n')
 def pod(cmd, t=120):
     r = subprocess.run(SSH + [cmd], capture_output=True, text=True, timeout=t)
     if r.returncode: raise RuntimeError(f'pod rc {r.returncode}: {r.stderr[-200:]}')

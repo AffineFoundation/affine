@@ -28,7 +28,7 @@ Format "affine-batch-v2" (Jacob 2026-10-31 pt902u, RA/20261031-ff-train-params) 
     defaults); "train" in a v1 file is invalid (v1 keys stay exact). v2 is accepted only while the validator enables it
     (FF-TRAIN.json); otherwise a v2 file is invalid.
   * "step_mult" (RA/20261102-step-mult; duongna's #120 proposal, Jacob 2026-11-02): optional INTEGER, one of 1, 2 (default 1) inside "train".
-  * knobs (trainer v8.3.3l, Jacob 2026-11-02 11:19 CR): optional "train" keys, each defaulting to today's trainer: lr_scale_attn /
+  * knobs (trainer v8.3.3l, Jacob 2026-11-02 17:19 UTC): optional "train" keys, each defaulting to today's trainer: lr_scale_attn /
     lr_scale_mlp / lr_scale_embed / lr_scale_lm_head / lr_scale_early / lr_scale_late [0, 2] (1), adam_eps [1e-10, 1e-3] (1e-8),
     weight_decay [0, 0.05] (0.01), clamp_mode per_tensor|global_norm|both (per_tensor), global_norm_cap [0.005, 1] (1),
     loss_agg seq_mean|token_mean (seq_mean), adv_center mean|none|group_norm (mean), adv_clip [0.1, 100] (none). Out of range,

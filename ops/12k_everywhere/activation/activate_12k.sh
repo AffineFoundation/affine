@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# RA/20261102-12k-everywhere activation: 12,288 output tokens everywhere (Jacob 2026-11-02 18:48 CR "12 k should be everywhere").
+# RA/20261102-12k-everywhere activation: 12,288 output tokens everywhere (Jacob 2026-11-03 00:48 UTC "12 k should be everywhere").
 #   trainer v8.3.3l -> v8.3.3m (= v8.3.3l + host context limit max(runtime, 16384) + free-file overlong window 10096..12288, same 0.5 / 2192 ramp);
 #   ff_format MAX_OUTPUT 12288 / MAX_CONTEXT 16384 (+ LEGACY_CAP 8192: queued 8K-generated files stay valid, exactly 8192 = capped);
 #   website affine_batch.py, FF-PUBLIC.json, FF-PINS re-pin, training_params.py (mining.json), affine.io llms.txt.
@@ -25,9 +25,9 @@ declare -A BASE=([ff_format.py]=4430cec7f0c37012d1257c80bb8cd590428e0b6054afc73e
 NEED_GB=192; POD=/workspace/affine-mimo-trainer-prod; OW="$POD/runtime-exact/venv/bin/python -I -B $POD/owned-worker-v7.py"
 TSH=/home/const/subnet120-rewrite/state/root-audits/20261026-rollback-189de412/scripts/rssh.sh   # repointed by replace_pod.py
 N(){ local i rc; for i in 1 2 3 4 5 6; do bash $TSH "$@" && return 0; rc=$?; [[ $rc == 255 ]] || return $rc; sleep 5; done; return 255; }
-cr(){ TZ=America/Costa_Rica date "+%H:%M:%S CR"; }
-LOG=$AV/activate.log; log(){ echo "$(date -u +%FT%TZ) $(cr) [$MODE] $*" | tee -a "$LOG"; }
-prog(){ echo "- $(TZ=America/Costa_Rica date '+%Y-%m-%d %H:%M CR'): activate_12k $MODE: $*" >> "$D/PROGRESS.md"; }
+utc(){ TZ=UTC date "+%H:%M:%S UTC"; }
+LOG=$AV/activate.log; log(){ echo "$(date -u +%FT%TZ) $(utc) [$MODE] $*" | tee -a "$LOG"; }
+prog(){ echo "- $(TZ=UTC date '+%Y-%m-%d %H:%M UTC'): activate_12k $MODE: $*" >> "$D/PROGRESS.md"; }
 die(){ log "ABORT: $*"; prog "ABORT: $*"; exit 1; }
 sh256(){ sha256sum "$1" | cut -d' ' -f1; }
 put(){ install -m "${3:-644}" "$1" "$2.12k-new"; mv -f "$2.12k-new" "$2"; }
@@ -65,8 +65,8 @@ switch_trainer(){ # FROM_J FROM_S TO_J TO_S install|remove
   if [[ $act == install ]]; then
     local line new; line=$(grep '^ExecStart="/usr/bin/ssh"' "$TD/$L_TC"); new=${line//$L_J --sha256 $L_S/$M_J --sha256 $M_S}
     [[ "$new" != "$line" && "$new" == *"$M_J --sha256 $M_S"* ]] || return 15
-    printf '%s\n%s\n%s\n%s\n%s\n' "# MiMo trainer v8.3.3m (= v8.3.3l + 12K: host context max(runtime,16384), ff overlong window 10096..12288). Jacob 2026-11-02 18:48 CR." \
-      "# Installed by $AV/activate_12k.sh $(cr). Revert: MODE=revert bash $AV/activate_12k.sh" "[Service]" "ExecStart=" "$new" > "$AV/$M_TC"
+    printf '%s\n%s\n%s\n%s\n%s\n' "# MiMo trainer v8.3.3m (= v8.3.3l + 12K: host context max(runtime,16384), ff overlong window 10096..12288). Jacob 2026-11-03 00:48 UTC." \
+      "# Installed by $AV/activate_12k.sh $(utc). Revert: MODE=revert bash $AV/activate_12k.sh" "[Service]" "ExecStart=" "$new" > "$AV/$M_TC"
     install -m 600 "$AV/$M_TC" "$TD/$M_TC"
   else rm -f "$TD/$M_TC"; fi
   systemctl --user daemon-reload
@@ -140,7 +140,7 @@ switch)
   systemctl --user start affine-mimo-lifecycle.service; exec 8>&- 9>&-; log "lifecycle started (12K batch files accepted), locks released"
   for u in affine-ff affine-mining-discovery affine-training-params affine-k1-transparency; do systemctl --user restart $u.service && log "$u restarted"; done
   OFF=$(N "stat -c %s $POD/owned-worker-v7.log" 2>/dev/null || echo 0)
-  echo "{\"from_epoch\": $W, \"trainer\": \"v833m\", \"sha256\": \"$M_S\", \"at\": \"$(cr)\", \"backup\": \"$B\", \"last_v833l_decided_epoch\": $X, \"log_offset\": $OFF}" > $AV/ACTIVE.json
+  echo "{\"from_epoch\": $W, \"trainer\": \"v833m\", \"sha256\": \"$M_S\", \"at\": \"$(utc)\", \"backup\": \"$B\", \"last_v833l_decided_epoch\": $X, \"log_offset\": $OFF}" > $AV/ACTIVE.json
   systemctl --user reset-failed 12k-watchdog.service 2>/dev/null || true
   systemd-run --user --unit 12k-watchdog -p Restart=on-failure --setenv=FROM=$W --setenv=OFF=$OFF --setenv=UNTIL=$(( $(date +%s) + 3*86400 )) $PY -u -B $AV/watchdog_12k.py >/dev/null
   log "12k-watchdog armed FROM=e$W (3 d)"

@@ -22,6 +22,6 @@ m2 {"files": 9, "mean_delta_pp_full": 0.265719899964273, "se_pp": 0.101357754506
 m4 {"files": 8, "mean_delta_pp_full": 0.025120578778135064, "se_pp": 0.11255391689310765, "z": 0.22318706866498528, "wins": 3}
 ```
 
-Decision (Jacob 11:48 CR: ship m in {1,2,4} unless m > 1 clearly hurts): m = 2 is above the head on almost every turn and its mean
+Decision (Jacob 17:48 UTC: ship m in {1,2,4} unless m > 1 clearly hurts): m = 2 is above the head on almost every turn and its mean
 gain is about 2x that of m = 1; m = 4 lost 1.05pp (3.2 SE) on e448, three more turns were negative and its mean gain is not above
 m = 1, so only step_mult {1, 2} is accepted. m = 8 was not replayed (not shipping above 2).

@@ -36,7 +36,7 @@ evaluation is still running; no public learning gain is established yet.
 The15:00 hourly assessment submitted for254 currentUIDs at block9275119 with
 the original cursor and six-hour EMA, and the next tick correctly skipped it.
 
-At15:16:47UTC a separately ROOT-admitted host capture wrapper was activated.
+At15:16:47 UTC a separately ROOT-admitted host capture wrapper was activated.
 It reuses exact unchanged commitments already captured by the same process,
 preserving the final complete listing, cutoff, ledger and original validation
 for changed inputs.29 cache/launcher tests and real two-group data parity passed;
@@ -57,7 +57,7 @@ against that checkpoint and its fixed32 evaluation is running. Public base
 score18/32; post-update improvement is not established.14h weights submitted
 for252 currentUIDs at block9274816. Original hourly writer/cursor/6hEMA retained.
 
-At14:30UTC the coordinator received host-only import-path housekeeping through
+At14:30 UTC the coordinator received host-only import-path housekeeping through
 ops/mimo_host_path_launcher.py. Frozenv7 scientific code and issued manifests
 are unchanged. Exact native grading parity passed on2 authentic groups;
 spawned workers keep distinct import roots rather than accumulating duplicates.
@@ -2974,18 +2974,18 @@ Installed independent owner-only SN120 weight job: `ops/hourly_burn.py`; operato
 
 ## Verification experiment (2026-09-30)
 
-Operator delegated an end-to-end GPU prototype and explicitly requested retaining its machine for follow-up experiments. New experimental Lium pod `affine-proof-experiment` / HUID `golden-comet-16`, ID `8c416640-e9dd-453a-b78f-ce1d9a866df8`, single RTX3090 24GB, $0.22/hour, SSH `root@90.95.12.246` port20062; created15:35:12UTC, no removal schedule. At15:52UTC Lium reported $0.06 spent. This is separate from all production pods.
+Operator delegated an end-to-end GPU prototype and explicitly requested retaining its machine for follow-up experiments. New experimental Lium pod `affine-proof-experiment` / HUID `golden-comet-16`, ID `8c416640-e9dd-453a-b78f-ce1d9a866df8`, single RTX3090 24GB, $0.22/hour, SSH `root@90.95.12.246` port20062; created15:35:12 UTC, no removal schedule. At15:52 UTC Lium reported $0.06 spent. This is separate from all production pods.
 
 `prototype/pipeline.py` ran pinned SmolLM2-1.7B-Instruct through upstream Prime Intellect Mastermind, generated a genuine3-turn trajectory, full-vocabulary log-probabilities and12 TOPLOC fingerprints, then independently verified it in a fresh process. Positive curated control accepted as intended. Final report:2 accepted controls and14 rejected resealed adversarial artifacts, including actual changed-layer computation and isolated changed-weight fingerprints. Full warm verification about0.47seconds; same GPU/backend/bfloat16 only. Trusted weights policy is outside miner ZIPs. See `prototype/README.md`, `prototype/pod.json`, and local/remote `prototype/artifacts/report.json`; full weights+trajectory are in `complete-rollout.tar`. Pod source is `/root/affine-proof`; Python `/root/proof-venv/bin/python`. TOPLOC0.1.6 had to be rebuilt for torch2.12.0 ABI. Production environment remains unchanged. Next: repeated/cross-hardware trials and random partial-audit design.
 
 ## Equal registration transition — 2026-09-30
 User replaced owner-only burn with 1/N for model registrations activated from now onward. Burn timer disabled; affine-transition-weights.timer active every minute. Cutoff Finney block 9181759, 15:54:34 UTC. Verified new uploaded R2 models only; no current eligible miners at deployment. Original validator restarted online with persistent marker payout guard, intake/evaluation retained. Submission window ends October 2 15:54:34 UTC; no automatic old payout restoration. See ops/EQUAL_REGISTRATION_WEIGHTS.md.
 
-Experiment artifacts are fully retrieved locally. All16 attack/control ZIP SHA256 values match the report; the3,438,131,200-byte full-state bundle matches its remote SHA256 `430d9d27540a6eb77cb9daafdf4cbb6d23a5f123a9522c73d614f673ea3ecec5`. Billing ledger through15:55:01UTC:1,189.86seconds, $0.0727136884. The experimental pod remains running at $0.22/hour.
+Experiment artifacts are fully retrieved locally. All16 attack/control ZIP SHA256 values match the report; the3,438,131,200-byte full-state bundle matches its remote SHA256 `430d9d27540a6eb77cb9daafdf4cbb6d23a5f123a9522c73d614f673ea3ecec5`. Billing ledger through15:55:01 UTC:1,189.86seconds, $0.0727136884. The experimental pod remains running at $0.22/hour.
 
 ## Extended inference checks (2026-09-30)
 
-Local isolated TOPLOC0.1.6 extension rebuilt for torch2.14.0+cu130 using privately extracted Python3.12 development headers; `.venv/bin/python` now imports and verifies native proofs. Transformers5.14 BatchEncoding chat-template return handled in prototype context helper. Experimental GPU was externally removed: Lium ledger `user_initiated`17:20:20UTC, final$0.382979/6,266.93seconds; this agent did not terminate or re-rent it. Full approved1.7B state is preserved locally.
+Local isolated TOPLOC0.1.6 extension rebuilt for torch2.14.0+cu130 using privately extracted Python3.12 development headers; `.venv/bin/python` now imports and verifies native proofs. Transformers5.14 BatchEncoding chat-template return handled in prototype context helper. Experimental GPU was externally removed: Lium ledger `user_initiated`17:20:20 UTC, final$0.382979/6,266.93seconds; this agent did not terminate or re-rent it. Full approved1.7B state is preserved locally.
 
 CPU-vs-originalGPU **cross-runtime** test (hardware and software versions both differ) rejects honest GPU proofs at exact settings. Worst honest exponent mismatches3/128, mean mantissa error1.76, full logprob delta0.62977. One post-hoc tolerant point admits altered-weight computations with layer scales1.003/1.01, despite rejecting the original four numeric attacks. These tolerances are diagnostics only, not deployed.55frozen-artifact random audit configurations/1.1million sampled challenges match hypergeometric detection predictions; cached reference computations mean this measures detection rather than savings. See prototype/EXTENDED_RESULTS.md and prototype/artifacts/extended JSON reports. Production services untouched; no additional rental.
 
@@ -3025,7 +3025,7 @@ idempotent, retaining the exact finalized timestamp/report. Service units verify
 Live controller and dedicated temporary Cloudflare quick tunnel were started,
 without altering old production ingress. Independently fetched/verified signed
 manifest over HTTPS: `live-1790790840-0`,212 registered miner mailboxes,8000 indices,
-deadline2026-09-30T18:04:00UTC. Temporary gateway
+deadline2026-09-30T18:04:00 UTC. Temporary gateway
 https://takes-binding-pastor-biblical.trycloudflare.com; authority public key
 `cebf616ae4cdd1a78a4441040046a1714522dfb6d4e8ecedbdd3974f66a09646`.
 Local evidence `state/live/readiness.json`. New controller is collecting, not proof
@@ -3068,11 +3068,11 @@ Retained Lium miner pod `816e4656-05f5-4b11-afee-cd823068ef17` (`gentle-fox-99`,
 
 New payout writer and cutover remain DISABLED. Trial epoch prefix `nonpayable-` and `payable:false` are excluded independently from hourly points. No payout ledger inputs are written by trial runner; registration+activation were setup transactions, no chain weights submitted by this experiment. Existing unrelated transition writer remains active.
 
-### Registered trial progress19:36UTC
+### Registered trial progress19:36 UTC
 
 Aligned CPU execution profile (MKL_CBWR=COMPATIBLE, ATEN_CPU_CAPABILITY=default, ONEDNN_MAX_CPU_ISA=SSE41) allowed the honest remote batch to pass unchanged strict full-logprob/TOPLOC checks. Independent audit accepted index2; frozen SHA d8cf3fb11d00fc537efdc02a3376509ca6fc67c2a74a45b76257c32356d12168. Real trainer step completed with loss0.6931471824645996 and changed weights. Initial tokenizer publication omitted Transformers5 chat_template.jinja; model_files now includes it. Repaired immutable checkpoint2b80bfabb0b54a409d8fb4df832112d208773d40391a76e5e2475d3306f31166 is public in nonpayable-registered-1790795876-next-complete.
 
-Unexpected external interruption: Lium pod816e4656-05f5-4b11-afee-cd823068ef17 was deleted19:34:48→19:35:27UTC, authoritative reasonuser_initiated. This agent did not issue deletion/reboot/TTL. Saved describe evidence state/registered-miner-pod-current.json. Final next-round remote sampling/verification has NOT completed. Health source state/registered-test-compatible/health.json truthfully blocked_remote_pod_deleted; prior accepted batch and training remain valid. Root was notified to reconcile possible user cancellation before any replacement rental. No weights/cutover were executed.
+Unexpected external interruption: Lium pod816e4656-05f5-4b11-afee-cd823068ef17 was deleted19:34:48→19:35:27 UTC, authoritative reasonuser_initiated. This agent did not issue deletion/reboot/TTL. Saved describe evidence state/registered-miner-pod-current.json. Final next-round remote sampling/verification has NOT completed. Health source state/registered-test-compatible/health.json truthfully blocked_remote_pod_deleted; prior accepted batch and training remain valid. Root was notified to reconcile possible user cancellation before any replacement rental. No weights/cutover were executed.
 
 ## Public dashboard — September 30
 User mockup implemented and deployed to affine.io: monochrome Affine wordmark, hero batches-per-epoch chart,256-cell UID grid. SQLite public projection refreshed every15seconds by affine-network-dashboard.service; exported network-data.json uses only allowlisted public metrics. Pilot/nonpayable mode separate from live; UID131 recorded batch1. Desktop/mobile and public HTTPS checks passed. No Arbos/DNS edits. Dashboard README has backup/rollback paths.

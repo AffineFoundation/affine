@@ -1,12 +1,12 @@
 #!/bin/bash
-# probe-speed / gate-owner OK 12:57 CR: gate never writes 'skip' (closed held-out round, candidate input != sampled head): writes a
+# probe-speed / gate-owner OK 18:57 UTC: gate never writes 'skip' (closed held-out round, candidate input != sampled head): writes a
 # not-judged RED instead (v829i lifecycle accepts only green/red; skip -> timeout-promote = fail open). Installs right after e$WAIT_EPOCH
 # DECISION. Also: early-staged delta make waits for TRAINING-RESULT (EPOCH-TIME delta_after_result=true).
 # Revert: MODE=revert bash activate_skipred.sh   (delta part only: set delta_after_result false in EPOCH-TIME.json, no restart)
 set -uo pipefail
 D=/home/const/subnet120-rewrite/state/root-audits/20261030-probe-speed; GV=/home/const/subnet120-rewrite/state/root-audits/20261026-promotion-gate
 C=$GV/code/gate_service.py; BK=$C.bak-pre-skipred-20261030; NEW=$D/stage/gate_service_skipred.py; PY=/home/const/subnet120-rewrite/.venv/bin/python
-prog(){ echo "- $(TZ=America/Costa_Rica date "+%H:%M CR"): activate_skipred ${MODE:-switch}: $*" >> $D/PROGRESS.md; }
+prog(){ echo "- $(TZ=UTC date "+%H:%M UTC"): activate_skipred ${MODE:-switch}: $*" >> $D/PROGRESS.md; }
 ET=$GV/state/EPOCH-TIME.json
 setet(){ $PY -c "import json,sys;p=sys.argv[1];d=json.load(open(p));d['delta_after_result']=sys.argv[2]=='1';json.dump(d,open(p+'.tmp','w'),indent=1);import os;os.replace(p+'.tmp',p)" $ET $1; }
 if [[ ${MODE:-switch} == revert ]]; then setet 0; cp -p $BK $C && systemctl --user restart affine-promotion-gate && prog "REVERTED gate_service.py -> pre-skipred backup, gate restarted"; exit; fi

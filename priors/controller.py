@@ -22,12 +22,12 @@ LIUM = os.path.expanduser(CFG.get("lium_cli", "~/.lium/bin/lium"))
 POD_CHECK_AFTER_S = 600; POD_CHECK_EVERY_S = 600   # unreachable > 10 min -> ask Lium whether the pod still exists, then every 10 min
 
 
-def cr(ts=None):
-    return time.strftime("%Y-%m-%d %H:%M:%S CR (UTC-6)", time.gmtime((ts or time.time()) - 6 * 3600))
+def utc(ts=None):
+    return time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(ts or time.time()))
 
 
 def log(**kw):
-    kw["at"] = time.time(); kw["at_cr"] = cr(kw["at"]); print(json.dumps(kw, default=str), flush=True)
+    kw["at"] = time.time(); kw["at_utc"] = utc(kw["at"]); print(json.dumps(kw, default=str), flush=True)
 
 
 class PodUnreachable(RuntimeError):
@@ -68,7 +68,7 @@ DOWN = {}   # unreachable-pod state: since, checked, state ('gone' | 'listed' | 
 def node_down(err):
     """Unreachable pod: after 10 min ask Lium whether it still exists. A reclaimed pod never comes back, so say so once, loudly
     (node-gone + STATUS.private.json pod_state) instead of logging the same ssh error every minute (2026-11-02: affine-prior-1 was
-    reclaimed at 06:00 CR and the controller logged 'Connection refused' every minute for 4 h). The fix is a new pod (see
+    reclaimed at 12:00 UTC and the controller logged 'Connection refused' every minute for 4 h). The fix is a new pod (see
     STATE.md recipe); that spends money, so it is left to a human."""
     t = time.time()
     if not DOWN: DOWN.update(since=t, checked=0, state=None, lium_id=pod_lium_id())
@@ -76,7 +76,7 @@ def node_down(err):
     if t - d["since"] >= POD_CHECK_AFTER_S and t - d["checked"] >= POD_CHECK_EVERY_S:
         d["checked"] = t; st = lium_pod_state(d["lium_id"])
         if st == "gone" and d["state"] != "gone":
-            log(event="node-gone", lium_id=d["lium_id"], down_since_cr=cr(d["since"]),
+            log(event="node-gone", lium_id=d["lium_id"], down_since_utc=utc(d["since"]),
                 action="prior pod reclaimed/deleted on Lium: rent a replacement per STATE.md, update pp.sh, reset pull.json offset, restart affine-prior-table")
         elif st != "gone":
             log(event="node-unreachable", lium=st, down_min=round((t - d["since"]) / 60), error=str(err)[-200:])
@@ -85,8 +85,8 @@ def node_down(err):
         log(event="node-unreachable", down_min=round((t - d["since"]) / 60), error=str(err)[-200:])
     try:
         cur = json.loads((ST / "STATUS.private.json").read_text()) if (ST / "STATUS.private.json").exists() else {}
-        wj(ST / "STATUS.private.json", dict(cur, pod_state=d["state"] or "unreachable", pod_down_since_cr=cr(d["since"]),
-                                            pod_checked_cr=cr(d["checked"]) if d["checked"] else None, pod_lium_id=d["lium_id"]))
+        wj(ST / "STATUS.private.json", dict(cur, pod_state=d["state"] or "unreachable", pod_down_since_utc=utc(d["since"]),
+                                            pod_checked_utc=utc(d["checked"]) if d["checked"] else None, pod_lium_id=d["lium_id"]))
     except Exception: pass
 
 
@@ -188,7 +188,7 @@ def main():
             k = pull(table)
             try: prog = json.loads(pod("cat /opt/prior/runs/sampler/progress.json", timeout=60))
             except Exception: prog = None
-            wj(ST / "STATUS.private.json", dict(at=time.time(), at_cr=cr(), gate_head=g, table_head=table.head(), ingested_now=k,
+            wj(ST / "STATUS.private.json", dict(at=time.time(), at_utc=utc(), gate_head=g, table_head=table.head(), ingested_now=k,
                                                progress=prog, table=stats(table), pod_state="ok"))
             if DOWN: log(event="node-back", down_min=round((time.time() - DOWN["since"]) / 60)); DOWN.clear()
         except PodUnreachable as x:

@@ -33,7 +33,7 @@ EOF
 cat > $O/README.md <<EOF
 # Free-file per-turn lr / kl (affine-batch-v2), trainer v8.3.3j
 
-Jacob 2026-10-31 07:08 CR (pt902u). Live from epoch $FE. Built on trainer v8.3.3i (ops/renorm_step).
+Jacob 2026-10-31 13:08 UTC (pt902u). Live from epoch $FE. Built on trainer v8.3.3i (ops/renorm_step).
 
 - Format: \`affine-batch-v2\` = v1 + optional top-level \`"train": {"lr", "kl"}\` (both optional; omitted = default).
   lr in [1.25e-7, 1e-6] (default 5e-7), kl in [0.005, 0.1] (default 0.02), inclusive. Out of range / non-number / extra key

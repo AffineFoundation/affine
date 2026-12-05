@@ -1,5 +1,5 @@
 [Unit]
-Description=Affine SN120 performance eval pod 2 eager-wolf-98 (history backfill only; removes its pod when the history queue is empty). Jacob 2026-10-31 11:10 CR
+Description=Affine SN120 performance eval pod 2 eager-wolf-98 (history backfill only; removes its pod when the history queue is empty). Jacob 2026-10-31 17:10 UTC
 After=network-online.target
 
 [Service]

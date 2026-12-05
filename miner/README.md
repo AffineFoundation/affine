@@ -23,7 +23,7 @@ miner/
     train_step.py               ONE v8.3.4 step with the live trainer code (KL ignored) -> candidate checkpoint (+ cand/fp32-master/)
     grad_probe.py               check your gradient against the live trainer's (same loss, same rollouts; cosine per layer block)
     gate_eval.py                the prior-v1 gate (weighted draw, fresh head, candidate, per-env Hajek estimate) on your GPUs
-    gate_eval_ivw_v2.py         the old ivw-v2 gate (before 2026-11-01 17:14 CR, epoch 497 (first round r20261101T231445Z-fb048812))
+    gate_eval_ivw_v2.py         the old ivw-v2 gate (before 2026-11-01 23:14 UTC, epoch 497 (first round r20261101T231445Z-fb048812))
     simulate_turn.sh            all of the above, end to end
     prompts.py / grade.py / sampler.py / kitpath.py   shared helpers (pool, prompt renderings, grader, vLLM client, imports)
     tests/test_kit_cpu.py       CPU self-test of the whole chain (tiny model + fake vLLM; no GPU)
@@ -216,9 +216,9 @@ versions, kernels, edited files) does not compute the gate trainer's gradient.
 Our 1×H200 numbers (24 rollouts, head 7214d10a, E745 file): kit vs trainer cosine 0.9998, norm ratio 1.0002 (layers 0–7:
 0.9997, 1.0006); legacy vs trainer 0.957, 0.993 (layers 0–7: 0.910); every bf16 path vs fp32ref about 0.96.
 
-## 4. The gate (held-out, prior-v1 since 2026-11-01 17:14 CR, epoch 497 (first round r20261101T231445Z-fb048812)): what `kit/gate_eval.py` runs
+## 4. The gate (held-out, prior-v1 since 2026-11-01 23:14 UTC, epoch 497 (first round r20261101T231445Z-fb048812)): what `kit/gate_eval.py` runs
 
-- **Pool:** `data/gate-pool-v2.jsonl` (from the flag change of 2026-11-05 13:43 CR (epoch 767): the first round opened on the next new head; before: `data/gate-pool-v1.jsonl`, 19,305 tasks), 21,574 public
+- **Pool:** `data/gate-pool-v2.jsonl` (from the flag change of 2026-11-05 19:43 UTC (epoch 767): the first round opened on the next new head; before: `data/gate-pool-v1.jsonl`, 19,305 tasks), 21,574 public
   tasks: affine_math 7,492 (MATH; `math:<index>` into `data/original-math7496.tasks.json`, minus 4 near-duplicates of the
   private perf holdout) + dapo 14,082 = DAPO-Math-17k 11,813 (integer answers, built by `priors/dapo/build_dapo.py`) + the
   hard-v1 slice, 2,269 harder problems (dapo:11813..dapo:14081; CrystalMath-rewritten + INTELLECT-3-RL math, decontaminated, kept at a 5-60% solve

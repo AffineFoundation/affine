@@ -47,7 +47,7 @@
   const xs=pts.map(k=>X(k.epoch));
   pts.forEach((k,i)=>{const l=i?(xs[i-1]+xs[i])/2:P.l,r=i<pts.length-1?(xs[i]+xs[i+1])/2:W-P.r;const h=svgEl('rect',{x:l,y:P.t,width:Math.max(1,r-l),height:H-P.t-P.b,fill:'transparent'});
    h.addEventListener('mouseenter',()=>{tp.innerHTML=`<strong>E${esc(k.epoch)} · king ${esc(String(k.king).slice(0,8))}</strong>`+
-    `<span>full</span> ${pct(k.full.pass_rate)} ${se(k.full.se)} (${n(k.full.samples)} samples)\n<span>holdout</span> ${pct(k.holdout.pass_rate)} ${se(k.holdout.se)} (${n(k.holdout.samples)} samples)\n<span>cap-hit</span> ${pct(k.full.cap_rate)} / ${pct(k.holdout.cap_rate)}\n<span>crowned</span> ${esc(k.crowned_at_cr||'')} (${esc(k.era||'')})`;
+    `<span>full</span> ${pct(k.full.pass_rate)} ${se(k.full.se)} (${n(k.full.samples)} samples)\n<span>holdout</span> ${pct(k.holdout.pass_rate)} ${se(k.holdout.se)} (${n(k.holdout.samples)} samples)\n<span>cap-hit</span> ${pct(k.full.cap_rate)} / ${pct(k.holdout.cap_rate)}\n<span>crowned</span> ${esc(k.crowned_at?new Date(k.crowned_at*1000).toISOString():'—')} (${esc(k.era||'')})`;
     tp.hidden=false;tp.style.left=Math.min(Math.max(0,xs[i]-60),W-220)+'px';tp.style.top='4px';});h.addEventListener('mouseleave',()=>tp.hidden=true);svg.append(h);});
   const at=(e,a,x)=>{const t=svgEl('text',{x,y:H-6,'text-anchor':a});t.textContent='E'+e;svg.append(t);};
   at(e0,'start',P.l);if(e1!==e0&&pts.length>1)at(e1,'end',W-P.r);

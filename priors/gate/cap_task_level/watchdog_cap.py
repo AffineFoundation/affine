@@ -9,9 +9,9 @@ from pathlib import Path
 B = Path('/home/const/subnet120-rewrite/state/root-audits/20261101-cap-task-level'); GS = Path('/home/const/subnet120-rewrite/state/root-audits/20261026-promotion-gate/state')
 LE = Path('/home/const/subnet120-rewrite/state/mimo-mainnet-v1/epochs')
 T0 = float(sys.argv[1]); FROM = int(sys.argv[2]); END = T0 + 3600 * float(os.environ.get('WD_HOURS', '24'))
-os.environ['XDG_RUNTIME_DIR'] = '/run/user/%d' % os.getuid(); os.environ['TZ'] = 'America/Costa_Rica'; time.tzset()
+os.environ['XDG_RUNTIME_DIR'] = '/run/user/%d' % os.getuid(); os.environ['TZ'] = 'UTC'; time.tzset()
 def log(msg):
-    with open(B / 'state' / 'watchdog.log', 'a') as f: f.write('%s %s\n' % (time.strftime('%Y-%m-%d %H:%M:%S CR'), msg))
+    with open(B / 'state' / 'watchdog.log', 'a') as f: f.write('%s %s\n' % (time.strftime('%Y-%m-%d %H:%M:%S UTC'), msg))
 def revert(why):
     log('TRIGGER%s: %s' % (' (WD_DRY, no revert)' if os.environ.get('WD_DRY') == '1' else '', why))
     if os.environ.get('WD_DRY') == '1': print('WOULD REVERT:', why); sys.exit(2)
@@ -20,7 +20,7 @@ def revert(why):
 inactive = 0; log('start T0=%d FROM=e%d' % (T0, FROM)); decided = []
 while time.time() < END:
     if (B / 'state' / 'REVERTED').exists(): log('REVERTED marker present: exit'); break
-    now = time.time(); st = dict(at_cr=time.strftime('%Y-%m-%d %H:%M:%S CR'), t0=T0, from_epoch=FROM)
+    now = time.time(); st = dict(at_utc=time.strftime('%Y-%m-%d %H:%M:%S UTC'), t0=T0, from_epoch=FROM)
     if os.environ.get('WD_DRY') != '1':
         a = subprocess.run(['systemctl', '--user', 'is-active', 'affine-promotion-gate'], capture_output=True, text=True).stdout.strip()
         inactive = 0 if a == 'active' else inactive + 1
@@ -42,7 +42,7 @@ while time.time() < END:
         if ev in ('heldout_fail_closed', 'prior_fail_closed') and int(d.get('epoch') or 0) >= FROM: revert('fail-closed e%s: %s' % (d.get('epoch'), str(d.get('why'))[:150]))
         if ev == 'decision' and int(d.get('epoch') or 0) >= FROM:
             if d.get('cap_rule') != 'task-level' or abs(float(d.get('cap_max') or 0) - 0.33) > 1e-9: revert('e%s decided without the task-level cap rule' % d.get('epoch'))
-            decided.append(dict(epoch=d['epoch'], decision=d.get('decision'), cap=d.get('cap'), h_cap=d.get('h_cap'), at_cr=d.get('at_cr')))
+            decided.append(dict(epoch=d['epoch'], decision=d.get('decision'), cap=d.get('cap'), h_cap=d.get('h_cap'), at_utc=d.get('at_utc')))
     if len(errs) >= 2: revert('%d gate errors in 20 min: %s' % (len(errs), errs[-1]))
     eps = sorted(int(p.name) for p in LE.iterdir() if p.name.isdigit() and int(p.name) >= FROM)[-4:]
     for e in eps:

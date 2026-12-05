@@ -36,14 +36,14 @@ NODE = Node()
 
 
 def now(): return time.time()
-def cr(t): return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(t)) if t else None
+def utc(t): return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(t)) if t else None
 def rj(p, d=None):
     try: return json.load(open(p))
     except Exception: return d
 def wj(p, o, mode=0o644):
     t = p + ".tmp"; json.dump(o, open(t, "w"), indent=1); os.chmod(t, mode); os.replace(t, p)
 def log(**k):
-    k["at_utc"] = cr(now()); print(json.dumps(k), flush=True)
+    k["at_utc"] = utc(now()); print(json.dumps(k), flush=True)
 
 
 S = rj(SF, {}) or {}
@@ -315,7 +315,7 @@ def node_down(run):
         log(event="node-unreachable", model=run["run_key"]); return
     d["checked"] = now(); st = P.state(C_POD.get("id")); d["state"] = st
     if st == "gone":
-        log(event="node-gone", model=run["run_key"], pod=C_POD.get("huid"), lium_id=C_POD.get("id"), down_since_utc=cr(d["since"]))
+        log(event="node-gone", model=run["run_key"], pod=C_POD.get("huid"), lium_id=C_POD.get("id"), down_since_utc=utc(d["since"]))
         P.save(dict(gone=now(), last=dict(C_POD))); C_POD.clear(); S["running"] = None; S.pop("node_down", None)
     else:
         log(event="node-unreachable", model=run["run_key"], lium=st, down_min=round((now() - d["since"]) / 60))
@@ -437,7 +437,7 @@ def main(once=False):
 def cli(cmd, argv):
     if cmd == "status":
         q = queue(); r = S.get("running")
-        print(json.dumps(dict(running=r and dict(model=r["run_key"], bids=r["bids"], started_utc=cr(r["started"]), progress=r.get("progress")),
+        print(json.dumps(dict(running=r and dict(model=r["run_key"], bids=r["bids"], started_utc=utc(r["started"]), progress=r.get("progress")),
                               queue_len=len(q), next=[(m["model_id"], m.get("why")) for m in q[:12]], fails=S["fail"], unavailable=S["unavailable"],
                               pod=dict(C_POD) or None, last=S["history"][-5:]), indent=1)); return
     if cmd not in ("daemon", "once", "publish", "retry", "release"):

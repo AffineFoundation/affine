@@ -1,6 +1,6 @@
 # Parallel evaluation: live wiring (phase 1, fresh-only)
 
-Live on SN120 from epoch 843 (2026-11-07 08:00 CR, Jacob). These are the exact host files that decide and apply
+Live on SN120 from epoch 843 (2026-11-07 14:00 UTC, Jacob). These are the exact host files that decide and apply
 PE epochs (copied from the validator host; host paths kept, no secrets). Pod rental/lane/podctl helpers are host-only.
 
 - `pe_lifecycle.py`: non-blocking trainer. Each epoch trains one candidate from the current head; the result is recorded

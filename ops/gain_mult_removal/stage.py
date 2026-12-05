@@ -24,7 +24,7 @@ assert 'gain_mult' not in t and 'gain-mult' not in t
 l = (W / 'llms.txt').read_text()
 m = re.search(r"- King gain multiplier <!-- gain-mult-20261102 -->.*?Per-task data stays private\.\n", l, re.S)
 assert m; l = l[:m.start()] + l[m.end():]
-l = re.sub(r"Last updated: [0-9-]+ [0-9:]+ CR \(UTC-6\)\.", "Last updated: %s CR (UTC-6)." % sys.argv[1], l, count=1)
+l = re.sub(r"Last updated: [0-9-]+ [0-9:]+ (?:CR \(UTC-6\)|UTC)\.", "Last updated: %s UTC." % sys.argv[1], l, count=1)
 assert 'gain_m' not in l and 'multiplier' not in l.lower()
 (S / 'llms.txt').write_text(l)
 # caps tools: drop the gain-mult regime + parent-hold steps / consumer

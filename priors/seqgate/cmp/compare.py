@@ -1,4 +1,4 @@
-"""SN120 gate test-design comparison at <= today's task budget (Jacob 2026-11-02 11:48 CR redirect). OFFLINE only, read-only on live
+"""SN120 gate test-design comparison at <= today's task budget (Jacob 2026-11-02 17:48 UTC redirect). OFFLINE only, read-only on live
 state; private outputs in RA/20261102-seqgate-shadow/private/cmp/. Designs:
   A  today: E[N]=500 prior-v1 draw, head 12 / cand 8, per-env Hajek, z>1 (+ sigma_run_floor 0.003), gain>0
   B  CUPED: residual d_i - theta_e (X_i - mu_X,e), X = [IRT P_i(theta_head), prior-table posterior mean], mu_X exact over the pool,
@@ -90,14 +90,14 @@ def replicate(Pp, rng, target, s_eps, wkey='prior', Nmax=1000, rho=0.0, kc=8, kl
     if rho > 0:   # paired seeds: rollout j of head and candidate share the uniform with prob rho
         share = rng.random((n, 8)) < rho; Uc[:, :8] = np.where(share, Uh[:, :8], Uc[:, :8])
     hc = (Uh < ph_[:, None]).sum(1); h = hc / 12
-    cr = (Uc < pc_[:, None])
-    c8 = cr[:, :8].sum(1) / 8
+    utc = (Uc < pc_[:, None])
+    c8 = utc[:, :8].sum(1) / 8
     # C: stratified + discordance
     ext = (hc == 12) | (hc == 0)
-    p1 = np.where(ext, cr[:, :klo].sum(1) / klo, c8)
+    p1 = np.where(ext, utc[:, :klo].sum(1) / klo, c8)
     disc = ext & (np.abs(p1 - h) > 0)
     pz = np.where(disc, 1.0, pi0); Z = ext & (rng.random(n) < pz)
-    p2 = cr[:, kc:kc + kx].sum(1) / kx
+    p2 = utc[:, kc:kc + kx].sum(1) / kx
     cC = np.where(ext, p1 + np.where(Z, (p2 - p1) / pz, 0.0), c8)
     costC = np.where(ext, klo + Z * kx, 8) / 8.0
     vh = h * (1 - h) / 11

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SN120 variance levers (Jacob, 2026-10-31 14:07 CR: "Go live with pooled sigma_run", "Go live with 8 candidate rollouts per task",
+"""SN120 variance levers (Jacob, 2026-10-31 20:07 UTC: "Go live with pooled sigma_run", "Go live with 8 candidate rollouts per task",
 "Go live with 2,000 tasks per round"). Anchored, idempotent code patches; `revert` applies the exact reverse.
 usage: patch_levers.py apply|revert FILE...   (files are matched by basename: heldout.py, gate_service.py)
 Round-locking: k_cand and the sigma_run policy are read from the round record (ROUND.private.json), so a flag change only
@@ -9,7 +9,7 @@ import os, sys
 HO_DEFAULTS_OLD = "                min_kept=100, scoring='ivw-v2', sigma_run=0.022)\n"
 HO_DEFAULTS_NEW = ("                min_kept=100, scoring='ivw-v2', sigma_run=0.022,\n"
                    "                sigma_run_policy='per-round', sigma_pool_rounds=20, sigma_pool_min_rounds=5)\n"
-                   "# variance levers (Jacob 2026-10-31 14:07 CR): sigma_run_policy 'pooled' = sigma_run of a round is the pooled run-level sd of the\n"
+                   "# variance levers (Jacob 2026-10-31 20:07 UTC): sigma_run_policy 'pooled' = sigma_run of a round is the pooled run-level sd of the\n"
                    "# last sigma_pool_rounds finished baselines (pooled_sigma_run), frozen in ROUND.private.json when the round opens (max with the\n"
                    "# floor sigma_run); 'per-round' (old) = max(floor, this round's own 2-df estimate run_sigma). k_cand is also read from the round.\n")
 

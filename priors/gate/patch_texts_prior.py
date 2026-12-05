@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""usage: patch_texts_prior.py apply|revert "<switch time CR>" LLMS_TXT STATE_DIR
+"""usage: patch_texts_prior.py apply|revert "<switch time UTC>" LLMS_TXT STATE_DIR
 apply: saves LLMS_TXT byte-exact to STATE_DIR/llms.pre-prior.txt, then replaces sections 5-7 (from '## 5. The task pool' up to
 '## 8. What winning means') with llms_sections_5_7.prior-v1.md (__SWITCH__ -> the switch time) and updates the header, the
 section 9 'Borderline difficulty' bullet and the section 10 pool bullet. revert: restores the saved copy (byte-exact)."""
@@ -18,7 +18,7 @@ if '<!-- prior-v1-publish -->' in s: print('already applied', p); sys.exit(0)
 a = s.index('## 5. The task pool'); b = s.index('## 8. What winning means')
 new = (HERE / 'llms_sections_5_7.prior-v1.md').read_text().replace('__SWITCH__', T)
 out = s[:a] + new + s[b:]
-out = re.sub(r'^Last updated: [^\n]*?\. ', 'Last updated: %s (UTC-6). ' % T, out, count=1, flags=re.M)
+out = re.sub(r'^Last updated: [^\n]*?\. ', 'Last updated: %s UTC. ' % T, out, count=1, flags=re.M)
 out = out.replace('gate heldout ivw-v2', 'gate heldout prior-v1', 1)
 out = out.replace('keeps the candidate only if it beats the head on a secret held-out sample of the task pool (GREEN).',
                   'keeps the candidate only if it beats the head on a sample of the public gate pool that is drawn after the upload\ndeadline from a committed secret and a future block hash (GREEN).', 1)

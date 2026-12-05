@@ -1,4 +1,4 @@
-# Green-only reveal (Jacob, 2026-10-31 13:07 CR)
+# Green-only reveal (Jacob, 2026-10-31 19:07 UTC)
 
 Rule: a held-out round is revealed only if a GREEN closed it, and then only the GREEN turn (seed, task ids, head
 baseline, the GREEN candidate's per-task grades). RED turns and their probe results are never published, including

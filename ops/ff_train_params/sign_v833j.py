@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """SN120 trainer host v8.3.3j = v8.3.3i (RA/20261031-renorm-step-live, normgrad + support renorm on the fp32 head master) + per-turn
-training params (lr, kl) from a free-file affine-batch-v2 dispatch (RA/20261031-ff-train-params, Jacob 2026-10-31 07:08 CR pt902u).
+training params (lr, kl) from a free-file affine-batch-v2 dispatch (RA/20261031-ff-train-params, Jacob 2026-10-31 13:08 UTC pt902u).
 Changed host files: mimo_host_trainer_v83.py, ff_trainer.py (release/patch_v833j.py applied to the signed v8.3.3i files). Engine, source
 root and original-method pins unchanged. ROOT seed read from the live lifecycle config path, never printed. O_EXCL output."""
 import argparse, hashlib, json, os, shutil, subprocess, sys, tempfile, importlib.util
@@ -55,7 +55,7 @@ def main():
         trainer_host=dict(sha256=hf(p), configuration_sha256=sha(canonical(prop))), changed_host_files=list(CHANGED),
         host_file_sha256={n: files[n] for n in CHANGED}, engine_changed=False, services_changed=False,
         patch="RA/20261031-ff-train-params/release/patch_v833j.py sha256 " + hf(D/"release/patch_v833j.py"),
-        authorized="Jacob 2026-10-31 07:08 CR pt902u via parent agent (optional lr and kl in free-file submissions)"), indent=1, sort_keys=True) + "\n").encode())
+        authorized="Jacob 2026-10-31 13:08 UTC pt902u via parent agent (optional lr and kl in free-file submissions)"), indent=1, sort_keys=True) + "\n").encode())
     if not a.dry_run:
         subprocess.run("find . -type f ! -name SIGNED-MANIFEST.sha256 -print0 | sort -z | xargs -0 sha256sum > SIGNED-MANIFEST.sha256 && chmod 600 SIGNED-MANIFEST.sha256", shell=True, cwd=OUT, check=True)
     print(json.dumps(dict(done=True, dry_run=a.dry_run, out=str(OUT), config_sha256=hf(p))))

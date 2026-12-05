@@ -1,6 +1,6 @@
 # Affine (Bittensor SN120): how mining works and how to win
 
-Last updated: 2026-11-08: trainer-v834e fail-closed fp32 master (no silent bf16 upcast; ROOT override only; durable PIN GC). Prior: 2026-11-06 18:05 CR training reverted to 32K (host-v834c); gate 64K; E815 fail-closed -> no_decision.
+Last updated: 2026-11-08: trainer-v834e fail-closed fp32 master (no silent bf16 upcast; ROOT override only; durable PIN GC). Prior: 2026-11-07 00:05 UTC training reverted to 32K (host-v834c); gate 64K; E815 fail-closed -> no_decision.
 
 The live contract is https://affine.io/mining.json (`batch_file`, `training`). If this text and mining.json disagree, mining.json wins.
 Training caps: https://affine.io/caps.json is the canonical training source (repo: caps.json, loader caps.py). Today it says
@@ -36,7 +36,7 @@ can reproduce a turn locally before you spend one.
   **no present+valid batch file** and your age exceeds **2x** that expected wait, your registration is moved to the
   **back of the queue** (you keep eligibility; demoted keys stay ordered by registration block among themselves).
   Any key with a valid file is **never** demoted. This is recomputed each turn. See k1.json `expired_back_of_queue`,
-  `expected_wait_seconds` / `deadline_cr` on queue members.
+  `expected_wait_seconds` / `deadline_utc` on queue members.
 - At each turn the queue is walked in the (possibly demoted) order, and the first member with a **valid stored file**
   takes the turn. If your file is **missing or broken** at that moment, you're **skipped**: you aren't charged and
   you keep your place. If nobody is ready, the epoch is a no-update epoch. There is one turn per epoch.
@@ -145,7 +145,7 @@ miner/validator/trainer-v834e/trainer-config.public.json.
 v8.3.4e (host-v834e) = v8.3.4c + fail-closed fp32 master: abort if the matching master cannot be loaded from memory or the
 local store; never silently upcast bf16->fp32 (ROOT-signed bootstrap override only); PIN files never expire; GC also keeps
 the current input head and previous admitted head; training results emit fp32_master_source and fp32_master_hash_in/out.
-v8.3.4c (host-v834c, restored 2026-11-06 18:05 CR) = 32K training caps (rollouts up to 36,864 tokens of prompt + output trained
+v8.3.4c (host-v834c, restored 2026-11-07 00:05 UTC) = 32K training caps (rollouts up to 36,864 tokens of prompt + output trained
 in full; free-file overlong window 53846..65536; BUDGET 65536, LOGIT_CHUNK 4096) + KL removed: train.kl still accepted/parsed in [0.005, 0.1] so old
 files validate, but kl_applied=0 and no Genesis / initial-checkpoint reference model is loaded.
 
@@ -207,8 +207,8 @@ files validate, but kl_applied=0 and no Genesis / initial-checkpoint reference m
 
 ## 5. The task pool, prompt, sampling and grader
 
-- Gate pool (prior-v1): **gate-pool-v2, 21,574 public tasks**, from the flag change of 2026-11-05 13:43 CR (epoch 767): the first round opened on the next new head
-  (before: gate-pool-v1, 19,305 tasks, from epoch 497 / 2026-11-01 17:14 CR; v2 = v1 byte-for-byte + the hard-v1 slice appended).
+- Gate pool (prior-v1): **gate-pool-v2, 21,574 public tasks**, from the flag change of 2026-11-05 19:43 UTC (epoch 767): the first round opened on the next new head
+  (before: gate-pool-v1, 19,305 tasks, from epoch 497 / 2026-11-01 23:14 UTC; v2 = v1 byte-for-byte + the hard-v1 slice appended).
   The pool is public; only each round's draw (which tasks, committed in advance) is secret until it is revealed. Two envs:
   - affine_math: 7,492 MATH train problems (the 7,496-task pool minus 4 that are near-duplicates of the private
     performance holdout, see below), id math:<index in original-math7496.tasks.json>;
@@ -290,7 +290,7 @@ files validate, but kl_applied=0 and no Genesis / initial-checkpoint reference m
   A real scored RED or GREEN still consumes the turn as before.
 - Settings and their history: https://affine.io/mining.json (`heldout`), miner/validator/gate-config.public.json. The code:
   priors/baseline_v1.py (draw, seed, estimator, rule) and priors/gate/prior_gate.py (the gate's round logic).
-- Up to epoch 496 (decided 2026-11-01 17:14 CR) the gate used the ivw-v2 rule (uniform draw of 1000/2000 MATH tasks, selection block 0 with 0 < c < 4,
+- Up to epoch 496 (decided 2026-11-01 23:14 UTC) the gate used the ivw-v2 rule (uniform draw of 1000/2000 MATH tasks, selection block 0 with 0 < c < 4,
   inverse-variance weights); its rounds and reveals stay published unchanged.
 
 ## 7. What is published, and when <!-- green-publish-20261031 --> <!-- prior-v1-publish -->

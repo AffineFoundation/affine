@@ -31,7 +31,7 @@ def llms(s, fe):
             '(no truncation) and the free-file overlong window is 10096..12288. Everything else is the v8.3.3l step.\n' % fe)
     s = rep(s, '- the trainer v8.3.3l host + engine;', '- the trainer v8.3.3m host + engine;')
     s = rep(s, 'miner/validator/trainer-v833l + engine/. kit/train_step.py', 'miner/validator/trainer-v833m + engine/. kit/train_step.py')
-    s, n = re.subn(r'Last updated: [0-9-]+ [0-9:]+ CR \(UTC-6\)\.', 'Last updated: %s CR (UTC-6).' % time.strftime('%Y-%m-%d %H:%M', time.gmtime(time.time() - 6 * 3600)), s, count=1)
+    s, n = re.subn(r'Last updated: [0-9-]+ [0-9:]+ (?:CR \(UTC-6\)|UTC)\.', 'Last updated: %s UTC.' % time.strftime('%Y-%m-%d %H:%M', time.gmtime(time.time())), s, count=1)
     if n != 1: raise SystemExit('llms: Last updated anchor')
     return s
 def sha(b): return hashlib.sha256(b).hexdigest()
@@ -47,7 +47,7 @@ if __name__ == '__main__':
         if (WB / 'APPLIED.json').exists(): raise SystemExit('already applied')
         (WB / 'backup').mkdir(parents=True, exist_ok=True); shutil.copy2(W / 'llms.txt', WB / 'backup/llms.txt')
         n = build(sys.argv[2], WB / 'next'); put(n, W / 'llms.txt')
-        (WB / 'APPLIED.json').write_text(json.dumps(dict(from_epoch=int(sys.argv[2]), llms_sha256=sha(n.read_bytes()), at=time.strftime('%Y-%m-%d %H:%M:%S CR', time.gmtime(time.time() - 6 * 3600)))) + '\n')
+        (WB / 'APPLIED.json').write_text(json.dumps(dict(from_epoch=int(sys.argv[2]), llms_sha256=sha(n.read_bytes()), at=time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(time.time())))) + '\n')
         print('applied', sys.argv[2])
     elif cmd == 'revert':
         a = json.loads((WB / 'APPLIED.json').read_text())

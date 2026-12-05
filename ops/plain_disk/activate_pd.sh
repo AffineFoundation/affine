@@ -6,7 +6,7 @@ RA=/home/const/subnet120-rewrite/state/root-audits/20261030-plain-disk; POD=${1:
 source $RA/items.conf; eval "LIST=\${PATHS_${POD}_${IT}:?unknown item}"
 eval "IMODE=\${MODE_${POD}_${IT}:-}; SKIP=\${SKIP_${POD}_${IT}:-}"   # items.conf: MODE_<pod>_<item>=merge, SKIP_<pod>_<item>=<regex>
 PMODE=$MODE; [[ $MODE == install && $IMODE == merge ]] && PMODE=merge
-prog(){ echo "- $(TZ=America/Costa_Rica date "+%H:%M:%S CR"): activate_pd $POD $IT MODE=$MODE: $*" >> $RA/PROGRESS.md; echo "$*"; }
+prog(){ echo "- $(TZ=UTC date "+%H:%M:%S UTC"): activate_pd $POD $IT MODE=$MODE: $*" >> $RA/PROGRESS.md; echo "$*"; }
 $RA/podin.sh $POD "mkdir -p /opt/plain && cat > /opt/plain/pd_pod.sh && chmod +x /opt/plain/pd_pod.sh" < $RA/pd_pod.sh
 $RA/podin.sh $POD "cat > /opt/plain/pdman.py" < $RA/pdman.py
 rc=0

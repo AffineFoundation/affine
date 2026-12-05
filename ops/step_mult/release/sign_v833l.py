@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""SN120 trainer host v8.3.3l = v8.3.3j + optional per-turn train.step_mult (v8.3.3k, duongna #120 proposal, Jacob 2026-11-02 10:19 CR)
-+ optional per-turn knobs, all defaulting to today (Jacob 2026-11-02 11:19 CR). RA/20261102-step-mult. Base: v8.3.3j = v8.3.3i (RA/20261031-renorm-step-live, normgrad + support renorm on the fp32 head master) + per-turn
-training params (lr, kl) from a free-file affine-batch-v2 dispatch (RA/20261031-ff-train-params, Jacob 2026-10-31 07:08 CR pt902u).
+"""SN120 trainer host v8.3.3l = v8.3.3j + optional per-turn train.step_mult (v8.3.3k, duongna #120 proposal, Jacob 2026-11-02 16:19 UTC)
++ optional per-turn knobs, all defaulting to today (Jacob 2026-11-02 17:19 UTC). RA/20261102-step-mult. Base: v8.3.3j = v8.3.3i (RA/20261031-renorm-step-live, normgrad + support renorm on the fp32 head master) + per-turn
+training params (lr, kl) from a free-file affine-batch-v2 dispatch (RA/20261031-ff-train-params, Jacob 2026-10-31 13:08 UTC pt902u).
 Changed host files vs v8.3.3j: mimo_host_trainer_v83.py, ff_trainer.py, v8211_batched.py, v83_dp.py (release/patch_v833k.py then release/patch_v833l.py). Engine, source
 root and original-method pins unchanged. ROOT seed read from the live lifecycle config path, never printed. O_EXCL output."""
 import argparse, hashlib, json, os, shutil, subprocess, sys, tempfile, importlib.util
@@ -56,7 +56,7 @@ def main():
         trainer_host=dict(sha256=hf(p), configuration_sha256=sha(canonical(prop))), changed_host_files=list(CHANGED),
         host_file_sha256={n: files[n] for n in CHANGED}, engine_changed=False, services_changed=False,
         patch="RA/20261102-step-mult/release/patch_v833k.py sha256 " + hf(D/"release/patch_v833k.py") + " then release/patch_v833l.py sha256 " + hf(D/"release/patch_v833l.py") + " (knobspec.py " + hf(D/"release/knobspec.py") + ")",
-        authorized="Jacob 2026-11-02 10:19 CR via parent agent: lets do this exactly like dou suggests and add a new hparam to the submission format (train.step_mult); Jacob 2026-11-02 11:19 CR: ship all of these as optional knobs that start with the defaults we have today"), indent=1, sort_keys=True) + "\n").encode())
+        authorized="Jacob 2026-11-02 16:19 UTC via parent agent: lets do this exactly like dou suggests and add a new hparam to the submission format (train.step_mult); Jacob 2026-11-02 17:19 UTC: ship all of these as optional knobs that start with the defaults we have today"), indent=1, sort_keys=True) + "\n").encode())
     if not a.dry_run:
         subprocess.run("find . -type f ! -name SIGNED-MANIFEST.sha256 -print0 | sort -z | xargs -0 sha256sum > SIGNED-MANIFEST.sha256 && chmod 600 SIGNED-MANIFEST.sha256", shell=True, cwd=OUT, check=True)
     print(json.dumps(dict(done=True, dry_run=a.dry_run, out=str(OUT), config_sha256=hf(p))))
