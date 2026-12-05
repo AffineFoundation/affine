@@ -218,6 +218,13 @@ def stored_irt_snapshot(store: ObjectStore, state: State) -> Mapping[str, Any] |
     return json.loads(store.get(key)) if key and store.exists(key) else None
 
 
+# Rollback build: it replays a journal written by the SPRT running-score build, but it cannot run that mode. A round
+# opened in that mode must be finished by the SPRT build; between rounds, set-params with sprt_alpha unset turns the
+# mode off here (the carried entries are dropped unpaid), and then this build runs rounds as before.
+SPRT_ROLLBACK = "this build reads SPRT journals but cannot run the SPRT mode: set params with sprt_alpha unset between rounds"
+SPRT_ROUND_OPEN = "the open round runs in the SPRT mode: finish it with the SPRT build before this build takes over"
+
+
 class Controller:
     def __init__(
         self,
@@ -373,6 +380,8 @@ class Controller:
         then; the digests only say which code may do the fold that is left.
         Without this, a fix to the fold code could never finish the round.
         """
+        if params.sprt and not self.params.sprt:
+            raise V2Error(SPRT_ROLLBACK)
         record = self.state.round
         if record is not None:
             old = self.params.recipe
@@ -728,6 +737,8 @@ class Controller:
         older than the files that it draws tasks for.
         """
         state, params = self.state, self.params
+        if params.sprt:
+            raise V2Error(SPRT_ROLLBACK)
         if state.round is not None:
             raise V2Error("a round is already open")
         if not params.recipe.image_digests:
@@ -1754,6 +1765,8 @@ class Controller:
         """Move every unfinished step forward. Safe to call at any time, and first thing after a restart."""
         if not self.state.heads:
             return
+        if self.state.round is not None and self.state.round.sprt:
+            raise V2Error(SPRT_ROUND_OPEN)
         self._sync_pointer()
         record = self.state.round
         if record is not None and record.decision is None:

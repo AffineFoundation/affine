@@ -222,9 +222,21 @@ def test_queue_refresh_shows_the_run_verdict_for_the_same_bytes_and_its_own_for_
 # ------------------------------------------------------------------ invariants
 
 
+# SPRT fields of State, RoundRecord, RoundDecision and Params. An old journal leaves them at their defaults; the digest omits them only then.
+SPRT_FIELDS = {"carried": [], "sprt_pending_drops": [], "sprt_alpha": None, "sprt_beta": 0.1, "sprt_delta1": 0.010, "sprt_shared_sd": 0.006,
+               "sprt_min_rounds": 2, "sprt_carry_cap": 4, "sprt_clip_z": 4.0, "sprt": False, "sprt_dropped": (), "sprt_settled": None}
+
+
+def sprt_default(owner, name: str) -> bool:
+    if name not in SPRT_FIELDS:
+        return False
+    default = {("sprt", "RoundDecision"): (), ("carried", "RoundRecord"): ()}.get((name, type(owner).__name__), SPRT_FIELDS[name])
+    return getattr(owner, name) == default and type(getattr(owner, name)) is type(default)
+
+
 def plain(value):
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return {field.name: plain(getattr(value, field.name)) for field in dataclasses.fields(value)}
+        return {field.name: plain(getattr(value, field.name)) for field in dataclasses.fields(value) if not sprt_default(value, field.name)}
     if isinstance(value, dict):
         return {str(key): plain(item) for key, item in sorted(value.items(), key=lambda pair: str(pair[0]))}
     if isinstance(value, (set, frozenset)):

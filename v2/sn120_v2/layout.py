@@ -61,6 +61,11 @@ def frozen_batch(round_id: str, hotkey: str) -> str:
     return f"private/rounds/{_part(round_id)}/batches/{_part(hotkey)}.json"
 
 
+def carried_batch(first_round_id: str, hotkey: str) -> str:
+    """SPRT running score: the private pinned copy of a carried entry's frozen batch. Never under public/."""
+    return f"private/sprt/{_part(first_round_id)}/{_part(hotkey)}.json"
+
+
 def ticket(round_id: str, lease_id: str) -> str:
     return f"private/rounds/{_part(round_id)}/{_part(lease_id)}/ticket.json"
 
