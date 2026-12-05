@@ -24,7 +24,7 @@ from .errors import V2Error
 from .params import TRAINER_OPTION_KEYS, Params
 from .payout import paid_set, payees
 from .queue import waiting
-from .state import APPLIED, NO_DECISION, RoundRecord, State
+from .state import ABANDONED, APPLIED, NO_DECISION, RoundRecord, State
 from .types import KL_FIELDS, NOT_SCORED, NOT_TRAINED, TIMED_OUT, WINNER, BoxResult, ChainSnapshot, EntryDecision, King, QueueEntry, RoundTicket, Verdict
 
 SCHEMA = "sn120-v2-public-1"
@@ -227,13 +227,16 @@ def round_symmetric_view(record: RoundRecord) -> dict[str, Any]:
     """A symmetric round's bar, the candidates it seated first, their results and the entries it advanced.
 
     Candidates show only uid, crown round, z and bar; results add the fresh and pooled z, never a batch or LoRA.
+    A round that named a merge but closed abandoned (its apply failed) shows that candidate as not merged: it was
+    resolved, it no longer waits, and it is not paid.
     """
+    abandoned = record.outcome == ABANDONED
     return {
         "bar": record.sym_bar,
         "confirming": [candidate.public() for candidate in record.confirming],
         "excluded_training_prompts": record.excluded_training_prompts,
-        "results": [{key: public_text(row[key]) if key == "reason" else row.get(key) for key in RESULT_FIELDS}
-                    for row in record.candidate_results],
+        "results": [{key: public_text(row[key]) if key == "reason" else (bool(row.get(key)) and not abandoned) if key == "merged"
+                     else row.get(key) for key in RESULT_FIELDS} for row in record.candidate_results],
         "advanced": [dict(row) for row in record.advanced],
     }
 

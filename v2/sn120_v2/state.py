@@ -45,14 +45,14 @@ CONFIRMATION_RESOLVED = "confirmation_resolved"
 HEAD_FOLDED = "head_folded"
 CROWN_DEFERRED = "crown_deferred"  # merge_after_confirm: a crown awaits its re-test; the head does not move
 ROUND_CLOSED = "round_closed"
-HEAD_REVERTED = "head_reverted"
+HEAD_REVERTED = "head_reverted"  # operator: an earlier folded head is the head again; history is kept
 # Symmetric z (Params.z_sym). Every entry that passes the round's bar advances as a private candidate; the next round
 # re-tests it on a fresh draw against the same bar, and only the confirmed candidate with the highest pooled z merges.
 CANDIDATES_ADVANCED = "candidates_advanced"
 CANDIDATES_RESOLVED = "candidates_resolved"
-CANDIDATE_MAX_TRIES = 2
-SYM_DROPPED_SHOWN = 20  # dropped-at-open candidates kept for the public view  # confirming rounds with no decision for one candidate, in total; then it is dropped unpaid
-CANDIDATE_STATUSES = ("confirmed", "failed", "dropped", "carried")  # operator: an earlier folded head is the head again; history is kept
+CANDIDATE_MAX_TRIES = 2  # confirming rounds with no decision for one candidate, in total; then it is dropped unpaid
+SYM_DROPPED_SHOWN = 20  # dropped-at-open candidates kept for the public view
+CANDIDATE_STATUSES = ("confirmed", "failed", "dropped", "carried")
 CROWN_REARMED = "crown_rearmed"  # operator: a deferred crown whose confirmation had no decision awaits the next round again
 
 REARM_MAX = 2  # re-arms of one deferred crown, in total

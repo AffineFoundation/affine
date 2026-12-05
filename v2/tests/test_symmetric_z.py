@@ -317,6 +317,19 @@ def test_confirmation_uses_the_candidates_own_crown_bar(tmp_path):
     assert world.controller.state.candidates == []
 
 
+
+def test_a_named_merge_whose_round_is_abandoned_is_shown_unmerged(tmp_path):
+    from sn120_v2.public import round_symmetric_view
+    from sn120_v2.state import ABANDONED
+    world = sym_world(tmp_path, 2.0, publish=False)
+    world.register(1, 0.3)
+    world.round()
+    world.register(3, -0.5)
+    second = world.round()
+    assert round_symmetric_view(second)["results"][0]["merged"] is True
+    view = round_symmetric_view(dataclasses.replace(second, outcome=ABANDONED))
+    assert [row["merged"] for row in view["results"]] == [False]
+
 def test_one_merge_by_pooled_z_others_unpaid_and_never_readvanced(tmp_path):
     world = sym_world(tmp_path, 2.0)
     for uid, quality in ((1, 0.3), (2, 0.28), (3, 0.26)):
