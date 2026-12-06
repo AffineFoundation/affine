@@ -26,7 +26,7 @@ It reads `<public address>/llms.txt` and `<public address>/mining.json`, as any 
 ### What it compares
 
 1. `mining.json` is whole: its content has the `snapshot_digest` that it names, and its params have the `params_hash` and the `recipe_id` that it names.
-2. `llms.txt` is the text of that `mining.json`: the same snapshot digest, the same `params_hash`, the same `recipe_id`, and each row of the table "Every parameter" has the value of `mining.json`.
+2. `llms.txt` is the text of that `mining.json`: the same snapshot digest, the same `params_hash`, the same `recipe_id`, and each row of the table "Every parameter" has the value of `mining.json`. In SPRT mode the table also has every `sprt_*` row: the values left out of `params` at their default are read from the `sprt` object of `mining.json`, and each row of the rule before SPRT (`z_bar`, `z_field_bar`, and `z_crown`, `confirm_next_round`, `merge_after_confirm` when listed) must carry "(not used under SPRT)" after its value.
 3. With `--state-dir`: the published params are the params of the state.
 4. Without `--values-only`: `llms.txt` is, byte for byte, the text that the code of this host renders from that `mining.json`. This covers every sentence.
 

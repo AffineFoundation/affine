@@ -1,3 +1,7 @@
+NOT LIVE: this is a stale pre-SPRT copy of the v1 guide, kept only because dashboard/server.py still serves and exports
+this path. It is not the miner contract. The live file is https://affine.io/llms.txt (SPRT running score, paid at the
+crown, no confirm round).
+
 # Affine (Bittensor SN120): how mining works and how to win
 
 Last updated: 2026-11-07 08:00 CR (UTC-6): parallel evaluation live from epoch 843 (fresh GREENs applied; see section 6). Training 32K (host-v834c); gate 64K; probe deadline from run_start 4800s.
