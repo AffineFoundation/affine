@@ -49,12 +49,14 @@ The test asks whether an entry is better than the king at all (H0: edge <= 0 aga
     M+ = ln 2 - ln(a) / 2 + tau^2 * Y^2 / (2a) + ln Phi(tau * Y / sqrt(a))     the evidence for better
     M- = the same with -Y                                                         the evidence for worse
 
-Phi is the standard normal distribution function. M+ is the log of a normal-mixture likelihood ratio of "better than the king" against "not better"; it is valid at every round, so the validator may check it after each round. The two bounds are the crown bound ln(1 / alpha) and the drop bound ln(1 / beta); `sprt_delta1` is not used. With the values planned for the switch (`sprt_alpha` = 0.2276, `sprt_beta` = 0.1, `sprt_tau` = 0.005) they are 1.480 and 2.303; mining.json has the values in force.
+Phi is the standard normal distribution function. M+ is the log of a normal-mixture likelihood ratio of "better than the king" against "not better"; it is valid at every round, so the validator may check it after each round. The two bounds are the crown bound ln(1 / alpha) and the drop bound ln(1 / beta); `sprt_delta1` is not used. With the values planned for the switch (`sprt_alpha` = 0.292, `sprt_beta` = 0.1, `sprt_tau` = 0.005) they are 1.231 and 2.303; mining.json has the values in force.
 
 - **Crown:** M+ >= the crown bound after at least `min_rounds` = 2 rounds. At most one crown per round: the highest M+ (ties as above). Paid at the crown; there is no confirm round.
 - **Drop:** M- >= the drop bound, and the same gate, infrastructure and carry-cap drops as above.
+- **Early drop:** `sprt_futility_rounds` and `sprt_futility_edge` (is-better test only; planned 2 and 0.0025): an entry whose running edge Y / I is still below 0.0025 (0.25 pt) after 2 rounds since its last restart is dropped early, unpaid. Unset `sprt_futility_rounds` means no early drop.
 - **Carry and restart:** as above, with I, Y and the round count kept instead of S, and carried seats ranked by M+. A crown restarts every other carried entry at I = Y = 0.
-- **Round limit:** `sprt_max_rounds` (both tests): when set, an entry with that many rounds since its last restart and no crown is dropped. Unset means no limit.
+- **Round limit:** `sprt_max_rounds` (both tests; planned 4 at the switch): each entry gets at most that many rounds of evidence since its last restart; one that reaches the limit without a crown is dropped, unpaid. Unset means no limit.
+- **Order each round:** the crown is checked first; then the drop bound and the early drop; then the round limit; then the carry cap by M+. So an entry can still crown in its 4th round, and a crown still needs at least 2 rounds.
 - **At the switch:** carried entries keep their evidence. I and Y are computed from their own rounds since their last restart.
 
 In the validator's simulation about 1.5 percent of entries with no gain crown, the same as under the running score. The odds under "What to screen for" below are for the running score.
