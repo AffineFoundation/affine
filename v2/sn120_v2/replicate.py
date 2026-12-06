@@ -29,7 +29,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from transformers import AutoTokenizer
 
-from . import judging, layout
+from . import judging, layout, sprt
 from .admission import Grader, HFTokens, Invalid, LazyPool, Tokens, check_batch, frozen_batch, pool_grader
 from .canonical import file_sha256, manifest_digest, sha256_hex, to_jsonable
 from .envs.math_grader import GradePool
@@ -574,6 +574,9 @@ def run_round(
                                  "status": recite_status, "passed": not reason,
                                  **(recite_report.to_dict() if recite_report is not None else {})}
     report["win_vs_null"] = {"won": row.status == "winner", "status": row.status, "reason": row.reason or decision.reason, "score": row.score.to_dict() if row.score else None}
+    step = sprt_step(params, row.score)
+    if step is not None:
+        report["sprt_step"] = step
     if row.score is not None:
         n = row.score.n_tasks
         hits = judging.code_count(mine.outcomes, CAP, n)
@@ -584,6 +587,16 @@ def run_round(
     if mine.lora is not None:
         report["lora"] = {"lora_hash": mine.lora.lora_hash, "dir": str(built.store.root.joinpath(*mine.lora.prefix.split("/"))), "train_report": mine.lora.report.to_dict()}
     return report
+
+
+def sprt_step(params: Params, score: Any) -> dict[str, Any] | None:
+    """In SPRT mode: the running-score step this round's delta and se would add (``sn120_v2.sprt``); otherwise None."""
+    cfg = sprt.config_from_params(params)
+    if cfg is None or score is None or not score.se > 0:
+        return None
+    z = score.delta / score.se
+    return {"step": sprt.llr_step(score.delta, score.se, cfg), "z": z, "clipped": abs(z) > cfg.clip_z, "upper_bound": cfg.upper,
+            "lower_bound": cfg.lower, "min_rounds": cfg.min_rounds, "text": sprt.step_line(score.delta, score.se, cfg)}
 
 
 def head_tokens(directory: Path) -> Tokens:
@@ -655,6 +668,8 @@ def run(args: argparse.Namespace, contract: Contract) -> dict[str, Any]:
         grader = pool_grader(built.evaluator.pool, admission, chunk=GRADE_WORKERS)
         index = active_recite_index(contract, the, pool) if local.recite_max_share > 0 else None
         result = run_round(raw, args.hotkey, params, local, head, the.draw, built, tokens=tokens, grader=grader, recite_index=index)
+        if "sprt_step" in result:
+            say(result["sprt_step"]["text"])
     finally:
         admission.close()
         closer = getattr(built.evaluator.grader, "close", None)
