@@ -37,6 +37,41 @@ python v2/miner/affine_miner.py bounds --mining-json https://affine.io/mining.js
 - **Draw**: the tasks of a round, in the order in which they are scored, each with a weight.
 - **Install digest**: a hash of the Python version and of every installed package with its version. **Code digest**: a hash of the files `sn120_v2/gpu/*.py`. The params pin both for the box.
 
+## The live crown rule: SPRT running score
+
+Live since 2026-12-05T22:21:51Z (params_hash `c5f1dacabb2e5ddbb12030d3e57b2915d9d5cfde9928773c7e5ee3450ca63bd6`). The numbers are `sprt` in https://affine.io/mining.json; `python -m sn120_v2.sprt show` prints them. Always reread them; they are params, not constants.
+
+Each entry keeps a running score S over the rounds it plays. Every round it is trained again on the current king and scored on that round's fresh tasks. With its paired delta d and standard error se against the king, one round adds
+
+    z    = clip(d / se, -clip_z, +clip_z)                 clip_z = 4
+    v    = se^2 + shared_sd^2                             shared_sd = 0.006 (per-round noise common to every entry)
+    step = (delta1 / v) * (z * se - delta1 / 2)           delta1 = 0.01 (a gain of +1.0 pp pass rate)
+    S    = S + step
+
+Two bounds from alpha = 0.08 and beta = 0.1: the upper bound A = ln((1 - beta) / alpha) = 2.4204 and the lower bound B = ln(beta / (1 - alpha)) = -2.2192.
+
+- **Crown:** S >= A after at least `min_rounds` = 2 rounds. At most one crown per round: the highest S (ties: higher pooled delta, then earlier first round, then earlier queue position).
+- **Paid at the crown:** the crowned entry's LoRA of that round is applied and paid immediately. There is NO confirm round and no next-round test; the running score is the repeated test.
+- **Drop:** S <= B, a gate failure (any eligibility check of llms.txt), no decision for infrastructure reasons in 2 rounds in a row, or over the carry cap. Dropped entries are not paid.
+- **Carry:** otherwise the entry carries to the next round with S and its round count kept, in one of up to `carry_cap` = 4 carried seats (of `batch_cap` = 6), highest S first. There is no limit on the rounds an entry may carry.
+- **Restart:** when an entry crowns, every other carried entry restarts at S = 0 against the new king.
+- **Weights:** crowned, still-registered kings split weight equally; a crown adds no backpay.
+
+**What to screen for.** Screen for a true gain over the king of about `sprt_delta1` = +1.00 pp pass rate, judged from the pooled delta and the summed running-score steps of repeated, disjoint screens (`python -m sn120_v2.sprt step`), not from a z bar; one screen's z is not a crown. For one entry with its seat kept (`python -m sn120_v2.sprt simulate`, se 1.0-1.2 pp), a true +1.00 pp entry crowns in about 93% of runs, after about 7-9 rounds on average, and a true 0 entry in about 5%; with other entries competing for the crown and the carried seats the odds are lower (the validator's crowded-queue simulation: about 60% and about 2%).
+
+The tool (standard library only; each command reads the live mining.json, or `--mining-json FILE`):
+
+    python -m sn120_v2.sprt show                                  # alpha, beta, delta1, shared_sd, A, B, min_rounds, carry_cap, clip_z, carried entries
+    python -m sn120_v2.sprt step --delta 0.009 --se 0.005         # one round's step and z
+    python -m sn120_v2.sprt step --delta 0.009 --se 0.005 --score 1.2 --rounds 1   # and what the validator's settle decides
+    python -m sn120_v2.sprt simulate --delta 0.01 --se 0.012      # P(crown), P(drop), per-round table, rounds to a decision
+
+`simulate` draws each round's d ~ Normal(delta, se^2 + shared_sd^2) and runs the validator's own `sn120_v2.sprt.settle`. It models ONE entry that keeps its seat: no competing entries, no carry-cap eviction, no gate failures, no restart by another entry's crown. Real odds are lower. `sn120_v2/sprt.py` is the validator's implementation; the miner copy is byte-identical.
+
+### History: the rule before 2026-12-05T22:21Z
+
+Crowns made before 2026-12-05T22:21:51Z used the old rule: a crown needed strict z > `z_crown` (1.5) on one round, and was paid only after a fresh paired re-test in the next round passed strict z > `z_bar` (0.5) (`confirm_next_round`; with `merge_after_confirm` the crown was merged only after that test). The crown confirmation record (`confirmations` in mining.json) is that history. None of it applies to crowns since then: `z_crown`, `z_bar`, `confirm_next_round` and `merge_after_confirm` stay in `Params` only so old journals replay.
+
 ## 1. What you need
 
 - Linux with the NVIDIA driver (`nvidia-smi` works) and at least 1 GPU. The tool uses GPUs 0 to N-1, where N is `--gpus`.
@@ -207,6 +242,7 @@ For direct grading, `sn120_v2.envs.math_grader.grade(task, output, capped)` acce
 | `differences` | Every difference between this run and a round on the box (section 5). |
 | `status`, `reason` | `winner`, `lost`, `null_update`, `no_decision`, `skip`, `not_trained` or `not_scored`, with the same meaning as in a real round, and the reason in words. |
 | `win_vs_null` | `won`, `status`, `reason` and the score used for this one-batch comparison. `won: true` means this candidate beat null M locally; it does not guarantee a win against other miners. |
+| `sprt_step` | Only in SPRT mode (`sprt` in mining.json), when the round scored with se > 0: `step` (the running-score step this delta and se add), `z`, `clipped`, `upper_bound` (A), `lower_bound` (B), `min_rounds` and `text`, the same line `run` prints: `SPRT step this round: +0.66 (z 1.80, d 0.90 pp, se 0.50 pp); a crown needs the running score to reach A = 2.42 after at least 2 rounds; one round's step is not a crown`. `won` in `win_vs_null` is that one-round comparison, not a crown. |
 | `eliminated_at_look` | The look at which the LoRA was dropped, or `null`. |
 | `score` | `n_tasks`, `delta`, `se`, `z`, `pass_rate`, `null_pass_rate`, `cap_rate`, `null_cap_rate`, `cover`, `eligible`, `reasons`. `null` when nothing was scored. |
 | `null_outcomes`, `outcomes` | One string per sample index: one outcome code per task, in the order of the draw. Null M has `null_samples_per_task` strings (defaulting to `samples_per_task`); your LoRA has `samples_per_task` strings. Scoring compares each LoRA pass with the mean of the king's samples on that task. |
@@ -232,7 +268,7 @@ For direct grading, `sn120_v2.envs.math_grader.grade(task, output, capped)` acce
 | Training | `sn120_v2/gpu/trainer.py` `LoraTrainer` starts `python -m sn120_v2.gpu.train_job`. The recipe is the one of mining.json with your `train` values. The seed is `train_seed(round_seed, batch_sha256)`. |
 | Scoring | `sn120_v2/gpu/evaluator.py` `VllmEvaluator`: vLLM servers with the arguments of the box, the request body of the box, the seed `rollout_seed(round_seed, task_id, sample)` for null M and for the LoRA, and the official grader. |
 | The round | `sn120_v2/worker.py` `LocalRunner` for ordinary runs; `sn120_v2/gpu/solo.py` `SoloRunner` for `eval_merged=true`, with training, merged-candidate scoring and the official KL handoff. |
-| The decision | `sn120_v2/judging.py` `decide`: delta, standard error, z, the cap-hit and cover rules, the status. With `crown_gate` = `argmax_symmetric` and `z_bar` > 0, eligibility needs delta > `TIE_TOLERANCE` AND z strictly above `z_bar` (with se > 0), including `winner` here. |
+| The decision | `sn120_v2/judging.py` `decide`: delta, standard error, z, the cap-hit and cover rules, the status, as this checkout judges one round. With `crown_gate` = `argmax_symmetric` and `z_bar` > 0, eligibility needs delta > `TIE_TOLERANCE` AND z strictly above `z_bar` (with se > 0), including `winner` here; that was the crown rule before 2026-12-05T22:21:51Z. The live crown rule is the SPRT running score (the section above): `sn120_v2/sprt.py` `settle`, the validator's implementation, and `run` reports this round's step as `sprt_step`. |
 | The draw | `sn120_v2/irt.py` `draw_from_snapshot`. |
 | The model cache | `sn120_v2/gpu/resident.py` `Resident`: every file set is hashed before it is used. |
 
