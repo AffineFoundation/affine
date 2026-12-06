@@ -36,6 +36,7 @@ MISSED = "missed"  # no decision for infrastructure reasons: S and k kept (carri
 
 MISS_MAX = 2  # rounds in a row with no decision for a carried entry; then it is dropped
 OVER_CAP = "over the carry cap"
+ROUND_LIMIT = "reached the round limit"
 
 
 def bounds(alpha: float, beta: float) -> tuple[float, float]:
@@ -56,6 +57,9 @@ class Config:
     min_rounds: int
     carry_cap: int
     clip_z: float
+    test: str = "wald"  # Params.sprt_test; this checkout runs the Wald test only (Params refuses another)
+    tau: float = 0.005  # Params.sprt_tau: not used by the Wald test
+    max_rounds: int | None = None  # rounds since the last restart without a crown: dropped (None: no limit)
 
     @property
     def upper(self) -> float:
@@ -85,6 +89,11 @@ class Track:
     sum_var: float = 0.0  # sum of se^2
     last_z: float | None = None  # the unclipped z of its last scored round
     misses: int = 0  # consecutive rounds with no decision for it
+    # The is-better statistics I and Y, as a newer validator journals them. This checkout does not keep them: it reads
+    # them, carries them through a round that does not score the entry, and leaves them out (None) once it scores it;
+    # the newer validator backfills a missing pair from the entry's own rounds.
+    sum_w: float | None = None
+    sum_wd: float | None = None
 
     @property
     def pooled_delta(self) -> float:
@@ -101,7 +110,7 @@ class Track:
 
     def scored(self, d: float, se: float, cfg: Config) -> "Track":
         return Track(self.score + llr_step(d, se, cfg), self.rounds + 1, self.sum_delta + d, self.sum_var + se * se,
-                     d / se, 0)
+                     d / se, 0, None, None)
 
 
 @dataclass(frozen=True)
@@ -175,6 +184,8 @@ def settle(seats: Sequence[Seat], cfg: Config) -> list[Outcome]:
             continue
         if track.score <= lower:
             out[seat.pos] = Outcome(seat.pos, DROPPED, f"dropped: running score {track.score:.4f} reached the lower bound {lower:.4f}", track)
+        elif cfg.max_rounds is not None and track.rounds >= cfg.max_rounds:
+            out[seat.pos] = Outcome(seat.pos, DROPPED, f"dropped: {ROUND_LIMIT}", track)
         elif track.score >= upper:
             alive.append((seat, track, f"carried: running score {track.score:.4f} is at the upper bound but "
                                        f"{track.rounds} of {cfg.min_rounds} rounds" if track.rounds < cfg.min_rounds else
@@ -201,16 +212,19 @@ def crowned(outcomes: Sequence[Outcome]) -> int | None:
 
 
 TRACK_FIELDS = ("score", "rounds", "sum_delta", "sum_var", "last_z", "misses")
+EVIDENCE_FIELDS = ("sum_w", "sum_wd")  # written when known; a row without them is the same Wald outcome
 
 
 def outcome_row(outcome: Outcome) -> dict:
     """The journal form of one outcome (``RoundDecision.sprt`` and the ``sprt_settled`` rows)."""
+    track = outcome.track
     return {"queue_pos": outcome.pos, "status": outcome.status, "reason": outcome.reason,
-            **{name: getattr(outcome.track, name) for name in TRACK_FIELDS}}
+            **{name: getattr(track, name) for name in TRACK_FIELDS},
+            **({name: getattr(track, name) for name in EVIDENCE_FIELDS} if track.sum_w is not None and track.sum_wd is not None else {})}
 
 
 def row_track(row: dict) -> Track:
-    return Track(**{name: row[name] for name in TRACK_FIELDS})
+    return Track(**{name: row[name] for name in TRACK_FIELDS}, **{name: row.get(name) for name in EVIDENCE_FIELDS})
 
 
 def no_decision(carried: Sequence[tuple[int, str, Track]], reason: str, cfg: Config) -> list[Outcome]:

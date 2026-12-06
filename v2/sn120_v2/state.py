@@ -348,6 +348,7 @@ def _sprt_settled(state: State, data: dict, at: int) -> None:
         winner = record.decision.winner_queue_pos
         _need([row["queue_pos"] for row in expected if row["status"] == sprt.CROWNED] == ([] if winner is None else [winner]),
               "the crowned entry is exactly the round's winner")
+    expected = [{key: value for key, value in row.items() if key not in sprt.EVIDENCE_FIELDS} for row in expected]
     _need(core == expected, "an SPRT settlement does not follow from the round")
     alive = []
     for row in rows:

@@ -425,6 +425,8 @@ class Carried(Record):
     carried entry is public but its uid, first round, rounds, score and pooled delta. Nothing is paid until it crowns.
     """
 
+    LEFT_OUT_AT_DEFAULT = ("sum_w", "sum_wd")
+
     reg: Registration
     batch: FrozenBatch
     first_round_id: str
@@ -434,9 +436,13 @@ class Carried(Record):
     sum_var: float = 0.0  # sum of se^2 over those rounds
     last_z: float | None = None
     misses: int = 0  # consecutive rounds with no decision for it
+    # The is-better statistics a newer validator journals (left out of the JSON while None); carried through, not used.
+    sum_w: float | None = None
+    sum_wd: float | None = None
 
     def __post_init__(self) -> None:
         _need(self.batch.hotkey == self.reg.hotkey, "a carried entry's pinned batch belongs to another hotkey")
+        _need((self.sum_w is None) == (self.sum_wd is None), "a carried entry has both sum_w and sum_wd or neither")
         _need(type(self.rounds) is int and self.rounds >= 0 and type(self.misses) is int and self.misses >= 0,
               "carried rounds and misses must be integers of at least 0")
 
@@ -456,11 +462,11 @@ class Carried(Record):
     def track(self):  # -> sprt.Track (imported lazily: sprt has no record types)
         from .sprt import Track
 
-        return Track(self.score, self.rounds, self.sum_delta, self.sum_var, self.last_z, self.misses)
+        return Track(self.score, self.rounds, self.sum_delta, self.sum_var, self.last_z, self.misses, self.sum_w, self.sum_wd)
 
     def with_track(self, track) -> "Carried":
         return replace(self, score=track.score, rounds=track.rounds, sum_delta=track.sum_delta, sum_var=track.sum_var,
-                       last_z=track.last_z, misses=track.misses)
+                       last_z=track.last_z, misses=track.misses, sum_w=track.sum_w, sum_wd=track.sum_wd)
 
     def public(self) -> dict[str, Any]:
         """The only public facts of a carried entry (mining.json ``sprt.carried``)."""
