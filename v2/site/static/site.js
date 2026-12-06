@@ -20,7 +20,7 @@
   const pill = (s, c, t) => `<span class="pill ${c}"${t ? ` title="${esc(t)}"` : ''}>${esc(s)}</span>`;
   const score = (x, d, t) => x == null ? mute('—') : `<span class="${x > 0 ? 'up' : x < 0 ? 'dn' : 'mute'}" title="${esc(t)}">${sgn(x, d)}</span>`;
   const RESULT = {
-    winner: ['WINNER', 'up', 'Beat the head M by more than the winner bar.'],
+    winner: ['WINNER', 'up', 'Crowned under the crown rule of its round: since 2026-12-05T22:21:51Z the SPRT running score (llms.txt section 6), paid at the crown with no confirm round; before, z above the z bar.'],
     lost: ['LOST', 'dn', 'Had a fair tournament and did not win. The registration is used up.'],
     no_decision: ['NO DECISION', 'wait', 'Our infrastructure failed. Not charged; the seat goes back to the front of the queue.'],
     skip: ['SKIP', 'private', 'The file was missing or invalid when the round froze it. Not charged; the seat keeps its place.'],
@@ -67,7 +67,7 @@
     flags: { h: 'Status', w: 170, r: r => r.status === 'pending' ? pill(...FLAG.pending) : r.flags.map(f => pill(...FLAG[f])).join(' ') || mute('waiting') },
     result: { h: 'Result', w: 112, r: r => pill(...(r.status == null ? NO_RESULT : RESULT[r.status] || [r.status, 'private', ''])) },
     gain: { h: 'Gain', w: 76, n: 1, r: r => score(r.delta == null ? null : 100 * r.delta, 2, `Pass rate minus the pass rate of M, in percentage points (standard error ${(100 * r.se).toFixed(2)})`), t: 'LoRA pass rate minus head pass rate, in percentage points.' },
-    bar: { h: 'vs bar', w: 68, n: 1, r: r => score(r.z == null ? null : r.z - D.z_bar, 2, `z minus the winner bar (${D.z_bar})`), t: 'z minus the winner bar. Above zero clears the bar.' },
+    bar: { h: 'vs old bar', w: 68, n: 1, r: r => score(r.z == null ? null : r.z - D.z_bar, 2, `z minus the z bar of the rule before 2026-12-05T22:21:51Z (${D.z_bar}); history only, not the live crown rule`), t: 'History only: z minus the z bar that decided crowns before 2026-12-05T22:21:51Z. Since then a crown needs the SPRT running score (llms.txt section 6), not one round\'s z, and is paid at the crown.' },
     capHit: { h: 'Cap-hit', w: 68, n: 1, r: r => pct(r.cap_rate), t: 'Share of answers that hit the token cap. Such an answer is not passed.' },
     look: { h: 'Dropped', w: 68, n: 1, r: r => r.look == null ? mute('—') : 'look ' + (r.look + 1), t: 'The early look at which this LoRA was dropped, if any.' },
     sha: { h: 'Batch sha256', w: 100, r: r => key(r.sha, 8, 0) },
@@ -281,7 +281,7 @@
     tile('c-z', z && `${z.round_id} z ${sgn(z.best_z)}`, {
       include: [0, d.z_bar], ref: d.z_bar, fmt: v => sgn(v, v % 1 ? 1 : 0),
       series: [{ bar: 1, v: i => rs[i].best_z, c: i => TONE[rs[i].outcome] || 'var(--accepted)', hollow: i => !TONE[rs[i].outcome] }],
-      tip: i => tip(rs[i], [[rs[i].outcome === 'applied' ? 'winner z' : 'best z', rs[i].best_z == null ? '—' : sgn(rs[i].best_z)], ['winner bar', 'z > ' + d.z_bar], ['batches', rs[i].seats]]),
+      tip: i => tip(rs[i], [[rs[i].outcome === 'applied' ? 'winner z' : 'best z', rs[i].best_z == null ? '—' : sgn(rs[i].best_z)], ['z bar before 2026-12-05T22:21:51Z (history)', 'z > ' + d.z_bar + '; live crown rule: SPRT running score (llms.txt section 6)'], ['batches', rs[i].seats]]),
     });
     tile('c-pass', pass && `${pass.round_id} M ${share(pass.null_pass)}`, {
       bound: [0, 1], least: .01, fmt: whole,
