@@ -11,7 +11,7 @@ The decision has four steps, in this order:
 3. math-verify compares the boxed answer with the reference. If math-verify itself fails (it cannot parse the
    reference, or it raises an error or times out), the result is code ``E``: not passed, never a pass by retry.
 4. If the answer is not yet correct, the lenient rules try again: P1 and P2 find a box that the strict format
-   rule refused, and E1 to E7 accept common other ways to write the same answer.
+   rule refused, and E1 to E13 accept common other ways to write the same answer.
 
 ``GradePool`` runs ``grade`` in worker processes with a hard time limit, so a
 hung grade can never stall a round and is never counted as a pass.
@@ -26,6 +26,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass
+from decimal import ROUND_HALF_EVEN, ROUND_HALF_UP, Decimal, localcontext
 from functools import lru_cache
 from importlib import metadata
 from multiprocessing.connection import Connection, wait
@@ -42,7 +43,7 @@ from ..errors import InfraError
 from ..types import CAP, ERROR, FAIL, PASS
 from .math_pool import ENV_ID, POOL_SHA256, Task
 
-GRADER_VERSION = "math-verify-0.9.0+lenient-v2"
+GRADER_VERSION = "math-verify-0.9.0+lenient-v3"
 # The exact packages the grader needs. Another version can change a verdict, so it is refused.
 PINNED = {
     "math-verify": "0.9.0",
@@ -372,8 +373,113 @@ def _standalone_i(latex: str) -> bool:
     return bool(re.search(r"(?<![A-Za-z\\])i(?![A-Za-z])", _plain(latex)))
 
 
+# ---- E8 to E12: same answer, different spelling (grader audit, 2026-12-02) ----
+
+_OPERATOR_SPACE = re.compile(r"\s*([+\-*/=<>,()\[\]{}^_|:;])\s*")
+_TRAILING_PERCENT = re.compile(r"\s*\\?%\s*$")
+_THOUSANDS = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")
+_LHS = re.compile(r"^\s*[A-Za-z]\w*(?:\([A-Za-z]\))?\s*=\s*(?=[^=]+$)")
+_DECIMAL = re.compile(r"-?\d+\.(\d+)")
+
+
+def _squash(latex: str) -> str:
+    """E8: remove spaces around operators and brackets. math-verify 0.9.0 truncates ``a - b + c`` to ``a -``."""
+    return re.sub(r"\s+", " ", _OPERATOR_SPACE.sub(r"\1", _plain(latex))).strip()
+
+
+def _number_literal(latex: str) -> tuple[float, int | None] | None:
+    """A plain number and its decimal places, after dropping ``$``, ``%``, degrees and a leading ``x =`` or ``x \approx``."""
+    text = _plain(latex).replace("\\approx", "=").replace("\\$", "").replace("$", "")
+    text = _TRAILING_PERCENT.sub("", re.sub(r"\^\s*\{?\\circ\}?", "", text))
+    text = re.sub(r"^[A-Za-z\\{}()\s]*=\s*", "", text).replace(",", "").replace(" ", "").strip()
+    if not re.fullmatch(r"-?\d+(?:\.\d+)?", text):
+        return None
+    match = _DECIMAL.fullmatch(text)
+    return float(text), len(match[1]) if match else 0
+
+
+def _rounded_equal(gold: str, answer: str) -> bool:
+    """E12: two numbers that agree at the precision both write, and differ by at most 0.1%.
+
+    Only for numbers with a decimal point on at least one side, so two different integers never match."""
+    left, right = _number_literal(gold), _number_literal(answer)
+    if left is None or right is None or (left[1] == 0 and right[1] == 0):
+        return False
+    places = min(places for _, places in (left, right) if places)
+    scale = max(abs(left[0]), abs(right[0]), 1e-12)
+    return abs(left[0] - right[0]) <= 0.5 * 10**-places + 1e-12 and abs(left[0] - right[0]) / scale <= 1e-3
+
+
+_PLAIN_DECIMAL = re.compile(r"-?\d+\.\d+")
+MIN_SIGNIFICANT = 3  # a decimal with fewer significant figures (0.16 for 0.1615...) is a guess, not the answer
+EXACT_DIGITS = 60
+
+
+@lru_cache(maxsize=4096)
+def _exact_value(gold: str) -> Decimal | None:
+    """The reference as a real number to 60 digits, when it is a closed form such as ``(5/6)^{10}``; else ``None``.
+
+    A reference that is itself a decimal literal is not exact: E12 handles it."""
+    if _number_literal(gold) is not None or re.search(r"%|circ", gold):
+        return None
+    try:
+        parsed = parse(BOX + gold + "}", raise_on_error=True)
+        value = parsed[0] if parsed else None
+        if not isinstance(value, sympy.Expr) or value.free_symbols or value.is_real is not True:
+            return None
+        return Decimal(str(sympy.N(value, EXACT_DIGITS)))
+    except Exception:
+        return None
+
+
+def _correctly_rounded(gold: str, answer: str) -> bool:
+    """E13: a boxed decimal of at least 3 significant figures equal to the exact reference rounded at its own precision.
+
+    ``0.1615`` and ``0.16151`` are right for ``(5/6)^{10}`` = 0.16150558...; ``0.16`` is too coarse and ``0.161505``
+    is wrong in the 6th place. Only rounding to nearest counts (a tie may go either way); a truncated tail does not."""
+    text = _plain(answer)
+    if re.search(r"%|circ", text):
+        return False
+    text = re.sub(r"^\s*[A-Za-z]\w*\s*(?:=|\\approx)\s*", "", text.replace("\\$", "").replace("$", "")).replace(" ", "").strip()
+    if not _PLAIN_DECIMAL.fullmatch(text):
+        return False
+    digits = text.lstrip("-").replace(".", "").lstrip("0")
+    if len(digits) < MIN_SIGNIFICANT:
+        return False
+    exact = _exact_value(gold)
+    if exact is None:
+        return False
+    places = len(text.split(".")[1])
+    with localcontext() as context:
+        context.prec = EXACT_DIGITS + 10
+        step = Decimal(1).scaleb(-places)
+        return any(exact.quantize(step, rounding=mode) == Decimal(text) for mode in (ROUND_HALF_UP, ROUND_HALF_EVEN))
+
+
+def _spelling_rule(gold: str, answer: str) -> str | None:
+    """E8 to E13, tried after E1 to E7 so an answer that already passed keeps its rule."""
+    squashed_gold, squashed_answer = _squash(gold), _squash(answer)
+    if _same(squashed_gold, BOX + squashed_answer + "}"):
+        return "E8"
+    stripped = _TRAILING_PERCENT.sub("", _plain(answer))
+    if _TRAILING_PERCENT.search(_plain(answer)) != _TRAILING_PERCENT.search(_plain(gold)):
+        if _same(_squash(_TRAILING_PERCENT.sub("", _plain(gold))), BOX + _squash(stripped) + "}"):
+            return "E9"
+    if _THOUSANDS.search(answer) and not _THOUSANDS.search(gold):
+        if _same(squashed_gold, BOX + _squash(_THOUSANDS.sub("", answer)) + "}"):
+            return "E10"
+    lhs_gold, lhs_answer = _LHS.sub("", squashed_gold), _LHS.sub("", squashed_answer)
+    if (lhs_gold, lhs_answer) != (squashed_gold, squashed_answer) and _same(lhs_gold, BOX + lhs_answer + "}"):
+        return "E11"
+    if _rounded_equal(gold, answer):
+        return "E12"
+    if _correctly_rounded(gold, answer):
+        return "E13"
+    return None
+
+
 def _equal_rule(gold: str, box: str, problem: str) -> str | None:
-    """The rule under which ``box`` equals ``gold``: ``""`` for math-verify, ``E1`` to ``E7``, or ``None``."""
+    """The rule under which ``box`` equals ``gold``: ``""`` for math-verify, ``E1`` to ``E13``, or ``None``."""
     if _unordered_equal(gold, box[len(BOX) : -1], problem):
         return "E1"
     if _same(gold, box):
@@ -402,7 +508,7 @@ def _equal_rule(gold: str, box: str, problem: str) -> str | None:
         return "E6"
     if _standalone_i(gold) and _standalone_i(answer) and _complex_equal(answer, gold):
         return "E7"
-    return None
+    return _spelling_rule(gold, answer)
 
 
 # ---- the grade ----
