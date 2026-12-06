@@ -60,6 +60,8 @@ class Config:
     test: str = "wald"  # Params.sprt_test; this checkout runs the Wald test only (Params refuses another)
     tau: float = 0.005  # Params.sprt_tau: not used by the Wald test
     max_rounds: int | None = None  # rounds since the last restart without a crown: dropped (None: no limit)
+    futility_rounds: int | None = None  # Params.sprt_futility_rounds: the is-better early drop; always None here (Params refuses it with wald)
+    futility_edge: float = 0.0025  # Params.sprt_futility_edge: not used by the Wald test
 
     @property
     def upper(self) -> float:
