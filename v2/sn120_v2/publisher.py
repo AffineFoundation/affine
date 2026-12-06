@@ -303,6 +303,44 @@ SPRT_CHANGELOG = (
 SPRT_GO_LIVE = "2026-12-05T22:21:51Z"  # the first params with ``sprt_alpha`` took effect then; earlier crowns kept the old rule
 
 
+# mining.json ``contract.crown_confirmation`` in SPRT mode: the key and ``enabled: false`` stay for existing readers; the
+# current rule is ``contract.sprt``.
+CROWN_CONFIRMATION_RETIRED = {
+    "enabled": False,
+    "retired": True,
+    "retired_at": SPRT_GO_LIVE,
+    "replaced_by": "contract.sprt",
+    "note": f"the next-round confirmation rule applied only to crowns before {SPRT_GO_LIVE}; crowns are now paid at the crown (contract.sprt)",
+}
+CONFIRMATIONS_NOTE = f"history: crowns before {SPRT_GO_LIVE}, next-round confirmation rule; not the current rule"
+
+
+def sprt_params_note(params: Params) -> str:
+    """mining.json ``sprt.params_note``: which ``sprt_*`` defaults are left out of ``params`` and listed in ``sprt``."""
+    names = [name for name in SPRT_TABLE_KEYS if getattr(params, name) == Params.__dataclass_fields__[name].default]
+    return (f"the sprt_* parameters at their default ({', '.join(names)}) are omitted from mining.json params, so that params_hash "
+            f"stays the same; their values are listed here ({', '.join(SPRT_TABLE_KEYS[name] for name in names)})")
+
+
+def sprt_contract() -> dict[str, Any]:
+    """mining.json ``contract.sprt``: the live crown rule (SPRT running score, paid at the crown). The numbers are in the
+    top-level ``sprt`` object."""
+    return {
+        "enabled": True,
+        "since": SPRT_GO_LIVE,
+        "rule": "sprt",
+        "numbers": "the top-level sprt object of mining.json (alpha, beta, delta1, shared_sd, min_rounds, carry_cap, clip_z, A, B)",
+        "payout": "immediate apply-and-pay of the crowned entry's LoRA of its crown round; no confirm round",
+        "step": "S += (sprt_delta1 / (se**2 + sprt_shared_sd**2)) * (clip(d / se, -sprt_clip_z, sprt_clip_z) * se - sprt_delta1 / 2)",
+        "bounds": "A = ln((1 - sprt_beta) / sprt_alpha) crowns; B = ln(sprt_beta / (1 - sprt_alpha)) drops",
+        "crown_rule": "k >= sprt_min_rounds AND S >= A; at most one per round: highest S; ties: higher pooled delta, earlier first round, lower queue_pos",
+        "carry_rule": "B < S and not crowned: carried with S and k, highest S first, at most sprt_carry_cap; over the cap dropped",
+        "restart_rule": "on a crown every other carried entry restarts at S = 0, k = 0",
+        "no_decision_max": SPRT_MISS_MAX,
+        "public_carried_fields": ["uid", "first_round_id", "rounds", "score", "pooled_delta"],
+    }
+
+
 def rule_changelog(params: Params) -> tuple[str, ...]:
     """The rule changelog; the merge-after-confirmation and SPRT entries are listed only while that rule is on."""
     return (RULE_CHANGELOG + (MERGE_AFTER_CONFIRM_CHANGELOG if params.merge_after_confirm else ())
@@ -341,6 +379,9 @@ def sprt_rule_lines(params: Params) -> list[str]:
         "  dropped, unpaid, with a public reason.",
         "- Public: `sprt` in mining.json has the numbers above and the carried entries (uid, first round, rounds, score, pooled",
         "  delta); a round's `sprt` block has each entry's status and reason. A carried entry's batch file and LoRA stay private.",
+        "  `contract.sprt` in mining.json states this rule (step, bounds, crown, carry, restart, payout) in machine-readable",
+        "  form; `contract.crown_confirmation` is a retired marker (`retired: true`) of the next-round confirmation rule, which",
+        f"  applied only to crowns made before {SPRT_GO_LIVE}.",
     ]
 
 RECIPE_NOTES = {
@@ -378,6 +419,38 @@ RECIPE_NOTES = {
     "code_digest": "sha256 of the training code",
     "image_digests": "worker images that may train and score",
 }
+
+
+# SPRT mode: the parameter table states every ``sprt_*`` value (the defaults are left out of mining.json ``params``,
+# so the ``params_hash`` stays; the ``sprt`` object of mining.json has all of them), and marks the parameters of the
+# rule before SPRT as not used. ``check_pair`` reads the same rows back.
+SPRT_TABLE_KEYS = {"sprt_alpha": "alpha", "sprt_beta": "beta", "sprt_delta1": "delta1", "sprt_shared_sd": "shared_sd",
+                   "sprt_min_rounds": "min_rounds", "sprt_carry_cap": "carry_cap", "sprt_clip_z": "clip_z"}
+SPRT_NOT_USED = ("z_bar", "z_field_bar", "z_crown", "confirm_next_round", "merge_after_confirm")
+NOT_USED_UNDER_SPRT = "(not used under SPRT)"
+
+
+def table_params(params: Params, sprt_block: Any = None) -> list[tuple[str, Any]]:
+    """The rows of the table "Every parameter": (name, value) in field order.
+
+    With SPRT off this is the params of mining.json minus the fields left out at their default. In SPRT mode every
+    ``sprt_*`` field is a row with its effective value (from ``sprt_block``, the ``sprt`` object of mining.json, when
+    it has the value), and each parameter of ``SPRT_NOT_USED`` that is a row says so after its value."""
+    rows = []
+    for f in dataclasses.fields(params):
+        name, value = f.name, getattr(params, f.name)
+        if name.startswith("_") or name == "recipe" or (name.startswith("anchor_") and params.anchor_n == 0):
+            continue
+        left_out = name in Params.LEFT_OUT_AT_DEFAULT and (name == "null_samples_per_task" or name == "min_kl_tok" or name.startswith("rotation_") or name == "confirm_next_round" or name == "merge_after_confirm" or name == "z_crown" or name.startswith("sprt_") or name in ("recite_max_share", "max_kl_tok")) and value == f.default
+        if params.sprt and name in SPRT_TABLE_KEYS:
+            if isinstance(sprt_block, Mapping) and SPRT_TABLE_KEYS[name] in sprt_block:
+                value = sprt_block[SPRT_TABLE_KEYS[name]]
+        elif left_out:
+            continue
+        if params.sprt and name in SPRT_NOT_USED:
+            value = f"{show(value)} {NOT_USED_UNDER_SPRT}"
+        rows.append((name, value))
+    return rows
 
 
 def crown_name(params: Params) -> str:
@@ -693,18 +766,9 @@ def contract(params: Params, public_url: str, links_url: str = "") -> dict[str, 
                 + (["merged"] if params.merge_after_confirm else []),
             **({"merge_rule": "after_confirmation", "merge_explanation": MERGE_AFTER_CONFIRM_EXPLANATION,
                 "no_decision_retest_max": REARM_MAX} if params.merge_after_confirm else {}),
-        } if params.confirm_next_round else {
-            "enabled": False,
-            "rule": "sprt",
-            "payout": "immediate apply-and-pay of the crowned entry's LoRA of its crown round; no confirm round",
-            "step": "S += (sprt_delta1 / (se**2 + sprt_shared_sd**2)) * (clip(d / se, -sprt_clip_z, sprt_clip_z) * se - sprt_delta1 / 2)",
-            "bounds": "A = ln((1 - sprt_beta) / sprt_alpha) crowns; B = ln(sprt_beta / (1 - sprt_alpha)) drops",
-            "crown_rule": "k >= sprt_min_rounds AND S >= A; at most one per round: highest S; ties: higher pooled delta, earlier first round, lower queue_pos",
-            "carry_rule": "B < S and not crowned: carried with S and k, highest S first, at most sprt_carry_cap; over the cap dropped",
-            "restart_rule": "on a crown every other carried entry restarts at S = 0, k = 0",
-            "no_decision_max": SPRT_MISS_MAX,
-            "public_carried_fields": ["uid", "first_round_id", "rounds", "score", "pooled_delta"],
-        } if params.sprt else {"enabled": False, "payout": "historical immediate apply-and-pay; no parent slot or training-prompt exclusion"},
+        } if params.confirm_next_round else dict(CROWN_CONFIRMATION_RETIRED) if params.sprt else {
+            "enabled": False, "payout": "historical immediate apply-and-pay; no parent slot or training-prompt exclusion"},
+        **({"sprt": sprt_contract()} if params.sprt and not params.confirm_next_round else {}),
         "null_model": NULL_MODEL,
         "generator_task_check": copy.deepcopy(GENERATOR_TASK_CHECK),
         "public_url": public_url,
@@ -753,6 +817,10 @@ def mining_document(snapshot: Mapping[str, Any], public_url: str = "", links_url
     if not plain.get("head"):
         raise ContractError("the snapshot has no head")
     HeadManifest.from_dict(plain["head"])  # a head whose ids do not match its content is refused
+    if params.sprt:  # two notes for readers, inside the digested content; SPRT off adds nothing
+        plain["confirmations_note"] = CONFIRMATIONS_NOTE
+        if isinstance(plain.get("sprt"), dict):
+            plain["sprt"] = {**plain["sprt"], "params_note": sprt_params_note(params)}
     return {"snapshot_digest": digest(plain), **plain, "contract": contract(params, public_url, links_url)}
 
 
@@ -2013,7 +2081,7 @@ def _scoring_lines(params: Params) -> list[str]:
         "- Win rule, in full. A LoRA is eligible when all of these are true. It has an outcome for every task of the",
         "  draw, or, when the stop time ended the scoring, for every task that null M has an outcome for; a LoRA that",
         "  was dropped at a look does not. n is at least `min_scored_tasks`.",
-        *(["  its se must be positive; its running score then moves by the step of section 6." if params.sprt else
+        *(["  Its se must be positive; its running score then moves by the step of section 6." if params.sprt else
            "  its delta above the king must be greater than the tie tolerance" + (f" ({show(TIE_TOLERANCE)}), and its se must be positive and z strictly above {crown_name(params)} ({show(params.crown_bar)})." if params.crown_bar > 0 else ".")] if params.crown_gate == "argmax_symmetric"
           else ["  z > `z_bar` AND `field_z` > `z_field_bar`."] if params.crown_gate == "field_median" else ["  z > `z_bar`."]),
         "  (its count of",
@@ -2206,6 +2274,9 @@ def _confirmation_record_lines(doc: Mapping[str, Any], params: Params) -> list[s
                [(row["round_id"], row["uid"], z(row["z"]), delta(row["delta"]), row["status"], show(row["confirmed"]),
                  z(row["confirmation_z"]), delta(row["confirmation_delta"]), row["paid"]) for row in rows[:30]]),
         f"Machine-readable record: `{layout.CONFIRMATION_STATS}`; the same object is `confirmations` in mining.json.",
+        *(["In SPRT mode mining.json also has `confirmations_note` next to `confirmations`, saying that it is this history. The",
+           "machine-readable current rule is `contract.sprt`; `contract.crown_confirmation` is kept only as a retired marker",
+           f"(`enabled: false`, `retired: true`, `retired_at` {SPRT_GO_LIVE}, `replaced_by` `contract.sprt`)."] if params.sprt else []),
         "",
     ]
 
@@ -2398,6 +2469,8 @@ def _judging_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         "  has `round_id`, `uid`, `hotkey`, `applied_at`, `z`, `delta`, `se`, `head`, `lora`, `batch_sha256`,",
         "  `batch_prompts`, `batch_rollouts`, `batch_format`, winner-only `train`, `batch_url`, and confirmation/paid",
         "  flags already in state. `batch_url` is the public `public/rounds/<round_id>/batch.json` object.",
+        *([f"  The confirmation flags come from the next-round confirmation rule, which applied only to crowns before {SPRT_GO_LIVE};",
+           "  a crown since then is paid at the crown (`contract.sprt`)."] if params.sprt else []),
         "  When readable and SHA-verified, optional best-effort fields are `group_count`, `boxed_frac` (exactly one final",
         "  balanced nonempty `\\boxed{}`), `output_chars_p50` (median Python character count, not tokens),",
         "  `prompt_sources` (per-prompt source-prefix counts including `unmapped`) and `prompt_band` (mapped prompt",
@@ -2620,8 +2693,7 @@ def llms_text(doc: Mapping[str, Any]) -> str:
     """llms.txt from a mining.json document. Pure: the same document always gives the same text."""
     params, head = Params.from_dict(doc["params"]), HeadManifest.from_dict(doc["head"]).head
     loras = [(ref.lora_hash, ref.round_id, ref.miner_uid, ref.batch_sha256) for ref in head.loras]
-    numbers = [(f"`{f.name}`", getattr(params, f.name)) for f in dataclasses.fields(params)
-               if not f.name.startswith("_") and f.name != "recipe" and not (f.name in Params.LEFT_OUT_AT_DEFAULT and (f.name == "null_samples_per_task" or f.name == "min_kl_tok" or f.name.startswith("rotation_") or f.name == "confirm_next_round" or f.name == "merge_after_confirm" or f.name == "z_crown" or f.name.startswith("sprt_") or f.name in ("recite_max_share", "max_kl_tok")) and getattr(params, f.name) == f.default) and not (f.name.startswith("anchor_") and params.anchor_n == 0)]
+    numbers = [(f"`{name}`", value) for name, value in table_params(params)]
     url = doc["contract"]["public_url"]
     if params.sprt:
         winner_action = ("Each entry keeps a running score over the rounds it plays; it crowns at the upper bound after at least "
@@ -2696,6 +2768,9 @@ def llms_text(doc: Mapping[str, Any]) -> str:
         "Each value is pinned into a round when the round starts. The `train_seed_scope` formula is in section 2.",
         "The duplicate and null-update parameters are explained in `Duplicate and null batches` (section 5), and the",
         "machine-readable `contract.duplicate_policy` block repeats their thresholds and public evidence schema.",
+        *([f"The `sprt_*` rows are the SPRT running score (section 6). The ones at their default ({', '.join(f'`{name}`' for name in SPRT_TABLE_KEYS if getattr(params, name) == Params.__dataclass_fields__[name].default)}) are left out of mining.json `params`, so that",
+           "`params_hash` stays the same; the `sprt` object of mining.json lists all of them. A row marked",
+           f"\"{NOT_USED_UNDER_SPRT}\" belongs to the rule before {SPRT_GO_LIVE} and does not decide a crown now."] if params.sprt else []),
         "",
         *table(("parameter", "value"), numbers),
         "",
@@ -2755,8 +2830,7 @@ def check_pair(mining: bytes, llms: bytes, live: Params | None = None, whole_tex
     if found is None or found.group(1) != doc["snapshot_digest"]:
         problems.append(f"llms.txt and mining.json are not a pair: llms.txt names snapshot {found and found.group(1)}, mining.json {doc['snapshot_digest']}")
     stated = stated_params(text)
-    values = {f.name: show(getattr(params, f.name)) for f in dataclasses.fields(params)
-              if not f.name.startswith("_") and f.name != "recipe" and not (f.name in Params.LEFT_OUT_AT_DEFAULT and (f.name == "null_samples_per_task" or f.name == "min_kl_tok" or f.name.startswith("rotation_") or f.name == "confirm_next_round" or f.name == "merge_after_confirm" or f.name == "z_crown" or f.name.startswith("sprt_") or f.name in ("recite_max_share", "max_kl_tok")) and getattr(params, f.name) == f.default) and not (f.name.startswith("anchor_") and params.anchor_n == 0)}
+    values = {name: show(value) for name, value in table_params(params, doc.get("sprt"))}
     for name in sorted(values.keys() | stated.keys()):
         if stated.get(name) != values.get(name):
             problems.append(f"`{name}`: llms.txt states {stated.get(name, 'no value')}, mining.json has {values.get(name, 'no such parameter')}")
