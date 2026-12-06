@@ -269,7 +269,7 @@ class Params(Record):
         "z_crown", "recite_max_share", "max_kl_tok", "anchor_n", "anchor_min_p", "anchor_min_rollouts", "anchor_hi_p",
         "anchor_hi_share", "anchor_z_veto", "anchor_min_scored", "merge_after_confirm",
         "sprt_alpha", "sprt_beta", "sprt_delta1", "sprt_shared_sd", "sprt_min_rounds", "sprt_carry_cap", "sprt_clip_z",
-        "sprt_test", "sprt_tau", "sprt_max_rounds",
+        "sprt_test", "sprt_tau", "sprt_max_rounds", "sprt_futility_rounds", "sprt_futility_edge",
     )
 
     netuid: int = 120
@@ -359,10 +359,14 @@ class Params(Record):
     # test: the normal-mixture likelihood ratio of edge > 0 with a mixing prior of sd ``sprt_tau`` on the edge, crown at
     # ln(1/sprt_alpha), dropped when the mirror statistic reaches ln(1/sprt_beta); ``sprt_delta1`` is not used there).
     # ``sprt_max_rounds``: rounds since an entry's last restart without a crown, then it is dropped (None: no limit; both
-    # tests). All three are omitted from JSON at their defaults.
+    # tests). ``sprt_futility_rounds`` (is-better test only): from that many rounds since the last restart on, an entry
+    # whose running edge Y / I is below ``sprt_futility_edge`` is dropped early (None: off). All five are omitted from
+    # JSON at their defaults.
     sprt_test: str = "wald"
     sprt_tau: float = 0.005
     sprt_max_rounds: int | None = None
+    sprt_futility_rounds: int | None = None
+    sprt_futility_edge: float = 0.0025
     min_kl_seq: float = 0.0  # minimum mean KL(new||head) per sampled rollout; 0 = off
     min_kl_tok: float = 0.0  # minimum summed KL divided by measured completion tokens; 0 = off
     kl_rollouts: int = 128  # deterministic sample-0 subsample; capped completions included
@@ -578,6 +582,14 @@ class Params(Record):
         _need(isinstance(self.sprt_tau, (int, float)) and not isinstance(self.sprt_tau, bool) and math.isfinite(self.sprt_tau),
               "sprt_tau must be a finite number")
         _need(self.sprt_max_rounds is None or type(self.sprt_max_rounds) is int, "sprt_max_rounds must be None or an integer")
+        _need(isinstance(self.sprt_futility_edge, (int, float)) and not isinstance(self.sprt_futility_edge, bool)
+              and math.isfinite(self.sprt_futility_edge), "sprt_futility_edge must be a finite number")
+        if self.sprt_futility_rounds is not None:
+            _need(type(self.sprt_futility_rounds) is int and self.sprt_futility_rounds >= 1,
+                  "sprt_futility_rounds must be None or an integer of at least 1")
+            _need(self.sprt_test == "mixture", "sprt_futility_rounds needs sprt_test mixture (the Wald test has no early drop)")
+            _need(self.sprt_max_rounds is None or self.sprt_futility_rounds <= self.sprt_max_rounds,
+                  "sprt_futility_rounds must not be above sprt_max_rounds")
         if self.sprt_alpha is not None:
             _need(isinstance(self.sprt_alpha, (int, float)) and not isinstance(self.sprt_alpha, bool) and math.isfinite(self.sprt_alpha),
                   "sprt_alpha must be None or a finite number")
