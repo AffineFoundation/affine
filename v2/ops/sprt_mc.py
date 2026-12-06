@@ -3,10 +3,14 @@
 Model (z units, se = 0.01 so d = z * se): ``seats`` seats per round and an always-full queue. Carried entries take seats
 first (``sn120_v2.sprt.settle`` keeps at most ``carry_cap``); new entries fill the rest. Each round draws one shared
 noise R ~ N(0, shared_z) common to every entry; an entry's z = mu + R + N(0, 1). New entries' mu ~ N(mu_mean, mu_sd).
-In ``plant_share`` of the rounds one new seat is a planted entry with mu drawn uniformly from (0, 1.0, 1.5). After a
+In ``plant_share`` of the rounds one new seat is a planted entry with mu drawn uniformly from (0, 0.5, 1.0, 1.5). After a
 crown the true effects are unchanged (restart of the others is the rule's, not the model's).
 
+``--test mixture`` runs the is-better test (``GO_LIVE``: alpha 0.2276, beta 0.10, tau 0.005); ``--compare`` runs the
+live Wald rule and the is-better go-live numbers on the same seed and prints both.
+
     python ops/sprt_mc.py --rounds 500000 --seed 1
+    python ops/sprt_mc.py --rounds 500000 --seed 1 --compare
 """
 
 from __future__ import annotations
@@ -23,8 +27,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from sn120_v2.sprt import CROWNED, DROPPED, MISSED, SCORED, Config, Obs, Seat, Track, settle  # noqa: E402
 
 SE = 0.01
-PLANTED = (0.0, 1.0, 1.5)
+PLANTED = (0.0, 0.5, 1.0, 1.5)
 LIVE = dict(alpha=0.08, beta=0.1, delta1=0.010, shared_sd=0.006, min_rounds=2, carry_cap=4, clip_z=4.0)
+GO_LIVE = LIVE | dict(alpha=0.2276, beta=0.10, test="mixture", tau=0.005, max_rounds=None)
 MODEL = dict(seats=6, shared_z=0.6, mu_mean=-0.02, mu_sd=0.30, plant_share=0.10)
 
 
@@ -87,6 +92,7 @@ def report(stats: dict) -> dict:
     one = planted[1.0]
     return {
         "rounds": rounds,
+        "P(crown | mu=0.5)": planted[0.5]["crowned"] / max(1, planted[0.5]["n"]),
         "P(crown | mu=1.0)": one["crowned"] / max(1, one["n"]),
         "P(crown | mu=1.5)": planted[1.5]["crowned"] / max(1, planted[1.5]["n"]),
         "P(crown | planted mu=0)": planted[0.0]["crowned"] / max(1, planted[0.0]["n"]),
@@ -96,7 +102,7 @@ def report(stats: dict) -> dict:
         "mean rounds to crown at mu=1.0 (k at the crown)": one["rounds_to_crown"] / max(1, one["crowned"]),
         "mean rounds played to crown at mu=1.0 (incl. before restarts)": one["played_to_crown"] / max(1, one["crowned"]),
         "mean carried seats": stats["carried_seats"] / rounds,
-        "planted entries (0, 1.0, 1.5)": [planted[mu]["n"] for mu in PLANTED],
+        "planted entries (0, 0.5, 1.0, 1.5)": [planted[mu]["n"] for mu in PLANTED],
     }
 
 
@@ -106,12 +112,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=1)
     for name, value in (LIVE | MODEL).items():
         parser.add_argument(f"--{name.replace('_', '-')}", type=type(value), default=value)
+    parser.add_argument("--test", choices=("wald", "mixture"), default="wald")
+    parser.add_argument("--tau", type=float, default=GO_LIVE["tau"])
+    parser.add_argument("--max-rounds", type=int, default=None)
+    parser.add_argument("--compare", action="store_true", help="the live Wald rule and the is-better go-live numbers, same seed and model")
     args = parser.parse_args(argv)
-    cfg = Config(**{name: getattr(args, name) for name in LIVE})
     model = {name: getattr(args, name) for name in MODEL}
-    out = {"config": {**{name: getattr(args, name) for name in LIVE}, "A": cfg.upper, "B": cfg.lower}, "model": model,
-           **report(simulate(args.rounds, args.seed, cfg, **model))}
-    print(json.dumps(out, indent=2))
+    if args.compare:
+        configs = {"wald (live)": Config(**LIVE), "mixture (go-live)": Config(**GO_LIVE)}
+    else:
+        configs = {args.test: Config(**{name: getattr(args, name) for name in LIVE}, test=args.test, tau=args.tau,
+                                     max_rounds=args.max_rounds)}
+    out = {"model": model}
+    for name, cfg in configs.items():
+        bounds = ({"crown_bound": cfg.crown_bound, "drop_bound": cfg.drop_bound} if cfg.mixture else {"A": cfg.upper, "B": cfg.lower})
+        out[name] = {"config": {**{key: getattr(cfg, key) for key in LIVE}, "test": cfg.test, "tau": cfg.tau,
+                                "max_rounds": cfg.max_rounds, **bounds},
+                     **report(simulate(args.rounds, args.seed, cfg, **model))}
+    print(json.dumps(out if len(configs) > 1 else {"model": model, **next(iter(out[k] for k in configs))}, indent=2))
     return 0
 
 
