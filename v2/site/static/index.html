@@ -26,7 +26,7 @@
 <div><dt title="Batches in this round, out of the most that one round takes">Seats filled</dt><dd data-f="seats">—</dd></div>
 <div><dt title="Public tasks in this round's draw; sampling counts are in llms.txt">Tasks</dt><dd data-f="tasks">—</dd></div>
 <div><dt title="The head M that every batch in this round is trained on and scored against">Head</dt><dd data-f="head">—</dd></div>
-<div><dt title="A LoRA wins only when z = gain / standard error is above this bar">Winner bar</dt><dd data-f="bar">—</dd></div>
+<div><dt title="History only: before 2026-12-05T22:21:51Z a crown needed z = gain / standard error above this bar. Since 2026-12-05T22:21:51Z (SPRT): a crown needs the running score S at the upper bound A after at least min_rounds rounds, paid at the crown, with no confirm round (llms.txt section 6)">Old z bar (history)</dt><dd data-f="bar">—</dd></div>
 <div><dt title="Most tokens one answer may use, for scoring">Output cap, tokens</dt><dd data-f="cap">—</dd></div>
 <div><dt title="Seats that wait with a valid file">Next round</dt><dd data-f="next">—</dd></div>
 </dl>
@@ -40,7 +40,7 @@
 <section id="charts" aria-labelledby="charts-t">
 <div class="section-heading"><h2 id="charts-t">Rounds in charts</h2></div>
 <div class="tiles">
-<div class="tile" id="c-z"><div class="section-heading"><h2>Best z per round</h2><span class="reading">—</span></div><div class="chart"></div><p class="legend"><span><i class="sw up"></i>winner applied</span><span><i class="sw dn"></i>no winner: M stays</span><span><i class="sw wait hollow"></i>no decision</span><span><i class="sw dash"></i>winner bar</span></p></div>
+<div class="tile" id="c-z"><div class="section-heading"><h2>Best z per round</h2><span class="reading">—</span></div><div class="chart"></div><p class="legend"><span><i class="sw up"></i>winner applied</span><span><i class="sw dn"></i>no winner: M stays</span><span><i class="sw wait hollow"></i>no decision</span><span><i class="sw dash"></i>z bar before 2026-12-05T22:21:51Z (history)</span></p></div>
 <div class="tile" id="c-pass"><div class="section-heading"><h2>Pass rate per round</h2><span class="reading">—</span></div><div class="chart"></div><p class="legend"><span><i class="sw wait hollow"></i>head M, no adapter</span><span><i class="sw up hollow"></i>applied winner</span></p></div>
 <div class="tile" id="c-batch"><div class="section-heading"><h2>Batches per round</h2><span class="reading">—</span></div><div class="chart"></div><p class="legend"><span><i class="sw up hollow"></i>batches in the round</span><span><i class="sw up"></i>batches with a z</span></p></div>
 <div class="tile" id="c-time"><div class="section-heading"><h2>Round duration</h2><span class="reading">—</span></div><div class="chart"></div><p class="legend"><span><i class="sw up"></i>winner applied</span><span><i class="sw dn"></i>no winner: M stays</span><span><i class="sw wait hollow"></i>no decision</span></p></div>
