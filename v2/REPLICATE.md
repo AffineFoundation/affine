@@ -314,7 +314,7 @@ Two more facts that are not in the list, because they are about the machine and 
 
 **Exactly the same, on any machine:**
 
-- The draw of a round **with no pending crown**: the task ids, their order and their weights. It is a pure function of the public IRT snapshot and the public round seed when there is no `confirmation` block or `confirmation.excluded_training_prompts` is 0. In a confirmation round the pending crown's training tasks are first removed from the sampling masses; section 7 gives that extra step. `--round-file` checks the result against the draw that the box published (`same_draw`).
+- The draw of a round **with no pending crown**: the task ids, their order and their weights. It is a pure function of the public IRT snapshot and the public round seed when there is no `confirmation` block or `confirmation.excluded_training_prompts` is 0. In a confirmation round (crowns before 2026-12-05T22:21Z; the live SPRT rule has none) the pending crown's training tasks were first removed from the sampling masses; section 7 gives that extra step. `--round-file` checks the result against the draw that the box published (`same_draw`).
 - The seed of each rollout: `sha256("<round_seed>|<task_id>|<sample>")` as a 63-bit integer. Null M and every LoRA share the same seed for sample 0 on the same task. When the king has more samples, its later samples are king-only and use their own sample indices.
 - The seed of the training job under the live `train_seed_scope: "round"`: the first 63 bits of `sha256("<round_seed>|train")`, as an integer. The A matrices of the LoRA start from this seed, so they start the same for the same round. The legacy `batch` scope, still supported for old records, uses `sha256("<round_seed>|train|<batch_sha256>")` instead.
 - The prompt of each task and every request setting (`temperature`, `top_p`, `top_k`, `max_output_tokens`, thinking on).
@@ -383,7 +383,7 @@ A public round file's `draw.task_ids` is the evaluation order: the 2000 gate tas
 
 `replicate` does not apply that veto and scores only its reconstructed gate draw. On this `v2` code, `against_box` also does not filter anchors when comparing with a round file. Consequently `same_draw` is not currently an anchor-aware check; use the filtered comparison above until replicate handles the published draw directly.
 
-Until `replicate` has an exclusion or published-draw option, the simplest accurate local screen is to evaluate the gate task ids listed by the public round file after filtering out `draw.anchor_ids`. Do not treat a no-exclusion reconstruction of a confirmation round as its official task list.
+Until `replicate` has an exclusion or published-draw option, the simplest accurate local screen is to evaluate the gate task ids listed by the public round file after filtering out `draw.anchor_ids`. Do not treat a no-exclusion reconstruction of a confirmation round (before 2026-12-05T22:21Z) as its official task list.
 
 ## 8. Why a local z overstates the official result
 
