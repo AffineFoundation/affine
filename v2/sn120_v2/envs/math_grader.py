@@ -64,6 +64,7 @@ MATH_OPENER = {"\\]": "\\[", "\\)": "\\(", "$$": "$$", "$": "$"}  # closing math
 # The values of ``Grade.machine_cause``. They are part of the API: do not rename them.
 TIME_LIMIT = "time-limit"
 WORKER_DIED = "worker-died"
+GRADER_EXCEPTION = "grader-exception"
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,7 +79,7 @@ class Grade:
     * ``P``: ``live`` (strict format and math-verify) or the lenient rules used, for example ``P2+E1``.
     * ``F``: ``wrong`` (strict format, wrong answer) or ``unresolved:<why>`` (no answer in the strict format).
     * ``C``: ``capped``.
-    * ``E``: ``reference-unparseable``, ``grader-error``, ``grader-timeout``, ``grade-timeout`` or ``grade-worker-died``.
+    * ``E``: ``reference-unparseable``, ``grader-error``, ``grader-timeout``, ``grade-timeout``, ``grade-worker-died`` or ``grader-exception``.
 
     ``rule`` is text for logs. Do not branch on it. To tell the two kinds of
     ``E`` apart, read ``machine_cause``:
@@ -450,10 +451,16 @@ def _correctly_rounded(gold: str, answer: str) -> bool:
     if exact is None:
         return False
     places = len(text.split(".")[1])
-    with localcontext() as context:
-        context.prec = EXACT_DIGITS + 10
-        step = Decimal(1).scaleb(-places)
-        return any(exact.quantize(step, rounding=mode) == Decimal(text) for mode in (ROUND_HALF_UP, ROUND_HALF_EVEN))
+    precision = EXACT_DIGITS + 10
+    if exact.adjusted() + 1 + places > precision:
+        return False  # quantize would need more digits than the context holds (a huge reference): no match, never a crash
+    try:
+        with localcontext() as context:
+            context.prec = precision
+            step = Decimal(1).scaleb(-places)
+            return any(exact.quantize(step, rounding=mode) == Decimal(text) for mode in (ROUND_HALF_UP, ROUND_HALF_EVEN))
+    except ArithmeticError:  # InvalidOperation, Overflow: the reference and the answer cannot be compared
+        return False
 
 
 def _spelling_rule(gold: str, answer: str) -> str | None:
@@ -578,7 +585,11 @@ def _serve(link: Connection, job: Callable[..., Grade]) -> None:
             arguments = link.recv()
         except EOFError:
             return
-        link.send(job(*arguments))
+        try:
+            reply = job(*arguments)
+        except Exception:  # noqa: BLE001 - one bad item must never kill the worker: it is code E (never a pass), the same for every model
+            reply = _fail(ERROR, "grader-exception", machine_cause=GRADER_EXCEPTION)
+        link.send(reply)
 
 
 class _Worker:
