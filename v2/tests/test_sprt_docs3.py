@@ -19,12 +19,25 @@ from sn120_v2.publisher import (CONFIRMATIONS_NOTE, NOT_USED_UNDER_SPRT, SPRT_GO
                                 check_pair, contract, digest, llms_text, render, stated_params)
 from sn120_v2.sim import SimWorld, sim_params
 
-from test_sprt import sprt_world
-
 V2 = Path(__file__).resolve().parents[1]
 _SPEC = importlib.util.spec_from_file_location("affine_miner_tool_docs3", V2 / "miner" / "affine_miner.py")
 tool = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(tool)
+
+
+def sprt_world(tmp_path: Path) -> SimWorld:
+    """The SPRT-on world of test_sprt.py (alpha 0.08, delta1 0.05, shared_sd 0), built here so this file imports no test module."""
+    from sn120_v2.controller import HeadPublish
+    from sn120_v2.headchain import ChainWriter
+    from sn120_v2.publisher import StorePublisher
+
+    world = SimWorld(tmp_path / "world", sim_params(crown_gate="argmax_symmetric", batch_cap=6))
+    world.controller.publisher = StorePublisher(world.store, "https://files.example")
+    world.controller.head = HeadPublish(chain=ChainWriter(world.store))
+    on = dataclasses.replace(world.controller.params, sprt_alpha=0.08, sprt_delta1=0.05, sprt_shared_sd=0.0)
+    world.controller.set_params(on, world.clock())
+    world.params = world.controller.params
+    return world
 
 
 def sprt_live_world(tmp_path: Path) -> SimWorld:
