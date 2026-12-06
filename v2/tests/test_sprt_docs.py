@@ -60,7 +60,7 @@ def unclassified(text: str) -> list[str]:
             history = line.startswith(HISTORY_SECTIONS)
         if history or not STALE.search(line):
             continue
-        window = " ".join(lines[max(0, i - 1):i + 2])  # a wrapped sentence may carry its marker on the next line
+        window = " ".join(" ".join(lines[max(0, i - 1):i + 2]).split())  # a wrapped sentence may carry its marker on the next line
         if not ALLOWED_LINE.search(line) and not ALLOWED_LINE.search(window):
             bad.append(line)
     return bad
@@ -97,10 +97,12 @@ def test_live_screen_target_states_the_measured_single_entry_odds():
     assert "+2.00 pp" in other and "93%" not in other and "simulate` gives the odds" in other
 
 
-# The llms.txt of these SPRT-off worlds, rendered by the code before this change (origin/affineii/sprt, ad0bcd93).
+# The llms.txt of these SPRT-off worlds, rendered by the code before the SPRT docs change (origin/affineii/sprt,
+# ad0bcd93; 5dce796e… and 1ff9ee0d…), then with only the shared REPLICATE.md section references replaced by the
+# headings and anchors that exist (tests/test_replicate_refs.py). No other byte of the SPRT-off text changed.
 OFF_BASE_SHA256 = (
-    "5dce796ebbbb7ede2965a35aabb389bd11fe56cfd57a1b5acdc0a08e3a63fa11",  # no confirm round
-    "1ff9ee0d067d7f5e85462da010f5dd4b20082829c42f5a8dc616c1657cd82ed8",  # confirm_next_round + merge_after_confirm + z_crown
+    "099cc16de71a2d7aca3ece0a4c80ceb6f66b8ff8fc0efe5f0afe70be269156bd",  # no confirm round
+    "16874604e82c60de8c7d130eadab9a7f8f255df31bf8938643e8856755c3df12",  # confirm_next_round + merge_after_confirm + z_crown
 )
 
 

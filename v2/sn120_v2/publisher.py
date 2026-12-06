@@ -85,6 +85,11 @@ REPO = "https://github.com/AffineFoundation/affine"
 READ_LINKS = "public/read_links.json"
 # The local train-and-score tool. The publisher names it and does not import it: the module needs the GPU install.
 REPLICATE_MODULE, REPLICATE_BACKEND, REPLICATE_DOC = "sn120_v2.replicate", "backend", "v2/REPLICATE.md"
+# Sections of REPLICATE.md that llms.txt cites, by heading and GitHub anchor (tests/test_replicate_refs.py checks both).
+REPLICATE_URL = f"{REPO}/blob/v2/{REPLICATE_DOC}"
+REPLICATE_DRAW = f'REPLICATE.md section "7. Reconstruct the official gate draw" ({REPLICATE_URL}#7-reconstruct-the-official-gate-draw)'
+REPLICATE_Z = (f'REPLICATE.md section "8. Why a local z overstates the official result" '
+               f'({REPLICATE_URL}#8-why-a-local-z-overstates-the-official-result)')
 # The rebuild tool needs the GPU install too, so the publisher names it and does not import it. A test compares the names.
 REBUILD_MODULE, FOLD_IMPLEMENTATION_ENV = "sn120_v2.headfold", "SN120_FOLD_IMPLEMENTATION"
 # What a rebuild of the launch model costs a reader. These numbers are measured on that model, not derived from the params.
@@ -2478,22 +2483,23 @@ def _replicate_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         *([
         "  +0.0021 (crowns before the SPRT rule). These estimates move over time. Count every screen and re-screen",
         "  finalists on fresh, screen-disjoint draws; judge them by the pooled delta and the summed running-score steps",
-        "  (`python -m sn120_v2.sprt step`), not by a z bar, and see REPLICATE.md sections 7-8 for the recipe, estimator",
-        "  and shrinkage calculation.",
+        "  (`python -m sn120_v2.sprt step`), not by a z bar. For the draw recipe see " + REPLICATE_DRAW + ";",
+        "  for the estimator and shrinkage calculation see " + REPLICATE_Z + ".",
         f"- **What to screen for.** {sprt_screen_target(params.sprt_config())}",
         "- **Replicating a round that had a pending crown (before the SPRT rule) needs an extra draw step.** In SPRT mode",
         "  no crown is pending, so `replicate` rebuilds the gate draw directly. For an older round: `replicate` rebuilds the",
         "  exact gate draw only with no",
         ] if params.sprt else [
         "  +0.0021. These estimates move over time. Count every screen, confirm finalists on fresh, screen-disjoint",
-        "  draws, and see REPLICATE.md sections 7-8 for the recipe, estimator and shrinkage calculation.",
+        "  draws. For the draw recipe see " + REPLICATE_DRAW + "; for the estimator and shrinkage calculation see",
+        "  " + REPLICATE_Z + ".",
         "- **A confirmation round needs an extra draw step.** `replicate` rebuilds the exact gate draw only with no",
         ]),
         "  pending crown (`confirmation` absent or `excluded_training_prompts` 0). Otherwise the controller first",
         "  removes the pending crown's mapped training tasks from the sampling masses; replicate does not. Map the",
         "  public pending winner batch through every pool the draw can sample (the base math pool, every reserve pool and",
         "  archived reserve tasks), check the count against `confirmation.excluded_training_prompts`, remove those ids and",
-        "  call `irt.draw_from_masses`. REPLICATE.md section 7 has tested code: on r000221 it reproduces all 2000 gate tasks",
+        "  call `irt.draw_from_masses`. " + REPLICATE_DRAW + " has tested code: on r000221 it reproduces all 2000 gate tasks",
         "  in order with the same weights; without it, only 54 of the first 300 and 355 of 2000 tasks overlap (no",
         "  same-position matches in the first 300). Public `draw.task_ids` also interleaves `draw.anchor_ids`; filter those",
         "  ids out of gate comparisons. Confirmations resolved in r000225 and later exclude every mapped pool; earlier ones",
@@ -2533,7 +2539,7 @@ def _replicate_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         "  and the trained values of the LoRA, and so `lora_hash`. These depend on the GPU type, on the package",
         "  versions and on the requests that a server computes together. Expect the same pass rate within the noise",
         "  of sampling, not the same text for the same seed. What a run repeats exactly: a no-pending-crown draw",
-        "  (with the exclusion in REPLICATE.md section 7 otherwise), each seed, the prompt and request settings, the",
+        "  (with the exclusion in " + REPLICATE_DRAW + " otherwise), each seed, the prompt and request settings, the",
         "  training rows with their advantages and tokens, the grade of a given text, and the decision for given",
         "  outcome strings.",
         "- What is verified. The box trains and scores its rounds on GPUs with the code that `run` calls. The tool",
