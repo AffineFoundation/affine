@@ -32,7 +32,12 @@ V2 = Path(__file__).resolve().parents[1]
 LIVE = V2 / "tests" / "fixtures" / "sprt_live_params.json"
 SPRT_LIVE_HASH = "c5f1dacabb2e5ddbb12030d3e57b2915d9d5cfde9928773c7e5ee3450ca63bd6"
 GPU_CODE_DIGEST = "2f38961e9bdff064cf2c67ff67f8b7522a3f3d3148f620cf415d284458f721c4"
-GO_LIVE = {"sprt_test": "mixture", "sprt_alpha": 0.2276, "sprt_tau": 0.005}  # sprt_beta 0.10 is the default
+# sprt_beta 0.10 is the default
+GO_LIVE = {"sprt_test": "mixture", "sprt_alpha": 0.292, "sprt_tau": 0.005, "sprt_max_rounds": 4, "sprt_futility_rounds": 2,
+           "sprt_futility_edge": 0.0025}
+GO_LIVE_HASH = "7aa16bdbe9f5e1247dfd98f6664142e4f4ca59e0ae1f34f91290c375d9c77458"
+OLD_GO_LIVE_HASH = "5ccd8e2d6470a31c886b48c76c4b7d3e8e13f02189fb5d9e545173f85368aa7f"  # alpha 0.2276, no limit, no early drop
+NEW_FIELDS = {"sprt_test", "sprt_tau", "sprt_max_rounds", "sprt_futility_rounds", "sprt_futility_edge"}
 WALD = Config(alpha=0.08, beta=0.1, delta1=0.010, shared_sd=0.006, min_rounds=2, carry_cap=4, clip_z=4.0)
 MIX = Config(alpha=0.2276, beta=0.1, delta1=0.010, shared_sd=0.006, min_rounds=2, carry_cap=4, clip_z=4.0, test=MIXTURE, tau=0.005)
 # With the shared sd 0.006 of the go-live numbers one round cannot reach the crown bound; without it, one round can.
@@ -229,6 +234,159 @@ def test_wald_settle_is_unchanged_by_the_evidence_fields():
     assert [strip(o) for o in settle(seats, WALD)] == [strip(o) for o in settle(bare, WALD)]
 
 
+# ------------------------------------------------------------------ the round limit and the early drop (go-live numbers)
+
+
+FUT = dataclasses.replace(MIX, alpha=0.292, max_rounds=4, futility_rounds=2, futility_edge=0.0025)
+FUT0 = dataclasses.replace(FUT, shared_sd=0.0)
+
+
+def early(edge_pp: float, k: int) -> str:
+    return f"dropped: running edge {edge_pp:.2f} pp is below the early-drop cutoff 0.25 pp after {k} rounds"
+
+
+def test_go_live_crown_bound_is_ln_one_over_0_292():
+    assert FUT.crown_bound == pytest.approx(math.log(1 / 0.292)) and f"{FUT.crown_bound:.4f}" == "1.2310"
+    assert f"{FUT.drop_bound:.3f}" == "2.303"
+
+
+def test_early_drop_at_round_two_below_the_cutoff():
+    first = settle([seat(0, 0.001)], FUT)[0]
+    assert first.status == CARRIED and first.track.edge == pytest.approx(0.001), "not applied before round 2"
+    second = settle([seat(0, 0.001, first.track)], FUT)[0]
+    assert second.status == DROPPED and second.track.rounds == 2 and second.track.edge == pytest.approx(0.001)
+    assert second.reason == early(0.10, 2)
+
+
+def test_early_drop_keeps_an_entry_at_or_above_the_cutoff():
+    track = Track()
+    for k in (1, 2, 3):
+        out = settle([seat(0, 0.003, track)], FUT)[0]
+        assert out.status == CARRIED and out.track.plus(FUT) < FUT.crown_bound, k
+        track = out.track
+    w, _ = sprt.evidence_step(0.0, 0.01, FUT)
+    at = Track(rounds=1, sum_delta=0.0025, sum_var=1e-4, sum_w=w, sum_wd=w * 0.0025)  # exactly at the cutoff: kept
+    out = settle([seat(0, 0.0025, at)], FUT)[0]
+    assert out.track.edge == pytest.approx(0.0025) and out.track.edge >= FUT.futility_edge and out.status == CARRIED
+
+
+def test_early_drop_is_not_applied_before_round_two():
+    out = settle([seat(0, -0.002)], FUT)[0]
+    assert out.status == CARRIED and out.track.edge < FUT.futility_edge and out.track.rounds == 1
+    late = dataclasses.replace(FUT, futility_rounds=3)
+    two = settle([seat(0, 0.0, out.track)], late)[0]
+    assert two.status == CARRIED and two.track.rounds == 2
+    assert settle([seat(0, 0.0, two.track)], late)[0].reason == early(-0.07, 3)
+
+
+def test_off_by_default_and_in_the_wald_test():
+    plain = dataclasses.replace(FUT, futility_rounds=None)
+    first = settle([seat(0, 0.001)], plain)[0]
+    assert settle([seat(0, 0.001, first.track)], plain)[0].status == CARRIED
+    assert MIX.futility_rounds is None and WALD.futility_rounds is None and MIX.futility_edge == 0.0025
+
+
+def test_crown_is_checked_before_the_early_drop():
+    cfg = dataclasses.replace(FUT0, alpha=0.292)
+    first = settle([seat(0, 0.0015, se=0.0005)], cfg)[0]
+    out = settle([seat(0, 0.0015, first.track, se=0.0005)], cfg)[0]
+    assert out.track.edge < cfg.futility_edge and out.track.plus(cfg) >= cfg.crown_bound
+    assert out.status == CROWNED and out.track.rounds == 2
+
+
+def test_the_drop_bound_is_checked_before_the_early_drop():
+    first = settle([seat(0, -0.03, se=0.005)], FUT)[0]
+    out = settle([seat(0, -0.03, first.track, se=0.005)], FUT)[0]
+    assert out.track.edge < FUT.futility_edge and out.status == DROPPED and "drop bound" in out.reason
+
+
+def test_the_early_drop_reads_the_clipped_edge():
+    first = settle([seat(0, -0.037)], FUT)[0]
+    assert first.status == CARRIED
+    out = settle([seat(0, 0.08, first.track)], FUT)[0]  # z = 8, clipped to 4: the clipped delta is 0.04, not 0.08
+    assert out.track.edge == pytest.approx((-0.037 + 0.04) / 2) and out.track.pooled_delta > FUT.futility_edge
+    assert out.status == DROPPED and out.reason == early(0.15, 2)
+
+
+def test_the_early_drop_is_checked_before_the_round_limit():
+    w, _ = sprt.evidence_step(0.0, 0.01, FUT)
+    held = Track(rounds=3, sum_delta=0.009, sum_var=3e-4, sum_w=3 * w, sum_wd=3 * w * 0.003)
+    out = settle([seat(0, -0.011, held)], FUT)[0]
+    assert out.track.rounds == 4 and out.track.edge < FUT.futility_edge and out.reason == early(-0.05, 4)
+
+
+def test_round_limit_four_drops_at_round_four_without_a_crown():
+    track = Track()
+    for k in (1, 2, 3, 4):
+        out = settle([seat(0, 0.004, track)], FUT)[0]
+        track = out.track
+        assert out.track.edge >= FUT.futility_edge and out.track.plus(FUT) < FUT.crown_bound
+        assert out.status == (CARRIED if k < 4 else DROPPED), k
+    assert out.reason == "dropped: reached the round limit"
+
+
+def test_a_crown_at_round_four_still_crowns():
+    w, _ = sprt.evidence_step(0.0, 0.01, FUT)
+    held = Track(rounds=3, sum_delta=0.015, sum_var=3e-4, sum_w=3 * w, sum_wd=3 * w * 0.005)
+    assert held.plus(FUT) < FUT.crown_bound
+    out = settle([seat(0, 0.04, held)], FUT)[0]
+    assert out.track.rounds == 4 and out.track.plus(FUT) >= FUT.crown_bound and out.status == CROWNED
+
+
+def test_a_crown_at_round_one_is_refused_under_the_go_live_numbers():
+    out = settle([seat(0, 0.04)], FUT0)[0]
+    assert out.track.plus(FUT0) >= FUT0.crown_bound and out.status == CARRIED and "1 of 2 rounds" in out.reason
+
+
+def test_on_a_crown_an_early_drop_stays_dropped_and_the_rest_restart():
+    ready, low, mid = round_one(0.05), round_one(0.001), round_one(0.004)
+    out = by_pos(settle([seat(0, 0.05, ready), seat(1, 0.001, low, "r000002"), seat(2, 0.004, mid, "r000003")], FUT))
+    assert out[0].status == CROWNED and out[1].reason == early(0.10, 2) and out[2].status == RESTARTED
+    assert out[2].track == Track()
+    again = settle([seat(2, 0.0, out[2].track, "r000003", carried=True)], FUT)[0]
+    assert again.status == CARRIED and again.track.rounds == 1, "a restart resets k: no early drop at its first round back"
+
+
+def test_carry_cap_by_m_plus_is_unchanged_under_the_go_live_numbers():
+    tracks = [dataclasses.replace(round_one(0.003 + 0.0005 * k), score=-float(k)) for k in range(6)]
+    seats = [seat(k, 0.003 + 0.0005 * k, tracks[k], f"r00000{k + 1}") for k in range(6)]
+    out = by_pos(settle(seats, FUT))
+    assert {k for k, o in out.items() if o.status == CARRIED} == {2, 3, 4, 5}
+    assert all(out[k].status == DROPPED and "carry cap" in out[k].reason for k in (0, 1))
+
+
+def test_the_order_matches_the_reference_rule():
+    """Crown first; then drop on M- or the early drop; then the round limit; then the carry cap by M+ (the operator's
+    simulator), on random rounds."""
+    import random
+
+    rng = random.Random(5)
+    for _ in range(400):
+        seats = []
+        for pos in range(rng.randint(1, 6)):
+            k = rng.randint(0, 4)
+            w = rng.uniform(1_000, 20_000) * k
+            track = Track(rounds=k, sum_delta=0.0, sum_var=1e-4 * k, sum_w=w, sum_wd=w * rng.uniform(-0.01, 0.012))
+            seats.append(seat(pos, rng.uniform(-0.03, 0.04), track, f"r00000{pos + 1}", se=rng.uniform(0.004, 0.02), carried=k > 0))
+        out = by_pos(settle(seats, FUT))
+        crown = sprt.crowned(out.values())
+        for pos, o in out.items():
+            t = o.track if o.status != RESTARTED else None
+            if pos == crown:
+                assert t.rounds >= 2 and t.plus(FUT) >= FUT.crown_bound
+            elif o.status == DROPPED and "drop bound" in o.reason:
+                assert o.track.minus(FUT) >= FUT.drop_bound
+            elif o.status == DROPPED and "early-drop" in o.reason:
+                assert o.track.minus(FUT) < FUT.drop_bound and o.track.rounds >= 2 and o.track.edge < 0.0025
+            elif o.status == DROPPED and "round limit" in o.reason:
+                assert o.track.minus(FUT) < FUT.drop_bound and o.track.rounds >= 4 and o.track.edge >= 0.0025
+            elif o.status in (CARRIED, RESTARTED):
+                n = next(s for s in seats if s.pos == pos)
+                grown = n.track.scored(n.obs.d, n.obs.se, FUT)
+                assert grown.minus(FUT) < FUT.drop_bound and grown.rounds < 4
+                assert grown.rounds < 2 or grown.edge >= 0.0025
+
+
 # ------------------------------------------------------------------ params
 
 
@@ -240,17 +398,23 @@ def test_live_params_hash_unchanged_and_the_new_fields_are_left_out_at_default()
     params = Params.from_dict(live())
     assert params.params_hash == SPRT_LIVE_HASH
     assert Params.from_public_dict(live()).params_hash == SPRT_LIVE_HASH
-    assert {"sprt_test", "sprt_tau", "sprt_max_rounds"} <= set(Params.LEFT_OUT_AT_DEFAULT)
-    assert not {"sprt_test", "sprt_tau", "sprt_max_rounds"} & set(params.to_dict())
+    assert NEW_FIELDS <= set(Params.LEFT_OUT_AT_DEFAULT)
+    assert not NEW_FIELDS & set(params.to_dict())
     assert (params.sprt_test, params.sprt_tau, params.sprt_max_rounds) == ("wald", 0.005, None)
+    assert (params.sprt_futility_rounds, params.sprt_futility_edge) == (None, 0.0025)
+    assert Params.from_dict(live() | {"sprt_futility_edge": 0.0025}).params_hash == SPRT_LIVE_HASH, "hash-neutral at default"
 
 
 def test_go_live_params_hash_is_the_same_from_both_decoders():
     raw = live() | GO_LIVE
     stored, public = Params.from_dict(raw), Params.from_public_dict(raw)
-    assert stored.params_hash == public.params_hash != SPRT_LIVE_HASH
-    assert stored.sprt_mixture and stored.sprt_config() == MIX
-    assert {k: v for k, v in stored.to_dict().items() if k in GO_LIVE} == {"sprt_test": "mixture", "sprt_alpha": 0.2276}
+    assert stored.params_hash == public.params_hash == GO_LIVE_HASH != OLD_GO_LIVE_HASH
+    assert stored.sprt_mixture and stored.sprt_config() == FUT
+    assert {k: v for k, v in stored.to_dict().items() if k in GO_LIVE} == {
+        "sprt_test": "mixture", "sprt_alpha": 0.292, "sprt_max_rounds": 4, "sprt_futility_rounds": 2}
+    old = live() | {"sprt_test": "mixture", "sprt_alpha": 0.2276}
+    assert Params.from_dict(old).params_hash == Params.from_public_dict(old).params_hash == OLD_GO_LIVE_HASH
+    assert Params.from_dict(old).sprt_config() == MIX
 
 
 @pytest.mark.parametrize("change, words", [
@@ -261,6 +425,15 @@ def test_go_live_params_hash_is_the_same_from_both_decoders():
     ({"sprt_max_rounds": 1}, "sprt_max_rounds"),
     ({"sprt_max_rounds": 0}, "sprt_max_rounds"),
     ({"sprt_delta1": 0.0, "sprt_test": "mixture"}, "sprt_delta1"),
+    ({"sprt_futility_rounds": 2}, "sprt_futility_rounds"),  # the Wald test has no early drop
+    ({"sprt_futility_rounds": 2, "sprt_test": "wald", "sprt_max_rounds": 4}, "mixture"),
+    ({"sprt_futility_rounds": 0, "sprt_test": "mixture"}, "sprt_futility_rounds"),
+    ({"sprt_futility_rounds": 5, "sprt_test": "mixture", "sprt_max_rounds": 4}, "sprt_futility_rounds"),
+    ({"sprt_futility_rounds": 2.0, "sprt_test": "mixture"}, "sprt_futility_rounds"),
+    ({"sprt_futility_rounds": True, "sprt_test": "mixture"}, "sprt_futility_rounds"),
+    ({"sprt_futility_edge": math.inf, "sprt_test": "mixture"}, "sprt_futility_edge"),
+    ({"sprt_futility_edge": math.nan, "sprt_test": "mixture", "sprt_futility_rounds": 2}, "sprt_futility_edge"),
+    ({"sprt_futility_edge": "0.0025", "sprt_test": "mixture"}, "sprt_futility_edge"),
 ])
 def test_invalid_is_better_params_are_refused(change, words):
     with pytest.raises(V2Error, match=words or None):
@@ -268,7 +441,10 @@ def test_invalid_is_better_params_are_refused(change, words):
 
 
 def test_valid_round_limit_and_both_tests_load():
-    for change in ({"sprt_max_rounds": 2}, {"sprt_max_rounds": 30, "sprt_test": "mixture"}, {"sprt_test": "wald"}):
+    for change in ({"sprt_max_rounds": 2}, {"sprt_max_rounds": 30, "sprt_test": "mixture"}, {"sprt_test": "wald"},
+                   {"sprt_test": "mixture", "sprt_futility_rounds": 1}, {"sprt_test": "mixture", "sprt_futility_rounds": 7},
+                   {"sprt_test": "mixture", "sprt_futility_rounds": 4, "sprt_max_rounds": 4}, {"sprt_futility_edge": 0.0},
+                   GO_LIVE):
         Params.from_dict(live() | change)
 
 
@@ -308,8 +484,8 @@ def test_the_wald_fixture_settles_bit_identically():
 # ------------------------------------------------------------------ rounds
 
 
-def world_of(tmp_path: Path, publish: bool = True) -> SimWorld:
-    world = SimWorld(tmp_path / "world", sim_params(crown_gate="argmax_symmetric", batch_cap=6))
+def world_of(tmp_path: Path, publish: bool = True, **more) -> SimWorld:
+    world = SimWorld(tmp_path / "world", sim_params(crown_gate="argmax_symmetric", batch_cap=6, **more))
     if publish:
         world.controller.publisher = StorePublisher(world.store, "https://files.example")
         world.controller.head = HeadPublish(chain=ChainWriter(world.store))
@@ -397,9 +573,10 @@ def test_transition_wald_rounds_then_mixture_keeps_the_evidence(tmp_path, monkey
     assert all(c.sum_w is None for c in state.carried)
     monkeypatch.setattr(sprt, "outcome_row", real)
     s_before = {c.uid: c.score for c in state.carried}
-    mixture_on(world, tau=0.005, sprt_shared_sd=0.006)
+    set_params(world, **GO_LIVE)  # the go-live numbers: alpha 0.292, limit 4, early drop after 2 rounds below 0.25 pt
     state = world.controller.state
     cfg = world.params.sprt_config()
+    assert cfg == dataclasses.replace(FUT, delta1=0.02)
     assert cfg.mixture and [(c.uid, c.first_round_id, c.rounds) for c in state.carried] != []
     for c in state.carried:
         i, y, k = recompute(world, c.uid, c.first_round_id, cfg)
@@ -409,9 +586,12 @@ def test_transition_wald_rounds_then_mixture_keeps_the_evidence(tmp_path, monkey
     assert pluses == sorted(pluses, reverse=True), "seats follow M+ after the switch"
     again = load(world.root / "journal.jsonl")
     assert again.carried == state.carried, "the replay backfills the same evidence"
+    before = {c.uid: c.track for c in state.carried}
     record = world.round()
     assert record.sprt and record.sprt_mixture_tau == 0.005
+    assert_settled_in_order(record, before, cfg)
     rows = settled(record)
+    assert any(row["reason"].endswith("early-drop cutoff 0.25 pp after 2 rounds") for row in rows.values()), "the early drop applies"
     assert all("sum_w" in row for row in rows.values())
     assert any("evidence for" in row["reason"] for row in rows.values()), "the round settles under the is-better test"
     for c in world.controller.state.carried:
@@ -421,7 +601,9 @@ def test_transition_wald_rounds_then_mixture_keeps_the_evidence(tmp_path, monkey
     view = mining(world)["sprt"]
     assert view["test"] == "mixture" and all(set(row) == PUBLIC_CARRIED for row in view["carried"])
     # back to Wald: the evidence stays with the entries, S decides again
-    set_params(world, sprt_test="wald", sprt_alpha=0.08)
+    with pytest.raises(V2Error, match="sprt_futility_rounds needs sprt_test mixture"):
+        set_params(world, sprt_test="wald", sprt_alpha=0.08)
+    set_params(world, sprt_test="wald", sprt_alpha=0.08, sprt_max_rounds=None, sprt_futility_rounds=None)
     assert world.controller.state.carried == load(world.root / "journal.jsonl").carried
     back = world.round()
     assert back.sprt and back.sprt_mixture_tau is None
@@ -437,15 +619,17 @@ def test_set_params_refuses_a_test_change_with_an_open_round_or_a_pending_crown(
     world.register(1, 0.01)
     world.controller.open_round(world.clock(), "sim-open")
     assert world.controller.state.round is not None
-    for change in ({"sprt_test": "mixture"}, {"sprt_tau": 0.01}, {"sprt_max_rounds": 5}, {"sprt_beta": 0.05}):
+    for change in ({"sprt_test": "mixture"}, {"sprt_tau": 0.01}, {"sprt_max_rounds": 5}, {"sprt_beta": 0.05},
+                   {"sprt_futility_edge": 0.004}, {"sprt_test": "mixture", "sprt_futility_rounds": 2}):
         with pytest.raises(V2Error, match="open|between rounds"):
             world.controller.set_params(dataclasses.replace(world.controller.params, **change), world.clock())
     assert world.controller.params.sprt_test == "wald"
     world.round()
     world.controller.state.pending_king = object()  # a crown pending (an old-rule state), seen by set-params
     try:
-        with pytest.raises(V2Error, match="pending"):
-            world.controller.set_params(dataclasses.replace(world.controller.params, sprt_test="mixture"), world.clock())
+        for change in ({"sprt_test": "mixture"}, {"sprt_futility_edge": 0.004}):
+            with pytest.raises(V2Error, match="pending"):
+                world.controller.set_params(dataclasses.replace(world.controller.params, **change), world.clock())
     finally:
         world.controller.state.pending_king = None
     set_params(world, sprt_test="mixture")
@@ -480,6 +664,7 @@ def test_e2e_mixture_carry_drop_crown_pays_at_once_and_restart(tmp_path):
     shown = mining(world)
     block = shown["sprt"]
     assert block["test"] == "mixture" and block["max_rounds"] is None and "A" not in block and "delta1" not in block
+    assert block["futility_rounds"] is None and block["futility_edge"] == 0.0025
     assert block["crown_bound"] == pytest.approx(1.4802, abs=5e-5) and block["drop_bound"] == pytest.approx(2.3026, abs=5e-5)
     assert [row["uid"] for row in block["carried"]] == [1, 2] and all(set(r) == PUBLIC_CARRIED for r in block["carried"])
     assert block["carried"][0]["score"] == pytest.approx(sprt.row_track(found[1]).plus(cfg))
@@ -515,6 +700,79 @@ def test_e2e_mixture_carry_drop_crown_pays_at_once_and_restart(tmp_path):
                                                           world.controller.state.kings)
 
 
+def assert_settled_in_order(record, before: dict[int, Track], cfg: Config) -> None:
+    """Every row of a settled round against the reference order: crown first; then the drop bound or the early drop;
+    then the round limit; then the carry cap by M+. ``before``: each seat's track before the round, by uid."""
+    by_uid = {e.uid: e for e in record.decision.entries} if record.decision else {}
+    for uid, row in settled(record).items():
+        track = before.get(uid, Track(sum_w=0.0, sum_wd=0.0))
+        entry = by_uid.get(uid)
+        if entry is None or entry.score is None or not entry.score.se > 0:
+            continue
+        grown = track.scored(entry.score.delta, entry.score.se, cfg)
+        up, down = grown.plus(cfg), grown.minus(cfg)
+        if row["status"] == CROWNED:
+            assert grown.rounds >= cfg.min_rounds and up >= cfg.crown_bound
+        elif grown.rounds >= cfg.min_rounds and up >= cfg.crown_bound:
+            assert row["status"] in (CARRIED, RESTARTED) or "drop bound" in row["reason"], "another entry crowned first"
+        elif down >= cfg.drop_bound:
+            assert row["status"] == DROPPED and "drop bound" in row["reason"], row
+        elif cfg.futility_rounds is not None and grown.rounds >= cfg.futility_rounds and grown.edge < cfg.futility_edge:
+            assert row["status"] == DROPPED and "early-drop cutoff" in row["reason"], row
+        elif cfg.max_rounds is not None and grown.rounds >= cfg.max_rounds:
+            assert row["status"] == DROPPED and row["reason"] == "dropped: reached the round limit", row
+        else:
+            assert row["status"] in (CARRIED, RESTARTED) or "carry cap" in row["reason"], row
+
+
+def test_e2e_go_live_round_limit_early_drop_mirror_drop_crown_and_restart(tmp_path):
+    """The go-live numbers end to end (limit 4, early drop after 2 rounds below 0.25 pt). The sim's draw is 1024 tasks,
+    so that its se is near a real round's and the go-live tau applies unchanged."""
+    world = world_of(tmp_path, n_tasks=1024)
+    world.register(99, -0.5)
+    assert not world.round().sprt
+    set_params(world, sprt_alpha=0.08, sprt_delta1=0.02, sprt_shared_sd=0.006)
+    set_params(world, **GO_LIVE)
+    cfg = world.params.sprt_config()
+    assert cfg == dataclasses.replace(FUT, delta1=0.02)
+    root = world.controller.state.head
+    for uid, quality in ((1, 0.03), (3, -0.1), (6, 0.008), (7, -0.003)):
+        world.register(uid, quality)
+    records, statuses = [], []
+    for n in range(8):
+        if n == 4:
+            world.register(4, 0.3)
+            world.register(5, 0.02)
+        before = {c.uid: c.track for c in world.controller.state.carried}
+        record = world.round()
+        assert record.sprt and record.sprt_mixture_tau == 0.005
+        assert_settled_in_order(record, before, cfg)
+        records.append(record)
+        statuses.append({uid: (row["status"], row["rounds"]) for uid, row in settled(record).items()})
+        assert_pair(world)
+    assert statuses[0] == {1: (CARRIED, 1), 3: (CARRIED, 1), 6: (CARRIED, 1), 7: (CARRIED, 1)}
+    found = settled(records[1])
+    assert found[1]["status"] == CROWNED and found[1]["rounds"] == 2 and "crown bound 1.2310" in found[1]["reason"]
+    assert found[3]["status"] == DROPPED and "drop bound" in found[3]["reason"], "mirror drop"
+    assert found[7]["status"] == DROPPED and found[7]["reason"].startswith("dropped: running edge -") and \
+        found[7]["reason"].endswith("pp is below the early-drop cutoff 0.25 pp after 2 rounds"), "early drop"
+    assert found[6]["status"] == RESTARTED and (found[6]["sum_w"], found[6]["sum_wd"], found[6]["rounds"]) == (0.0, 0.0, 0)
+    assert records[1].outcome == APPLIED and records[1].decision.winner.uid == 1, "the crown is paid at once"
+    assert [k.round_id for k in world.controller.state.kings if k.uid == 1] == [records[1].round_id]
+    # uid 6 restarted at the crown: its round limit counts from the restart, so its fourth round after it ends it
+    assert [statuses[n][6] for n in (2, 3, 4)] == [(CARRIED, 1), (CARRIED, 2), (CARRIED, 3)]
+    assert statuses[5][6] == (DROPPED, 4) and settled(records[5])[6]["reason"] == "dropped: reached the round limit"
+    assert statuses[5][4] == (CROWNED, 2) and statuses[5][5] == (RESTARTED, 0), "a crown and a limit drop in one round"
+    assert records[5].outcome == APPLIED and records[5].decision.winner.uid == 4
+    state = world.controller.state
+    assert state.head != root and {1, 4} <= {k.uid for k in paid_set(state.kings, state.null_rounds, world.params)}
+    block = mining(world)["sprt"]
+    assert (block["max_rounds"], block["futility_rounds"], block["futility_edge"]) == (4, 2, 0.0025)
+    again = world.reopen().state
+    assert (again.carried, again.rounds, again.kings) == (world.controller.state.carried, world.controller.state.rounds,
+                                                          world.controller.state.kings)
+
+
 def test_mixture_public_text_hides_batches_answers_and_judge_text(tmp_path):
     world = world_of(tmp_path)
     mixture_on(world)
@@ -543,9 +801,46 @@ def test_wald_publish_does_not_name_the_is_better_test(tmp_path):
         "- 2026-12-06: Is-better test. The running score now asks whether an entry is better than the king at all, instead "
         "of testing for a fixed 1-point gain. Evidence is the weighted average of the entry's paired deltas over the rounds "
         "it plays; it crowns when the evidence for better reaches the crown bound after at least 2 rounds and is dropped "
-        "when the evidence for worse reaches the drop bound. Entries carried at the switch keep their evidence. Carry "
+        "when the evidence for worse reaches the drop bound. Each entry gets at most 4 rounds of evidence, and an entry "
+        "whose weighted edge is still below the early-drop cutoff after 2 rounds is dropped early. Entries carried at the "
+        "switch keep their evidence. Carry "
         "seats, gates, restarts on a crown and immediate pay are unchanged; the false-crown rate is tuned to match the "
         "previous rule.")
+
+
+def test_go_live_rule_text_states_the_round_limit_and_the_early_drop():
+    from sn120_v2.publisher import mixture_contract, mixture_rule_lines
+
+    params = Params.from_dict(live() | GO_LIVE)
+    flat = " ".join(" ".join(mixture_rule_lines(params)).split())
+    for words in ("ln(1 / alpha) = 1.231", "ln(1 / beta) = 2.303", "`sprt_tau` = 0.005 (0.5 pt)",
+                  "at most `sprt_max_rounds` = 4 rounds of evidence (rounds since its last restart)",
+                  "still below `sprt_futility_edge` = 0.0025 (0.25 pt) after `sprt_futility_rounds` = 2 rounds",
+                  "A crown still needs at least 2 rounds", "about 1.5 percent of entries with no gain crown, the same as under the previous rule",
+                  "the crown is checked first; then the drop bound and the early drop; then the round limit; then the carry cap"):
+        assert words in flat, words
+    assert "no limit" not in flat
+    plain = " ".join(" ".join(mixture_rule_lines(Params.from_dict(live() | {"sprt_test": "mixture", "sprt_alpha": 0.2276}))).split())
+    assert "There is no limit on the rounds an entry may carry." in plain and "Early drop" not in plain
+    assert "sprt_futility_rounds" in mixture_contract()["drop_rule"] and "crown first" in mixture_contract()["order"]
+    assert rule_changelog(params)[-1] == IS_BETTER_CHANGELOG[0]
+
+
+def test_go_live_publish_lists_the_limit_and_the_early_drop(tmp_path):
+    world = world_of(tmp_path)
+    set_params(world, sprt_alpha=0.08, sprt_delta1=0.02, sprt_shared_sd=0.006)
+    set_params(world, **GO_LIVE)
+    world.register(1, 0.03)
+    world.round()
+    block = mining(world)["sprt"]
+    assert (block["max_rounds"], block["futility_rounds"], block["futility_edge"]) == (4, 2, 0.0025)
+    assert block["crown_bound"] == pytest.approx(math.log(1 / 0.292))
+    assert "at most 4 rounds" in block["screen_target"] and "0.25 pp after 2 rounds" in block["screen_target"]
+    llms = world.store.get(layout.LLMS_TXT).decode()
+    for row in ("| `sprt_max_rounds` | 4 |", "| `sprt_futility_rounds` | 2 |", "| `sprt_futility_edge` | 0.0025 |", "| `sprt_alpha` | 0.292 |"):
+        assert row in llms, row
+    assert_pair(world)
+    assert sprt.config_from_mining(mining(world)) == FUT, "the block has no delta1: the placeholder 0.01"
 
 
 def test_public_text_is_utc_only(tmp_path):
@@ -578,6 +873,14 @@ def test_miner_tool_reads_the_mixture_block(tmp_path):
     path = tmp_path / "mining.json"
     path.write_text(json.dumps(doc))
     assert sprt.main(["show", "--mining-json", str(path)]) == 0
+    block = doc["sprt"] | {"max_rounds": 4, "futility_rounds": 2, "futility_edge": 0.0025}
+    limited = sprt.config_from_mining(doc | {"sprt": block})
+    assert (limited.max_rounds, limited.futility_rounds, limited.futility_edge) == (4, 2, 0.0025)
+    assert "early drop" in sprt.show_text(doc | {"sprt": block}, limited, "test") and "early drop" in sprt.rule_text(limited)
+    odds = sprt.simulate(limited, 0.0, 0.01, paths=2_000, rounds=40)
+    assert odds["p_carried"] == 0 and all(row["round"] <= 4 or row["p_crown"] + row["p_drop"] == 0 for row in odds["table"])
+    assert set(odds["p_drop_by_reason"]) <= {"the drop bound", "the early drop", "the round limit"}
+    assert odds["p_drop_by_reason"]["the early drop"] > 0.3 and "the early drop" in sprt.simulate_text(limited, odds, "test")
     assert sprt.main(["step", "--mining-json", str(path), "--delta", "0.01", "--se", "0.01", "--score", "0", "--rounds", "1",
                       "--sum-w", "7000", "--sum-wd", "60"]) == 0
 
@@ -598,12 +901,31 @@ def test_convert_preview_reads_only_and_shows_the_carried_entries(tmp_path, caps
         c = next(c for c in state.carried if c.first_round_id == row["first_round_id"])
         assert row["wald_score"] == c.score and row["m_plus"] == pytest.approx(mixture_plus(row["sum_wd"], row["sum_w"], 0.005))
         assert row["now"].startswith(("carries", "at the", "over the", "would restart"))
+    assert "early drop edge below 0.25 pp after 2 rounds" in out and "max_rounds 4" in out and "alpha 0.292" in out, "the go-live defaults: limit 4, early drop after 2 rounds"
+
+
+def test_convert_preview_says_what_the_limit_and_the_early_drop_would_do():
+    state = load(FIXTURE)
+    rows = {row["first_round_id"]: row for row in sprt.convert_preview(state, FUT)}
+    for row in rows.values():
+        c = next(c for c in state.carried if c.first_round_id == row["first_round_id"])
+        assert row["edge"] == pytest.approx(row["sum_wd"] / row["sum_w"])
+        if row["now"].startswith("carries"):
+            left = 4 - row["rounds"]
+            assert (f"{left} rounds left before the round limit" in row["now"]) == (left > 1)
+            assert ("early drop at its next round" in row["now"]) == (row["edge"] < 0.0025), row
+    assert {row["rounds"] for row in rows.values()} == {2, 1}
+    capped = sprt.convert_preview(state, dataclasses.replace(FUT, max_rounds=3, futility_rounds=None))
+    two = next(row for row in capped if row["rounds"] == 2)
+    assert "its next round is its last before the round limit" in two["now"] and "early drop" not in two["now"]
 
 
 # ------------------------------------------------------------------ Monte Carlo (ops/sprt_mc.py)
 
 
-def test_monte_carlo_mixture_matches_wald_on_false_crowns_and_power():
+def test_monte_carlo_go_live_bands():
+    # 500k-round runs (seed 1, default model): mixture go-live P(crown | mu=1.0) .344 vs Wald .587,
+    # null crowns per null entry 0.83% vs 0.66%, k at crown 3.02, carried seats 3.60.
     import importlib.util
 
     spec = importlib.util.spec_from_file_location("sprt_mc_isb", V2 / "ops" / "sprt_mc.py")
@@ -612,7 +934,12 @@ def test_monte_carlo_mixture_matches_wald_on_false_crowns_and_power():
     spec.loader.exec_module(module)
     wald = module.report(module.simulate(20_000, 7, Config(**module.LIVE), **module.MODEL))
     mix = module.report(module.simulate(20_000, 7, Config(**module.GO_LIVE), **module.MODEL))
-    assert abs(mix["P(crown | mu=1.0)"] - wald["P(crown | mu=1.0)"]) <= 0.10
-    assert mix["null crowns per null entry"] <= 0.022 and abs(mix["null crowns per null entry"] - wald["null crowns per null entry"]) <= 0.006
-    assert mix["P(crown | mu=1.5)"] >= 0.70 and 0.05 <= mix["P(crown | mu=0.5)"] <= 0.35
-    assert 3.7 <= mix["mean carried seats"] <= 4.0
+    assert 0.25 <= mix["P(crown | mu=1.0)"] <= 0.45 and mix["P(crown | mu=1.0)"] < wald["P(crown | mu=1.0)"]
+    assert mix["P(crown | mu=1.5)"] >= 0.55 and mix["P(crown | mu=2.0)"] >= 0.80 and 0.04 <= mix["P(crown | mu=0.5)"] <= 0.20
+    assert mix["null crowns per null entry"] <= 0.015 and abs(mix["null crowns per null entry"] - wald["null crowns per null entry"]) <= 0.006
+    assert 2.0 <= mix["mean rounds to crown at mu=1.0 (k at the crown)"] <= 4.0
+    assert mix["mean rounds a planted mu=0 entry plays before it leaves"] <= 4.0
+    assert 3.3 <= mix["mean carried seats"] <= 4.0
+    reasons = mix["drops per 100 rounds by reason"]
+    assert set(reasons) <= {"the drop bound", "the early drop", "the round limit", "the carry cap"}
+    assert reasons["the early drop"] > reasons["the round limit"] > 0

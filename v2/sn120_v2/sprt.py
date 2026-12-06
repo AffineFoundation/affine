@@ -109,6 +109,8 @@ class Config:
     test: str = WALD  # WALD or MIXTURE
     tau: float = 0.005  # MIXTURE: sd of the normal mixing prior on the edge (pass-rate units)
     max_rounds: int | None = None  # rounds since the last restart without a crown: dropped (None: no limit)
+    futility_rounds: int | None = None  # MIXTURE: from this many rounds on, an edge Y / I below futility_edge drops (None: off)
+    futility_edge: float = 0.0025  # MIXTURE: the early-drop cutoff on the running edge Y / I (pass-rate units)
 
     @property
     def upper(self) -> float:
@@ -269,6 +271,16 @@ def _over_limit(track: Track, cfg: Config) -> bool:
     return cfg.max_rounds is not None and track.rounds >= cfg.max_rounds
 
 
+def _futile(track: Track, cfg: Config) -> bool:
+    """MIXTURE: the early drop: at least ``futility_rounds`` rounds and a running edge Y / I below ``futility_edge``."""
+    return cfg.futility_rounds is not None and track.rounds >= cfg.futility_rounds and track.edge < cfg.futility_edge
+
+
+def early_drop_reason(track: Track, cfg: Config) -> str:
+    return (f"dropped: running edge {100 * track.edge:.2f} pp is below the early-drop cutoff {100 * cfg.futility_edge:.2f} pp "
+            f"after {track.rounds} rounds")
+
+
 def _keep(alive: list, crown, out: dict[int, Outcome], cfg: Config, before_crown) -> None:
     """Keep the best ``carry_cap`` of the alive ones (by ``rank`` under ``cfg``); on a crown restart them."""
     alive.sort(key=lambda item: rank(item[1], item[0].first_round_id, item[0].pos, cfg if cfg.mixture else None))
@@ -318,9 +330,10 @@ def settle(seats: Sequence[Seat], cfg: Config) -> list[Outcome]:
 
 
 def _settle_mixture(seats: Sequence[Seat], cfg: Config) -> list[Outcome]:
-    """The is-better test: crown the best entry with k >= min_rounds and M+ >= ln(1/alpha); drop M- >= ln(1/beta), gate
-    failures, repeated no-decisions and (with ``max_rounds``) an entry at the round limit; keep the best ``carry_cap``
-    of the rest by M+; on a crown restart the kept ones."""
+    """The is-better test: crown the best entry with k >= min_rounds and M+ >= ln(1/alpha); drop gate failures and
+    repeated no-decisions; then drop M- >= ln(1/beta) or (with ``futility_rounds``) k >= futility_rounds with a running
+    edge Y / I below ``futility_edge``; then (with ``max_rounds``) an entry at the round limit; keep the best
+    ``carry_cap`` of the rest by M+; on a crown restart the kept ones. The crown is checked first."""
     crown_at, drop_at = cfg.crown_bound, cfg.drop_bound
     out: dict[int, Outcome] = {}
     alive, scored = _observe(seats, cfg, out)
@@ -337,6 +350,8 @@ def _settle_mixture(seats: Sequence[Seat], cfg: Config) -> list[Outcome]:
         up, down = plus[seat.pos], track.minus(cfg)
         if down >= drop_at:
             out[seat.pos] = Outcome(seat.pos, DROPPED, f"dropped: evidence for worse {down:.4f} reached the drop bound {drop_at:.4f}", track)
+        elif _futile(track, cfg):
+            out[seat.pos] = Outcome(seat.pos, DROPPED, early_drop_reason(track, cfg), track)
         elif _over_limit(track, cfg):
             out[seat.pos] = Outcome(seat.pos, DROPPED, f"dropped: {ROUND_LIMIT}", track)
         elif up >= crown_at:
@@ -412,17 +427,19 @@ def config_from_params(params) -> Config | None:
         return None
     return Config(params.sprt_alpha, params.sprt_beta, params.sprt_delta1, params.sprt_shared_sd, params.sprt_min_rounds,
                   params.sprt_carry_cap, params.sprt_clip_z, getattr(params, "sprt_test", WALD), getattr(params, "sprt_tau", 0.005),
-                  getattr(params, "sprt_max_rounds", None))
+                  getattr(params, "sprt_max_rounds", None), getattr(params, "sprt_futility_rounds", None),
+                  getattr(params, "sprt_futility_edge", 0.0025))
 
 
 def config_from_mining(doc) -> Config | None:
     """A mining.json document to ``Config``: its ``sprt`` block, else its ``params``; None when SPRT is off."""
     block = doc.get("sprt")
     if isinstance(block, dict) and block.get("test") == MIXTURE and all(key in block for key in MIXTURE_KEYS):
-        rounds = block.get("max_rounds")
+        rounds, early = block.get("max_rounds"), block.get("futility_rounds")
         return Config(float(block["alpha"]), float(block["beta"]), float(block.get("delta1", UNUSED_DELTA1)),
                       float(block["shared_sd"]), int(block["min_rounds"]), int(block["carry_cap"]), float(block["clip_z"]),
-                      MIXTURE, float(block["tau"]), None if rounds is None else int(rounds))
+                      MIXTURE, float(block["tau"]), None if rounds is None else int(rounds), None if early is None else int(early),
+                      float(block.get("futility_edge", 0.0025)))
     if isinstance(block, dict) and all(key in block for key in CONFIG_KEYS):
         return Config(float(block["alpha"]), float(block["beta"]), float(block["delta1"]), float(block["shared_sd"]),
                       int(block["min_rounds"]), int(block["carry_cap"]), float(block["clip_z"]))
@@ -459,13 +476,24 @@ MEASURED_ODDS = ("For one entry with its seat kept (`python -m sn120_v2.sprt sim
                  "simulation: about 60% and about 2%).")
 
 
+def limits_text(cfg: Config) -> str:
+    """The round limit and the early drop of the is-better test, in words (empty when neither is set)."""
+    text = ""
+    if cfg.max_rounds is not None:
+        text += f" Each entry gets at most {cfg.max_rounds} rounds of evidence (rounds since its last restart)."
+    if cfg.futility_rounds is not None:
+        text += (f" An entry whose weighted running edge is still below {100 * cfg.futility_edge:.2f} pp after "
+                 f"{cfg.futility_rounds} rounds is dropped early.")
+    return text
+
+
 def screen_target(cfg: Config) -> str:
     """What a miner's local screen should target under these numbers (mining.json ``sprt.screen_target``, llms.txt)."""
     if cfg.mixture:
         return ("The is-better test has no fixed target gain: it asks whether an entry is better than the king at all, from "
                 "the weighted average of its paired deltas over the rounds it plays. Judge a screen from the pooled delta and "
                 "the evidence of repeated, disjoint screens (`python -m sn120_v2.sprt step`), not from a z bar; one screen's "
-                "z is not a crown. `python -m sn120_v2.sprt simulate` gives the odds.")
+                f"z is not a crown.{limits_text(cfg)} `python -m sn120_v2.sprt simulate` gives the odds.")
     text = (f"Screen for a true gain over the king of about `sprt_delta1` = {pp(cfg.delta1)} pass rate, judged from the pooled "
             "delta and the summed running-score steps of repeated, disjoint screens (`python -m sn120_v2.sprt step`), not "
             "from a z bar; one screen's z is not a crown.")
@@ -486,14 +514,24 @@ def step_line(d: float, se: float, cfg: Config) -> str:
             f"the running score to reach A = {cfg.upper:.2f} after at least {cfg.min_rounds} rounds; one round's step is not a crown")
 
 
-def _sim_chunk(job: tuple) -> tuple[list[int], list[int], int]:
-    """Paths of one seeded chunk through the real ``settle``: crowns and drops per round, and paths still carried."""
+DROP_KINDS = (("drop bound", "the drop bound"), ("lower bound", "the lower bound"), ("early-drop", "the early drop"),
+              (ROUND_LIMIT, "the round limit"), (OVER_CAP, "the carry cap"))
+
+
+def drop_kind(reason: str) -> str:
+    return next((name for key, name in DROP_KINDS if key in reason), "other")
+
+
+def _sim_chunk(job: tuple) -> tuple[list[int], list[int], int, dict[str, int]]:
+    """Paths of one seeded chunk through the real ``settle``: crowns and drops per round, paths still carried, and drops
+    by reason."""
     import random
 
     cfg, delta, se, paths, rounds, seed = job
     rng = random.Random(seed)
     sd = math.sqrt(se * se + cfg.shared_sd * cfg.shared_sd)
     crowns, drops = [0] * (rounds + 1), [0] * (rounds + 1)
+    kinds: dict[str, int] = {}
     alive = 0
     for _ in range(paths):
         track = Track()
@@ -505,11 +543,13 @@ def _sim_chunk(job: tuple) -> tuple[list[int], list[int], int]:
                 break
             if outcome.status == DROPPED:
                 drops[k] += 1
+                kind = drop_kind(outcome.reason)
+                kinds[kind] = kinds.get(kind, 0) + 1
                 break
             track = outcome.track
         else:
             alive += 1
-    return crowns, drops, alive
+    return crowns, drops, alive, kinds
 
 
 def simulate(cfg: Config, delta: float, se: float, paths: int = SIM_PATHS, rounds: int = SIM_ROUNDS, seed: int = SIM_SEED,
@@ -534,6 +574,7 @@ def simulate(cfg: Config, delta: float, se: float, paths: int = SIM_PATHS, round
     crowns = [sum(part[0][k] for part in parts) for k in range(rounds + 1)]
     drops = [sum(part[1][k] for part in parts) for k in range(rounds + 1)]
     alive = sum(part[2] for part in parts)
+    kinds = {name: sum(part[3].get(name, 0) for part in parts) / paths for _, name in DROP_KINDS + (("", "other"),)}
     table, crowned, dropped = [], 0, 0
     for k in range(1, rounds + 1):
         crowned, dropped = crowned + crowns[k], dropped + drops[k]
@@ -546,6 +587,7 @@ def simulate(cfg: Config, delta: float, se: float, paths: int = SIM_PATHS, round
         "mc_se": math.sqrt(max(crowned / paths * (1 - crowned / paths), 1e-12) / paths),
         "rounds_to_decision": sum(k * (crowns[k] + drops[k]) for k in range(rounds + 1)) / decided if decided else None,
         "rounds_to_crown": sum(k * crowns[k] for k in range(rounds + 1)) / crowned if crowned else None,
+        "p_drop_by_reason": {name: p for name, p in kinds.items() if p},
         "table": table,
     }
 
@@ -554,7 +596,8 @@ def rule_text(cfg: Config) -> str:
     if cfg.mixture:
         return (f"is-better test: alpha {cfg.alpha:g}, beta {cfg.beta:g}, tau {cfg.tau:g} ({pp(cfg.tau)}), shared_sd {cfg.shared_sd:g}, "
                 f"crown bound {cfg.crown_bound:.4f}, drop bound {cfg.drop_bound:.4f}, min_rounds {cfg.min_rounds}, "
-                f"carry_cap {cfg.carry_cap}, clip_z {cfg.clip_z:g}, max_rounds {'none' if cfg.max_rounds is None else cfg.max_rounds}")
+                f"carry_cap {cfg.carry_cap}, clip_z {cfg.clip_z:g}, max_rounds {'none' if cfg.max_rounds is None else cfg.max_rounds}, "
+                f"early drop {'none' if cfg.futility_rounds is None else f'edge below {100 * cfg.futility_edge:.2f} pp after {cfg.futility_rounds} rounds'}")
     return (f"alpha {cfg.alpha:g}, beta {cfg.beta:g}, delta1 {cfg.delta1:g} ({pp(cfg.delta1)}), shared_sd {cfg.shared_sd:g}, "
             f"A {cfg.upper:.4f}, B {cfg.lower:.4f}, min_rounds {cfg.min_rounds}, carry_cap {cfg.carry_cap}, clip_z {cfg.clip_z:g}")
 
@@ -570,7 +613,8 @@ def simulate_text(cfg: Config, result: dict, source: str) -> str:
         f"paths {result['paths']}, max rounds {result['max_rounds']}, seed {result['seed']}",
         "",
         f"P(crown)                         {result['p_crown']:.4f}  (Monte Carlo error +- {result['mc_se']:.4f})",
-        f"P(drop)                          {result['p_drop']:.4f}",
+        f"P(drop)                          {result['p_drop']:.4f}"
+        + (f"  ({', '.join(f'{name} {p:.4f}' for name, p in result['p_drop_by_reason'].items())})" if result.get("p_drop_by_reason") else ""),
         f"P(still carried after {result['max_rounds']} rounds) {result['p_carried']:.4f}",
         f"expected rounds to a decision    {fmt(result['rounds_to_decision'])}",
         f"expected rounds to crown | crown {fmt(result['rounds_to_crown'])}",
@@ -600,7 +644,9 @@ def show_text(doc: dict, cfg: Config, source: str) -> str:
             f"crown bound {cfg.crown_bound:.4f}  (crown: M+ >= ln(1/alpha) after at least min_rounds rounds; highest M+; one crown per round)",
             f"drop bound  {cfg.drop_bound:.4f}  (drop: M- >= ln(1/beta))",
             f"min_rounds  {cfg.min_rounds}",
-            f"max_rounds  {'none' if cfg.max_rounds is None else cfg.max_rounds}",
+            f"max_rounds  {'none' if cfg.max_rounds is None else cfg.max_rounds}  (rounds since the last restart; reaching it without a crown: dropped)",
+            f"early drop  {'none' if cfg.futility_rounds is None else f'running edge Y / I below futility_edge {cfg.futility_edge:g} ({pp(cfg.futility_edge)}) after futility_rounds {cfg.futility_rounds} rounds: dropped'}",
+            "order       crown first; then the drop bound or the early drop; then the round limit; then the carry cap by M+",
             f"carry_cap   {cfg.carry_cap}",
             f"clip_z      {cfg.clip_z:g}",
             "step        w = 1 / (se^2 + shared_sd^2); I += w; Y += w * clip(d / se, -clip_z, +clip_z) * se",
@@ -639,7 +685,20 @@ def show_text(doc: dict, cfg: Config, source: str) -> str:
     return "\n".join(lines)
 
 
-GO_LIVE_ALPHA, GO_LIVE_BETA, GO_LIVE_TAU = 0.2276, 0.10, 0.005
+GO_LIVE_ALPHA, GO_LIVE_BETA, GO_LIVE_TAU = 0.292, 0.10, 0.005
+GO_LIVE_MAX_ROUNDS, GO_LIVE_FUTILITY_ROUNDS, GO_LIVE_FUTILITY_EDGE = 4, 2, 0.0025
+
+
+def next_round_notes(track: Track, cfg: Config) -> list[str]:
+    """What the round limit and the early drop would do with a carried entry at its next round (which adds one round)."""
+    notes, k = [], track.rounds + 1
+    if cfg.futility_rounds is not None and k >= cfg.futility_rounds and track.edge < cfg.futility_edge:
+        notes.append(f"early drop at its next round if its edge ({100 * track.edge:.2f} pp) is still below {100 * cfg.futility_edge:.2f} pp")
+    if cfg.max_rounds is not None:
+        left = cfg.max_rounds - track.rounds
+        notes.append("its next round is its last before the round limit: dropped then unless it crowns" if left <= 1 else
+                     f"{left} rounds left before the round limit")
+    return notes
 
 
 def convert_preview(state, cfg: Config) -> list[dict]:
@@ -653,7 +712,7 @@ def convert_preview(state, cfg: Config) -> list[dict]:
         track = sprt_track(state, c)
         rows.append({"first_round_id": c.first_round_id, "uid": c.reg.uid, "rounds": track.rounds, "wald_score": track.score,
                      "sum_w": track.sum_w, "sum_wd": track.sum_wd, "m_plus": track.plus(cfg), "m_minus": track.minus(cfg),
-                     "pooled_delta": track.pooled_delta, "pos": pos, "track": track})
+                     "pooled_delta": track.pooled_delta, "edge": track.edge, "pos": pos, "track": track})
     order = sorted(rows, key=lambda row: rank(row["track"], row["first_round_id"], row["pos"], cfg))
     crown = next((row for row in order if row["rounds"] >= cfg.min_rounds and row["m_plus"] >= cfg.crown_bound), None)
     seat = 0
@@ -662,14 +721,12 @@ def convert_preview(state, cfg: Config) -> list[dict]:
             row["now"] = "at the crown bound: would crown"
         elif row["m_minus"] >= cfg.drop_bound:
             row["now"] = "at the drop bound: would be dropped"
-        elif _over_limit(row["track"], cfg):
-            row["now"] = f"dropped: {ROUND_LIMIT}"
         elif crown is not None:
             row["now"] = "would restart against the new king (I = Y = 0, k = 0)"
         elif seat >= cfg.carry_cap:
             row["now"] = "over the carry cap: would be dropped"
         else:
-            row["now"] = f"carries, seat {seat}"
+            row["now"] = "; ".join([f"carries, seat {seat}", *next_round_notes(row["track"], cfg)])
             seat += 1
         del row["track"]
     return order
@@ -682,13 +739,14 @@ def convert_preview_text(state, cfg: Config, source: str) -> str:
         f"current test {getattr(params, 'sprt_test', WALD) if params is not None else 'none'}",
         f"under the {rule_text(cfg)}",
         "'now' applies that rule to the evidence as it stands, with no new round. The switch itself crowns and drops nothing;",
-        "the next settled round adds its own evidence first.",
+        "the next settled round adds its own evidence first. For an entry that carries, 'now' also says what the round limit",
+        "and the early drop would do at its next round (k counts the rounds since its last restart; edge is Y / I).",
         "",
-        f"{'first_round_id':<16} {'k':>3} {'Wald S':>9} {'I':>12} {'Y':>10} {'M+':>9} {'M-':>9} {'pooled':>10}  now",
+        f"{'first_round_id':<16} {'k':>3} {'Wald S':>9} {'I':>12} {'Y':>10} {'M+':>9} {'M-':>9} {'pooled':>10} {'edge':>10}  now",
     ]
     for row in convert_preview(state, cfg):
         lines.append(f"{row['first_round_id']:<16} {row['rounds']:>3} {row['wald_score']:>+9.4f} {row['sum_w']:>12.2f} "
-                     f"{row['sum_wd']:>+10.3f} {row['m_plus']:>+9.4f} {row['m_minus']:>+9.4f} {pp(row['pooled_delta']):>10}  {row['now']}")
+                     f"{row['sum_wd']:>+10.3f} {row['m_plus']:>+9.4f} {row['m_minus']:>+9.4f} {pp(row['pooled_delta']):>10} {pp(row['edge']):>10}  {row['now']}")
     return "\n".join(lines)
 
 
@@ -710,7 +768,7 @@ def _preview(args) -> int:
         return 1
     base = params.sprt_config()
     cfg = Config(args.alpha, args.beta, base.delta1, base.shared_sd, base.min_rounds, base.carry_cap, base.clip_z, MIXTURE,
-                 args.tau, args.max_rounds)
+                 args.tau, args.max_rounds or None, args.futility_rounds or None, args.futility_edge)
     print(convert_preview_text(state, cfg, str(path)))
     return 0
 
@@ -745,7 +803,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     preview.add_argument("--alpha", type=float, default=GO_LIVE_ALPHA, help="crown level (default %(default)s)")
     preview.add_argument("--beta", type=float, default=GO_LIVE_BETA, help="drop level (default %(default)s)")
     preview.add_argument("--tau", type=float, default=GO_LIVE_TAU, help="tau (default %(default)s)")
-    preview.add_argument("--max-rounds", type=int, default=None, help="round limit (default none)")
+    preview.add_argument("--max-rounds", type=int, default=GO_LIVE_MAX_ROUNDS, help="round limit, 0 for none (default %(default)s)")
+    preview.add_argument("--futility-rounds", type=int, default=GO_LIVE_FUTILITY_ROUNDS, help="early drop from this many rounds on, 0 for none (default %(default)s)")
+    preview.add_argument("--futility-edge", type=float, default=GO_LIVE_FUTILITY_EDGE, help="early-drop cutoff on the running edge, pass-rate units (default %(default)s)")
     args = top.parse_args(argv)
     if args.command == "convert-preview":
         return _preview(args)
@@ -783,6 +843,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             import json
 
             config = ({key: getattr(cfg, key) for key in MIXTURE_KEYS} | {"test": MIXTURE, "max_rounds": cfg.max_rounds,
+                      "futility_rounds": cfg.futility_rounds, "futility_edge": cfg.futility_edge,
                       "crown_bound": cfg.crown_bound, "drop_bound": cfg.drop_bound} if cfg.mixture else
                       {key: getattr(cfg, key) for key in CONFIG_KEYS} | {"A": cfg.upper, "B": cfg.lower})
             print(json.dumps(result | {"config": config, "model": ONE_ENTRY_MIXTURE if cfg.mixture else ONE_ENTRY}, indent=1))

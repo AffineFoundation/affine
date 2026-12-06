@@ -441,6 +441,7 @@ def sprt_view(state: State, params: Params) -> dict[str, Any]:
         return {
             "test": "mixture", "alpha": cfg.alpha, "beta": cfg.beta, "tau": cfg.tau, "shared_sd": cfg.shared_sd,
             "crown_bound": cfg.crown_bound, "drop_bound": cfg.drop_bound, "max_rounds": cfg.max_rounds,
+            "futility_rounds": cfg.futility_rounds, "futility_edge": cfg.futility_edge,
             "min_rounds": cfg.min_rounds, "carry_cap": cfg.carry_cap, "clip_z": cfg.clip_z,
             "screen_target": screen_target(cfg),
             "carried": [carried_public(state, c) for c in state.carried],

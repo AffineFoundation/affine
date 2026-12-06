@@ -225,7 +225,8 @@ def test_queue_refresh_shows_the_run_verdict_for_the_same_bytes_and_its_own_for_
 # SPRT fields of State, RoundRecord, RoundDecision and Params. An old journal leaves them at their defaults; the digest omits them only then.
 SPRT_FIELDS = {"carried": [], "sprt_pending_drops": [], "sprt_alpha": None, "sprt_beta": 0.1, "sprt_delta1": 0.010, "sprt_shared_sd": 0.006,
                "sprt_min_rounds": 2, "sprt_carry_cap": 4, "sprt_clip_z": 4.0, "sprt": False, "sprt_dropped": (), "sprt_settled": None,
-               "sprt_test": "wald", "sprt_tau": 0.005, "sprt_max_rounds": None, "sprt_mixture_tau": None, "sprt_evidence": {},
+               "sprt_test": "wald", "sprt_tau": 0.005, "sprt_max_rounds": None, "sprt_futility_rounds": None,
+               "sprt_futility_edge": 0.0025, "sprt_mixture_tau": None, "sprt_evidence": {},
                "sum_w": None, "sum_wd": None}
 
 

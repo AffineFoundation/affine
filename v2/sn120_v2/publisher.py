@@ -301,7 +301,7 @@ SPRT_CHANGELOG = (
 
 
 IS_BETTER_CHANGELOG = (
-    "- 2026-12-06: Is-better test. The running score now asks whether an entry is better than the king at all, instead of testing for a fixed 1-point gain. Evidence is the weighted average of the entry's paired deltas over the rounds it plays; it crowns when the evidence for better reaches the crown bound after at least 2 rounds and is dropped when the evidence for worse reaches the drop bound. Entries carried at the switch keep their evidence. Carry seats, gates, restarts on a crown and immediate pay are unchanged; the false-crown rate is tuned to match the previous rule.",
+    "- 2026-12-06: Is-better test. The running score now asks whether an entry is better than the king at all, instead of testing for a fixed 1-point gain. Evidence is the weighted average of the entry's paired deltas over the rounds it plays; it crowns when the evidence for better reaches the crown bound after at least 2 rounds and is dropped when the evidence for worse reaches the drop bound. Each entry gets at most 4 rounds of evidence, and an entry whose weighted edge is still below the early-drop cutoff after 2 rounds is dropped early. Entries carried at the switch keep their evidence. Carry seats, gates, restarts on a crown and immediate pay are unchanged; the false-crown rate is tuned to match the previous rule.",
 )
 
 
@@ -336,13 +336,14 @@ def mixture_contract() -> dict[str, Any]:
         "since": SPRT_GO_LIVE,
         "rule": "sprt",
         "test": "mixture",
-        "numbers": "the top-level sprt object of mining.json (test, alpha, beta, tau, shared_sd, crown_bound, drop_bound, max_rounds, min_rounds, carry_cap, clip_z)",
+        "numbers": "the top-level sprt object of mining.json (test, alpha, beta, tau, shared_sd, crown_bound, drop_bound, max_rounds, futility_rounds, futility_edge, min_rounds, carry_cap, clip_z)",
         "payout": "immediate apply-and-pay of the crowned entry's LoRA of its crown round; no confirm round",
         "step": "w = 1 / (se**2 + sprt_shared_sd**2); I += w; Y += w * clip(d / se, -sprt_clip_z, sprt_clip_z) * se",
         "evidence": "a = 1 + sprt_tau**2 * I; M_plus = ln 2 - ln(a) / 2 + sprt_tau**2 * Y**2 / (2 * a) + ln Phi(sprt_tau * Y / sqrt(a)); M_minus = the same with -Y",
         "bounds": "crown_bound = ln(1 / sprt_alpha); drop_bound = ln(1 / sprt_beta); sprt_delta1 is not used",
         "crown_rule": "k >= sprt_min_rounds AND M_plus >= crown_bound; at most one per round: highest M_plus; ties: higher pooled delta, earlier first round, lower queue_pos",
-        "drop_rule": "M_minus >= drop_bound; or k >= sprt_max_rounds when that is set",
+        "drop_rule": "M_minus >= drop_bound; or k >= sprt_futility_rounds AND Y / I < sprt_futility_edge when sprt_futility_rounds is set; then k >= sprt_max_rounds when that is set",
+        "order": "crown first; then the drop bound or the early drop; then the round limit; then the carry cap by M_plus",
         "carry_rule": "not crowned and not dropped: carried with I, Y and k, highest M_plus first, at most sprt_carry_cap; over the cap dropped",
         "restart_rule": "on a crown every other carried entry restarts at I = Y = 0, k = 0",
         "no_decision_max": SPRT_MISS_MAX,
@@ -387,7 +388,14 @@ def mixture_rule_lines(params: Params) -> list[str]:
     """The is-better win rule (llms.txt section 6, ``sprt_test`` = mixture)."""
     cfg = params.sprt_config()
     limit = ("There is no limit on the rounds an entry may carry." if cfg.max_rounds is None else
-             f"An entry that reaches `sprt_max_rounds` = {cfg.max_rounds} rounds without a crown is dropped, unpaid.")
+             f"Each entry gets at most `sprt_max_rounds` = {cfg.max_rounds} rounds of evidence (rounds since its last restart); an "
+             "entry that reaches that limit without a crown is dropped, unpaid.")
+    early = [] if cfg.futility_rounds is None else [
+        f"- Early drop: an entry whose weighted running edge Y / I is still below `sprt_futility_edge` = {show(cfg.futility_edge)}",
+        f"  ({show(round(cfg.futility_edge * 100, 6))} pt) after `sprt_futility_rounds` = {cfg.futility_rounds} rounds since its last restart is dropped early, unpaid.",
+        f"  A crown still needs at least {cfg.min_rounds} rounds. Each round the crown is checked first; then the drop bound and",
+        "  the early drop; then the round limit; then the carry cap.",
+    ]
     return [
         "- Win rule, is-better test (`sprt_alpha` set, `sprt_test` = mixture): duplicates are removed first (the existing",
         "  dedup), and the round has one round-wide training seed. The cap-hit (`cap_hit_floor`/`cap_hit_margin`), cover,",
@@ -414,6 +422,7 @@ def mixture_rule_lines(params: Params) -> list[str]:
         "  earlier queue position. The crowned entry's LoRA of that round is applied and paid at once, with the existing",
         "  apply-and-pay path; there is no separate confirm round. Its LoRA and batch file are published then, never before.",
         "- Drop: an entry with M- at or above the drop bound is dropped, unpaid, and does not play again.",
+        *early,
         f"- Carry: any other entry carries to the next round with I, Y and k kept. Carried entries take the first seats,",
         f"  highest M+ first, up to `sprt_carry_cap` = {cfg.carry_cap}; an entry over that cap is dropped, unpaid. New queue seats",
         "  fill the rest of `batch_cap`. A carried hotkey takes no queue seat and is not charged again. " + limit,
@@ -512,7 +521,8 @@ RECIPE_NOTES = {
 # rule before SPRT as not used. ``check_pair`` reads the same rows back.
 SPRT_TABLE_KEYS = {"sprt_alpha": "alpha", "sprt_beta": "beta", "sprt_delta1": "delta1", "sprt_shared_sd": "shared_sd",
                    "sprt_min_rounds": "min_rounds", "sprt_carry_cap": "carry_cap", "sprt_clip_z": "clip_z"}
-MIXTURE_TABLE_KEYS = {**SPRT_TABLE_KEYS, "sprt_test": "test", "sprt_tau": "tau", "sprt_max_rounds": "max_rounds"}
+MIXTURE_TABLE_KEYS = {**SPRT_TABLE_KEYS, "sprt_test": "test", "sprt_tau": "tau", "sprt_max_rounds": "max_rounds",
+                      "sprt_futility_rounds": "futility_rounds", "sprt_futility_edge": "futility_edge"}
 NOT_USED_UNDER_MIXTURE = "(not used by the is-better test)"
 SPRT_NOT_USED = ("z_bar", "z_field_bar", "z_crown", "confirm_next_round", "merge_after_confirm")
 NOT_USED_UNDER_SPRT = "(not used under SPRT)"
