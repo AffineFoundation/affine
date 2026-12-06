@@ -4,6 +4,7 @@
 > Read the live protocol at **https://affine.io/llms.txt** and the machine-readable contract at **https://affine.io/mining.json**.
 > Use **`python v2/miner/affine_miner.py`** to see bounds, check and upload a batch, or reproduce a round.
 > Start with [`v2/miner/affine_miner.py`](v2/miner/affine_miner.py) and [train and score your batch at home](v2/REPLICATE.md).
+> **The live crown rule is the SPRT running score** (since 2026-12-05T22:21:51Z): a crown needs the running score to reach A = 2.42 after at least 2 rounds, and is paid at the crown, with no confirm round. See [the live crown rule](v2/REPLICATE.md#the-live-crown-rule-sprt-running-score) and run `python -m sn120_v2.sprt show` from `v2/`.
 
 ## Historical v1 documentation — not the live protocol
 

@@ -39,6 +39,41 @@ python v2/miner/affine_miner.py bounds --mining-json https://affine.io/mining.js
 - **Draw**: the tasks of a round, in the order in which they are scored, each with a weight.
 - **Install digest**: a hash of the Python version and of every installed package with its version. **Code digest**: a hash of the files `sn120_v2/gpu/*.py`. The params pin both for the box.
 
+## The live crown rule: SPRT running score
+
+Live since 2026-12-05T22:21:51Z (params_hash `c5f1dacabb2e5ddbb12030d3e57b2915d9d5cfde9928773c7e5ee3450ca63bd6`). The numbers are `sprt` in https://affine.io/mining.json; `python -m sn120_v2.sprt show` prints them. Always reread them; they are params, not constants.
+
+Each entry keeps a running score S over the rounds it plays. Every round it is trained again on the current king and scored on that round's fresh tasks. With its paired delta d and standard error se against the king, one round adds
+
+    z    = clip(d / se, -clip_z, +clip_z)                 clip_z = 4
+    v    = se^2 + shared_sd^2                             shared_sd = 0.006 (per-round noise common to every entry)
+    step = (delta1 / v) * (z * se - delta1 / 2)           delta1 = 0.01 (a gain of +1.0 pp pass rate)
+    S    = S + step
+
+Two bounds from alpha = 0.08 and beta = 0.1: the upper bound A = ln((1 - beta) / alpha) = 2.4204 and the lower bound B = ln(beta / (1 - alpha)) = -2.2192.
+
+- **Crown:** S >= A after at least `min_rounds` = 2 rounds. At most one crown per round: the highest S (ties: higher pooled delta, then earlier first round, then earlier queue position).
+- **Paid at the crown:** the crowned entry's LoRA of that round is applied and paid immediately. There is NO confirm round and no next-round test; the running score is the repeated test.
+- **Drop:** S <= B, a gate failure (any eligibility check of llms.txt), no decision for infrastructure reasons in 2 rounds in a row, or over the carry cap. Dropped entries are not paid.
+- **Carry:** otherwise the entry carries to the next round with S and its round count kept, in one of up to `carry_cap` = 4 carried seats (of `batch_cap` = 6), highest S first. There is no limit on the rounds an entry may carry.
+- **Restart:** when an entry crowns, every other carried entry restarts at S = 0 against the new king.
+- **Weights:** crowned, still-registered kings split weight equally; a crown adds no backpay.
+
+**What to screen for.** Screen for a true gain over the king of about `sprt_delta1` = +1.00 pp pass rate, judged from the pooled delta and the summed running-score steps of repeated, disjoint screens (`python -m sn120_v2.sprt step`), not from a z bar; one screen's z is not a crown. For one entry with its seat kept (`python -m sn120_v2.sprt simulate`, se 1.0-1.2 pp), a true +1.00 pp entry crowns in about 93% of runs, after about 7-9 rounds on average, and a true 0 entry in about 5%; with other entries competing for the crown and the carried seats the odds are lower (the validator's crowded-queue simulation: about 60% and about 2%).
+
+The tool (standard library only; each command reads the live mining.json, or `--mining-json FILE`):
+
+    python -m sn120_v2.sprt show                                  # alpha, beta, delta1, shared_sd, A, B, min_rounds, carry_cap, clip_z, carried entries
+    python -m sn120_v2.sprt step --delta 0.009 --se 0.005         # one round's step and z
+    python -m sn120_v2.sprt step --delta 0.009 --se 0.005 --score 1.2 --rounds 1   # and what the validator's settle decides
+    python -m sn120_v2.sprt simulate --delta 0.01 --se 0.012      # P(crown), P(drop), per-round table, rounds to a decision
+
+`simulate` draws each round's d ~ Normal(delta, se^2 + shared_sd^2) and runs the validator's own `sn120_v2.sprt.settle`. It models ONE entry that keeps its seat: no competing entries, no carry-cap eviction, no gate failures, no restart by another entry's crown. Real odds are lower. `sn120_v2/sprt.py` is the validator's implementation; the miner copy is byte-identical.
+
+### History: the rule before 2026-12-05T22:21Z
+
+Crowns made before 2026-12-05T22:21:51Z used the old rule: a crown needed strict z > `z_crown` (1.5) on one round, and was paid only after a fresh paired re-test in the next round passed strict z > `z_bar` (0.5) (`confirm_next_round`; with `merge_after_confirm` the crown was merged only after that test). The crown confirmation record (`confirmations` in mining.json) is that history. None of it applies to crowns since then: `z_crown`, `z_bar`, `confirm_next_round` and `merge_after_confirm` stay in `Params` only so old journals replay.
+
 ## 1. What you need
 
 - Linux with the NVIDIA driver (`nvidia-smi` works) and at least 1 GPU. The tool uses GPUs 0 to N-1, where N is `--gpus`.
@@ -156,7 +191,7 @@ Other arguments:
 
 - `--gpus N`: use GPUs 0 to N-1. The default is `n_gpus` of the params, the count of the box. The command stops at once if `nvidia-smi` lists fewer.
 - `--pool auto|current|v2.0`: `auto` (the default) uses the archived v2.0 pool when the recorded draw names a task that is not in the current pool. `current` refuses such a draw; `v2.0` forces the archive. The archived pool is `sn120_v2/envs/archive/math_pool_v2.jsonl`, byte-for-byte the original pool. See [POOL_CHANGES.md](POOL_CHANGES.md).
-- `--first-tasks N`: score only the first N tasks of the reconstructed draw. It is not a new draw of N tasks. The looks are shares of N. For a one-GPU smoke test, add `--first-tasks 8` (or another N at least `min_scored_tasks`) to the full `run` command above. Fewer than `min_scored_tasks` can exercise the pipeline but cannot produce a winner. KL still uses only the scored rollouts of this shortened run. **Use a short run to test the pipeline or drop clear losers, never to rank batches by z.** A confirmation round needs the extra exclusion step in section 7; without it, the reconstructed task list is usually not the official list.
+- `--first-tasks N`: score only the first N tasks of the reconstructed draw. It is not a new draw of N tasks. The looks are shares of N. For a one-GPU smoke test, add `--first-tasks 8` (or another N at least `min_scored_tasks`) to the full `run` command above. Fewer than `min_scored_tasks` can exercise the pipeline but cannot produce a winner. KL still uses only the scored rollouts of this shortened run. **Use a short run to test the pipeline or drop clear losers, never to rank batches by z.** A confirmation round (before 2026-12-05T22:21Z) needs the extra exclusion step in section 7; without it, the reconstructed task list is usually not the official list.
 - `--round-clock`: keep the time limits of a round (section 5, `round-clock`).
 - `--strict`: stop unless your machine has the pinned install, the pinned code and the GPU count of the box.
 - `--out FILE`: also write the report to this file.
@@ -209,6 +244,7 @@ For direct grading, `sn120_v2.envs.math_grader.grade(task, output, capped)` acce
 | `differences` | Every difference between this run and a round on the box (section 5). |
 | `status`, `reason` | `winner`, `lost`, `null_update`, `no_decision`, `skip`, `not_trained` or `not_scored`, with the same meaning as in a real round, and the reason in words. |
 | `win_vs_null` | `won`, `status`, `reason` and the score used for this one-batch comparison. `won: true` means this candidate beat null M locally; it does not guarantee a win against other miners. |
+| `sprt_step` | Only in SPRT mode (`sprt` in mining.json), when the round scored with se > 0: `step` (the running-score step this delta and se add), `z`, `clipped`, `upper_bound` (A), `lower_bound` (B), `min_rounds` and `text`, the same line `run` prints: `SPRT step this round: +0.66 (z 1.80, d 0.90 pp, se 0.50 pp); a crown needs the running score to reach A = 2.42 after at least 2 rounds; one round's step is not a crown`. `won` in `win_vs_null` is that one-round comparison, not a crown. |
 | `eliminated_at_look` | The look at which the LoRA was dropped, or `null`. |
 | `score` | `n_tasks`, `delta`, `se`, `z`, `pass_rate`, `null_pass_rate`, `cap_rate`, `null_cap_rate`, `cover`, `eligible`, `reasons`. `null` when nothing was scored. |
 | `null_outcomes`, `outcomes` | One string per sample index: one outcome code per task, in the order of the draw. Null M has `null_samples_per_task` strings (defaulting to `samples_per_task`); your LoRA has `samples_per_task` strings. Scoring compares each LoRA pass with the mean of the king's samples on that task. |
@@ -222,7 +258,7 @@ For direct grading, `sn120_v2.envs.math_grader.grade(task, output, capped)` acce
 
 `box_round.null_m` is present when the head and the draw are the same and one box scored the round. It compares null M here with null M on the box, task by task: `rollouts_compared`, `same_outcome`, `passed_here`, `passed_on_box`. This is the measurement of how close your machine is to the box. Public round files also contain `entry_outcomes`; use those with `null_outcomes` and `draw.weights` to recompute public score statistics as described in section 8.
 
-Check `box_round.same_draw`: it can be false in a confirmation round because `replicate` does not apply the training-task exclusion described in section 7.
+Check `box_round.same_draw`: it can be false in a confirmation round (before 2026-12-05T22:21Z) because `replicate` does not apply the training-task exclusion described in section 7.
 
 ## 5. What is the same as on the box, and what differs
 
@@ -278,7 +314,7 @@ Two more facts that are not in the list, because they are about the machine and 
 
 **Exactly the same, on any machine:**
 
-- The draw of a round **with no pending crown**: the task ids, their order and their weights. It is a pure function of the public IRT snapshot and the public round seed when there is no `confirmation` block or `confirmation.excluded_training_prompts` is 0. In a confirmation round the pending crown's training tasks are first removed from the sampling masses; section 7 gives that extra step. `--round-file` checks the result against the draw that the box published (`same_draw`).
+- The draw of a round **with no pending crown**: the task ids, their order and their weights. It is a pure function of the public IRT snapshot and the public round seed when there is no `confirmation` block or `confirmation.excluded_training_prompts` is 0. In a confirmation round (crowns before 2026-12-05T22:21Z; the live SPRT rule has none) the pending crown's training tasks were first removed from the sampling masses; section 7 gives that extra step. `--round-file` checks the result against the draw that the box published (`same_draw`).
 - The seed of each rollout: `sha256("<round_seed>|<task_id>|<sample>")` as a 63-bit integer. Null M and every LoRA share the same seed for sample 0 on the same task. When the king has more samples, its later samples are king-only and use their own sample indices.
 - The seed of the training job under the live `train_seed_scope: "round"`: the first 63 bits of `sha256("<round_seed>|train")`, as an integer. The A matrices of the LoRA start from this seed, so they start the same for the same round. The legacy `batch` scope, still supported for old records, uses `sha256("<round_seed>|train|<batch_sha256>")` instead.
 - The prompt of each task and every request setting (`temperature`, `top_p`, `top_k`, `max_output_tokens`, thinking on).
@@ -301,9 +337,9 @@ Two more facts that are not in the list, because they are about the machine and 
 
 ## 7. Reconstruct the official gate draw
 
-### A confirmation round removes training tasks first
+### A confirmation round (crowns before 2026-12-05T22:21Z) removes training tasks first
 
-With no pending crown, `sn120_v2.irt.draw_from_snapshot(snapshot, round_seed, n_tasks)` reproduces the complete official gate draw. For example, after removing the ids in `draw.anchor_ids` from the public r000219 evaluation list, the remaining 2000 of 2000 tasks match in order and weight.
+Since 2026-12-05T22:21:51Z (the SPRT running score) no crown is pending, so every new round is a round with no pending crown; the exclusion below applies only to older rounds that had one. With no pending crown, `sn120_v2.irt.draw_from_snapshot(snapshot, round_seed, n_tasks)` reproduces the complete official gate draw. For example, after removing the ids in `draw.anchor_ids` from the public r000219 evaluation list, the remaining 2000 of 2000 tasks match in order and weight.
 
 A confirmation round is different. The controller takes `confirmation.pending_round_id`, maps that pending crown's training prompts to task ids, removes those ids from the sampling masses (`controller.py _training_task_exclusions`), and only then draws (`IRTSampler.draw`). `replicate.the_round` calls `draw_from_snapshot` **without this exclusion**. Systematic sampling places its points `total_mass / slots` apart, so removing even a few tasks shifts later points and can change almost the whole list.
 
@@ -347,7 +383,7 @@ A public round file's `draw.task_ids` is the evaluation order: the 2000 gate tas
 
 `replicate` does not apply that veto and scores only its reconstructed gate draw. On this `v2` code, `against_box` also does not filter anchors when comparing with a round file. Consequently `same_draw` is not currently an anchor-aware check; use the filtered comparison above until replicate handles the published draw directly.
 
-Until `replicate` has an exclusion or published-draw option, the simplest accurate local screen is to evaluate the gate task ids listed by the public round file after filtering out `draw.anchor_ids`. Do not treat a no-exclusion reconstruction of a confirmation round as its official task list.
+Until `replicate` has an exclusion or published-draw option, the simplest accurate local screen is to evaluate the gate task ids listed by the public round file after filtering out `draw.anchor_ids`. Do not treat a no-exclusion reconstruction of a confirmation round (before 2026-12-05T22:21Z) as its official task list.
 
 ## 8. Why a local z overstates the official result
 
@@ -373,16 +409,17 @@ Screening many batches and registering the best creates selection bias even when
 
 A best z of 2.4 from about 75 screens is therefore consistent with no effect at all; it is not independent confirmation.
 
-Public confirmation evidence shows the same regression. In mining.json `confirmations.rows`, among 29 crowned candidates with official z at least 1.5 and a measured next-round confirmation, the initial mean z is about **1.9** and mean delta about **+0.0205**. The next-round confirmation has mean delta about **+0.0021** and mean z about **+0.23**. Recompute these means from the rows' `z`, `delta`, `confirmation_delta` and `confirmation_z`; rows with no measured confirmation cannot contribute to the latter two means.
+Public confirmation evidence (crowns before 2026-12-05T22:21Z, under the old rule) shows the same regression. In mining.json `confirmations.rows`, among 29 crowned candidates with official z at least 1.5 and a measured next-round confirmation, the initial mean z is about **1.9** and mean delta about **+0.0205**. The next-round confirmation has mean delta about **+0.0021** and mean z about **+0.23**. Recompute these means from the rows' `z`, `delta`, `confirmation_delta` and `confirmation_z`; rows with no measured confirmation cannot contribute to the latter two means.
 
 ### Recommended screening practice
 
 1. **Use the first 300 only to drop clear losers. Never rank by z300.**
-2. **Confirm the few finalists on fresh draws before registering.** Use `--round-seed <your own 64-hex seed> --irt-snapshot <current snapshot file>`, for example two draws of 600 tasks each (`--first-tasks 600`), with pooled z of at least **2.0** as your own bar. Keep screen tasks out of confirmation tasks: a fresh-seed draw should overlap the screen by only a few tasks; check and drop any overlap. A fresh seed also gives a fresh training seed, which is the realistic comparison.
+2. **Re-screen the few finalists on fresh draws before registering.** Use `--round-seed <your own 64-hex seed> --irt-snapshot <current snapshot file>`, for example two draws of 600 tasks each (`--first-tasks 600`). Judge them by the pooled delta and the summed running-score steps (`python -m sn120_v2.sprt step --delta D --se SE` per draw), aiming at a true gain of about `sprt_delta1` (+1.0 pp), not by a z bar. Keep screen tasks out of re-screen tasks: a fresh-seed draw should overlap the screen by only a few tasks; check and drop any overlap. A fresh seed also gives a fresh training seed, which is the realistic comparison.
 3. **Count your screens per round and in total.** Judge the best of N against the expected-maximum table, and keep the log.
 4. **Use the validator's estimator and baseline:** weighted delta, the paired null with `null_samples_per_task` samples (sample 0 shares the seed with the LoRA), the live params from mining.json (check `params_hash`), and `--round` for the head named in mining.json. Note that `--round` selects a historical round but `run` still trains from the current head; the report's `round-head` difference warns when they differ.
 5. **Keep screening tasks disjoint from training prompts.** Otherwise the screen can measure memorization rather than a general improvement.
-6. **Even confirmed z = 2 on 1200 tasks is noisy.** The official gate needs z strictly above `z_crown` (live: **1.5**) on 2000 tasks and then a next-round confirmation. Passing your own bar does not guarantee either official result.
+6. **Even a re-screened z = 2 on 1200 tasks is noisy.** The official crown needs the SPRT running score to reach A = 2.42 after at least 2 rounds, each on its full fresh draw (section "The live crown rule" above). Passing your own bar does not guarantee a crown.
+7. **What to screen for.** Screen for a true gain over the king of about `sprt_delta1` = +1.00 pp pass rate, judged from the pooled delta and the summed running-score steps of repeated, disjoint screens (`python -m sn120_v2.sprt step`), not from a z bar; one screen's z is not a crown. For one entry with its seat kept (`python -m sn120_v2.sprt simulate`, se 1.0-1.2 pp), a true +1.00 pp entry crowns in about 93% of runs, after about 7-9 rounds on average, and a true 0 entry in about 5%; with other entries competing for the crown and the carried seats the odds are lower (the validator's crowded-queue simulation: about 60% and about 2%).
 
 ## 9. With `affine_miner.py reproduce`
 
