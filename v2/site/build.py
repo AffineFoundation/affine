@@ -47,6 +47,7 @@ if __package__ in (None, ""):
 from sn120_v2 import layout
 from sn120_v2.headlog import GENESIS_ROUND
 from sn120_v2.public import SCHEMA, validate_winner_stats, winner_stats_from_snapshot
+from sn120_v2.sprt import bounds as sprt_bounds
 from sn120_v2.state import APPLIED
 from sn120_v2.types import WINNER
 
@@ -101,7 +102,8 @@ def view(snap: dict[str, Any], bench: dict[str, Any] | None, link: Callable[[str
     Every output field is named here, so an unknown or private snapshot field
     cannot reach the page. A batch link and a LoRA hash are set for an applied
     winner only. Caps come from the snapshot's ``Params``. ``z_bar`` is the confirmation bar; ``crown_bar`` is the
-    bar a crown needs: ``z_crown`` when the live params set it, otherwise ``z_bar``.
+    bar a crown needs: ``z_crown`` when the live params set it, otherwise ``z_bar``. In SPRT mode (``sprt_alpha`` set)
+    neither decides a crown: ``sprt`` carries the running-score bounds, and ``None`` otherwise.
     """
     if snap.get("schema") != SCHEMA:
         raise ValueError(f"unknown snapshot schema {snap.get('schema')!r}; this builder reads {SCHEMA!r}")
@@ -183,6 +185,7 @@ def view(snap: dict[str, Any], bench: dict[str, Any] | None, link: Callable[[str
         "generated_at": float(snap["generated_at"]), "netuid": snap["netuid"], "env": snap["env"], "phase": snap["phase"],
         "head": head_id, "z_bar": params["z_bar"],
         "crown_bar": params["z_crown"] if params.get("z_crown") is not None else params["z_bar"],
+        "sprt": sprt_site(params),
         "max_output_tokens": params["max_output_tokens"],
         "kings_window": params["kings_window"],
         "round": {"id": live.get("round_id"), "seats": live.get("seats"), "cap": params["batch_cap"],
@@ -190,6 +193,14 @@ def view(snap: dict[str, Any], bench: dict[str, Any] | None, link: Callable[[str
         "kings": kings, "queue": {"leased": leased, "rows": queue, "pending": pending, "total": len(queue)},
         "winner_stats_url": winner_stats_url, "history": history, "rounds": rounds, "heads": heads, "bench": bench,
     }
+
+
+def sprt_site(params: dict[str, Any]) -> dict[str, Any] | None:
+    """The SPRT crown bounds for the page, or None when the params are not in SPRT mode."""
+    if not params.get("sprt_alpha"):
+        return None
+    upper, lower = sprt_bounds(params["sprt_alpha"], params["sprt_beta"])
+    return {"upper": upper, "lower": lower, "min_rounds": params["sprt_min_rounds"]}
 
 
 def bench_view(bench: dict[str, Any] | None, heads: Sequence[dict[str, Any]] = (), kept: dict[str, Any] | None = None) -> dict[str, Any]:

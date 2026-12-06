@@ -68,6 +68,7 @@ from .params import (
     Recipe,
 )
 from .sprt import MISS_MAX as SPRT_MISS_MAX
+from .sprt import screen_target as sprt_screen_target
 from .state import REARM_MAX
 from .public import CUT_ADDRESS, CUT_LOGIN, CUT_QUERY, CUT_SECRET, HISTORY_PREVIEW, NOT_JUDGED, NOT_VALID, QUEUE_PREVIEW, TEXT_LIMIT, VALID, WINNER_STATS_SCHEMA, enrich_winner_stats, validate_confirmation_stats, validate_winner_stats, winner_stats_from_snapshot
 from .queue import SECONDS_PER_DAY
@@ -292,6 +293,9 @@ MERGE_AFTER_CONFIRM_EXPLANATION = (
 SPRT_CHANGELOG = (
     "- 2026-12-05: SPRT running score. Each entry keeps a running score over the rounds it plays (trained again on the king and scored on fresh tasks each round). It crowns when the score reaches the upper bound after at least 2 rounds, is dropped when it reaches the lower bound, and otherwise carries to the next round, taking one of up to 4 carried seats. On a crown the other carried entries restart against the new king. The crown pays immediately; there is no separate confirm round.",
 )
+
+
+SPRT_GO_LIVE = "2026-12-05T22:21:51Z"  # the first params with ``sprt_alpha`` took effect then; earlier crowns kept the old rule
 
 
 def rule_changelog(params: Params) -> tuple[str, ...]:
@@ -1167,7 +1171,7 @@ def _round_time_lines(params: Params) -> list[str]:
         f"  by then is truncated to a whole block of {params.eval_chunk_tasks} tasks; an unfinished block is not used. There are no further looks.",
         f"- At the stop time, with the first look ({first_look} tasks) complete: each open LoRA is judged by the win rule of",
         "  section 6 on the complete cutoff blocks that null M and every open LoRA finished. Those tasks are then the whole",
-        f"  test: {('delta above the tie tolerance and z strictly above ' + show(params.crown_bar) + ' can win' if params.crown_bar > 0 else 'delta above the tie tolerance can win') if params.crown_gate == 'argmax_symmetric' else 'z strictly above ' + show(params.z_bar) + ' can win'}. Such an entry is charged, win or lose, as in a full round.",
+        f"  test: {'each entry adds its running-score step of section 6 from them (there is no z bar)' if params.sprt else ('delta above the tie tolerance and z strictly above ' + show(params.crown_bar) + ' can win' if params.crown_bar > 0 else 'delta above the tie tolerance can win') if params.crown_gate == 'argmax_symmetric' else 'z strictly above ' + show(params.z_bar) + ' can win'}. Such an entry is charged, win or lose, as in a full round.",
         f"- At the stop time, with fewer than {first_look} tasks scored: each trained LoRA is `{NOT_SCORED}`. You are not charged,",
         "  your seat is first in the next round, and no failure is counted for the seat.",
         f"- The lease ends {show(params.lease_timeout_s / 60)} minutes after it starts. A box result that arrives after the end of the lease is",
@@ -1708,8 +1712,10 @@ def _onboarding_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         crown = (f"strict `z > z_crown` (this snapshot: `z_crown={show(params.z_crown)}`, so `z > {show(params.z_crown)}`; "
                  "always reread the live value rather than treating it as permanent; confirmation uses `z_bar`)")
     if params.sprt:
-        confirmation = ("There is no separate confirm round: the running score is the repeated test. The crown round's LoRA "
-                        "is applied and paid immediately; carried, dropped and restarted entries are not paid.")
+        confirmation = ("There is no separate confirm round: the running score over the rounds an entry plays is the repeated "
+                        "test. The crown round's LoRA is applied and paid immediately; carried, dropped and restarted entries are "
+                        "not paid. The confirmation rule (`z_bar`, next-round test) applied only to crowns made before "
+                        f"{SPRT_GO_LIVE}.")
     elif params.merge_after_confirm:
         confirmation = (f"The crown is not merged until next round's fresh paired confirmation passes with strict `z > {show(params.z_bar)}`. "
                         "Miners train on and are judged against the unchanged head until then; only a confirmed crown is merged and paid.")
@@ -1740,11 +1746,14 @@ def _onboarding_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         "   a RUNNING round, and again when a round takes its entries. `queue.files_checked_at` and each row's `checked_at`",
         "   identify the snapshot. A mid-round check is for visibility; the open check is the one that picks the entries.",
         "6. **One entry per hotkey per round; no coldkey seat limit.** A charged hotkey needs a new hotkey/registration for another turn.",
-        (f"7. **Crown gate.** An eligible entry needs {crown}."
-         if params.sprt else
-         f"7. **Crown gate.** The eligible highest-delta candidate needs the published tie tolerance and {crown}."),
-        f"8. **Confirm before payment.** {confirmation}",
-        "9. **Weights and public results.** Only confirmed, still-registered kings split weight equally; confirmation adds no backpay.",
+        *([f"7. **Crown gate.** An eligible entry needs {crown}. `python -m sn120_v2.sprt show` prints the live numbers.",
+           f"   **What to screen for:** {sprt_screen_target(params.sprt_config())}",
+           f"8. **Paid at the crown.** {confirmation}",
+           "9. **Weights and public results.** Crowned, still-registered kings split weight equally; a crown adds no backpay."]
+          if params.sprt else
+          [f"7. **Crown gate.** The eligible highest-delta candidate needs the published tie tolerance and {crown}.",
+           f"8. **Confirm before payment.** {confirmation}",
+           "9. **Weights and public results.** Only confirmed, still-registered kings split weight equally; confirmation adds no backpay."]),
         "   The sole writer follows the cadence in live params and preserves the last valid weights across chain/state failures.",
         f"   Canonical stats: `{base}/{layout.WINNER_STATS}`; byte-identical root alias: `{base}/{layout.WINNER_STATS_ALIAS}`.",
         "",
@@ -2095,18 +2104,22 @@ def _anchor_lines(params: Params) -> list[str]:
         "  not rejected by the pool quality guard, whose body resolves, and whose measured head record while active (passes /",
         f"  rollouts) has at least `anchor_min_rollouts` ({show(params.anchor_min_rollouts)}) rollouts and a pass rate of at least",
         f"  `anchor_min_p` ({show(params.anchor_min_p)}). The record is the measured one, not the IRT estimate. The pending crown's",
-        "  training prompts are excluded from the gate draw. Up to "
-        f"{high} anchors come from records of at least `anchor_hi_p` ({show(params.anchor_hi_p)}), a share of",
+        ("  training prompts are excluded from the gate draw (in SPRT mode there is no pending crown, so none are). Up to "
+         if params.sprt else "  training prompts are excluded from the gate draw. Up to ")
+        + f"{high} anchors come from records of at least `anchor_hi_p` ({show(params.anchor_hi_p)}), a share of",
         f"  `anchor_hi_share` ({show(params.anchor_hi_share)}); the rest from [`anchor_min_p`, `anchor_hi_p`); a short stratum is filled from the other.",
         "  Within a stratum the rank is sha256(\"<round_seed>|anchor|<task_id>\"), smallest first. The round seed is taken after",
         "  the round's batches are frozen. The `n_tasks` gate draw is unchanged; anchors are added at evenly spaced, seed-offset",
         "  positions, weight 1, and the round names them (`round.anchors`, `draw.anchor_ids`, rollout rows with `anchor: true`).",
-        "- Anchors never count toward delta, se, z, the cover/cap/full-draw checks, confirmation, the IRT update, rotation,",
+        ("- Anchors never count toward delta, se, z, the running score, the cover/cap/full-draw checks, the IRT update, rotation,"
+         if params.sprt else "- Anchors never count toward delta, se, z, the cover/cap/full-draw checks, confirmation, the IRT update, rotation,"),
         "  retirement or admission, and a retired anchor stays retired. The box scores the whole task list, so the KL sample",
         "  may include anchor rollouts (KL measures divergence from the head only). Per entry, the anchor delta, se and z use",
         "  the estimator above on the anchors scored by that entry (each weight 1). Veto (one-sided): an otherwise-eligible entry",
         f"  is not eligible when at least `anchor_min_scored` ({show(params.anchor_min_scored)}) anchors were scored, se > 0 and anchor z is",
-        f"  strictly below -`anchor_z_veto` (-{show(params.anchor_z_veto)}); the next-best eligible entry may win. With fewer anchors",
+        f"  strictly below -`anchor_z_veto` (-{show(params.anchor_z_veto)}); "
+        + ("in SPRT mode that is a gate failure: the entry is dropped, unpaid (section 6). With fewer anchors" if params.sprt else
+           "the next-best eligible entry may win. With fewer anchors"),
         "  scored the check is \"not evaluated\" and vetoes nothing.",
     ]
 
@@ -2153,8 +2166,12 @@ def _confirmation_record_lines(doc: Mapping[str, Any], params: Params) -> list[s
     return [
         "### Crown confirmation record",
         "",
-        "After-the-fact record: each applied crown, its original paired z and delta, and the fresh paired test in the next round",
-        "that decides payment. A crown is paid only if that test passes.",
+        *([f"History only: this record and its rule apply ONLY to crowns made before {SPRT_GO_LIVE} (SPRT go-live). Crowns since",
+           "then are paid immediately at the crown, with no next-round test (section 6 and `sprt` in mining.json). For those",
+           "earlier crowns: each applied crown, its original paired z and delta, and the fresh paired test in the next round",
+           "that decided payment; such a crown was paid only if that test passed."] if params.sprt else
+          ["After-the-fact record: each applied crown, its original paired z and delta, and the fresh paired test in the next round",
+           "that decides payment. A crown is paid only if that test passes."]),
         "Crowns before the confirmation rule are omitted. `pending` has no next-round test yet; `no_decision` means that test",
         "could not run for an infrastructure reason and nothing was scored, so it is unpaid and has null confirmation z/delta.",
         *([f"Such a crown can be re-armed for a later round, up to {REARM_MAX} times in total per crown; a re-armed crown shows as",
@@ -2458,9 +2475,20 @@ def _replicate_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         "  about 0.25 on 2000). Among N no-effect screens, expected best z is about 1.5, 2.0, 2.25, 2.4 and 2.5 for",
         "  N=10, 30, 50, 74 and 100. In mining.json `confirmations.rows`, 29 measured crowned candidates with initial",
         "  z>=1.5 had mean z about 1.9 and delta about +0.0205; next-round means were z about +0.23 and delta about",
+        *([
+        "  +0.0021 (crowns before the SPRT rule). These estimates move over time. Count every screen and re-screen",
+        "  finalists on fresh, screen-disjoint draws; judge them by the pooled delta and the summed running-score steps",
+        "  (`python -m sn120_v2.sprt step`), not by a z bar, and see REPLICATE.md sections 7-8 for the recipe, estimator",
+        "  and shrinkage calculation.",
+        f"- **What to screen for.** {sprt_screen_target(params.sprt_config())}",
+        "- **Replicating a round that had a pending crown (before the SPRT rule) needs an extra draw step.** In SPRT mode",
+        "  no crown is pending, so `replicate` rebuilds the gate draw directly. For an older round: `replicate` rebuilds the",
+        "  exact gate draw only with no",
+        ] if params.sprt else [
         "  +0.0021. These estimates move over time. Count every screen, confirm finalists on fresh, screen-disjoint",
         "  draws, and see REPLICATE.md sections 7-8 for the recipe, estimator and shrinkage calculation.",
         "- **A confirmation round needs an extra draw step.** `replicate` rebuilds the exact gate draw only with no",
+        ]),
         "  pending crown (`confirmation` absent or `excluded_training_prompts` 0). Otherwise the controller first",
         "  removes the pending crown's mapped training tasks from the sampling masses; replicate does not. Map the",
         "  public pending winner batch through every pool the draw can sample (the base math pool, every reserve pool and",
@@ -2477,8 +2505,8 @@ def _replicate_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         "  rollout seeds change too. Use weighted paired delta with `null_samples_per_task` null samples (sample 0",
         "  shares the LoRA seed), live params and `params_hash`, and `--round` for the mining.json head. Keep screens",
         *([
-        "  disjoint from training prompts. Even confirmed z=2 on 1200 tasks is noisy: the official running score adds one",
-        f"  clipped step per round on {params.n_tasks} fresh tasks and must reach the upper bound after at least {params.sprt_min_rounds} rounds.",
+        "  disjoint from training prompts. Even a re-screened z=2 on 1200 tasks is noisy: the official running score adds",
+        f"  one clipped step per round on {params.n_tasks} fresh tasks and must reach the upper bound after at least {params.sprt_min_rounds} rounds.",
         ] if params.sprt else [
         "  disjoint from training prompts. Even confirmed z=2 on 1200 tasks is noisy: official z must exceed",
         f"  `z_crown` on {params.n_tasks} tasks and then pass next-round confirmation.",
