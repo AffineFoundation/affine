@@ -299,7 +299,94 @@ Two more facts that are not in the list, because they are about the machine and 
 
 **Not measured:** how often the same seed gives the same text on the box, and how far the pass rate of null M on another GPU type is from the box. `--round-file` gives you the second number for your machine.
 
-## 7. With `affine_miner.py reproduce`
+## 7. Reconstruct the official gate draw
+
+### A confirmation round (crowns before 2026-12-05T22:21Z) removes training tasks first
+
+Since 2026-12-05T22:21:51Z (the SPRT running score) no crown is pending, so every new round is a round with no pending crown; the exclusion below applies only to older rounds that had one. With no pending crown, `sn120_v2.irt.draw_from_snapshot(snapshot, round_seed, n_tasks)` reproduces the complete official gate draw. For example, after removing the ids in `draw.anchor_ids` from the public r000219 evaluation list, the remaining 2000 of 2000 tasks match in order and weight.
+
+A confirmation round is different. The controller takes `confirmation.pending_round_id`, maps that pending crown's training prompts to task ids, removes those ids from the sampling masses (`controller.py _training_task_exclusions`), and only then draws (`IRTSampler.draw`). `replicate.the_round` calls `draw_from_snapshot` **without this exclusion**. Systematic sampling places its points `total_mass / slots` apart, so removing even a few tasks shifts later points and can change almost the whole list.
+
+On public r000221, using the right snapshot and seed but no exclusion gave a first-300 gate list with only 54 tasks in common with the official first 300, no matches at the same positions, and 355 tasks in common among the 2000 overall. The round's `confirmation.excluded_training_prompts` is 7.
+
+### Rebuild the exclusion from public files
+
+1. Read the target round's `confirmation.pending_round_id` from its public round file or mining.json history. For r000221 this is r000220.
+2. Download `https://affine.io/public/rounds/PENDING_ROUND_ID/batch.json`. Only crowned batches are public. If the pending round's public entry shows `batch_sha256`, check that it equals the SHA-256 of the downloaded bytes.
+3. Map the prompts through the pools of `prompt_pool`. Confirmations resolved in r000225 and later map every pool the draw can sample: `assembly.py` supplies the pool runtime as `prompt_pool` (the base math pool, every reserve pool and archived reserve tasks). Earlier ones (including r000221 and r000224) mapped the **base math pool only**. `MathPool.task_for_prompt` removes the `MANDATE` prefix and blank line from the pinned `math_pool_v2_1.jsonl`, whose ids are `math:*` and `dapo:*`. Compare the number of distinct mapped ids with `confirmation.excluded_training_prompts`; if they differ, the mapping differs.
+4. Remove those ids from the published masses and call `draw_from_masses`. Get the snapshot from `https://affine.io/public/irt/IRT_SNAPSHOT_ID.json`.
+
+This example supports both legacy `groups` and v4 `stages` batch files. Save the three public JSON files locally, then run it from the repository root with your v2 environment:
+
+```python
+import json
+from pathlib import Path
+from sn120_v2.irt import draw_from_masses
+from sn120_v2.envs.math_pool import load_pool
+
+round_file = json.loads(Path("round.json").read_text())
+batch = json.loads(Path("batch.json").read_text())
+snapshot = json.loads(Path("irt.json").read_text())
+rows = batch.get("groups") or [row for stage in batch["stages"]
+    for key in ("groups", "sft") for row in stage.get(key, [])]
+pool = load_pool()
+excluded = {task.task_id for row in rows
+    if (task := pool.task_for_prompt(row["prompt"])) is not None}
+assert len(excluded) == round_file["confirmation"]["excluded_training_prompts"]
+masses = {task: row[3] for task, row in snapshot["tasks"].items()
+    if task not in excluded}
+draw = draw_from_masses(masses, snapshot["snapshot_id"],
+    round_file["round_seed"], round_file["n_tasks"])
+```
+
+This was tested against the public r000221 round file, its snapshot and the r000220 winner batch: all 2000 gate task ids, their order and their weights match the published values exactly. It was also tested on no-crown r000219 without an exclusion: all 2000 gate tasks match. `load_pool()` uses the current base pool; replaying a round after a base-pool replacement may require that round's pinned base-pool version. The example maps the base pool only, as for r000221; for a confirmation resolved in r000225 or later, also map the prompts through every reserve pool and archived reserve task (`sn120_v2/pool_runtime.py` `PoolRuntime.task_for_prompt`), as the controller does.
+
+### Anchors are not gate tasks
+
+A public round file's `draw.task_ids` is the evaluation order: the 2000 gate tasks plus `draw.anchor_ids` (300 on the live contract), interleaved. Filter out the anchor ids when comparing with the gate draw. The one-sided anchor veto can reject a crown; anchors never enter delta or z.
+
+`replicate` does not apply that veto and scores only its reconstructed gate draw. With `--round-file`, `against_box` removes `draw.anchor_ids` from the published order, weights and null outcomes before it compares, so `same_draw` is an anchor-aware check of the gate draw.
+
+Until `replicate` has an exclusion or published-draw option, the simplest accurate local screen is to evaluate the gate task ids listed by the public round file after filtering out `draw.anchor_ids`. Do not treat a no-exclusion reconstruction of a confirmation round (before 2026-12-05T22:21Z) as its official task list.
+
+## 8. Why a local z overstates the official result
+
+### A 300-task z is mostly noise
+
+The following measurements use public rounds r000205 through r000219, comprising 54 scored entries. They are descriptive estimates from those rounds, not protocol constants.
+
+- The mean standard error of weighted delta is about **0.0086** over the 2000 official gate tasks and about **0.023** over the first 300, a factor of about **2.65**.
+- The estimated true spread of LoRA effects is only about **0.005**. The mean delta over these entries is about **0**.
+- Thus z = **+2.4** on 300 tasks means measured delta about **+0.055**, more than ten times the true spread. A Bayesian shrinkage estimate is `measured_delta * tau^2 / (tau^2 + se^2)`. With `tau = 0.005` and `se = 0.023`, the factor is about **0.045** and the shrunk estimate is about **+0.0025**. For 2000 tasks the factor is about **0.25**.
+
+To recompute the standard errors and mean delta, use `entry_outcomes`, `null_outcomes` and `draw.weights` in the public round files. Filter anchors out of every outcome string and the weights, convert each task's outcomes to the LoRA pass rate minus the mean null pass rate, and call `sn120_v2.judging.estimate` on the paired differences. Estimate `tau` as `sqrt(max(0, mean(delta^2) - mean(se^2)))`; the spread and shrinkage factors will move over time and should be recomputed on current public rounds.
+
+Screening many batches and registering the best creates selection bias even when no batch has a real effect. For N independent standard-normal screen z values, the expected maximum is:
+
+| Number screened N | Expected best z with no real effect |
+|---:|---:|
+| 10 | about 1.5 |
+| 30 | about 2.0 |
+| 50 | about 2.25 |
+| 74 | about 2.4 |
+| 100 | about 2.5 |
+
+A best z of 2.4 from about 75 screens is therefore consistent with no effect at all; it is not independent confirmation.
+
+Public confirmation evidence (crowns before 2026-12-05T22:21Z, under the old rule) shows the same regression. In mining.json `confirmations.rows`, among 29 crowned candidates with official z at least 1.5 and a measured next-round confirmation, the initial mean z is about **1.9** and mean delta about **+0.0205**. The next-round confirmation has mean delta about **+0.0021** and mean z about **+0.23**. Recompute these means from the rows' `z`, `delta`, `confirmation_delta` and `confirmation_z`; rows with no measured confirmation cannot contribute to the latter two means.
+
+### Recommended screening practice
+
+1. **Use the first 300 only to drop clear losers. Never rank by z300.**
+2. **Re-screen the few finalists on fresh draws before registering.** Use `--round-seed <your own 64-hex seed> --irt-snapshot <current snapshot file>`, for example two draws of 600 tasks each (`--first-tasks 600`). Judge them by the pooled delta and the summed running-score steps (`python -m sn120_v2.sprt step --delta D --se SE` per draw), aiming at a true gain of about `sprt_delta1` (+1.0 pp), not by a z bar. Keep screen tasks out of re-screen tasks: a fresh-seed draw should overlap the screen by only a few tasks; check and drop any overlap. A fresh seed also gives a fresh training seed, which is the realistic comparison.
+3. **Count your screens per round and in total.** Judge the best of N against the expected-maximum table, and keep the log.
+4. **Use the validator's estimator and baseline:** weighted delta, the paired null with `null_samples_per_task` samples (sample 0 shares the seed with the LoRA), the live params from mining.json (check `params_hash`), and `--round` for the head named in mining.json. Note that `--round` selects a historical round but `run` still trains from the current head; the report's `round-head` difference warns when they differ.
+5. **Keep screening tasks disjoint from training prompts.** Otherwise the screen can measure memorization rather than a general improvement.
+6. **Even a re-screened z = 2 on 1200 tasks is noisy.** The official crown needs the SPRT running score to reach A = 2.42 after at least 2 rounds, each on its full fresh draw (section "The live crown rule" above). Passing your own bar does not guarantee a crown.
+7. **What to screen for.** Screen for a true gain over the king of about `sprt_delta1` = +1.00 pp pass rate, judged from the pooled delta and the summed running-score steps of repeated, disjoint screens (`python -m sn120_v2.sprt step`), not from a z bar; one screen's z is not a crown. For one entry with its seat kept (`python -m sn120_v2.sprt simulate`, se 1.0-1.2 pp), a true +1.00 pp entry crowns in about 93% of runs, after about 7-9 rounds on average, and a true 0 entry in about 5%; with other entries competing for the crown and the carried seats the odds are lower (the validator's crowded-queue simulation: about 60% and about 2%).
+
+
+## 9. With `affine_miner.py reproduce`
 
 The miner tool takes a backend function. This module has one:
 
@@ -311,7 +398,7 @@ That command runs with the params of mining.json as they are. So the box code re
 
 Optional `--null-cache DIR` stores the full null-M outcomes in `DIR/manifest.json`. The manifest binds the ordered draw, complete head, params hash and scoring settings. The first run fills it; later matching runs reuse exactly those outcomes and generate only the candidate. Use a new directory for another draw, head or scoring configuration: a nonempty, missing, invalid or mismatched cache is refused, never silently recomputed or mixed. Cache writes are atomic and do not overwrite a filled cache. The flag belongs only to `reproduce`; `check` and `upload` are unchanged. On a fill, null scoring continues after an early candidate drop, within the normal deadline, so the cache covers the whole draw. The no-flag runner and results are unchanged. The standard local and solo/merged backends are covered by CPU tests; real GPU cache execution has not been qualified.
 
-## 8. What has been verified
+## 10. What has been verified
 
 On real GPUs:
 
@@ -334,7 +421,7 @@ Against the live public files, on a machine without a GPU, on 2026-11-14 (params
 - The draw of round `r000001` was rebuilt from the public snapshot and seed: 2000 tasks, all in the public pool. It could not be compared with the draw of the box, because the file of that round is public only after the round closes.
 - The file check ran with the real tokenizer of the head and the real grader on a small valid file.
 
-## 9. For the operator
+## 11. For the operator
 
 This change was prepared and CPU-tested without a production host or a real GPU. It changes `sn120_v2/gpu/solo.py`, so its GPU `code_digest` differs from the previous production code and must be qualified before adoption. The public-contract loader does not alter strict journal decoding or replay. Processor/tokenizer supplementation happens in a separate prepared fold-input directory; it never changes a sealed parent cache or manifest. This change is staging-only: it does not deploy, restart a box, change production params, or modify a checkpoint or optimizer lineage.
 
