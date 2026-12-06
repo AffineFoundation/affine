@@ -25,6 +25,7 @@ from .params import TRAINER_OPTION_KEYS, Params
 from .payout import paid_set, payees
 from .queue import waiting
 from .state import APPLIED, NO_DECISION, RoundRecord, State
+from .sprt import screen_target
 from .types import KL_FIELDS, NOT_SCORED, NOT_TRAINED, TIMED_OUT, WINNER, BoxResult, ChainSnapshot, EntryDecision, King, QueueEntry, RoundTicket, Verdict
 
 SCHEMA = "sn120-v2-public-1"
@@ -429,6 +430,7 @@ def sprt_view(state: State, params: Params) -> dict[str, Any]:
     return {
         "alpha": cfg.alpha, "beta": cfg.beta, "delta1": cfg.delta1, "shared_sd": cfg.shared_sd,
         "A": cfg.upper, "B": cfg.lower, "min_rounds": cfg.min_rounds, "carry_cap": cfg.carry_cap, "clip_z": cfg.clip_z,
+        "screen_target": screen_target(cfg),
         "carried": [c.public() for c in state.carried],
         "dropped_at_open": [dict(row) for row in state.sprt_pending_drops],
     }

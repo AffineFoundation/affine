@@ -52,11 +52,15 @@ python v2/miner/live_pool.py --out tasks.jsonl
 
 6. **Read file verdicts with the round phase.** Waiting-file checks happen while **IDLE means no round is open**, and files are checked again when a round takes entries. The validator does **not** check waiting files while a round is **RUNNING**. Mid-round verdicts describe the previous snapshot: identify it with `queue.files_checked_at`, each row's `checked_at` and `batch_sha256`, rather than assuming your latest PUT was checked.
 
-7. **Crown only above the live crown bar.** The eligible candidate with the highest delta wins, subject to the live symmetric crown gate: delta above the published tie tolerance and strict **`z > crown bar`**. The crown bar is `params.z_crown` when present and not null (currently live: **1.5**), otherwise `params.z_bar`; `z_bar` is the confirmation bar only. Both are live parameters and can change, so derive them from live params using the snippet below.
+7. **Compete for a crown: the SPRT running score.** Since 2026-12-05T22:21:51Z there is no z bar. Each entry keeps a running score S over the rounds it plays: every round it is trained again on the current king and scored on fresh tasks, and its paired delta d and standard error se add one step, `S += (delta1 / v) * (clip(d / se, ±clip_z) * se - delta1 / 2)` with `v = se² + shared_sd²`. It crowns when S reaches the upper bound A = 2.4204 after at least `sprt_min_rounds` = 2 rounds (at most one crown per round, the highest S), is dropped at the lower bound B = -2.2192 or on a gate failure, and otherwise carries to the next round in one of up to `sprt_carry_cap` = 4 carried seats. On a crown the other carried entries restart at S = 0 against the new king. A carried hotkey is not charged again. These are live parameters: read them from `sprt` in mining.json (`python -m sn120_v2.sprt show`); the full rule is section 6 of llms.txt and [`v2/REPLICATE.md`](../v2/REPLICATE.md).
 
-8. **Require next-round paired confirmation before merging and payment.** The crown is not merged or served as the new head until the next round confirms it. Miners train on and are judged against the unchanged head until then. The next round compares parent and candidate with fresh paired rollouts on a shared draw. Only a successful fresh comparison, with both the recorded crown-round and fresh paired strict `z > z_bar` requirements satisfied, is confirmed, merged and paid. Crown-round winner outcomes do not replace the fresh comparison.
+   **What to screen for.** Screen for a true gain over the king of about `sprt_delta1` = +1.00 pp pass rate, judged from the pooled delta and the summed running-score steps of repeated, disjoint screens (`python -m sn120_v2.sprt step`), not from a z bar; one screen's z is not a crown. For one entry with its seat kept (`python -m sn120_v2.sprt simulate`, se 1.0-1.2 pp), a true +1.00 pp entry crowns in about 93% of runs, after about 7-9 rounds on average, and a true 0 entry in about 5%; with other entries competing for the crown and the carried seats the odds are lower (the validator's crowded-queue simulation: about 60% and about 2%).
 
-9. **Track confirmed kings and weights.** Only confirmed kings whose winning hotkeys remain registered split weight equally. Confirmation pays no backpay. One writer attempts weights on the hourly cadence in `params.weights_cadence_s`; a failed chain/state read preserves the last valid weights. There is no burn or owner-only fallback. Canonical winner statistics are [`https://affine.io/public/winner-stats.json`](https://affine.io/public/winner-stats.json); [`https://affine.io/winner-stats.json`](https://affine.io/winner-stats.json) serves the same bytes.
+8. **No confirm round: paid at the crown.** The crowned entry's LoRA is applied to the head and paid immediately. There is no next-round confirmation test; the running score over several rounds is the repeated test. Dropped and carried entries are not paid.
+
+9. **Read the kings and canonical winner statistics.** Crowned kings whose winning hotkeys remain registered split the weight equally; a crown adds no back-payment. The single writer attempts weights on the hourly cadence configured by `params.weights_cadence_s`. On a failed chain/state read it writes nothing and preserves the last valid weights; there is no burn or owner-only fallback. Use [`https://affine.io/public/winner-stats.json`](https://affine.io/public/winner-stats.json); [`https://affine.io/winner-stats.json`](https://affine.io/winner-stats.json) is the same bytes at the site root.
+
+   **History: the rule before 2026-12-05T22:21Z.** Crowns made before 2026-12-05T22:21:51Z needed strict z > `z_crown` (1.5) in one round and were paid only after a fresh paired re-test in the next round passed strict z > `z_bar` (0.5) (`confirm_next_round`, `merge_after_confirm`). The crown confirmation record in mining.json is that history; none of it applies to crowns since then.
 
 ## Install the official v2 tools
 
@@ -90,7 +94,7 @@ On every round:
 3. Fetch `https://affine.io/public/pool/active/<sha>.json` and require `sha256(bytes) == active_sha`. The result is a sorted, unique list of task IDs.
 4. Resolve those IDs to task bodies. Refresh the manifest and other mutable pointers every time. Cache **only immutable SHA-addressed reserve shards**, verifying cached bytes before use.
 
-**Every HTTP request in your own tooling must set `User-Agent`.** The supplied helper does so and cache-busts its requests. This stdlib example retrieves the live crown/draw parameters and authoritative pool pointer without a third-party package:
+**Every HTTP request in your own tooling must set `User-Agent`.** The supplied helper does so and cache-busts its requests. This stdlib example retrieves the live crown rule (`sprt`), draw parameters and authoritative pool pointer without a third-party package:
 
 ```bash
 python3 - <<'PY'
@@ -104,7 +108,8 @@ request = urllib.request.Request(url, headers={
 with urllib.request.urlopen(request, timeout=30) as response:
     document = json.load(response)
 params = document["params"]
-print("z_bar =", params["z_bar"])  # currently live: 0.5; may change
+sprt = document.get("sprt") or {}  # the live crown rule: SPRT running score, no z bar, paid at the crown
+print("sprt =", {k: v for k, v in sprt.items() if k not in ("carried", "dropped_at_open")})
 print("weights_cadence_s =", params["weights_cadence_s"])
 print("irt_draw_rule =", params["irt_draw_rule"])
 print("irt_middle_band =", params["irt_middle_band"])
@@ -169,7 +174,7 @@ Use finite rewards and preserve the exact prompt/output text you intend to train
 python v2/miner/affine_miner.py check --mining-json https://affine.io/mining.json --hotkey <ss58> --tokenizer /data/affine/cache --grade batch.json
 ```
 
-A passing check is not a training, KL, cap-hit, crown or confirmation result. To execute the actual training/scoring path, use `python -m sn120_v2.replicate run` as documented in [`v2/REPLICATE.md`](../v2/REPLICATE.md).
+A passing check is not a training, KL, cap-hit or crown result. To execute the actual training/scoring path, use `python -m sn120_v2.replicate run` as documented in [`v2/REPLICATE.md`](../v2/REPLICATE.md).
 
 ### Conservative v4 SFT sizing
 
@@ -181,6 +186,6 @@ The publisher lists the current sealed-link commands in `mining.json.contract.up
 
 **Only crowned/applied winner batches and their training values become public. Loser, waiting and invalid batch bodies are never public.** Status metadata such as hashes, verdicts and check timestamps does not expose their prompts, outputs, rewards or training values.
 
-After crowning, the next round's fresh paired confirmation determines payment. Confirmed registered kings divide weight equally; unregistered kings' shares are redistributed, and confirmation adds no retroactive pay. The single writer uses the hourly cadence configured in live params. Failure to read chain/state means no write and preservation of the last valid weights—never burn or owner-only fallback.
+A crown is paid at the crown; there is no confirm round (step 8). Crowned registered kings divide weight equally; unregistered kings' shares are redistributed, and a crown adds no retroactive pay. The single writer uses the hourly cadence configured in live params. Failure to read chain/state means no write and preservation of the last valid weights—never burn or owner-only fallback.
 
 Read crowned-winner records at [`https://affine.io/public/winner-stats.json`](https://affine.io/public/winner-stats.json), or the byte-identical root alias [`https://affine.io/winner-stats.json`](https://affine.io/winner-stats.json). Every published timestamp is UTC.

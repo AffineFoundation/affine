@@ -50,13 +50,15 @@ The live parameters in `mining.json.params` override this guide. Read [`docs/MIN
 
 6. **Interpret file verdicts by timestamp.** The public queue is re-checked about every five minutes, including while a round is **RUNNING**, and again when a round takes its entries. A mid-round check is for visibility (a registration or a new file can show up then). The open check is the one that picks the entries. Match `batch_sha256` and `checked_at` to your bytes. The authoritative fields are `mining.json.phase`, `queue.files_checked_at`, and `queue.files.verdicts`.
 
-7. **Compete for a crown.** Among otherwise eligible candidates, the highest delta wins; the current symmetric crown gate also requires delta above the published tie tolerance and **strict `z > crown bar`**. The crown bar is `params.z_crown` when that value is present and not null, and `params.z_bar` otherwise. Both are live parameters and can change. Derive them with the stdlib snippet below rather than copying a number into your tooling.
+7. **Compete for a crown: the SPRT running score.** Since 2026-12-05T22:21:51Z there is no z bar. Each entry keeps a running score S over the rounds it plays: every round it is trained again on the current king and scored on fresh tasks, and its paired delta d and standard error se add one step, `S += (delta1 / v) * (clip(d / se, ±clip_z) * se - delta1 / 2)` with `v = se² + shared_sd²`. It crowns when S reaches the upper bound A = 2.4204 after at least `sprt_min_rounds` = 2 rounds (at most one crown per round, the highest S), is dropped at the lower bound B = -2.2192 or on a gate failure, and otherwise carries to the next round in one of up to `sprt_carry_cap` = 4 carried seats. On a crown the other carried entries restart at S = 0 against the new king. A carried hotkey is not charged again. These are live parameters: read them from `sprt` in mining.json (`python -m sn120_v2.sprt show`); the full rule is section 6 of llms.txt and [`v2/REPLICATE.md`](../REPLICATE.md).
 
-   **SPRT running score (when `params.sprt_alpha` is set).** There is no z bar. Each entry keeps a running score over the rounds it plays: every round it is trained again from its frozen batch on the current king and scored on fresh tasks, and its clipped paired z adds one step. It crowns when the score reaches the upper bound A after at least `sprt_min_rounds` rounds (one crown per round, the highest score), is dropped at the lower bound B, and otherwise carries to the next round, taking one of up to `sprt_carry_cap` carried seats. On a crown the other carried entries restart against the new king. The crown's LoRA is applied and paid immediately; step 8 does not apply. A carried hotkey is not charged again. The numbers and the carried entries are in `sprt` of mining.json; the full rule is section 6 of llms.txt.
+   **What to screen for.** Screen for a true gain over the king of about `sprt_delta1` = +1.00 pp pass rate, judged from the pooled delta and the summed running-score steps of repeated, disjoint screens (`python -m sn120_v2.sprt step`), not from a z bar; one screen's z is not a crown. For one entry with its seat kept (`python -m sn120_v2.sprt simulate`, se 1.0-1.2 pp), a true +1.00 pp entry crowns in about 93% of runs, after about 7-9 rounds on average, and a true 0 entry in about 5%; with other entries competing for the crown and the carried seats the odds are lower (the validator's crowded-queue simulation: about 60% and about 2%).
 
-8. **Wait for fresh paired confirmation.** A crowned candidate is not merged or served as the new head, and is not paid, until the next round confirms it. Miners train on and are judged against the unchanged head until then. In the next round, parent and candidate receive fresh paired samples on a shared draw. Only a successful new comparison, with the crown-round and fresh paired strict `z > z_bar` thresholds satisfied, is confirmed, merged and paid. Old winner outcomes do not substitute for this new evidence; an unconfirmed or failed crown earns nothing.
+8. **No confirm round: paid at the crown.** The crowned entry's LoRA is applied to the head and paid immediately. There is no next-round confirmation test; the running score over several rounds is the repeated test. Dropped and carried entries are not paid.
 
-9. **Read confirmed kings and canonical winner statistics.** Only confirmed kings whose winning hotkeys remain registered split the weight equally. Confirmation creates no back-payment. The single writer attempts weights on the hourly cadence configured by `params.weights_cadence_s`. On a failed chain/state read it writes nothing and preserves the last valid weights; there is no burn or owner-only fallback. Use [`https://affine.io/public/winner-stats.json`](https://affine.io/public/winner-stats.json); [`https://affine.io/winner-stats.json`](https://affine.io/winner-stats.json) is the same bytes at the site root.
+9. **Read the kings and canonical winner statistics.** Crowned kings whose winning hotkeys remain registered split the weight equally; a crown adds no back-payment. The single writer attempts weights on the hourly cadence configured by `params.weights_cadence_s`. On a failed chain/state read it writes nothing and preserves the last valid weights; there is no burn or owner-only fallback. Use [`https://affine.io/public/winner-stats.json`](https://affine.io/public/winner-stats.json); [`https://affine.io/winner-stats.json`](https://affine.io/winner-stats.json) is the same bytes at the site root.
+
+   **History: the rule before 2026-12-05T22:21Z.** Crowns made before 2026-12-05T22:21:51Z needed strict z > `z_crown` (1.5) in one round and were paid only after a fresh paired re-test in the next round passed strict z > `z_bar` (0.5) (`confirm_next_round`, `merge_after_confirm`). The crown confirmation record in mining.json is that history; none of it applies to crowns since then.
 
 ## Install and keep the tools current
 
@@ -153,9 +155,9 @@ Useful consequences:
 
 For the current rotation decision, scores, measured counts and priors, inspect the round's public `pool.rotation` and `pool.ranking` objects. For the exact algorithm and replay command, see [`v2/POOL_ROTATION.md`](../POOL_ROTATION.md).
 
-## Derive the current crown threshold and cadence
+## Read the live crown rule and cadence
 
-The crown bar is `params.z_crown` when that value is present and not null, and `params.z_bar` otherwise. The next-round confirmation always uses `params.z_bar`, even when `z_crown` is set, so one comparison never stands in for the other. Read these values, `params.weights_cadence_s` and the other printed settings every time rather than treating any of them as permanent:
+The crown rule's numbers are `sprt` in mining.json (alpha, beta, delta1, shared_sd, the bounds A and B, min_rounds, carry_cap, clip_z, the screen target and the carried entries). They are live parameters: read them, `params.weights_cadence_s` and the other printed settings every time rather than treating any of them as permanent. `python -m sn120_v2.sprt show` prints the same; this snippet needs only the standard library:
 
 ```bash
 python3 - <<'PYSNIP'
@@ -168,21 +170,25 @@ request = urllib.request.Request(url, headers={
 with urllib.request.urlopen(request, timeout=30) as response:
     doc = json.load(response)
 params = doc["params"]
-z_crown = params.get("z_crown")
-crown_bar = z_crown if z_crown is not None else params["z_bar"]
-print("crown bar (strict z >) =", crown_bar, "from", "z_crown" if z_crown is not None else "z_bar")
-print("confirmation bar (strict z >) =", params["z_bar"], "from z_bar")
-if params.get("sprt_alpha") is not None:  # SPRT running score: no z bar; the rule's numbers are in doc["sprt"]
-    print("sprt =", {k: v for k, v in doc.get("sprt", {}).items() if k != "carried"})
+sprt = doc.get("sprt")
+if sprt:  # the live rule: SPRT running score, no z bar and no confirm round
+    for key, value in sprt.items():
+        if key not in ("carried", "dropped_at_open"):
+            print(f"sprt.{key} =", value)
+    print("crown: running score >= A after at least min_rounds rounds; paid at the crown")
+    print("carried entries =", len(sprt.get("carried") or []))
+else:  # SPRT off: the z rule of llms.txt section 6
+    z_crown = params.get("z_crown")
+    print("SPRT is off; crown bar (strict z >) =", z_crown if z_crown is not None else params["z_bar"])
 print("weights_cadence_s =", params["weights_cadence_s"])
 print("irt_draw_rule =", params["irt_draw_rule"])
 print("irt_middle_band =", params["irt_middle_band"])
 PYSNIP
 ```
 
-The next-round confirmation uses fresh paired rollouts and its own comparison; winning once is not immediate payment. A confirmed king enters the paid set only at confirmation, without retroactive weight. Registered confirmed kings divide the weight equally, with shares of unregistered kings redistributed among the remaining eligible confirmed kings. If no valid write can be made, the writer preserves the last valid weights and never falls back to burn/owner weights.
+A crowned king enters the paid set at the crown, without retroactive weight. Registered crowned kings divide the weight equally, with shares of unregistered kings redistributed among the remaining eligible kings. If no valid write can be made, the writer preserves the last valid weights and never falls back to burn/owner weights.
 
-**Easy-task anchors.** When `params.anchor_n` is above 0, each round also scores a public, seeded sample of retired tasks the head solved (measured record at least `anchor_min_p`), listed in the round's `anchors` and flagged `anchor: true` in the rollout rows. Anchors never count toward delta, z, confirmation or rotation. They are a one-sided regression check: an otherwise eligible candidate with at least `anchor_min_scored` anchors scored and an anchor z strictly below `-anchor_z_veto` cannot take the crown, so training that forgets easy problems can lose a round it would otherwise win. The full rule is the llms.txt paragraph "Anchors (easy-task regression check)"; read the `anchor_*` values from the live params.
+**Easy-task anchors.** When `params.anchor_n` is above 0, each round also scores a public, seeded sample of retired tasks the head solved (measured record at least `anchor_min_p`), listed in the round's `anchors` and flagged `anchor: true` in the rollout rows. Anchors never count toward delta, z, the running score or rotation. They are a one-sided regression check: an otherwise eligible candidate with at least `anchor_min_scored` anchors scored and an anchor z strictly below `-anchor_z_veto` fails that gate and is dropped, unpaid, so training that forgets easy problems can lose a round it would otherwise win. The full rule is the llms.txt paragraph "Anchors (easy-task regression check)"; read the `anchor_*` values from the live params.
 
 ## Generate, transform, and check a batch
 
@@ -234,7 +240,7 @@ python v2/miner/affine_miner.py check \
   --hotkey <ss58> --tokenizer /data/affine/cache --grade batch.json
 ```
 
-Use `--active FILE` for an offline saved active-list diagnostic, or `--no-live-pool` to skip only that diagnostic. The live-pool check cannot make an otherwise valid file invalid merely because a prompt is outside the current scoring pool. A passing file check also does **not** mean that KL, training, cap-hit, scoring, crown or confirmation gates pass. To train and score the actual merged candidate at home, use the `fetch`, `compare` and `run` commands in [`v2/REPLICATE.md`](../REPLICATE.md).
+Use `--active FILE` for an offline saved active-list diagnostic, or `--no-live-pool` to skip only that diagnostic. The live-pool check cannot make an otherwise valid file invalid merely because a prompt is outside the current scoring pool. A passing file check also does **not** mean that KL, training, cap-hit, scoring or crown gates pass. To train and score the actual merged candidate at home, use the `fetch`, `compare` and `run` commands in [`v2/REPLICATE.md`](../REPLICATE.md).
 
 Training targets must not reproduce other pool tasks' text or reference answers: more than `recite_max_share` of target 10-grams matching active-pool task text (own prompt excluded) blocks a crown. Per-token KL vs the head is capped at `max_kl_tok` nats/token. The configured values are in `mining.json` (`contract.duplicate_policy.recite_max_share` and `.max_kl_tok`, and the `params` block; 0 is off).
 

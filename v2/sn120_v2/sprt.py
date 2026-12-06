@@ -216,3 +216,276 @@ def row_track(row: dict) -> Track:
 def no_decision(carried: Sequence[tuple[int, str, Track]], reason: str, cfg: Config) -> list[Outcome]:
     """A round with no usable decision (no result, no decision or abandoned): every carried seat missed it."""
     return settle([Seat(pos, first, track, True, Obs(MISSED, reason=reason)) for pos, first, track in carried], cfg)
+
+
+# ------------------------------------------------------------------ miner tools: read the live numbers, one step, odds
+#
+# Everything below reads the rule above and changes nothing in it. ``python -m sn120_v2.sprt`` runs it:
+#
+#     python -m sn120_v2.sprt show                                   # the live numbers and the carried entries
+#     python -m sn120_v2.sprt step --delta 0.009 --se 0.005          # one round's step (and z)
+#     python -m sn120_v2.sprt simulate --delta 0.01 --se 0.012       # odds for one entry with a true gain of +1 pp
+#
+# Each command reads https://affine.io/mining.json by default; ``--mining-json FILE`` reads a saved copy.
+
+MINING_URL = "https://affine.io/mining.json"
+CLIENT = {"User-Agent": "sn120-v2-sprt/1", "Cache-Control": "no-cache", "Pragma": "no-cache"}
+CONFIG_KEYS = ("alpha", "beta", "delta1", "shared_sd", "min_rounds", "carry_cap", "clip_z")
+SIM_PATHS = 200_000
+SIM_ROUNDS = 100
+SIM_SEED = 1
+SIM_CHUNK = 10_000  # paths per seeded chunk: the result does not depend on --jobs
+ONE_ENTRY = ("This models ONE entry that keeps its seat every round: no competing entries, no carry-cap eviction, no gate "
+             "failures, no restart by another entry's crown, and the same se every round. Real odds are lower: other "
+             "entries can crown first (and restart this one at S = 0) or push it over the carry cap.")
+
+
+def config_from_params(params) -> Config | None:
+    """``Params`` (any branch: only the ``sprt_*`` fields are read) to ``Config``; None when SPRT is off (no ``sprt_alpha``)."""
+    if getattr(params, "sprt_alpha", None) is None:
+        return None
+    return Config(params.sprt_alpha, params.sprt_beta, params.sprt_delta1, params.sprt_shared_sd, params.sprt_min_rounds,
+                  params.sprt_carry_cap, params.sprt_clip_z)
+
+
+def config_from_mining(doc) -> Config | None:
+    """A mining.json document to ``Config``: its ``sprt`` block, else its ``params``; None when SPRT is off."""
+    block = doc.get("sprt")
+    if isinstance(block, dict) and all(key in block for key in CONFIG_KEYS):
+        return Config(float(block["alpha"]), float(block["beta"]), float(block["delta1"]), float(block["shared_sd"]),
+                      int(block["min_rounds"]), int(block["carry_cap"]), float(block["clip_z"]))
+    if isinstance(doc.get("params"), dict):
+        from .params import Params
+
+        return config_from_params(Params.from_public_dict(doc["params"]))
+    return None
+
+
+def load_mining(source: str = MINING_URL) -> dict:
+    """mining.json from an http(s) address (named client, no-cache headers) or a file."""
+    import json
+
+    if source.startswith(("http://", "https://")):
+        import urllib.request
+
+        with urllib.request.urlopen(urllib.request.Request(source, headers=CLIENT), timeout=60) as reply:  # noqa: S310 - public JSON
+            return json.loads(reply.read())
+    with open(source, "rb") as handle:
+        return json.loads(handle.read())
+
+
+def pp(x: float) -> str:
+    return f"{100 * x:+.2f} pp"
+
+
+# One entry with its seat kept (``simulate``, 200000 paths, seed 1) and the validator's crowded-queue model
+# (``ops/sprt_mc.py``: 6 seats, carry cap 4, restarts on every crown), for exactly these numbers.
+MEASURED = Config(alpha=0.08, beta=0.1, delta1=0.010, shared_sd=0.006, min_rounds=2, carry_cap=4, clip_z=4.0)
+MEASURED_ODDS = ("For one entry with its seat kept (`python -m sn120_v2.sprt simulate`, se 1.0-1.2 pp), a true +1.00 pp entry "
+                 "crowns in about 93% of runs, after about 7-9 rounds on average, and a true 0 entry in about 5%; with other "
+                 "entries competing for the crown and the carried seats the odds are lower (the validator's crowded-queue "
+                 "simulation: about 60% and about 2%).")
+
+
+def screen_target(cfg: Config) -> str:
+    """What a miner's local screen should target under these numbers (mining.json ``sprt.screen_target``, llms.txt)."""
+    text = (f"Screen for a true gain over the king of about `sprt_delta1` = {pp(cfg.delta1)} pass rate, judged from the pooled "
+            "delta and the summed running-score steps of repeated, disjoint screens (`python -m sn120_v2.sprt step`), not "
+            "from a z bar; one screen's z is not a crown.")
+    return f"{text} {MEASURED_ODDS}" if cfg == MEASURED else f"{text} `python -m sn120_v2.sprt simulate` gives the odds."
+
+
+def step_line(d: float, se: float, cfg: Config) -> str:
+    """One line for one round's (d, se): its step, z, and what a crown needs."""
+    z = d / se
+    shown = f"z {z:.2f}" + (f", clipped to {clip(z, cfg.clip_z):+g}" if abs(z) > cfg.clip_z else "")
+    return (f"SPRT step this round: {llr_step(d, se, cfg):+.2f} ({shown}, d {100 * d:.2f} pp, se {100 * se:.2f} pp); a crown needs "
+            f"the running score to reach A = {cfg.upper:.2f} after at least {cfg.min_rounds} rounds; one round's step is not a crown")
+
+
+def _sim_chunk(job: tuple) -> tuple[list[int], list[int], int]:
+    """Paths of one seeded chunk through the real ``settle``: crowns and drops per round, and paths still carried."""
+    import random
+
+    cfg, delta, se, paths, rounds, seed = job
+    rng = random.Random(seed)
+    sd = math.sqrt(se * se + cfg.shared_sd * cfg.shared_sd)
+    crowns, drops = [0] * (rounds + 1), [0] * (rounds + 1)
+    alive = 0
+    for _ in range(paths):
+        track = Track()
+        for k in range(1, rounds + 1):
+            d = rng.gauss(delta, sd)
+            outcome = settle([Seat(0, "r000000", track, k > 1, Obs(SCORED, d, se))], cfg)[0]
+            if outcome.status == CROWNED:
+                crowns[k] += 1
+                break
+            if outcome.status == DROPPED:
+                drops[k] += 1
+                break
+            track = outcome.track
+        else:
+            alive += 1
+    return crowns, drops, alive
+
+
+def simulate(cfg: Config, delta: float, se: float, paths: int = SIM_PATHS, rounds: int = SIM_ROUNDS, seed: int = SIM_SEED,
+             jobs: int = 1) -> dict:
+    """Odds for one entry whose true gain over the king is ``delta`` with per-round standard error ``se``.
+
+    Each round its paired delta is d ~ Normal(delta, se^2 + shared_sd^2), the model of ``ops/sprt_mc.py`` (shared_sd: the
+    per-round noise common to every entry), and the validator's own ``settle`` decides. Paths run in fixed seeded chunks
+    of ``SIM_CHUNK``, so the result depends on ``seed`` and ``paths`` only, not on ``jobs``.
+    """
+    if not se > 0 or paths < 1 or rounds < 1:
+        raise ValueError("simulate needs se > 0, paths >= 1 and rounds >= 1")
+    work = [(cfg, delta, se, min(SIM_CHUNK, paths - start), rounds, f"sn120-sprt-simulate:{seed}:{index}")
+            for index, start in enumerate(range(0, paths, SIM_CHUNK))]
+    if jobs > 1 and len(work) > 1:
+        from concurrent.futures import ProcessPoolExecutor
+
+        with ProcessPoolExecutor(max_workers=min(jobs, len(work))) as pool:
+            parts = list(pool.map(_sim_chunk, work))
+    else:
+        parts = [_sim_chunk(job) for job in work]
+    crowns = [sum(part[0][k] for part in parts) for k in range(rounds + 1)]
+    drops = [sum(part[1][k] for part in parts) for k in range(rounds + 1)]
+    alive = sum(part[2] for part in parts)
+    table, crowned, dropped = [], 0, 0
+    for k in range(1, rounds + 1):
+        crowned, dropped = crowned + crowns[k], dropped + drops[k]
+        table.append({"round": k, "p_crown": crowns[k] / paths, "p_drop": drops[k] / paths,
+                      "p_carried": (paths - crowned - dropped) / paths, "cum_crown": crowned / paths, "cum_drop": dropped / paths})
+    decided = crowned + dropped
+    return {
+        "delta": delta, "se": se, "paths": paths, "max_rounds": rounds, "seed": seed,
+        "p_crown": crowned / paths, "p_drop": dropped / paths, "p_carried": alive / paths,
+        "mc_se": math.sqrt(max(crowned / paths * (1 - crowned / paths), 1e-12) / paths),
+        "rounds_to_decision": sum(k * (crowns[k] + drops[k]) for k in range(rounds + 1)) / decided if decided else None,
+        "rounds_to_crown": sum(k * crowns[k] for k in range(rounds + 1)) / crowned if crowned else None,
+        "table": table,
+    }
+
+
+def rule_text(cfg: Config) -> str:
+    return (f"alpha {cfg.alpha:g}, beta {cfg.beta:g}, delta1 {cfg.delta1:g} ({pp(cfg.delta1)}), shared_sd {cfg.shared_sd:g}, "
+            f"A {cfg.upper:.4f}, B {cfg.lower:.4f}, min_rounds {cfg.min_rounds}, carry_cap {cfg.carry_cap}, clip_z {cfg.clip_z:g}")
+
+
+def simulate_text(cfg: Config, result: dict, source: str) -> str:
+    delta, se = result["delta"], result["se"]
+    sd = math.sqrt(se * se + cfg.shared_sd * cfg.shared_sd)
+    fmt = lambda x: "n/a" if x is None else f"{x:.2f}"  # noqa: E731
+    lines = [
+        f"SPRT simulate: one entry with a true gain over the king of {pp(delta)} and a per-round se of {100 * se:.2f} pp",
+        f"rule ({source}): {rule_text(cfg)}",
+        f"model: each round d ~ Normal({delta:+.4f}, se^2 + shared_sd^2 = {sd:.4f}^2); sn120_v2.sprt.settle decides every round",
+        f"paths {result['paths']}, max rounds {result['max_rounds']}, seed {result['seed']}",
+        "",
+        f"P(crown)                         {result['p_crown']:.4f}  (Monte Carlo error +- {result['mc_se']:.4f})",
+        f"P(drop)                          {result['p_drop']:.4f}",
+        f"P(still carried after {result['max_rounds']} rounds) {result['p_carried']:.4f}",
+        f"expected rounds to a decision    {fmt(result['rounds_to_decision'])}",
+        f"expected rounds to crown | crown {fmt(result['rounds_to_crown'])}",
+        "",
+        "round  P(crown at k)  P(drop at k)  P(carried after k)  cum P(crown)  cum P(drop)",
+    ]
+    shown = [row for row in result["table"] if row["round"] <= max(cfg.min_rounds + 1, 10) or row["p_carried"] >= 0.001][:40]
+    for row in shown:
+        lines.append(f"{row['round']:>5}  {row['p_crown']:>13.4f}  {row['p_drop']:>12.4f}  {row['p_carried']:>18.4f}  "
+                     f"{row['cum_crown']:>12.4f}  {row['cum_drop']:>11.4f}")
+    if len(shown) < len(result["table"]):
+        lines.append(f"  ... rounds {len(shown) + 1}-{result['max_rounds']} not shown (P(carried after {len(shown)}) = "
+                     f"{shown[-1]['p_carried']:.4f}); the totals above include them")
+    lines += ["", ONE_ENTRY]
+    return "\n".join(lines)
+
+
+def show_text(doc: dict, cfg: Config, source: str) -> str:
+    block = doc.get("sprt") if isinstance(doc.get("sprt"), dict) else {}
+    lines = [
+        f"SPRT running score ({source}; params_hash {doc.get('params_hash', '?')})",
+        f"alpha      {cfg.alpha:g}",
+        f"beta       {cfg.beta:g}",
+        f"delta1     {cfg.delta1:g}  (H1: a true gain over the king of {pp(cfg.delta1)} pass rate)",
+        f"shared_sd  {cfg.shared_sd:g}  (per-round noise common to every entry)",
+        f"A          {cfg.upper:.4f}  (crown: S >= A after at least min_rounds rounds; highest S; one crown per round)",
+        f"B          {cfg.lower:.4f}  (drop: S <= B)",
+        f"min_rounds {cfg.min_rounds}",
+        f"carry_cap  {cfg.carry_cap}",
+        f"clip_z     {cfg.clip_z:g}",
+        "step       S += (delta1 / v) * (clip(d / se, -clip_z, +clip_z) * se - delta1 / 2), v = se^2 + shared_sd^2",
+        "payment    the crown round's LoRA is applied and paid immediately; there is no confirm round",
+    ]
+    if block.get("screen_target"):
+        lines.append(f"screen     {block['screen_target']}")
+    carried = block.get("carried") or []
+    lines.append(f"carried    {len(carried)} entr{'y' if len(carried) == 1 else 'ies'}")
+    for row in carried:
+        lines.append(f"  uid {row.get('uid')}: first round {row.get('first_round_id')}, rounds {row.get('rounds')}, "
+                     f"score {row.get('score', 0):+.4f}, pooled delta {pp(row.get('pooled_delta') or 0.0)}")
+    return "\n".join(lines)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    import argparse
+    import os
+    import sys
+
+    top = argparse.ArgumentParser(prog="python -m sn120_v2.sprt", description="The SPRT running score of SN120: live numbers, one round's step, and odds for one entry.")
+    commands = top.add_subparsers(dest="command", required=True)
+    show = commands.add_parser("show", help="the live numbers (A, B, ...) and the carried entries")
+    step = commands.add_parser("step", help="one round's step S and z for a paired delta and se")
+    step.add_argument("--delta", type=float, required=True, help="paired delta vs the king, pass-rate units (0.01 = +1 pp)")
+    step.add_argument("--se", type=float, required=True, help="its standard error, pass-rate units")
+    step.add_argument("--score", type=float, help="running score before this round (with --rounds: what settle decides)")
+    step.add_argument("--rounds", type=int, default=0, help="rounds scored before this one (default 0)")
+    sim = commands.add_parser("simulate", help="P(crown), P(drop) and rounds for one entry with a true gain --delta")
+    sim.add_argument("--delta", type=float, required=True, help="true gain over the king, pass-rate units (0.01 = +1 pp)")
+    sim.add_argument("--se", type=float, required=True, help="per-round standard error of its paired delta")
+    sim.add_argument("--paths", type=int, default=SIM_PATHS, help="Monte Carlo paths (default %(default)s)")
+    sim.add_argument("--max-rounds", type=int, default=SIM_ROUNDS, help="rounds per path (default %(default)s)")
+    sim.add_argument("--seed", type=int, default=SIM_SEED, help="seed (default %(default)s)")
+    sim.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 1), help="worker processes; the result does not depend on it (default %(default)s)")
+    sim.add_argument("--json", action="store_true", help="print the result as JSON")
+    for command in (show, step, sim):
+        command.add_argument("--mining-json", default=MINING_URL, help="mining.json: an http(s) address or a file (default %(default)s)")
+    args = top.parse_args(argv)
+    try:
+        doc = load_mining(args.mining_json)
+    except (OSError, ValueError) as exc:
+        print(f"cannot read {args.mining_json}: {exc}; pass --mining-json FILE with a saved copy", file=sys.stderr)
+        return 2
+    cfg = config_from_mining(doc)
+    if cfg is None:
+        print(f"SPRT is off in {args.mining_json}: no `sprt` block and no params.sprt_alpha", file=sys.stderr)
+        return 1
+    if args.command == "show":
+        print(show_text(doc, cfg, args.mining_json))
+    elif args.command == "step":
+        if not args.se > 0:
+            print("--se must be above 0", file=sys.stderr)
+            return 2
+        print(step_line(args.delta, args.se, cfg))
+        if args.score is not None:
+            track = Track(score=args.score, rounds=args.rounds)
+            outcome = settle([Seat(0, "r000000", track, args.rounds > 0, Obs(SCORED, args.delta, args.se))], cfg)[0]
+            print(f"running score {args.score:+.4f} -> {outcome.track.score:+.4f} after {outcome.track.rounds} rounds: "
+                  f"{outcome.reason} (as the only entry of the round)")
+    else:
+        if not args.se > 0 or args.paths < 1 or args.max_rounds < 1:
+            print("simulate needs --se > 0, --paths >= 1 and --max-rounds >= 1", file=sys.stderr)
+            return 2
+        result = simulate(cfg, args.delta, args.se, args.paths, args.max_rounds, args.seed, args.jobs)
+        if args.json:
+            import json
+
+            print(json.dumps(result | {"config": {key: getattr(cfg, key) for key in CONFIG_KEYS} | {"A": cfg.upper, "B": cfg.lower},
+                                       "model": ONE_ENTRY}, indent=1))
+        else:
+            print(simulate_text(cfg, result, args.mining_json))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
