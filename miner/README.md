@@ -1,3 +1,5 @@
+> **OUTDATED: this describes the v1 protocol.** The live subnet 120 miner guide is [`v2/REPLICATE.md`](https://github.com/AffineFoundation/affine/blob/v2/v2/REPLICATE.md) (https://github.com/AffineFoundation/affine/blob/v2/v2/REPLICATE.md) and the live rules are in <https://affine.io/llms.txt> and <https://affine.io/mining.json> (SPRT running score, paid at the crown, no confirm round).
+
 # Affine SN120 miner kit
 
 Everything a miner needs to build a batch file, train the exact step the validator will train, and score it with
