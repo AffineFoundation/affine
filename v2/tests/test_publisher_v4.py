@@ -40,7 +40,7 @@ def test_v4_documentation_matches_admission_and_resolved_stage_cost(tmp_path):
         "cost": "sum over stages of steps * (grpo_tokens + sft_tokens) + grpo_tokens",
         "sft": "official verification requires a known prompt with official reward exactly 1",
     }
-    # The king4-only training-time-floor publisher block is intentionally not ported.
+    # The training-time-floor publisher block of affine/king4-kltok is intentionally not ported.
     for phrase in (
         "an ordered list of 1 to 5 stages (`max_stages`)",
         "`steps` means epochs: full passes over that stage's trainable rows, not gradient-update counts",
@@ -96,11 +96,11 @@ def test_sft_weight_is_documented_only_when_its_bound_is_opted_in(tmp_path):
 
 
 def test_enabled_training_time_floor_is_published_in_both_files(tmp_path):
-    pytest.skip("the king4-only training-time-floor publisher surface is not ported to v2")
+    pytest.skip("the training-time-floor publisher surface of affine/king4-kltok is not ported to v2")
 
 
 def test_changelog_is_date_only_utc_and_v4(tmp_path):
-    pytest.skip("v2's publisher has no king4 RULE_CHANGELOG surface")
+    pytest.skip("v2's publisher has no RULE_CHANGELOG surface of affine/king4-kltok")
 
 
 @pytest.mark.parametrize("private", [

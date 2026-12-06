@@ -59,7 +59,7 @@ def test_check_and_reproduce_keep_the_admitted_stage_plan(build):
 
 
 def test_null_cache_disabled_is_independent_of_v4_contents(build, tmp_path):
-    pytest.skip("the v2 miner does not include the king4-only null-cache helper")
+    pytest.skip("the v2 miner does not include the null-cache helper that only affine/king4-kltok has")
 
 
 def test_v4_example_matches_the_miner_grammar():
