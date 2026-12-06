@@ -88,6 +88,7 @@ from .state import (
     load,
     replay,
     revert_refusal,
+    sprt_track,
 )
 from .store import delete_pending, get_record, log_time, promote_fold, promote_lora, publish_head, put_record, timed
 from .types import NO_DECISION as ENTRY_NO_DECISION
@@ -391,6 +392,12 @@ class Controller:
                               "leaves no pending crown")
             if record is not None:
                 raise V2Error("the SPRT mode is turned on or off between rounds only")
+        elif params.sprt_decision_changed(self.params):
+            if record is not None:
+                raise V2Error("the SPRT test, tau, alpha, beta or round limit change between rounds only")
+            if self.state.pending_king is not None:
+                raise V2Error("the SPRT test, tau, alpha, beta or round limit cannot change while a crown is pending; wait "
+                              "for a round close that leaves no pending crown")
         self._log(PARAMS_SET, {"params": params.to_dict()}, now)
         # set-params runs in its own process, but a controller may also keep
         # running (the loop uses this method between rounds). Keep its live
@@ -847,7 +854,8 @@ class Controller:
         """SPRT fields of a round record at open: on, the seated carried entries and the drops not yet shown."""
         if not params.sprt:
             return {}
-        return {"sprt": True, "carried": tuple(carried), "sprt_dropped": tuple(self.state.sprt_pending_drops)}
+        return {"sprt": True, "carried": tuple(carried), "sprt_dropped": tuple(self.state.sprt_pending_drops),
+                **({"sprt_mixture_tau": params.sprt_tau} if params.sprt_mixture else {})}
 
     def _admit_carried(self, round_id: str, now: int) -> tuple[Carried, ...]:
         """SPRT: the carried entries that take the first seats of this round, in seat order (highest score first).
@@ -877,7 +885,7 @@ class Controller:
         if not record.sprt:
             return None
         positions = {entry.reg.key: entry.queue_pos for lease in record.leases for entry in lease.entries}
-        return SprtRound(record.round_id, {positions[c.reg.key]: (c.first_round_id, c.track) for c in record.carried})
+        return SprtRound(record.round_id, {positions[c.reg.key]: (c.first_round_id, sprt_track(self.state, c)) for c in record.carried})
 
     def _settle_sprt(self, record: RoundRecord, outcome: str, now: int, reason: str) -> None:
         """SPRT: journal the round's settlement once, before the close: every tracked entry's outcome and so the carried
@@ -893,7 +901,7 @@ class Controller:
         if infra:
             positions = {entry.reg.key: pos for pos, entry in seats.items()}
             rows = [sprt.outcome_row(o) for o in sprt.no_decision(
-                [(positions[c.reg.key], c.first_round_id, c.track) for c in record.carried], why, self.params.sprt_config())]
+                [(positions[c.reg.key], c.first_round_id, sprt_track(self.state, c)) for c in record.carried], why, self.params.sprt_config())]
         else:
             rows = [dict(row) for row in decision.sprt]
         full = []

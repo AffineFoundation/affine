@@ -11,6 +11,7 @@ controller refuses to run on a journal it does not understand.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -96,7 +97,8 @@ class RoundRecord(Record):
     outcome: str = ""  # empty while the round is open
     closed_at: int = 0
     LEFT_OUT_AT_DEFAULT = ("rotation", "duplicate_decisions", "duplicate_clusters", "first_seen", "parent", "confirmation", "excluded_training_prompts",
-                           "anchor_ids", "anchor_p", "sprt", "carried", "sprt_dropped", "sprt_settled")
+                           "anchor_ids", "anchor_p", "sprt", "carried", "sprt_dropped", "sprt_settled",
+                           "sprt_mixture_tau")
     OMIT_EMPTY_FACTORY_DEFAULTS = ("first_seen",)
     rotation: dict[str, Any] | None = None
     # Stage-A evidence and charged seats are fixed at open. This snapshot also drives stage-B priority at settlement.
@@ -116,6 +118,8 @@ class RoundRecord(Record):
     carried: tuple[Carried, ...] = ()
     sprt_dropped: tuple[dict[str, Any], ...] = ()
     sprt_settled: tuple[dict[str, Any], ...] | None = None
+    # The is-better test (Params.sprt_test mixture): its tau, pinned at open; None for the Wald test (left out).
+    sprt_mixture_tau: float | None = None
 
     def lease(self, lease_id: str) -> Lease:
         return next(lease for lease in self.leases if lease.lease_id == lease_id)
@@ -158,6 +162,10 @@ class State:
     # dropped at an open that no round record has shown yet. Both empty while the mode is off.
     carried: list[Carried] = field(default_factory=list)
     sprt_pending_drops: list[dict[str, Any]] = field(default_factory=list)
+    # The is-better statistics (I, Y) of every carried entry, by (registration key, first round id), derived in replay
+    # from each settlement: the row's sum_w/sum_wd when it has them, otherwise backfilled from the entry's own round
+    # (its paired delta and se in the round's decision, clipped exactly as its step was). Never written anywhere.
+    sprt_evidence: dict[tuple[RegKey, str], tuple[float, float]] = field(default_factory=dict)
 
     @property
     def head(self) -> HeadVersion:
@@ -199,13 +207,44 @@ def _genesis(state: State, data: dict, at: int) -> None:
 
 def _params_set(state: State, data: dict, at: int) -> None:
     _need(state.round is None or state.round.decision is not None, "the parameters changed while a round was running")
-    was_on = state.params is not None and state.params.sprt
+    old = state.params
+    was_on = old is not None and old.sprt
     state.params = Params.from_dict(data["params"])
     if state.params.sprt != was_on:
         _need(state.round is None, "the SPRT mode is turned on or off between rounds only")
         _need(not state.params.sprt or state.pending_king is None, "the SPRT mode was turned on while a crown is pending")
         # Turning it off ends every carried entry, unpaid; turning it on starts with none.
-        state.carried, state.sprt_pending_drops = [], []
+        state.carried, state.sprt_pending_drops, state.sprt_evidence = [], [], {}
+    elif state.params.sprt_decision_changed(old):
+        _need(state.round is None, "the SPRT test, tau, alpha, beta or round limit change between rounds only")
+        _need(state.pending_king is None, "the SPRT test, tau, alpha, beta or round limit changed while a crown is pending")
+        if (old.sprt_test, old.sprt_tau) != (state.params.sprt_test, state.params.sprt_tau):
+            _switch_test(state)
+
+
+def _switch_test(state: State) -> None:
+    """The SPRT test (or its tau) changed between rounds: carried entries keep all their evidence. Under the is-better
+    test each one holds its (I, Y), backfilled for a record written before they were kept; the seat order follows the
+    new score (S, or M+)."""
+    from . import sprt
+
+    cfg = state.params.sprt_config()
+    if cfg.mixture:
+        state.carried = [c if c.sum_w is not None else c.with_track(sprt_track(state, c)) for c in state.carried]
+    order = sorted(range(len(state.carried)), key=lambda i: sprt.rank(state.carried[i].track, state.carried[i].first_round_id, i,
+                                                                    cfg if cfg.mixture else None))
+    state.carried = [state.carried[i] for i in order]
+
+
+def sprt_track(state: State, carried: Carried):  # -> sprt.Track
+    """A carried entry's running evidence with I and Y: its own (a record written since they are kept) or the replay's
+    backfill from its rounds since its last restart."""
+    track = carried.track
+    if track.sum_w is not None:
+        return track
+    found = state.sprt_evidence.get((carried.reg.key, carried.first_round_id))
+    _need(found is not None, "a carried entry has no is-better evidence in the replay")
+    return replace(track, sum_w=found[0], sum_wd=found[1])
 
 
 def _v1_imported(state: State, data: dict, at: int) -> None:
@@ -298,7 +337,8 @@ def _round_opened(state: State, data: dict, at: int) -> None:
 def _check_carried(state: State, record: RoundRecord) -> dict[RegKey, tuple[Registration, Any]]:
     """SPRT: an SPRT round seats every carried entry, as the state holds them, first. Returns them by registration key."""
     if not record.sprt:
-        _need(not record.carried and not record.sprt_dropped and record.sprt_settled is None, "only an SPRT round carries entries")
+        _need(not record.carried and not record.sprt_dropped and record.sprt_settled is None and record.sprt_mixture_tau is None,
+              "only an SPRT round carries entries")
         _need(not state.carried, "carried entries wait while the SPRT mode is on only")
         return {}
     params = state.params
@@ -307,6 +347,8 @@ def _check_carried(state: State, record: RoundRecord) -> dict[RegKey, tuple[Regi
     _need(len(record.carried) <= params.sprt_carry_cap, "more carried entries than sprt_carry_cap were seated")
     _need(list(record.sprt_dropped) == state.sprt_pending_drops, "an SPRT round shows exactly the drops since the last round")
     _need(record.sprt_settled is None, "a round opens unsettled")
+    _need(record.sprt_mixture_tau == (params.sprt_tau if params.sprt_mixture else None),
+          "an SPRT round pins the is-better tau exactly when that test is on")
     seats = sorted((entry.queue_pos, entry.reg.key) for lease in record.leases for entry in lease.entries)
     _need([key for _, key in seats[:len(record.carried)]] == [c.reg.key for c in record.carried],
           "carried entries take the first seats, in their order")
@@ -322,7 +364,24 @@ def _sprt_dropped(state: State, data: dict, at: int) -> None:
         found = [c for c in state.carried if (c.reg.uid, c.reg.registration_block, c.hotkey) == (row["uid"], row["registration_block"], row["hotkey"])]
         _need(len(found) == 1 and row["status"] == "dropped" and bool(row["reason"]), "a dropped entry is carried, with a reason")
         state.carried.remove(found[0])
-        state.sprt_pending_drops.append(found[0].public() | {"at_round_id": data["round_id"], "reason": row["reason"]})
+        state.sprt_evidence.pop((found[0].reg.key, found[0].first_round_id), None)
+        state.sprt_pending_drops.append(carried_public(state, found[0]) | {"at_round_id": data["round_id"], "reason": row["reason"]})
+
+
+def carried_public(state: State, carried: Carried) -> dict[str, Any]:
+    """A carried entry's public facts under the current test: its score is S (Wald) or M+ (is-better)."""
+    params = state.params
+    if params is not None and params.sprt_mixture:
+        return carried.with_track(sprt_track(state, carried)).public(params.sprt_tau)
+    return carried.public()
+
+
+def _settled_core(row: dict) -> dict:
+    """The decided part of a settlement row; the is-better fields only when the row has them."""
+    from . import sprt
+
+    return ({key: row[key] for key in ("queue_pos", "status", "reason", *sprt.TRACK_FIELDS)}
+            | {key: row[key] for key in sprt.EVIDENCE_FIELDS if key in row})
 
 
 def _sprt_settled(state: State, data: dict, at: int) -> None:
@@ -338,10 +397,13 @@ def _sprt_settled(state: State, data: dict, at: int) -> None:
     carried = {c.reg.key: c for c in record.carried}
     positions = {entry.reg.key: pos for pos, entry in seats.items()}
     rows = [dict(row) for row in data["rows"]]
-    core = [{key: row[key] for key in ("queue_pos", "status", "reason", *sprt.TRACK_FIELDS)} for row in rows]
+    core = [_settled_core(row) for row in rows]
     if data["infra"]:
         expected = [sprt.outcome_row(o) for o in sprt.no_decision(
-            [(positions[c.reg.key], c.first_round_id, c.track) for c in record.carried], data["reason"], cfg)]
+            [(positions[c.reg.key], c.first_round_id, sprt_track(state, c)) for c in record.carried], data["reason"], cfg)]
+        if len(expected) == len(core):  # a row written before the is-better fields were kept is checked without them
+            expected = [{key: value for key, value in want.items() if key not in sprt.EVIDENCE_FIELDS or key in got}
+                        for want, got in zip(expected, core)]
     else:
         _need(record.decision is not None, "a decided SPRT settlement needs the round's decision")
         expected = [dict(row) for row in record.decision.sprt]
@@ -349,6 +411,8 @@ def _sprt_settled(state: State, data: dict, at: int) -> None:
         _need([row["queue_pos"] for row in expected if row["status"] == sprt.CROWNED] == ([] if winner is None else [winner]),
               "the crowned entry is exactly the round's winner")
     _need(core == expected, "an SPRT settlement does not follow from the round")
+    scores = {entry.queue_pos: entry.score for entry in record.decision.entries} if record.decision is not None and not data["infra"] else {}
+    evidence: dict[tuple[RegKey, str], tuple[float, float]] = {}
     alive = []
     for row in rows:
         _need(row["status"] in sprt.STATUSES, f"unknown SPRT status {row['status']!r}")
@@ -362,10 +426,37 @@ def _sprt_settled(state: State, data: dict, at: int) -> None:
             _need(row["uri"] == (before.batch.uri if before else _carried_uri(record.round_id, seat.reg.hotkey)),
                   "a carried entry keeps its private pinned copy")
             alive.append(Carried(seat.reg, replace(seat.batch, uri=row["uri"]), row["first_round_id"]).with_track(sprt.row_track(row)))
+            evidence[(seat.reg.key, row["first_round_id"])] = _evidence(state, cfg, row, before, scores.get(row["queue_pos"]))
     _need(len(alive) <= cfg.carry_cap, "more entries carried than sprt_carry_cap")
-    alive.sort(key=lambda c: sprt.rank(c.track, c.first_round_id, positions[c.reg.key]))
+    state.sprt_evidence = evidence
+    alive.sort(key=lambda c: sprt.rank(sprt_track(state, c), c.first_round_id, positions[c.reg.key], cfg if cfg.mixture else None))
     state.carried = alive
     state.round = replace(record, sprt_settled=tuple(rows))
+
+
+def _evidence(state: State, cfg, row: dict, before: Carried | None, score: Any) -> tuple[float, float]:
+    """(I, Y) of an entry alive after a settlement. A row that has sum_w/sum_wd gives them. A row written before they
+    were kept is backfilled: a restart is (0, 0); a round that scored the entry adds its clipped step, from the paired
+    delta and se of the round's decision (or, without one, from the increments of sum_delta and sum_var); a round that
+    did not score it (no decision) keeps them."""
+    from . import sprt
+
+    if row.get("sum_w") is not None and row.get("sum_wd") is not None:
+        return float(row["sum_w"]), float(row["sum_wd"])
+    if row["status"] == sprt.RESTARTED:
+        return 0.0, 0.0
+    prior = sprt_track(state, before) if before is not None else sprt.Track()
+    if row["rounds"] == prior.rounds:
+        return prior.sum_w, prior.sum_wd
+    _need(row["rounds"] == prior.rounds + 1, "an SPRT row adds more than one round")
+    if score is not None and score.se > 0:
+        d, se = score.delta, score.se
+    else:
+        d, var = row["sum_delta"] - prior.sum_delta, row["sum_var"] - prior.sum_var
+        _need(var > 0, "an SPRT row's round has no positive se")
+        se = math.sqrt(var)
+    w, wd = sprt.evidence_step(d, se, cfg)
+    return prior.sum_w + w, prior.sum_wd + wd
 
 
 def _carried_uri(round_id: str, hotkey: str) -> str:

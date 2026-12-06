@@ -13,6 +13,20 @@ a gate, and otherwise carries to the next round. At most ``carry_cap`` entries c
 other surviving entry restarts at S = 0, k = 0 against the new king. A carried entry with no decision for infrastructure
 reasons keeps S and k; after ``MISS_MAX`` such rounds in a row it is dropped.
 
+Is-better test (``Params.sprt_test`` = "mixture"). The same per-round inputs feed two more sufficient statistics,
+kept in both tests: I = sum 1/v and Y = sum (z * se)/v, so Y / I is the inverse-variance-weighted running edge over the
+king. The test asks whether the edge is above 0 at all (not whether it reaches delta1): with a normal mixing prior of sd
+tau on the edge, truncated to edge > 0, the log of the mixture likelihood ratio is
+
+    a  = 1 + tau^2 * I
+    M+ = ln 2 - 0.5 ln a + tau^2 Y^2 / (2a) + ln Phi(tau Y / sqrt(a))
+    M- = M+ with -Y                                 (the mirror test: edge < 0)
+
+An entry crowns when M+ >= ln(1/alpha) after at least ``min_rounds`` rounds (the highest M+ of the round, one crown at
+most) and is dropped when M- >= ln(1/beta); everything else (gate failures, carry cap, restarts on a crown, no-decision
+rounds, the z clip) is the same as in the Wald test, with M+ in place of S as the entry's score. ``max_rounds`` (both
+tests, off by default) drops an entry that reaches that many rounds since its last restart without a crown.
+
 Nothing here reads a clock, a store or the journal: the controller, the state replay, ``decide`` and
 ``ops/sprt_mc.py`` all call these same functions.
 """
@@ -36,6 +50,11 @@ MISSED = "missed"  # no decision for infrastructure reasons: S and k kept (carri
 
 MISS_MAX = 2  # rounds in a row with no decision for a carried entry; then it is dropped
 OVER_CAP = "over the carry cap"
+ROUND_LIMIT = "reached the round limit"
+
+WALD = "wald"  # Params.sprt_test: the Wald running score S against a fixed gain delta1 (the default)
+MIXTURE = "mixture"  # Params.sprt_test: the is-better normal-mixture test on the running edge
+TESTS = (WALD, MIXTURE)
 
 
 def bounds(alpha: float, beta: float) -> tuple[float, float]:
@@ -47,6 +66,30 @@ def clip(z: float, limit: float) -> float:
     return max(-limit, min(limit, z))
 
 
+_LOG_2PI = math.log(2.0 * math.pi)
+
+
+def log_phi(x: float) -> float:
+    """ln Phi(x), the log of the standard normal cdf; stable for very negative x (asymptotic below -30)."""
+    if x > -30.0:
+        return math.log(0.5 * math.erfc(-x / math.sqrt(2.0)))
+    return -0.5 * x * x - math.log(-x) - 0.5 * _LOG_2PI
+
+
+def mixture_plus(y: float, i: float, tau: float) -> float:
+    """M+(Y, I): log of the one-sided mixture likelihood ratio for edge > 0 (prior N(0, tau^2) truncated to edge > 0)."""
+    a = 1.0 + tau * tau * i
+    x = tau * y / math.sqrt(a)
+    if x <= -30.0:  # tau^2 Y^2 / (2a) cancels the -x^2/2 of ln Phi(x): add only what is left
+        return math.log(2.0) - 0.5 * math.log(a) - math.log(-x) - 0.5 * _LOG_2PI
+    return math.log(2.0) - 0.5 * math.log(a) + 0.5 * x * x + log_phi(x)
+
+
+def mixture_minus(y: float, i: float, tau: float) -> float:
+    """M-(Y, I) = M+(-Y, I): the mirror test for edge < 0."""
+    return mixture_plus(-y, i, tau)
+
+
 @dataclass(frozen=True)
 class Config:
     alpha: float
@@ -56,6 +99,9 @@ class Config:
     min_rounds: int
     carry_cap: int
     clip_z: float
+    test: str = WALD  # WALD or MIXTURE
+    tau: float = 0.005  # MIXTURE: sd of the normal mixing prior on the edge (pass-rate units)
+    max_rounds: int | None = None  # rounds since the last restart without a crown: dropped (None: no limit)
 
     @property
     def upper(self) -> float:
@@ -65,6 +111,20 @@ class Config:
     def lower(self) -> float:
         return bounds(self.alpha, self.beta)[1]
 
+    @property
+    def mixture(self) -> bool:
+        return self.test == MIXTURE
+
+    @property
+    def crown_bound(self) -> float:
+        """MIXTURE: M+ >= ln(1/alpha) crowns."""
+        return math.log(1.0 / self.alpha)
+
+    @property
+    def drop_bound(self) -> float:
+        """MIXTURE: M- >= ln(1/beta) drops."""
+        return math.log(1.0 / self.beta)
+
 
 def llr_step(d: float, se: float, cfg: Config) -> float:
     """One round's log-likelihood-ratio step. ``se`` must be positive."""
@@ -73,6 +133,15 @@ def llr_step(d: float, se: float, cfg: Config) -> float:
     z = clip(d / se, cfg.clip_z)
     v = se * se + cfg.shared_sd * cfg.shared_sd
     return (cfg.delta1 / v) * (z * se - cfg.delta1 / 2.0)
+
+
+def evidence_step(d: float, se: float, cfg: Config) -> tuple[float, float]:
+    """One round's additions to (I, Y): 1/v and the clipped delta z * se over v. ``se`` must be positive."""
+    if not se > 0:
+        raise ValueError("an SPRT step needs a positive se")
+    z = clip(d / se, cfg.clip_z)
+    v = se * se + cfg.shared_sd * cfg.shared_sd
+    return 1.0 / v, z * se / v
 
 
 @dataclass(frozen=True)
@@ -85,6 +154,10 @@ class Track:
     sum_var: float = 0.0  # sum of se^2
     last_z: float | None = None  # the unclipped z of its last scored round
     misses: int = 0  # consecutive rounds with no decision for it
+    # I = sum 1/v and Y = sum (z * se)/v over the same rounds (both tests). None: a row written before these were kept;
+    # the state replay backfills them from the entry's own rounds (``sn120_v2.state.sprt_track``).
+    sum_w: float | None = 0.0
+    sum_wd: float | None = 0.0
 
     @property
     def pooled_delta(self) -> float:
@@ -99,9 +172,32 @@ class Track:
         se = self.pooled_se
         return self.pooled_delta / se if se > 0 else 0.0
 
+    @property
+    def edge(self) -> float:
+        """Y / I: the inverse-variance-weighted running edge over the king (0 before the first round)."""
+        return self.sum_wd / self.sum_w if self.sum_w else 0.0
+
+    def plus(self, cfg: Config) -> float:
+        """M+ of this track (MIXTURE)."""
+        if self.sum_w is None or self.sum_wd is None:
+            raise ValueError("the is-better test needs a track with sum_w and sum_wd")
+        return mixture_plus(self.sum_wd, self.sum_w, cfg.tau)
+
+    def minus(self, cfg: Config) -> float:
+        """M- of this track (MIXTURE)."""
+        if self.sum_w is None or self.sum_wd is None:
+            raise ValueError("the is-better test needs a track with sum_w and sum_wd")
+        return mixture_minus(self.sum_wd, self.sum_w, cfg.tau)
+
+    def value(self, cfg: Config) -> float:
+        """The entry's score under ``cfg``: S (WALD) or M+ (MIXTURE)."""
+        return self.plus(cfg) if cfg.mixture else self.score
+
     def scored(self, d: float, se: float, cfg: Config) -> "Track":
+        w, wd = evidence_step(d, se, cfg)
+        known = self.sum_w is not None and self.sum_wd is not None
         return Track(self.score + llr_step(d, se, cfg), self.rounds + 1, self.sum_delta + d, self.sum_var + se * se,
-                     d / se, 0)
+                     d / se, 0, self.sum_w + w if known else None, self.sum_wd + wd if known else None)
 
 
 @dataclass(frozen=True)
@@ -131,19 +227,14 @@ class Outcome:
     track: Track  # after this round (a restarted entry: the fresh Track)
 
 
-def rank(track: Track, first_round_id: str, pos: int) -> tuple[float, float, str, int]:
-    """Crown and seat order, lowest first: higher S, then higher pooled delta, then earlier first round, then lower position."""
-    return (-track.score, -track.pooled_delta, first_round_id, pos)
+def rank(track: Track, first_round_id: str, pos: int, cfg: Config | None = None) -> tuple[float, float, str, int]:
+    """Crown and seat order, lowest first: higher score (S, or M+ in the is-better test), then higher pooled delta, then
+    earlier first round, then lower position."""
+    return (-(track.score if cfg is None else track.value(cfg)), -track.pooled_delta, first_round_id, pos)
 
 
-def settle(seats: Sequence[Seat], cfg: Config) -> list[Outcome]:
-    """One round: every tracked seat's status. A new seat with no decision has no outcome (it returns to the queue).
-
-    Order: update (or keep) each track; crown the best entry with k >= min_rounds and S >= A; drop S <= B, gate failures
-    and repeated no-decisions; keep the best ``carry_cap`` of the rest; on a crown restart the kept ones.
-    """
-    upper, lower = cfg.upper, cfg.lower
-    out: dict[int, Outcome] = {}
+def _observe(seats: Sequence[Seat], cfg: Config, out: dict[int, Outcome]):
+    """Update (or keep) each track: gate failures and repeated no-decisions go to ``out``; returns (alive, scored)."""
     alive: list[tuple[Seat, Track, str]] = []
     scored: dict[int, tuple[Seat, Track]] = {}
     for seat in seats:
@@ -164,6 +255,38 @@ def settle(seats: Sequence[Seat], cfg: Config) -> list[Outcome]:
             scored[seat.pos] = (seat, track)
         else:
             raise ValueError(f"unknown observation {obs.kind!r}")
+    return alive, scored
+
+
+def _over_limit(track: Track, cfg: Config) -> bool:
+    return cfg.max_rounds is not None and track.rounds >= cfg.max_rounds
+
+
+def _keep(alive: list, crown, out: dict[int, Outcome], cfg: Config, before_crown) -> None:
+    """Keep the best ``carry_cap`` of the alive ones (by ``rank`` under ``cfg``); on a crown restart them."""
+    alive.sort(key=lambda item: rank(item[1], item[0].first_round_id, item[0].pos, cfg if cfg.mixture else None))
+    for index, (seat, track, reason) in enumerate(alive):
+        if index >= cfg.carry_cap:
+            out[seat.pos] = Outcome(seat.pos, DROPPED, f"dropped: {OVER_CAP}", track)
+        elif crown is not None:
+            out[seat.pos] = Outcome(seat.pos, RESTARTED, f"restarted against the new king ({before_crown(track)} "
+                                    f"after {track.rounds} rounds before the crown)", Track())
+        else:
+            out[seat.pos] = Outcome(seat.pos, CARRIED, reason, track)
+
+
+def settle(seats: Sequence[Seat], cfg: Config) -> list[Outcome]:
+    """One round: every tracked seat's status. A new seat with no decision has no outcome (it returns to the queue).
+
+    Order: update (or keep) each track; crown the best entry with k >= min_rounds and S >= A; drop S <= B, gate failures
+    and repeated no-decisions (and, with ``max_rounds``, an entry at the round limit); keep the best ``carry_cap`` of the
+    rest; on a crown restart the kept ones. The is-better test (``cfg.test`` MIXTURE) is ``_settle_mixture``.
+    """
+    if cfg.mixture:
+        return _settle_mixture(seats, cfg)
+    upper, lower = cfg.upper, cfg.lower
+    out: dict[int, Outcome] = {}
+    alive, scored = _observe(seats, cfg, out)
     ready = [(seat, track) for seat, track in scored.values() if track.rounds >= cfg.min_rounds and track.score >= upper]
     crown = min(ready, key=lambda item: rank(item[1], item[0].first_round_id, item[0].pos), default=None)
     if crown is not None:
@@ -175,21 +298,47 @@ def settle(seats: Sequence[Seat], cfg: Config) -> list[Outcome]:
             continue
         if track.score <= lower:
             out[seat.pos] = Outcome(seat.pos, DROPPED, f"dropped: running score {track.score:.4f} reached the lower bound {lower:.4f}", track)
+        elif _over_limit(track, cfg):
+            out[seat.pos] = Outcome(seat.pos, DROPPED, f"dropped: {ROUND_LIMIT}", track)
         elif track.score >= upper:
             alive.append((seat, track, f"carried: running score {track.score:.4f} is at the upper bound but "
                                        f"{track.rounds} of {cfg.min_rounds} rounds" if track.rounds < cfg.min_rounds else
                                        f"carried: running score {track.score:.4f}; another entry crowned with a higher score"))
         else:
             alive.append((seat, track, f"carried: running score {track.score:.4f} after {track.rounds} rounds"))
-    alive.sort(key=lambda item: rank(item[1], item[0].first_round_id, item[0].pos))
-    for index, (seat, track, reason) in enumerate(alive):
-        if index >= cfg.carry_cap:
-            out[seat.pos] = Outcome(seat.pos, DROPPED, f"dropped: {OVER_CAP}", track)
-        elif crown is not None:
-            out[seat.pos] = Outcome(seat.pos, RESTARTED, f"restarted against the new king (running score {track.score:.4f} "
-                                    f"after {track.rounds} rounds before the crown)", Track())
+    _keep(alive, crown, out, cfg, lambda track: f"running score {track.score:.4f}")
+    return [out[pos] for pos in sorted(out)]
+
+
+def _settle_mixture(seats: Sequence[Seat], cfg: Config) -> list[Outcome]:
+    """The is-better test: crown the best entry with k >= min_rounds and M+ >= ln(1/alpha); drop M- >= ln(1/beta), gate
+    failures, repeated no-decisions and (with ``max_rounds``) an entry at the round limit; keep the best ``carry_cap``
+    of the rest by M+; on a crown restart the kept ones."""
+    crown_at, drop_at = cfg.crown_bound, cfg.drop_bound
+    out: dict[int, Outcome] = {}
+    alive, scored = _observe(seats, cfg, out)
+    plus = {pos: track.plus(cfg) for pos, (_, track) in scored.items()}
+    ready = [(seat, track) for seat, track in scored.values() if track.rounds >= cfg.min_rounds and plus[seat.pos] >= crown_at]
+    crown = min(ready, key=lambda item: rank(item[1], item[0].first_round_id, item[0].pos, cfg), default=None)
+    if crown is not None:
+        seat, track = crown
+        out[seat.pos] = Outcome(seat.pos, CROWNED, f"crowned: evidence for better {plus[seat.pos]:.4f} reached the crown "
+                                f"bound {crown_at:.4f} after {track.rounds} rounds", track)
+    for seat, track in scored.values():
+        if crown is not None and seat.pos == crown[0].pos:
+            continue
+        up, down = plus[seat.pos], track.minus(cfg)
+        if down >= drop_at:
+            out[seat.pos] = Outcome(seat.pos, DROPPED, f"dropped: evidence for worse {down:.4f} reached the drop bound {drop_at:.4f}", track)
+        elif _over_limit(track, cfg):
+            out[seat.pos] = Outcome(seat.pos, DROPPED, f"dropped: {ROUND_LIMIT}", track)
+        elif up >= crown_at:
+            alive.append((seat, track, f"carried: evidence for better {up:.4f} is at the crown bound but "
+                                       f"{track.rounds} of {cfg.min_rounds} rounds" if track.rounds < cfg.min_rounds else
+                                       f"carried: evidence for better {up:.4f}; another entry crowned with more evidence"))
         else:
-            out[seat.pos] = Outcome(seat.pos, CARRIED, reason, track)
+            alive.append((seat, track, f"carried: evidence for better {up:.4f}, for worse {down:.4f} after {track.rounds} rounds"))
+    _keep(alive, crown, out, cfg, lambda track: f"evidence for better {track.plus(cfg):.4f}")
     return [out[pos] for pos in sorted(out)]
 
 
@@ -201,16 +350,19 @@ def crowned(outcomes: Sequence[Outcome]) -> int | None:
 
 
 TRACK_FIELDS = ("score", "rounds", "sum_delta", "sum_var", "last_z", "misses")
+EVIDENCE_FIELDS = ("sum_w", "sum_wd")  # written when known; a row written before they were kept has neither
 
 
 def outcome_row(outcome: Outcome) -> dict:
     """The journal form of one outcome (``RoundDecision.sprt`` and the ``sprt_settled`` rows)."""
+    track = outcome.track
     return {"queue_pos": outcome.pos, "status": outcome.status, "reason": outcome.reason,
-            **{name: getattr(outcome.track, name) for name in TRACK_FIELDS}}
+            **{name: getattr(track, name) for name in TRACK_FIELDS},
+            **({name: getattr(track, name) for name in EVIDENCE_FIELDS} if track.sum_w is not None and track.sum_wd is not None else {})}
 
 
 def row_track(row: dict) -> Track:
-    return Track(**{name: row[name] for name in TRACK_FIELDS})
+    return Track(**{name: row[name] for name in TRACK_FIELDS}, **{name: row.get(name) for name in EVIDENCE_FIELDS})
 
 
 def no_decision(carried: Sequence[tuple[int, str, Track]], reason: str, cfg: Config) -> list[Outcome]:
