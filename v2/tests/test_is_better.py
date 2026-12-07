@@ -901,7 +901,7 @@ def test_convert_preview_reads_only_and_shows_the_carried_entries(tmp_path, caps
         c = next(c for c in state.carried if c.first_round_id == row["first_round_id"])
         assert row["wald_score"] == c.score and row["m_plus"] == pytest.approx(mixture_plus(row["sum_wd"], row["sum_w"], 0.005))
         assert row["now"].startswith(("carries", "at the", "over the", "would restart"))
-    assert "early drop edge below 0.25 pp after 2 rounds" in out and "max_rounds 4" in out and "alpha 0.292" in out, "the go-live defaults: limit 4, early drop after 2 rounds"
+    assert "early drop edge below 0.25 pp after 1 round" in out and "max_rounds 4" in out and "alpha 0.314" in out, "the go-live defaults: limit 4, early drop after its first round"
 
 
 def test_convert_preview_says_what_the_limit_and_the_early_drop_would_do():
@@ -939,7 +939,146 @@ def test_monte_carlo_go_live_bands():
     assert mix["null crowns per null entry"] <= 0.015 and abs(mix["null crowns per null entry"] - wald["null crowns per null entry"]) <= 0.006
     assert 2.0 <= mix["mean rounds to crown at mu=1.0 (k at the crown)"] <= 4.0
     assert mix["mean rounds a planted mu=0 entry plays before it leaves"] <= 4.0
-    assert 3.3 <= mix["mean carried seats"] <= 4.0
+    assert 2.5 <= mix["mean carried seats"] <= 4.0
     reasons = mix["drops per 100 rounds by reason"]
     assert set(reasons) <= {"the drop bound", "the early drop", "the round limit", "the carry cap"}
     assert reasons["the early drop"] > reasons["the round limit"] > 0
+
+
+# ------------------------------------------------------------------ the 2026-12-07 go-live: early drop after round 1
+
+
+K1 = dataclasses.replace(FUT, alpha=0.314, futility_rounds=1)
+K1_PARAMS = {"sprt_test": "mixture", "sprt_alpha": 0.314, "sprt_tau": 0.005, "sprt_max_rounds": 4,
+             "sprt_futility_rounds": 1, "sprt_futility_edge": 0.0025}
+K1_HASH = "83a63befdde998a7a3752e6310d9a7dea88749e7dc790c570b315d8695f9c36d"
+EARLY_DROP_ROUND_1_CHANGELOG = (
+    "2026-12-07: Early drop after round 1. An entry whose weighted edge is still below the early-drop cutoff after its first "
+    "round is dropped then, instead of after 2 rounds. A crown still needs at least 2 rounds, each entry still gets at most 4 "
+    "rounds, and the crown bound is retuned so the false-crown rate still matches the previous rule."
+)
+
+
+def test_round_one_early_drop_cutoff_and_round_two_crown():
+    assert K1.crown_bound == pytest.approx(1.15836, abs=1e-5)
+    out = settle([seat(0, 0.00249)], K1)[0]
+    assert out.status == DROPPED and out.track.rounds == 1
+    assert out.reason == "dropped: running edge 0.25 pp is below the early-drop cutoff 0.25 pp after 1 round"
+    out = settle([seat(0, 0.0025)], K1)[0]
+    assert out.status == CARRIED and out.track.edge == pytest.approx(0.0025)
+    huge = settle([seat(0, 0.04)], dataclasses.replace(K1, shared_sd=0.0))[0]
+    assert huge.track.plus(K1) >= K1.crown_bound and huge.status == CARRIED and huge.track.rounds == 1
+    assert "1 of 2 rounds" in huge.reason
+    crown = settle([seat(0, 0.0025, huge.track)], dataclasses.replace(K1, shared_sd=0.0))[0]
+    assert crown.status == CROWNED and crown.track.rounds == 2
+    assert "after 2 rounds" in crown.reason
+    assert settle([seat(0, 0.004, Track(rounds=2))], K1)[0].reason.endswith("after 3 rounds")
+
+
+def test_round_one_crown_beats_the_early_drop_and_the_round_four_limit_remains():
+    cfg = dataclasses.replace(K1, shared_sd=0.0)
+    first = settle([seat(0, 0.0015, se=0.0005)], FUT0)[0]
+    assert first.track.edge < cfg.futility_edge and first.status == CARRIED
+    crown = settle([seat(0, 0.0015, first.track, se=0.0005)], cfg)[0]
+    assert crown.track.edge < cfg.futility_edge and crown.status == CROWNED and crown.track.rounds == 2
+    track = Track()
+    for k in (1, 2, 3, 4):
+        out = settle([seat(0, 0.004, track)], K1)[0]
+        assert out.track.plus(K1) < K1.crown_bound
+        assert out.status == (DROPPED if k == 4 else CARRIED)
+        track = out.track
+    assert out.reason == "dropped: reached the round limit"
+
+
+def test_a_carried_entry_at_the_switch_is_dropped_at_its_next_round():
+    w, _ = sprt.evidence_step(0.0, 0.01, K1)
+    carried = ev(2 * w * 0.00249, w, 1)
+    switched = settle([seat(0, 0.0, carried)], K1)[0]
+    assert switched.status == DROPPED and switched.track.rounds == 2
+    assert "early-drop cutoff" in switched.reason and switched.reason.endswith("after 2 rounds")
+
+
+def test_the_go_live_switch_settles_nothing_and_is_refused_during_a_crown(tmp_path):
+    world = world_of(tmp_path, publish=False)
+    set_params(world, sprt_alpha=0.08, sprt_delta1=0.02, sprt_shared_sd=0.006)
+    set_params(world, **GO_LIVE)
+    world.register(1, 0.01)
+    world.register(2, 0.01)
+    before = world.round()
+    assert not world.controller.state.kings and before.outcome == NULL
+    state = (world.controller.state.carried, world.controller.state.rounds, world.controller.state.kings, world.controller.state.head)
+    set_params(world, sprt_alpha=0.314, sprt_futility_rounds=1)
+    assert (world.controller.state.carried, world.controller.state.rounds, world.controller.state.kings,
+            world.controller.state.head) == state
+    assert world.controller.params.sprt_config() == dataclasses.replace(K1, delta1=0.02)
+    assert world.reopen().state.carried == world.controller.state.carried
+    change = dataclasses.replace(world.controller.params, sprt_alpha=0.292, sprt_futility_rounds=2)
+    world.controller.open_round(world.clock(), "sim-open")
+    with pytest.raises(V2Error, match="open|between rounds"):
+        world.controller.set_params(change, world.clock())
+    world.controller.state.round = None
+    world.controller.state.pending_king = object()
+    try:
+        with pytest.raises(V2Error, match="pending"):
+            world.controller.set_params(change, world.clock())
+    finally:
+        world.controller.state.pending_king = None
+
+
+def test_k1_params_hash_is_the_same_from_both_decoders():
+    raw = live() | K1_PARAMS
+    stored, public = Params.from_dict(raw), Params.from_public_dict(raw)
+    print(f"early-drop-after-round-1 params hash: {K1_HASH}")
+    assert stored.params_hash == public.params_hash == K1_HASH
+    assert stored.sprt_config() == K1
+
+
+def test_futility_two_publish_is_byte_identical_to_the_is_better_baseline(tmp_path):
+    """Fixtures rendered by ea20b1f0 from this snapshot, before this text-only patch."""
+    from sn120_v2.publisher import render
+
+    snap = json.loads(baseline_bytes("published-futility-2-snapshot.json"))
+    assert Params.from_dict(snap["params"]).params_hash == GO_LIVE_HASH
+    llms, mining = render(snap, "https://files.example", "")
+    assert mining == baseline_bytes("published-futility-2.mining.json")
+    assert llms == baseline_bytes("published-futility-2.llms.txt")
+
+
+def baseline_bytes(name: str) -> bytes:
+    return (V2 / "tests" / "fixtures" / name).read_bytes()
+
+
+def test_round_one_changelog_is_gated_and_all_new_text_is_utc_only(tmp_path):
+    from sn120_v2.publisher import EARLY_DROP_ROUND_1_CHANGELOG as actual, mixture_rule_lines
+
+    assert actual[0] == EARLY_DROP_ROUND_1_CHANGELOG
+    old, new = Params.from_dict(live() | GO_LIVE), Params.from_dict(live() | K1_PARAMS)
+    assert rule_changelog(old)[-1] == IS_BETTER_CHANGELOG[0]
+    assert actual[0] not in rule_changelog(old)
+    assert rule_changelog(new)[-2:] == (IS_BETTER_CHANGELOG[0], actual[0])
+    assert actual[0] not in rule_changelog(Params.from_dict(live() | {"sprt_test": "mixture"}))
+    flat = " ".join(" ".join(mixture_rule_lines(new)).split())
+    assert "ln(1 / alpha) = 1.158" in flat
+    assert "after `sprt_futility_rounds` = 1 round" in flat
+    assert "1 rounds" not in flat and "after 1 rounds" not in flat
+    assert sprt.rule_text(K1).endswith("after 1 round")
+    assert "after 2 rounds" in sprt.rule_text(FUT)
+    assert "after 1 round" in sprt.limits_text(K1)
+    assert "at most 1 round" in sprt.limits_text(dataclasses.replace(K1, max_rounds=1, min_rounds=1))
+    assert "after at least 1 round" in sprt.step_line(0.01, 0.01, dataclasses.replace(K1, min_rounds=1))
+    assert "futility_rounds 1 round" in sprt.show_text({}, K1, "test")
+    odds = sprt.simulate(K1, 0.0, 0.01, paths=10, rounds=1)
+    assert "after 1 round" in sprt.simulate_text(K1, odds, "test")
+    for world, params in ((world_of(tmp_path / "old"), GO_LIVE),
+                          (world_of(tmp_path / "new"), K1_PARAMS)):
+        set_params(world, **params)
+        world.register(1, 0.03)
+        world.round()
+        text = world.store.get(layout.LLMS_TXT).decode()
+        flat = " ".join(text.split())
+        assert ("Early drop after round 1" in flat) == (params is K1_PARAMS)
+        import re
+        text += json.dumps(mining(world))
+        assert not re.search(r"\b(PST|PDT|EST|EDT|CST|CDT|CET|CEST|BST|JST|IST|AEST|local time)\b", text)
+        assert not re.search(r"\d\d:\d\d(:\d\d)?(\.\d+)?[+-]\d\d:?\d\d\b", text)
+        assert_pair(world)
