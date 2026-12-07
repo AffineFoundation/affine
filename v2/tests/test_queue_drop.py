@@ -49,6 +49,16 @@ def test_walk_does_not_drop_a_pair_valid_under_these_params(build):
     assert picked.skipped == ((1, 101),) and picked.dropped == (((2, 102), NOT_VALID),)
 
 
+def test_walk_and_cleanup_do_not_drop_a_sha_valid_under_other_params(build):
+    queue = build.queue(build.seat(1), build.seat(2))
+    other = "q" * 64
+    verdicts = {"hk1": bad("hk1"), "hk2": bad("hk2")}
+    picked = drop_pick(build, queue, final={"hk1", "hk2"}, judged_valid={("hk1-sha", other)}, verdicts=verdicts)
+    assert picked.skipped == ((1, 101),) and picked.dropped == (((2, 102), NOT_VALID),)
+    dropped = cleanup_drops(queue, verdicts, missing=set(), final={"hk1", "hk2"}, judged_valid={("hk1-sha", other)}, params_hash=PH)
+    assert dropped == [((2, 102), CLEAN_NOT_VALID)]
+
+
 def test_recipe_refusal_drops_but_infra_none_skips(build):
     queue = build.queue(build.seat(1), build.seat(2), build.seat(3))
 
@@ -223,3 +233,70 @@ def test_replay_refuses_leased_unknown_and_carried_seats():
         with pytest.raises(JournalCorrupt):
             apply(state, JournalRecord(seq=0, fence=1, at=1, kind=SEATS_DROPPED, prev="",
                   data={"keys": [[1, 101]], "reasons": {"1,101": MISSING}, "round_id": "r000001", "cleanup": False}))
+
+
+def test_refresh_appends_mid_round_valid_pairs_to_the_ledger(tmp_path):
+    import hashlib
+
+    from sn120_v2 import layout
+    from sn120_v2.queue_refresh import refresh
+
+    w = world(tmp_path)
+    w.register(1, 0.0)
+    state = w.controller.state
+    refresh(state=state, params=state.params or w.params, admission=w.admission, now=w.clock(), publish=False, store=w.store)
+    raw = json.loads(w.store.get(layout.QUEUE_JUDGED_VALID))
+    sha = hashlib.sha256(w.store.get(layout.miner_object("hk1"))).hexdigest()
+    ph = (state.params or w.params).params_hash
+    assert sha in raw[ph]
+
+
+def test_requeue_puts_a_dropped_seat_back_in_registration_order_and_clears_the_ban(tmp_path):
+    from sn120_v2.queue import waiting
+    from sn120_v2.state import SEATS_REQUEUED
+
+    w = world(tmp_path)
+    first = w.register(1, None)
+    w.register(2, 0.0)
+    w.controller.set_params(dataclasses.replace(w.params, queue_drop_at_turn=True), w.clock())
+    w.round()
+    assert [row["uid"] for row in w.controller.state.queue_dropped] == [1]
+    assert "hk1" in w.controller.state.served_hotkeys
+    w.controller.set_params(dataclasses.replace(w.params, queue_drop_at_turn=False), w.clock())
+    w.register(3, 0.0)
+    w.controller.requeue_seats([first], "wrongful cleanup drop", w.clock())
+    state = w.controller.state
+    seat = next(s for s in state.queue.values() if s.reg.uid == 1)
+    assert not seat.demoted and not seat.front and not seat.leased
+    assert first.key not in state.served_regs
+    assert "hk1" not in state.served_hotkeys
+    assert not any(row["uid"] == 1 for row in state.queue_dropped)
+    assert [s.reg.uid for s in waiting(state.queue)][0] == 1
+    assert load(w.root / JOURNAL_FILE).queue == state.queue
+    records = [r for r in read_journal(w.root / JOURNAL_FILE) if r.kind == SEATS_REQUEUED]
+    assert records and records[-1].data["reason"] == "wrongful cleanup drop"
+
+
+def test_requeue_refuses_an_open_round_and_an_unknown_seat(tmp_path):
+    from sn120_v2.types import Registration
+
+    w = world(tmp_path)
+    first = w.register(1, None)
+    w.register(2, 0.0)
+    w.controller.set_params(dataclasses.replace(w.params, queue_drop_at_turn=True), w.clock())
+    w.round()
+    w.controller.set_params(dataclasses.replace(w.params, queue_drop_at_turn=False), w.clock())
+    w.register(3, 0.0)
+    assert w.controller.open_round(w.clock(), "e")
+    assert w.controller.state.round is not None
+    with pytest.raises(V2Error, match="open"):
+        w.controller.requeue_seats([first], "no", w.clock())
+
+    dropped = world(tmp_path / "dropped")
+    first = dropped.register(1, None)
+    dropped.register(2, 0.0)
+    dropped.controller.set_params(dataclasses.replace(dropped.params, queue_drop_at_turn=True), dropped.clock())
+    dropped.round()
+    dropped.controller.set_params(dataclasses.replace(dropped.params, queue_drop_at_turn=False), dropped.clock())
+    with pytest.raises(V2Error, match="no drop history|not served"):
+        dropped.controller.requeue_seats([Registration(9, "hk9", 1009, 0)], "no", dropped.clock())

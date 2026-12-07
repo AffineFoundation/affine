@@ -18,6 +18,7 @@ from dataclasses import dataclass, replace
 from typing import Callable, Collection, Iterable, Mapping
 
 from .errors import InfraError, V2Error
+from .judged_valid import once_valid
 from .types import ChainSnapshot, Entry, FrozenBatch, QueueEntry, Registration, Verdict
 
 RegKey = tuple[int, int]
@@ -104,11 +105,20 @@ def select_round(
 
 def invalid_reason(hotkey: str, verdict: Verdict | None, *, missing: Collection[str], final: Collection[str],
                    judged_valid: Collection[tuple[str, str]] | None, params_hash: str, cleanup: bool = False) -> str | None:
-    """Only store-proven absence or a final, never-valid verdict drops a seat. Unknown evidence keeps its place."""
+    """Only store-proven absence or a final not-valid verdict of a never-valid sha drops a seat.
+
+    A drop of a present file needs a final not-valid verdict from this check (the
+    caller supplies the current ``params_hash`` and the verdicts of that check).
+    A sha once judged valid under any parameters hash is kept: a later hash or a
+    flaking official grade must not turn that file into a drop. Unknown evidence
+    and an unreadable ledger keep the seat's place. ``params_hash`` is accepted so
+    call sites stay explicit about the current check; once-valid is not keyed by it.
+    """
+    del params_hash
     if verdict is None:
         if hotkey in missing:
             return "cleanup at the switch: no batch file" if cleanup else "no batch file at its turn"
-    elif not verdict.valid and hotkey in final and judged_valid is not None and (verdict.batch_sha256, params_hash) not in judged_valid:
+    elif not verdict.valid and hotkey in final and judged_valid is not None and not once_valid(verdict.batch_sha256, judged_valid):
         return "cleanup at the switch: batch not valid" if cleanup else "batch not valid at its turn"
     return None
 
@@ -158,11 +168,12 @@ def squat_trim(
 
     * its hotkey is in ``missing``: the store said there is no object at this check, and the check gave no verdict; or
     * its verdict is not valid, the verdict is final (its hotkey is in ``final``: not a held transient fault, not a
-      count short of the fault tries), and the pair (``batch_sha256``, ``params_hash``) is not in ``judged_valid``.
+      count short of the fault tries), and ``batch_sha256`` was never judged valid under any parameters hash.
 
-    ``judged_valid`` is the set of pairs once judged valid; None means it could not be read, and then no not-valid
-    verdict moves a seat. A seat with no verdict that is not proven missing never moves. With no turns in the last
-    day the wait is unknown, so no seat is moved.
+    ``judged_valid`` is the set of (sha, params_hash) pairs once judged valid; a sha present under any hash is
+    enough. None means the ledger could not be read, and then no not-valid verdict moves a seat. A seat with no
+    verdict that is not proven missing never moves. With no turns in the last day the wait is unknown, so no seat
+    is moved.
     """
     if turns_last_day <= 0:
         return []
@@ -180,7 +191,7 @@ def squat_trim(
         elif verdict.valid:
             demote = False
         else:
-            demote = hotkey in final and judged_valid is not None and (verdict.batch_sha256, params_hash) not in judged_valid
+            demote = hotkey in final and judged_valid is not None and not once_valid(verdict.batch_sha256, judged_valid)
         if demote:
             moved.append(seat.reg.key)
     return moved
