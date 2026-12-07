@@ -270,6 +270,7 @@ class Params(Record):
         "anchor_hi_share", "anchor_z_veto", "anchor_min_scored", "merge_after_confirm",
         "sprt_alpha", "sprt_beta", "sprt_delta1", "sprt_shared_sd", "sprt_min_rounds", "sprt_carry_cap", "sprt_clip_z",
         "sprt_test", "sprt_tau", "sprt_max_rounds", "sprt_futility_rounds", "sprt_futility_edge",
+        "queue_drop_at_turn",
     )
 
     netuid: int = 120
@@ -441,6 +442,8 @@ class Params(Record):
     max_infra_attempts: int = 3  # no_decision outcomes before an entry is held for the operator
     squat_min_wait_s: int = 86400
     squat_age_factor: float = 2.0
+    # Definitively invalid waiting seats leave the queue when their turn comes; omitted while off.
+    queue_drop_at_turn: bool = False
     apply_retry_s: int = 300
     apply_max_attempts: int = 12
 
@@ -622,6 +625,7 @@ class Params(Record):
               "train_time_budget_s must cover max_train_token_steps / train_tokens_per_s_floor, rounded up, plus 600 seconds")
         _need(self.eval_chunk_tasks >= 1, "eval_chunk_tasks must be at least 1")
         _need(self.apply_retry_s > 0 and self.apply_max_attempts >= 1, "apply retry settings must be positive")
+        _need(type(self.queue_drop_at_turn) is bool, "queue_drop_at_turn must be true or false")
         _need(self.kings_window >= 1 and self.burn_uid >= 0, "kings_window >= 1 and burn_uid >= 0")
         _need(isinstance(self.null_prune_from_round, str) and (not self.null_prune_from_round or re.fullmatch(r"r\d{6}", self.null_prune_from_round)), "null_prune_from_round must be empty or rNNNNNN")
         _need(self.weights_cadence_s > 0, "weights_cadence_s must be positive")

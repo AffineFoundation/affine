@@ -105,7 +105,7 @@ The first copies are in this repo: `tests/data/cutover/k1.json` and `tests/data/
 
 At the start, v2 builds its queue from the chain: each registration that is not in the served lists waits, in order of registration block, then UID. Thus each paid registration gets one turn, and no registration gets two. The kings are v2's first kings, oldest first, so the first v2 weights pay the same 10 miners that v1 pays. A registration that is made after the import joins the queue when `run` reads the chain.
 
-A queued miner file is not in the import. v2 reads it in place, at the same key as v1: `private/ff/v1/miners/<hotkey>/batch.json`. Nothing is copied. A v1 file with train keys that only v1 had is invalid in v2: the hotkey keeps its place and is not charged until the miner uploads a new file.
+A queued miner file is not in the import. v2 reads it in place, at the same key as v1: `private/ff/v1/miners/<hotkey>/batch.json`. Nothing is copied. A v1 file with train keys that only v1 had is invalid in v2. While `queue_drop_at_turn=false`, the hotkey keeps its place and is not charged until the miner uploads a new file. With `queue_drop_at_turn=true`, a seat with definitive missing, invalid or current-rule-refusal evidence is permanently dropped at its turn, uncharged and without a turn; the first successful round open after activation cleans up every such unheld waiting seat once. The dropped registration and hotkey cannot re-enter. Unknown/transient evidence, held/carried/same-hotkey cases, unreadable ledgers and infrastructure failures are still passed over. This mode stops squat-trim demotions but still restores valid back seats.
 
 ## Before the mainnet bootstrap: run these again on the box
 

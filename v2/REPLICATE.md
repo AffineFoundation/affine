@@ -8,6 +8,8 @@ This document says what you need, the commands, what is the same as on the box, 
 
 Nothing here touches the subnet. The tool reads public files. It writes only below the work directory you name. It uploads nothing and holds no key.
 
+Queue admission is separate from replication. When `queue_drop_at_turn=true`, a waiting seat reached before the round cap must have a valid file and pass the current-rule freeze; definitive missing, not-valid or refusal evidence permanently drops it, uncharged and without a turn. Its registration and hotkey never re-enter. Unknown/transient evidence, unreadable ledgers and infrastructure failures remain pass-overs, as do held, carried and same-hotkey cases. One cleanup at the first successful round open after activation drops every unheld waiting seat with definitive evidence, whatever its zone or age. Squat-trim demotions stop; valid back seats are still restored. Turn order is front, normal and back, then registration block and UID. A dropped seat has no replicated round because it never enters one.
+
 ## Words used here
 
 - **Box**: the validator's GPU machine. It trains and scores every round.

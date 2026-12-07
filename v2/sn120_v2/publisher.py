@@ -305,6 +305,11 @@ IS_BETTER_CHANGELOG = (
 )
 
 
+QUEUE_DROP_CHANGELOG = (
+    "- 2026-12-07: Queue drop at turn. Seats run in registration order; when a seat's turn comes and its batch file is missing or not valid, the seat is dropped and the next seat runs. At the switch, every waiting seat without a valid file was removed once. Seats are no longer moved to the back.",
+)
+
+
 SPRT_GO_LIVE = "2026-12-05T22:21:51Z"  # the first params with ``sprt_alpha`` took effect then; earlier crowns kept the old rule
 
 
@@ -376,7 +381,8 @@ def sprt_contract(params: Params | None = None) -> dict[str, Any]:
 def rule_changelog(params: Params) -> tuple[str, ...]:
     """The rule changelog; the merge-after-confirmation and SPRT entries are listed only while that rule is on."""
     return (RULE_CHANGELOG + (MERGE_AFTER_CONFIRM_CHANGELOG if params.merge_after_confirm else ())
-            + (SPRT_CHANGELOG if params.sprt else ()) + (IS_BETTER_CHANGELOG if params.sprt_mixture else ()))
+            + (SPRT_CHANGELOG if params.sprt else ()) + (IS_BETTER_CHANGELOG if params.sprt_mixture else ())
+            + (QUEUE_DROP_CHANGELOG if params.queue_drop_at_turn else ()))
 
 
 def bound_name(params: Params) -> str:
@@ -1149,7 +1155,9 @@ def _recipe_lines(params: Params) -> list[str]:
         "- Your `train` values are published only if your batch wins. For v4, stage `train` uses the restricted key",
         "  set below; top-level `train` supplies defaults to each stage.",
         "- A file with `train` keys that only v1 had (`lr`, `kl`, `step_mult`, the knobs) is invalid. The seat is",
-        "  skipped and not charged, as with any invalid file (section 4), until the miner uploads a valid file.",
+        *(("  dropped at its turn and not charged, as with any definitively invalid file (section 4).",)
+          if params.queue_drop_at_turn else
+          ("  skipped and not charged, as with any invalid file (section 4), until the miner uploads a valid file.",)),
         "",
         "### What the trainer does with them",
         "",
@@ -1603,17 +1611,30 @@ def _state_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         "- A seat that has a valid file stored keeps its place and is never moved back. While your entry is not",
         "  evaluated, you may replace your file as often as you like (section 5): a new valid file does not change",
         "  your place.",
-        "- If your file is missing or invalid when the validator picks the entries of a round, your seat is skipped. You are not charged, and you",
-        "  keep your place, with one exception: squat-trim.",
+        *(( "- At the first successful round open after this rule is switched on, every unheld waiting seat with a file",
+            "  definitively proven missing or not valid is dropped once, regardless of its zone or age. The cleanup is",
+            "  recorded even when it drops no seat and does not repeat when the rule is switched off and on again.",
+            "- Seats run in front, normal and back zones, each ordered by registration block and then UID. Carried and",
+            "  validator-fault front seats keep their existing precedence. Upload a valid file before your seat's turn.",
+            "- When your seat's turn comes and its file is definitively missing, not valid or refused by the current",
+            "  recipe or hotkey check, the seat is dropped permanently. You are not charged and it is not counted as a",
+            "  turn; that registration and hotkey never re-enter the queue. The next seat runs. There are no demotions.",
+            "- Unknown or transient evidence, an unreadable ledger, and infrastructure freeze failures pass over the",
+            "  seat exactly as before. Held, carried and same-hotkey seats are passed over, not dropped.",
+            "- A seat at the back with a valid file returns to its normal place at the round open.",)
+          if params.queue_drop_at_turn else (
+            "- If your file is missing or invalid when the validator picks the entries of a round, your seat is skipped. You are not charged, and you",
+            "  keep your place, with one exception: squat-trim.",)),
         "- Squat-trim moves a seat to the back of the queue. It applies only when the validator picks the entries of a",
         "  round, only to a seat whose file is missing at that check or stays not valid, and only when the registration",
         "  of that seat is older than",
         f"  {show(params.squat_age_factor)} x {duration(params.squat_min_wait_s)} = {duration(params.squat_age_factor * params.squat_min_wait_s)}",
         "  (`squat_age_factor` x `squat_min_wait_s`). No seat is moved when no turn was charged in the last 24 hours.",
+        *(() if params.queue_drop_at_turn else (
         "  A seat with a valid file is never moved. A file that was once judged valid under the same params is not",
         "  trimmed for a later check that contradicts it, and a check that could not finish (a held fault) moves no",
         "  seat. The two values are parameters (section 11). The validator can change them. This text always shows",
-        "  the values that it uses.",
+        "  the values that it uses.",)),
         "- A seat at the back still gets its turn: a round takes it when it has room after the front seats and the",
         "  normal seats that have a valid file. At each round open, a seat at the back that has a valid file returns",
         "  to its normal place, by registration block.",
@@ -1625,6 +1646,8 @@ def _state_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         "  `demoted` = yes: the seat is at the back, unless `front` is also yes. `held` = yes: the seat takes no turn",
         "  until the operator releases it. `position` counts every seat ahead of you, also a seat with no valid file,",
         "  which a round skips.",
+        *(( "`dropped` lists the bounded public history of dropped seats. It gives the registration, round and reason,",
+            "not any new batch content or batch hash.",) if params.queue_drop_at_turn else ()),
     ]
 
 
@@ -1654,9 +1677,13 @@ def _file_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         "You have one private object for each hotkey. A hotkey whose queue entry is not evaluated yet keeps its queue",
         "position, and may replace its file as often as it likes until the entry is evaluated. There is no fixed",
         "window. The validator copies the latest file when a round takes the entry: that copy is",
-        "what is trained. The admission checks run again on each new file. The only rule that moves a waiting seat",
-        "back is squat-trim (section 4): it applies to a seat whose file is missing or stays not valid, never to a seat",
-        "with a valid file. The file stays private unless it wins. Then the exact file is published (section 9).",
+        "what is trained. The admission checks run again on each new file.",
+        *(( "A definitively missing or invalid file drops the seat at its turn (section 4); waiting seats are no longer",
+            "moved back. The file stays private unless it wins. Then the exact file is published (section 9).",)
+          if params.queue_drop_at_turn else (
+            "The only rule that moves a waiting seat back is squat-trim (section 4): it applies to a seat whose file is",
+            "missing or stays not valid, never to a seat with a valid file. The file stays private unless it wins. Then",
+            "the exact file is published (section 9).",)),
         "",
         "```json",
         json.dumps(example, indent=1),
