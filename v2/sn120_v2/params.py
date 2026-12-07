@@ -269,6 +269,7 @@ class Params(Record):
         "z_crown", "recite_max_share", "max_kl_tok", "anchor_n", "anchor_min_p", "anchor_min_rollouts", "anchor_hi_p",
         "anchor_hi_share", "anchor_z_veto", "anchor_min_scored", "merge_after_confirm",
         "sprt_alpha", "sprt_beta", "sprt_delta1", "sprt_shared_sd", "sprt_min_rounds", "sprt_carry_cap", "sprt_clip_z",
+        "sprt_test", "sprt_tau", "sprt_max_rounds", "sprt_futility_rounds", "sprt_futility_edge",
     )
 
     netuid: int = 120
@@ -355,6 +356,18 @@ class Params(Record):
     sprt_min_rounds: int = 2
     sprt_carry_cap: int = 4
     sprt_clip_z: float = 4.0
+    # The crown test of the SPRT mode: "wald" (the running score S above, the default) or "mixture" (the is-better
+    # test: the normal-mixture likelihood ratio of edge > 0 with a mixing prior of sd ``sprt_tau`` on the edge, crown at
+    # ln(1/sprt_alpha), dropped when the mirror statistic reaches ln(1/sprt_beta); ``sprt_delta1`` is not used there).
+    # ``sprt_max_rounds``: rounds since an entry's last restart without a crown, then it is dropped (None: no limit; both
+    # tests). ``sprt_futility_rounds`` (is-better test only): from that many rounds since the last restart on, an entry
+    # whose running edge Y / I is below ``sprt_futility_edge`` is dropped early (None: off). All five are omitted from
+    # JSON at their defaults.
+    sprt_test: str = "wald"
+    sprt_tau: float = 0.005
+    sprt_max_rounds: int | None = None
+    sprt_futility_rounds: int | None = None
+    sprt_futility_edge: float = 0.0025
     min_kl_seq: float = 0.0  # minimum mean KL(new||head) per sampled rollout; 0 = off
     min_kl_tok: float = 0.0  # minimum summed KL divided by measured completion tokens; 0 = off
     kl_rollouts: int = 128  # deterministic sample-0 subsample; capped completions included
@@ -566,6 +579,18 @@ class Params(Record):
             _need(isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value), f"{name} must be a finite number")
         for name in ("sprt_min_rounds", "sprt_carry_cap"):
             _need(type(getattr(self, name)) is int, f"{name} must be an integer")
+        _need(isinstance(self.sprt_test, str), "sprt_test must be a string")
+        _need(isinstance(self.sprt_tau, (int, float)) and not isinstance(self.sprt_tau, bool) and math.isfinite(self.sprt_tau),
+              "sprt_tau must be a finite number")
+        _need(self.sprt_max_rounds is None or type(self.sprt_max_rounds) is int, "sprt_max_rounds must be None or an integer")
+        _need(isinstance(self.sprt_futility_edge, (int, float)) and not isinstance(self.sprt_futility_edge, bool)
+              and math.isfinite(self.sprt_futility_edge), "sprt_futility_edge must be a finite number")
+        if self.sprt_futility_rounds is not None:
+            _need(type(self.sprt_futility_rounds) is int and self.sprt_futility_rounds >= 1,
+                  "sprt_futility_rounds must be None or an integer of at least 1")
+            _need(self.sprt_test == "mixture", "sprt_futility_rounds needs sprt_test mixture (the Wald test has no early drop)")
+            _need(self.sprt_max_rounds is None or self.sprt_futility_rounds <= self.sprt_max_rounds,
+                  "sprt_futility_rounds must not be above sprt_max_rounds")
         if self.sprt_alpha is not None:
             _need(isinstance(self.sprt_alpha, (int, float)) and not isinstance(self.sprt_alpha, bool) and math.isfinite(self.sprt_alpha),
                   "sprt_alpha must be None or a finite number")
@@ -580,6 +605,10 @@ class Params(Record):
             _need(self.sprt_min_rounds >= 1, "sprt_min_rounds must be at least 1")
             _need(1 <= self.sprt_carry_cap < self.batch_cap, "sprt_carry_cap must be at least 1 and below batch_cap")
             _need(self.sprt_clip_z > 0, "sprt_clip_z must be above 0")
+            _need(self.sprt_test in ("wald", "mixture"), "sprt_test must be wald or mixture")
+            _need(self.sprt_tau > 0, "sprt_tau must be above 0")
+            _need(self.sprt_max_rounds is None or self.sprt_max_rounds >= self.sprt_min_rounds,
+                  "sprt_max_rounds must be None or at least sprt_min_rounds")
         _need(self.max_output_tokens < self.max_context_tokens, "max_output_tokens must be below max_context_tokens")
         _need(self.lease_timeout_s > 0 and self.max_infra_attempts >= 1, "lease settings must be positive")
         _need(0 <= self.promote_reserve_s < self.round_time_limit_s, "promote_reserve_s must be below round_time_limit_s")
