@@ -235,20 +235,16 @@ def test_replay_refuses_leased_unknown_and_carried_seats():
                   data={"keys": [[1, 101]], "reasons": {"1,101": MISSING}, "round_id": "r000001", "cleanup": False}))
 
 
-def test_refresh_appends_mid_round_valid_pairs_to_the_ledger(tmp_path):
-    import hashlib
-
+def test_refresh_never_writes_the_judged_valid_ledger(tmp_path):
     from sn120_v2 import layout
     from sn120_v2.queue_refresh import refresh
 
     w = world(tmp_path)
     w.register(1, 0.0)
     state = w.controller.state
-    refresh(state=state, params=state.params or w.params, admission=w.admission, now=w.clock(), publish=False, store=w.store)
-    raw = json.loads(w.store.get(layout.QUEUE_JUDGED_VALID))
-    sha = hashlib.sha256(w.store.get(layout.miner_object("hk1"))).hexdigest()
-    ph = (state.params or w.params).params_hash
-    assert sha in raw[ph]
+    refresh(state=state, params=state.params or w.params, admission=w.admission, now=w.clock(), publish=False)
+    with pytest.raises(KeyError):
+        w.store.get(layout.QUEUE_JUDGED_VALID)
 
 
 def test_requeue_puts_a_dropped_seat_back_in_registration_order_and_clears_the_ban(tmp_path):

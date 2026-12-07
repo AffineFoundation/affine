@@ -50,6 +50,7 @@ from . import layout
 from .admission import SERIAL_STREAMS, STREAMS_ENV, HFTokens, LazyPool, StoreAdmission, check_batch, check_streams, pool_grader
 from .afterking import ORDER_ENV, OVERLAP, after_king
 from .canonical import file_sha256
+from .catalog_view import LiveCatalog
 from .chain import Feed, SubtensorClient
 from .controller import HeadPublish, Stack, StackContext, check_env_pin, stored_irt_snapshot
 from .envs.math_grader import GradePool
@@ -66,6 +67,7 @@ from .irt import IRTSampler
 from .params import Params, require_env
 from .publisher import StorePublisher
 from .r2 import R2Store
+from .rotation import INFO_RULES
 from .seams import ObjectStore
 from .store import get_record
 from .types import ChainSnapshot, HeadManifest
@@ -180,9 +182,14 @@ def stack(context: StackContext) -> Stack:
         check_env_pin(params)
     tokens = HeadTokens(store, context.state_dir / "tokenizer", state.manifest)
     grades = LazyPool(lambda: GradePool(workers=ADMISSION_GRADE_WORKERS, timeout_s=ADMISSION_GRADE_TIMEOUT_S))  # starts at the first file
+    # The public queue refresh judges files against the loop's catalog (base pool plus reserve), read-only and lock-free:
+    # a PoolRuntime would take the reserve ingest lock, and the base pool alone shows reserve-task files as valid.
+    admission_pool = pool_runtime if pool_runtime else pool
+    if pool_runtime is None and params.rotation_enabled and context.command in LOCK_FREE_COMMANDS:
+        admission_pool = LiveCatalog(allow_retired=params.rotation_rule in INFO_RULES)
     # One chunk is one row for each worker: a file whose rows all hang costs one time limit, not several.
     streams = check_streams()
-    admission = StoreAdmission(store, params, tokens=tokens, grader=pool_grader(pool_runtime if pool_runtime else pool, grades, chunk=ADMISSION_GRADE_WORKERS), streams=streams)
+    admission = StoreAdmission(store, params, tokens=tokens, grader=pool_grader(admission_pool, grades, chunk=ADMISSION_GRADE_WORKERS), streams=streams)
     order = after_king()
     if order == OVERLAP and mode() != CHAIN:
         raise ConfigError(f"{ORDER_ENV}={OVERLAP} needs {MODE_ENV}={CHAIN}: in the mode {mode()!r} the upload of the folded head is the wait, and this order does not move it")
