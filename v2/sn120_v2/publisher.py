@@ -307,7 +307,7 @@ IS_BETTER_CHANGELOG = (
 
 
 EARLY_DROP_ROUND_1_CHANGELOG = (
-    "2026-12-07: Early drop after round 1. An entry whose weighted edge is still below the early-drop cutoff after its first round is dropped then, instead of after 2 rounds. A crown still needs at least 2 rounds, each entry still gets at most 4 rounds, and the crown bound is retuned so the false-crown rate still matches the previous rule.",
+    "- 2026-12-07: Early drop after round 1. An entry whose weighted edge is still below the early-drop cutoff after its first round is dropped then, instead of after 2 rounds. A crown still needs at least 2 rounds, each entry still gets at most 4 rounds, and the crown bound is retuned so the false-crown rate still matches the previous rule.",
 )
 
 
