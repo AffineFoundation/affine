@@ -27,11 +27,11 @@ The only gate is model improvement. The probe no longer excludes the turn batch.
   not charged. A selection error before the cutoff falls back to the old path.
 - `trainer-v833h/`: trainer host v8.3.3h = v8.3.3g + `ff_trainer.py` (rewarded trajectories → the same
   GRPO rows; reward used as given, overlong penalty applied). Native rows are byte-identical to v8.3.3g.
-- `site/`: the new https://affine.io/llms.txt (the old one was served at /llms-legacy.txt until 2026-11-02; removed) and the dashboard JS diff (k1 tiles: mining line, queue readiness, held-out z text).
+- `site/`: the dashboard JS diff (k1 tiles: mining line, queue readiness, held-out z text) and `llms.txt`, which is no longer the free-file text: it is a copy of the v2 text rendered on 2026-12-06 from the live mining.json, already stale. The live file is https://affine.io/llms.txt.
 - `services/sidecars.diff`: gate (probe counts the turn batch from `turn_batch_counted_from_epoch`),
   k1 transparency (GREEN publishes the file, RED does not), k1 queue (preview 8, file readiness),
   training params (rule texts), mining.json publisher (`batch_file`, `old_format_cutoff`, FF-PINS).
-- Old-format cutoff: 2026-10-31 09:00 UTC = 03:00 CR (unix 1793437200), in `staged/FF.json` and mining.json.
+- Old-format cutoff: 2026-10-31 09:00 UTC (unix 1793437200), in `staged/FF.json` and mining.json.
 
 ## Operate
 
@@ -51,7 +51,7 @@ synthetic file → trainer rows), `test_r2_roundtrip.py` (sealed link → PUT/GE
 wrong key refused), `test_lifecycle_sim.py` (queue skip of invalid/missing files, legacy before the cutoff,
 FF after it, job validates with the worker's `validate_job` + `prepare`).
 
-## Fresh turns (K1-GRANTS, Jacob 2026-10-30 19:30 CR)
+## Fresh turns (K1-GRANTS, Jacob 2026-10-31 01:30 UTC)
 
 `staged/K1-GRANTS.json` (copy: `release/K1-GRANTS.json`): one fresh free-file turn for each hotkey whose turn since
 the held-out gate went live (E271+) was RED with 0 < weighted_z ≤ 1.00 (10 hotkeys; e286 with z = 1e-16 and the
@@ -66,8 +66,8 @@ held-out gate wording: `services/grants-and-gate-text.diff`. `activate_ff.sh MOD
 
 ## Legacy removal (after the cutoff)
 
-Done 2026-10-31 (Jacob 07:03 CR): branch `legacy-client-removal-20261031` (old client `subnet/cli.py`, the `affine-miner`
-entry point, client-only tests) merged into main; `legacy_off.sh MODE=apply` ran after the e352 decision (07:14 CR),
+Done 2026-10-31 (Jacob 13:03 UTC): branch `legacy-client-removal-20261031` (old client `subnet/cli.py`, the `affine-miner`
+entry point, client-only tests) merged into main; `legacy_off.sh MODE=apply` ran after the e352 decision (13:14 UTC),
 record in `RA/20261031-legacy-removal`. mining.json no longer publishes `old_format_cutoff` / `old_format_notice`
 (publisher patch + FF-PUBLIC.json texts, `legacy_removal/public-text.diff`, installed in the e354 gap). Tools and the
 staged plan for removing the legacy code from the live closure (not done; needs a signed source release):
