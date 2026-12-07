@@ -46,7 +46,7 @@ The live parameters in `mining.json.params` override this guide. Read [`docs/MIN
    unset AFFINE_PUT_URL
    ```
 
-   The PUT is `application/octet-stream`. A later upload replaces your stored file until your entry is frozen.
+   The PUT is `application/octet-stream`. A later upload replaces your stored file until your entry is frozen. When `queue_drop_at_turn=true`, upload a valid file before the seat's turn: definitive missing, invalid or current-rule-refused evidence permanently drops the seat, uncharged, and its registration and hotkey cannot re-enter. The first successful round open after the switch removes all unheld waiting seats with such evidence once; no seats are demoted in this mode. Transient or unknown evidence and held, carried or same-hotkey cases are still passed over. Turn order remains front, normal and back, then registration block and UID.
 
 6. **Interpret file verdicts by phase and timestamp.** Waiting files are checked while the validator is **IDLE (no round is open)**, and valid files are checked again when a round takes its entries. The validator does **not** read waiting files while a round is **RUNNING**. A mid-round verdict is the previous snapshot: match `batch_sha256` and `checked_at` to your bytes rather than treating it as a fresh check. The authoritative fields are `mining.json.phase`, `queue.files_checked_at`, and `queue.files.verdicts`.
 
