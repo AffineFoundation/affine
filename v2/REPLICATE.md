@@ -39,7 +39,7 @@ python v2/miner/affine_miner.py bounds --mining-json https://affine.io/mining.js
 
 ## The live crown rule: SPRT running score
 
-Live since 2026-12-05T22:21:51Z (params_hash `c5f1dacabb2e5ddbb12030d3e57b2915d9d5cfde9928773c7e5ee3450ca63bd6`). The numbers are `sprt` in https://affine.io/mining.json; `python -m sn120_v2.sprt show` prints them. Always reread them; they are params, not constants.
+Live since 2026-12-05T22:21:51Z (params_hash `c5f1dacabb2e5ddbb12030d3e57b2915d9d5cfde9928773c7e5ee3450ca63bd6`). The numbers are `sprt` in https://affine.io/mining.json; `python -m sn120_v2.sprt show` prints them. Always reread them; they are params, not constants. Which test decides is `sprt.test`: `wald` (the running score below) or `mixture` (the is-better test, chosen on 2026-12-06; see "The is-better test" below).
 
 Each entry keeps a running score S over the rounds it plays. Every round it is trained again on the current king and scored on that round's fresh tasks. With its paired delta d and standard error se against the king, one round adds
 
@@ -56,6 +56,31 @@ Two bounds from alpha = 0.08 and beta = 0.1: the upper bound A = ln((1 - beta) /
 - **Carry:** otherwise the entry carries to the next round with S and its round count kept, in one of up to `carry_cap` = 4 carried seats (of `batch_cap` = 6), highest S first. There is no limit on the rounds an entry may carry.
 - **Restart:** when an entry crowns, every other carried entry restarts at S = 0 against the new king.
 - **Weights:** crowned, still-registered kings split weight equally; a crown adds no backpay.
+
+### The is-better test (`sprt.test` = `mixture`)
+
+On 2026-12-06 the subnet owner chose to replace the running score above with the is-better test. The validator switches when its params set `sprt_test` = `mixture`; from then `sprt.test` in https://affine.io/mining.json is `mixture` and the rule changelog of llms.txt has the 2026-12-07 entry. Until then the running score above decides. Read `sprt.test`; do not assume either test.
+
+The test asks whether an entry is better than the king at all (H0: edge <= 0 against edge > 0), not whether it reaches a fixed gain. With the same paired delta d, standard error se and clipped z as above, one round adds
+
+    w  = 1 / (se^2 + shared_sd^2)                          the round's weight
+    I  = I + w                                             the sum of the weights
+    Y  = Y + w * z * se                                    the weighted sum of the clipped deltas; Y / I is their weighted average
+    a  = 1 + tau^2 * I                                     tau = `sprt_tau` (0.005, a gain of 0.5 pp)
+    M+ = ln 2 - ln(a) / 2 + tau^2 * Y^2 / (2a) + ln Phi(tau * Y / sqrt(a))     the evidence for better
+    M- = the same with -Y                                                         the evidence for worse
+
+Phi is the standard normal distribution function. M+ is the log of a normal-mixture likelihood ratio of "better than the king" against "not better"; it is valid at every round, so the validator may check it after each round. The two bounds are the crown bound ln(1 / alpha) and the drop bound ln(1 / beta); `sprt_delta1` is not used. With the values planned for the switch (`sprt_alpha` = 0.292, `sprt_beta` = 0.1, `sprt_tau` = 0.005) they are 1.231 and 2.303; mining.json has the values in force.
+
+- **Crown:** M+ >= the crown bound after at least `min_rounds` = 2 rounds. At most one crown per round: the highest M+ (ties as above). Paid at the crown; there is no confirm round.
+- **Drop:** M- >= the drop bound, and the same gate, infrastructure and carry-cap drops as above.
+- **Early drop:** `sprt_futility_rounds` and `sprt_futility_edge` (is-better test only; planned 2 and 0.0025): an entry whose running edge Y / I is still below 0.0025 (0.25 pt) after 2 rounds since its last restart is dropped early, unpaid. Unset `sprt_futility_rounds` means no early drop.
+- **Carry and restart:** as above, with I, Y and the round count kept instead of S, and carried seats ranked by M+. A crown restarts every other carried entry at I = Y = 0.
+- **Round limit:** `sprt_max_rounds` (both tests; planned 4 at the switch): each entry gets at most that many rounds of evidence since its last restart; one that reaches the limit without a crown is dropped, unpaid. Unset means no limit.
+- **Order each round:** the crown is checked first; then the drop bound and the early drop; then the round limit; then the carry cap by M+. So an entry can still crown in its 4th round, and a crown still needs at least 2 rounds.
+- **At the switch:** carried entries keep their evidence. I and Y are computed from their own rounds since their last restart.
+
+In the validator's simulation about 1.5 percent of entries with no gain crown, the same as under the running score. The odds under "What to screen for" below are for the running score.
 
 **What to screen for.** Screen for a true gain over the king of about `sprt_delta1` = +1.00 pp pass rate, judged from the pooled delta and the summed running-score steps of repeated, disjoint screens (`python -m sn120_v2.sprt step`), not from a z bar; one screen's z is not a crown. For one entry with its seat kept (`python -m sn120_v2.sprt simulate`, se 1.0-1.2 pp), a true +1.00 pp entry crowns in about 93% of runs, after about 7-9 rounds on average, and a true 0 entry in about 5%; with other entries competing for the crown and the carried seats the odds are lower (the validator's crowded-queue simulation: about 60% and about 2%).
 
