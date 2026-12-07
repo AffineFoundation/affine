@@ -48,6 +48,7 @@ class Selection:
 
     entries: tuple[Entry, ...]  # admitted seats, in turn order
     skipped: tuple[RegKey, ...]  # seats passed over with no valid file: not charged, place kept
+    dropped: tuple[tuple[RegKey, str], ...] = ()  # definitive refusal, in walk order
 
 
 def select_round(
@@ -58,6 +59,11 @@ def select_round(
     *,
     skip_hotkeys: Collection[str] = (),
     first_pos: int = 0,
+    drop_at_turn: bool = False,
+    missing: Collection[str] = frozenset(),
+    final: Collection[str] = frozenset(),
+    judged_valid: Collection[tuple[str, str]] | None = None,
+    params_hash: str = "",
 ) -> Selection:
     """Walk the queue and admit up to ``cap`` seats that have a valid frozen file.
 
@@ -70,6 +76,7 @@ def select_round(
     """
     entries: list[Entry] = []
     skipped: list[RegKey] = []
+    dropped: list[tuple[RegKey, str]] = []
     hotkeys: set[str] = set(skip_hotkeys)
     for seat in waiting(queue):
         if len(entries) >= cap:
@@ -79,12 +86,47 @@ def select_round(
             continue
         verdict = verdicts.get(reg.hotkey)
         batch = freeze(reg) if verdict is not None and verdict.valid else None
+        refused = False
+        if drop_at_turn and isinstance(batch, tuple):
+            batch, refused = batch
         if batch is None:
-            skipped.append(reg.key)
+            reason = invalid_reason(reg.hotkey, verdict, missing=missing, final=final,
+                                    judged_valid=judged_valid, params_hash=params_hash) if drop_at_turn else None
+            if refused:
+                reason = "batch refused at its turn"
+            if reason is None:
+                skipped.append(reg.key)
+            else:
+                dropped.append((reg.key, reason))
             continue
         entries.append(Entry(queue_pos=first_pos + len(entries), reg=reg, batch=batch))
         hotkeys.add(reg.hotkey)
-    return Selection(tuple(entries), tuple(skipped))
+    return Selection(tuple(entries), tuple(skipped), tuple(dropped))
+
+
+def invalid_reason(hotkey: str, verdict: Verdict | None, *, missing: Collection[str], final: Collection[str],
+                   judged_valid: Collection[tuple[str, str]] | None, params_hash: str, cleanup: bool = False) -> str | None:
+    """Only store-proven absence or a final, never-valid verdict drops a seat. Unknown evidence keeps its place."""
+    if verdict is None:
+        if hotkey in missing:
+            return "cleanup at the switch: no batch file" if cleanup else "no batch file at its turn"
+    elif not verdict.valid and hotkey in final and judged_valid is not None and (verdict.batch_sha256, params_hash) not in judged_valid:
+        return "cleanup at the switch: batch not valid" if cleanup else "batch not valid at its turn"
+    return None
+
+
+def cleanup_drops(queue: Queue, verdicts: Mapping[str, Verdict], *, missing: Collection[str], final: Collection[str],
+                  judged_valid: Collection[tuple[str, str]] | None, params_hash: str) -> list[tuple[RegKey, str]]:
+    """The one switch cleanup: unheld waiting seats proven absent or not valid, in turn order, with no age cut."""
+    out = []
+    for seat in waiting(queue):
+        if seat.held:
+            continue
+        reason = invalid_reason(seat.reg.hotkey, verdicts.get(seat.reg.hotkey), missing=missing, final=final,
+                                judged_valid=judged_valid, params_hash=params_hash, cleanup=True)
+        if reason is not None:
+            out.append((seat.reg.key, reason))
+    return out
 
 
 def split_among_boxes(entries: tuple[Entry, ...], boxes: int) -> list[tuple[Entry, ...]]:

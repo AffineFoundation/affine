@@ -37,6 +37,7 @@ SEATS_DEMOTED = "seats_demoted"
 SEAT_RELEASED = "seat_released"
 SEATS_FRONTED = "seats_fronted"
 SEATS_RESTORED = "seats_restored"  # seats at the back with a valid file at a round open return to normal
+SEATS_DROPPED = "seats_dropped"  # definitive no-file/not-valid evidence at a seat's turn
 ROUND_OPENED = "round_opened"
 LEASE_FAILED = "lease_failed"
 ROUND_SETTLED = "round_settled"
@@ -135,6 +136,8 @@ class State:
     queue: dict[RegKey, QueueEntry] = field(default_factory=dict)  # seats that have not had their turn
     served_regs: set[RegKey] = field(default_factory=set)
     served_hotkeys: set[str] = field(default_factory=set)
+    queue_cleanup_done: bool = False
+    queue_dropped: list[dict[str, Any]] = field(default_factory=list)  # public drop history, newest last; capped at 500
     kings: list[King] = field(default_factory=list)  # confirmed payout winners, oldest first; pending crowns are never here
     pending_king: PendingKing | None = None  # one installed crown awaiting the next round's fresh paired comparison
     # Judged-null round ids, oldest first. Unlike rounds, this payout history is never trimmed by HISTORY.
@@ -210,6 +213,9 @@ def _params_set(state: State, data: dict, at: int) -> None:
     old = state.params
     was_on = old is not None and old.sprt
     state.params = Params.from_dict(data["params"])
+    if state.params.queue_drop_at_turn != (old is not None and old.queue_drop_at_turn):
+        _need(state.round is None, "the queue drop mode is turned on or off between rounds only")
+        _need(state.pending_king is None, "the queue drop mode cannot change while a crown is pending")
     if state.params.sprt != was_on:
         _need(state.round is None, "the SPRT mode is turned on or off between rounds only")
         _need(not state.params.sprt or state.pending_king is None, "the SPRT mode was turned on while a crown is pending")
@@ -297,6 +303,28 @@ def _seats_restored(state: State, data: dict, at: int) -> None:
         _need(not state.queue[key].front, f"a restored seat is at the front: {key}")
         _edit(state, key, demoted=False)
         state.demote_on_arrival.discard(key)
+
+
+def _seats_dropped(state: State, data: dict, at: int) -> None:
+    """Definitively invalid seats are served, not charged and not counted as turns; they never enter again."""
+    _need(state.round is None and state.params is not None and state.params.queue_drop_at_turn, "queue seats are dropped at an open only")
+    keys = _keys(data["keys"])
+    reasons, carried = data["reasons"], {c.reg.key for c in state.carried}
+    _need(set(reasons) == {f"{uid},{block}" for uid, block in keys}, "drop reasons do not name exactly the dropped seats")
+    for key in keys:
+        _need(key in state.queue, f"a dropped seat is not in the queue: {key}")
+        _need(not state.queue[key].leased, f"a leased seat was dropped: {key}")
+        _need(key not in carried, f"a carried entry's seat was dropped: {key}")
+        seat = state.queue.pop(key)
+        state.served_regs.add(key)
+        state.served_hotkeys.add(seat.reg.hotkey)
+        state.demote_on_arrival.discard(key)
+        state.front_on_arrival.discard(key)
+        state.queue_dropped.append({"uid": seat.reg.uid, "hotkey": seat.reg.hotkey, "registration_block": key[1],
+                                    "round_id": data["round_id"], "reason": reasons[f"{key[0]},{key[1]}"],
+                                    "cleanup": bool(data["cleanup"]), "at": at})
+    state.queue_dropped = state.queue_dropped[-500:]
+    state.queue_cleanup_done = state.queue_cleanup_done or bool(data["cleanup"])
 
 
 def _round_opened(state: State, data: dict, at: int) -> None:
@@ -755,6 +783,7 @@ HANDLERS: dict[str, Callable[[State, dict, int], None]] = {
     SEAT_RELEASED: _seat_released,
     SEATS_FRONTED: _seats_fronted,
     SEATS_RESTORED: _seats_restored,
+    SEATS_DROPPED: _seats_dropped,
     ROUND_OPENED: _round_opened,
     LEASE_FAILED: _lease_failed,
     ROUND_SETTLED: _round_settled,

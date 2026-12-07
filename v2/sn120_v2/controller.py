@@ -52,7 +52,7 @@ from .payout import payees
 from .public import phase as public_phase
 from .public import last_round_view, public_text, round_report, snapshot, winner_stats
 from .recite import PoolIndex, fail_reason as recite_fail_reason, measure_batch
-from .queue import SyncPlan, plan_sync, restore_valid, select_round, split_among_boxes, squat_trim, waiting
+from .queue import SyncPlan, cleanup_drops, plan_sync, restore_valid, select_round, split_among_boxes, squat_trim, waiting
 from .sampling import make_round_seed, train_seed
 from .seams import Admission, Folder, ObjectStore, Publisher, RoundRunner, TaskSampler
 from .state import (
@@ -75,6 +75,7 @@ from .state import (
     ROUND_SETTLED,
     SEAT_RELEASED,
     SEATS_DEMOTED,
+    SEATS_DROPPED,
     SEATS_FRONTED,
     SEATS_RESTORED,
     SPRT_DROPPED,
@@ -398,6 +399,11 @@ class Controller:
             if self.state.pending_king is not None:
                 raise V2Error("the SPRT test, tau, alpha, beta or round limit cannot change while a crown is pending; wait "
                               "for a round close that leaves no pending crown")
+        if params.queue_drop_at_turn != self.params.queue_drop_at_turn:
+            if record is not None:
+                raise V2Error("the queue drop mode is turned on or off between rounds only")
+            if self.state.pending_king is not None:
+                raise V2Error("the queue drop mode cannot change while a crown is pending; wait for a round close that leaves no pending crown")
         self._log(PARAMS_SET, {"params": params.to_dict()}, now)
         # set-params runs in its own process, but a controller may also keep
         # running (the loop uses this method between rounds). Keep its live
@@ -699,12 +705,12 @@ class Controller:
         except BatchRejected as exc:
             refused = f"the recipe step: {' '.join(str(exc).split())}"
         if not refused:
-            return batch
+            return (batch, False) if self.params.queue_drop_at_turn else batch
         read = f"{batch.batch_sha256[:SHA_SHOWN]} valid, then refused by {refused}"
         checked = self._verdicts.get(reg.hotkey)
         same = checked.batch_sha256 == batch.batch_sha256 if checked is not None and checked.batch_sha256 else None
         print(freeze_log(reg.uid, round_id, verdict_note(checked), read, same), file=sys.stderr, flush=True)
-        return None
+        return (None, True) if self.params.queue_drop_at_turn else None
 
     def check_files(self, now: int) -> Mapping[str, Verdict]:
         """Admission's verdict on the stored file of every waiting seat, kept for the public snapshot.
@@ -759,7 +765,7 @@ class Controller:
         started = time.monotonic()
         with timed("open: the check of the waiting files"):
             verdicts = self.check_files(now)
-        moved = squat_trim(state.queue, verdicts, now, state.turns_last_day(now), params.squat_min_wait_s, params.squat_age_factor,
+        moved = [] if params.queue_drop_at_turn else squat_trim(state.queue, verdicts, now, state.turns_last_day(now), params.squat_min_wait_s, params.squat_age_factor,
                            missing=self._missing, final=self._final, judged_valid=self._judged_valid, params_hash=params.params_hash)
         restored = restore_valid(state.queue, verdicts)
         if set(moved) & set(restored):
@@ -769,11 +775,32 @@ class Controller:
         if restored:
             self._log(SEATS_RESTORED, {"keys": [list(key) for key in restored], "reason": "valid file at the open check"}, now)
         round_id = f"r{state.round_seq + 1:06d}"
+        cleanup = (cleanup_drops(state.queue, verdicts, missing=self._missing, final=self._final, judged_valid=self._judged_valid,
+                                params_hash=params.params_hash) if params.queue_drop_at_turn and not state.queue_cleanup_done else [])
         # SPRT: carried entries take the first seats, highest score first; the queue fills the rest exactly as before.
         carried = self._admit_carried(round_id, now) if params.sprt else ()
         seats = [Entry(pos, c.reg, c.batch) for pos, c in enumerate(carried)]
         picked = select_round(state.queue, verdicts, lambda reg: self._freeze(reg, round_id), params.batch_cap - len(seats),
-                              **({"skip_hotkeys": {c.hotkey for c in carried}, "first_pos": len(seats)} if params.sprt else {}))
+                              **({"skip_hotkeys": {c.hotkey for c in carried}, "first_pos": len(seats)} if params.sprt else {}),
+                              **({"drop_at_turn": True, "missing": self._missing, "final": self._final,
+                                  "judged_valid": self._judged_valid, "params_hash": params.params_hash} if params.queue_drop_at_turn else {}))
+        pending_cleanup, pending_walk = [], []
+        if params.queue_drop_at_turn:
+            # No state is changed by selection or cleanup until a round is definitely written.
+            pending_cleanup = [row for row in cleanup if row[0] not in {c.reg.key for c in carried}]
+            cleanup_keys = {key for key, _ in cleanup}
+            pending_walk = [row for row in picked.dropped if row[0] not in cleanup_keys]
+        def journal_drops() -> None:
+            if not params.queue_drop_at_turn:
+                return
+            for rows, flag in ((pending_cleanup, True), (pending_walk, False)):
+                if flag and state.queue_cleanup_done:
+                    continue
+                if not flag and not rows:
+                    continue
+                self._log(SEATS_DROPPED, {"keys": [list(key) for key, _ in rows],
+                                          "reasons": {f"{key[0]},{key[1]}": reason for key, reason in rows},
+                                          "round_id": round_id, "cleanup": flag}, now)
         self._waiting_for_seats = len(seats) + len(picked.entries) < params.n_min_start
         if len(seats) + len(picked.entries) < params.n_min_start:
             return []
@@ -799,8 +826,9 @@ class Controller:
                                      now, (), picked.skipped, decision, duplicate_decisions=tuple(duplicate_rows),
                                      duplicate_clusters=tuple(duplicate_clusters), first_seen=first_seen,
                                      parent=parent, excluded_training_prompts=len(excluded), **self._sprt_open(params))
-                self._log(ROUND_OPENED, {"round": record.to_dict()}, now)
                 self._close(NULL, [], now)
+                journal_drops()
+                self._log(ROUND_OPENED, {"round": record.to_dict()}, now)
                 return []
             return []
         if callable(entropy):
@@ -845,6 +873,7 @@ class Controller:
         data = {"round": record.to_dict()}
         if rotation is not None:
             data["rotation"] = rotation
+        journal_drops()
         self._log(ROUND_OPENED, data, now)
         log_time(f"open: round {round_id} is open, {len(picked.entries)} seats. From the file check to here", started)
         self._after(f"open: the public files of round {round_id}", self._publish, now, PUBLISH)

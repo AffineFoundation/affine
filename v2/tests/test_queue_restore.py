@@ -227,7 +227,7 @@ SPRT_FIELDS = {"carried": [], "sprt_pending_drops": [], "sprt_alpha": None, "spr
                "sprt_min_rounds": 2, "sprt_carry_cap": 4, "sprt_clip_z": 4.0, "sprt": False, "sprt_dropped": (), "sprt_settled": None,
                "sprt_test": "wald", "sprt_tau": 0.005, "sprt_max_rounds": None, "sprt_futility_rounds": None,
                "sprt_futility_edge": 0.0025, "sprt_mixture_tau": None, "sprt_evidence": {},
-               "sum_w": None, "sum_wd": None}
+               "sum_w": None, "sum_wd": None, "queue_cleanup_done": False, "queue_dropped": []}
 
 
 def sprt_default(owner, name: str) -> bool:

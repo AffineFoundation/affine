@@ -420,6 +420,9 @@ def snapshot(
             "line": line,
             "pending": pending_registrations(state, chain, params),
             "files": files_view(waiting(state.queue), verdicts, files_checked_at, params.batch_cap),
+            **({"drop_at_turn": True,
+                "dropped": [{key: row[key] for key in ("uid", "hotkey", "registration_block", "round_id", "reason", "cleanup")}
+                            for row in reversed(state.queue_dropped[-100:])]} if params.queue_drop_at_turn else {}),
         },
         "kings": [king.to_dict() for king in payees(state.kings, params.kings_window)],
         "paid_kings": [{"uid": king.uid, "round_id": king.round_id} for king in paid_set(state.kings, state.null_rounds, params)],
