@@ -276,9 +276,13 @@ def _futile(track: Track, cfg: Config) -> bool:
     return cfg.futility_rounds is not None and track.rounds >= cfg.futility_rounds and track.edge < cfg.futility_edge
 
 
+def after_rounds(n: int, least: bool = False) -> str:
+    return f"after {'at least ' if least else ''}{n} round{'' if n == 1 else 's'}"
+
+
 def early_drop_reason(track: Track, cfg: Config) -> str:
     return (f"dropped: running edge {100 * track.edge:.2f} pp is below the early-drop cutoff {100 * cfg.futility_edge:.2f} pp "
-            f"after {track.rounds} rounds")
+            f"{after_rounds(track.rounds)}")
 
 
 def _keep(alive: list, crown, out: dict[int, Outcome], cfg: Config, before_crown) -> None:
@@ -289,7 +293,7 @@ def _keep(alive: list, crown, out: dict[int, Outcome], cfg: Config, before_crown
             out[seat.pos] = Outcome(seat.pos, DROPPED, f"dropped: {OVER_CAP}", track)
         elif crown is not None:
             out[seat.pos] = Outcome(seat.pos, RESTARTED, f"restarted against the new king ({before_crown(track)} "
-                                    f"after {track.rounds} rounds before the crown)", Track())
+                                    f"{after_rounds(track.rounds)} before the crown)", Track())
         else:
             out[seat.pos] = Outcome(seat.pos, CARRIED, reason, track)
 
@@ -311,7 +315,7 @@ def settle(seats: Sequence[Seat], cfg: Config) -> list[Outcome]:
     if crown is not None:
         seat, track = crown
         out[seat.pos] = Outcome(seat.pos, CROWNED, f"crowned: running score {track.score:.4f} reached the upper bound "
-                                f"{upper:.4f} after {track.rounds} rounds", track)
+                                f"{upper:.4f} {after_rounds(track.rounds)}", track)
     for seat, track in scored.values():
         if crown is not None and seat.pos == crown[0].pos:
             continue
@@ -321,10 +325,10 @@ def settle(seats: Sequence[Seat], cfg: Config) -> list[Outcome]:
             out[seat.pos] = Outcome(seat.pos, DROPPED, f"dropped: {ROUND_LIMIT}", track)
         elif track.score >= upper:
             alive.append((seat, track, f"carried: running score {track.score:.4f} is at the upper bound but "
-                                       f"{track.rounds} of {cfg.min_rounds} rounds" if track.rounds < cfg.min_rounds else
+                                       f"{track.rounds} of {cfg.min_rounds} round{'s' if cfg.min_rounds != 1 else ''}" if track.rounds < cfg.min_rounds else
                                        f"carried: running score {track.score:.4f}; another entry crowned with a higher score"))
         else:
-            alive.append((seat, track, f"carried: running score {track.score:.4f} after {track.rounds} rounds"))
+            alive.append((seat, track, f"carried: running score {track.score:.4f} {after_rounds(track.rounds)}"))
     _keep(alive, crown, out, cfg, lambda track: f"running score {track.score:.4f}")
     return [out[pos] for pos in sorted(out)]
 
@@ -343,7 +347,7 @@ def _settle_mixture(seats: Sequence[Seat], cfg: Config) -> list[Outcome]:
     if crown is not None:
         seat, track = crown
         out[seat.pos] = Outcome(seat.pos, CROWNED, f"crowned: evidence for better {plus[seat.pos]:.4f} reached the crown "
-                                f"bound {crown_at:.4f} after {track.rounds} rounds", track)
+                                f"bound {crown_at:.4f} {after_rounds(track.rounds)}", track)
     for seat, track in scored.values():
         if crown is not None and seat.pos == crown[0].pos:
             continue
@@ -356,10 +360,10 @@ def _settle_mixture(seats: Sequence[Seat], cfg: Config) -> list[Outcome]:
             out[seat.pos] = Outcome(seat.pos, DROPPED, f"dropped: {ROUND_LIMIT}", track)
         elif up >= crown_at:
             alive.append((seat, track, f"carried: evidence for better {up:.4f} is at the crown bound but "
-                                       f"{track.rounds} of {cfg.min_rounds} rounds" if track.rounds < cfg.min_rounds else
+                                       f"{track.rounds} of {cfg.min_rounds} round{'s' if cfg.min_rounds != 1 else ''}" if track.rounds < cfg.min_rounds else
                                        f"carried: evidence for better {up:.4f}; another entry crowned with more evidence"))
         else:
-            alive.append((seat, track, f"carried: evidence for better {up:.4f}, for worse {down:.4f} after {track.rounds} rounds"))
+            alive.append((seat, track, f"carried: evidence for better {up:.4f}, for worse {down:.4f} {after_rounds(track.rounds)}"))
     _keep(alive, crown, out, cfg, lambda track: f"evidence for better {track.plus(cfg):.4f}")
     return [out[pos] for pos in sorted(out)]
 
@@ -480,10 +484,10 @@ def limits_text(cfg: Config) -> str:
     """The round limit and the early drop of the is-better test, in words (empty when neither is set)."""
     text = ""
     if cfg.max_rounds is not None:
-        text += f" Each entry gets at most {cfg.max_rounds} rounds of evidence (rounds since its last restart)."
+        text += f" Each entry gets at most {cfg.max_rounds} round{'s' if cfg.max_rounds != 1 else ''} of evidence (rounds since its last restart)."
     if cfg.futility_rounds is not None:
-        text += (f" An entry whose weighted running edge is still below {100 * cfg.futility_edge:.2f} pp after "
-                 f"{cfg.futility_rounds} rounds is dropped early.")
+        text += (f" An entry whose weighted running edge is still below {100 * cfg.futility_edge:.2f} pp "
+                 f"{after_rounds(cfg.futility_rounds)} is dropped early.")
     return text
 
 
@@ -509,9 +513,9 @@ def step_line(d: float, se: float, cfg: Config) -> str:
         return (f"Is-better step this round: I += {w:.1f}, Y += {wd:+.2f} ({shown}, clipped delta {100 * wd / w:.2f} pp, "
                 f"d {100 * d:.2f} pp, se {100 * se:.2f} pp); one round alone: evidence for better {mixture_plus(wd, w, cfg.tau):+.3f}, "
                 f"for worse {mixture_minus(wd, w, cfg.tau):+.3f}. A crown needs the evidence for better to reach the crown bound "
-                f"{cfg.crown_bound:.3f} after at least {cfg.min_rounds} rounds; one round's step is not a crown")
+                f"{cfg.crown_bound:.3f} {after_rounds(cfg.min_rounds, True)}; one round's step is not a crown")
     return (f"SPRT step this round: {llr_step(d, se, cfg):+.2f} ({shown}, d {100 * d:.2f} pp, se {100 * se:.2f} pp); a crown needs "
-            f"the running score to reach A = {cfg.upper:.2f} after at least {cfg.min_rounds} rounds; one round's step is not a crown")
+            f"the running score to reach A = {cfg.upper:.2f} {after_rounds(cfg.min_rounds, True)}; one round's step is not a crown")
 
 
 DROP_KINDS = (("drop bound", "the drop bound"), ("lower bound", "the lower bound"), ("early-drop", "the early drop"),
@@ -597,7 +601,7 @@ def rule_text(cfg: Config) -> str:
         return (f"is-better test: alpha {cfg.alpha:g}, beta {cfg.beta:g}, tau {cfg.tau:g} ({pp(cfg.tau)}), shared_sd {cfg.shared_sd:g}, "
                 f"crown bound {cfg.crown_bound:.4f}, drop bound {cfg.drop_bound:.4f}, min_rounds {cfg.min_rounds}, "
                 f"carry_cap {cfg.carry_cap}, clip_z {cfg.clip_z:g}, max_rounds {'none' if cfg.max_rounds is None else cfg.max_rounds}, "
-                f"early drop {'none' if cfg.futility_rounds is None else f'edge below {100 * cfg.futility_edge:.2f} pp after {cfg.futility_rounds} rounds'}")
+                f"early drop {'none' if cfg.futility_rounds is None else f'edge below {100 * cfg.futility_edge:.2f} pp {after_rounds(cfg.futility_rounds)}'}")
     return (f"alpha {cfg.alpha:g}, beta {cfg.beta:g}, delta1 {cfg.delta1:g} ({pp(cfg.delta1)}), shared_sd {cfg.shared_sd:g}, "
             f"A {cfg.upper:.4f}, B {cfg.lower:.4f}, min_rounds {cfg.min_rounds}, carry_cap {cfg.carry_cap}, clip_z {cfg.clip_z:g}")
 
@@ -615,7 +619,7 @@ def simulate_text(cfg: Config, result: dict, source: str) -> str:
         f"P(crown)                         {result['p_crown']:.4f}  (Monte Carlo error +- {result['mc_se']:.4f})",
         f"P(drop)                          {result['p_drop']:.4f}"
         + (f"  ({', '.join(f'{name} {p:.4f}' for name, p in result['p_drop_by_reason'].items())})" if result.get("p_drop_by_reason") else ""),
-        f"P(still carried after {result['max_rounds']} rounds) {result['p_carried']:.4f}",
+        f"P(still carried {after_rounds(result['max_rounds'])}) {result['p_carried']:.4f}",
         f"expected rounds to a decision    {fmt(result['rounds_to_decision'])}",
         f"expected rounds to crown | crown {fmt(result['rounds_to_crown'])}",
         "",
@@ -626,7 +630,7 @@ def simulate_text(cfg: Config, result: dict, source: str) -> str:
         lines.append(f"{row['round']:>5}  {row['p_crown']:>13.4f}  {row['p_drop']:>12.4f}  {row['p_carried']:>18.4f}  "
                      f"{row['cum_crown']:>12.4f}  {row['cum_drop']:>11.4f}")
     if len(shown) < len(result["table"]):
-        lines.append(f"  ... rounds {len(shown) + 1}-{result['max_rounds']} not shown (P(carried after {len(shown)}) = "
+        lines.append(f"  ... rounds {len(shown) + 1}-{result['max_rounds']} not shown (P(carried {after_rounds(len(shown))}) = "
                      f"{shown[-1]['p_carried']:.4f}); the totals above include them")
     lines += ["", ONE_ENTRY_MIXTURE if cfg.mixture else ONE_ENTRY]
     return "\n".join(lines)
@@ -645,7 +649,7 @@ def show_text(doc: dict, cfg: Config, source: str) -> str:
             f"drop bound  {cfg.drop_bound:.4f}  (drop: M- >= ln(1/beta))",
             f"min_rounds  {cfg.min_rounds}",
             f"max_rounds  {'none' if cfg.max_rounds is None else cfg.max_rounds}  (rounds since the last restart; reaching it without a crown: dropped)",
-            f"early drop  {'none' if cfg.futility_rounds is None else f'running edge Y / I below futility_edge {cfg.futility_edge:g} ({pp(cfg.futility_edge)}) after futility_rounds {cfg.futility_rounds} rounds: dropped'}",
+            f"early drop  {'none' if cfg.futility_rounds is None else f'running edge Y / I below futility_edge {cfg.futility_edge:g} ({pp(cfg.futility_edge)}) after futility_rounds {cfg.futility_rounds} round{"" if cfg.futility_rounds == 1 else "s"}: dropped'}",
             "order       crown first; then the drop bound or the early drop; then the round limit; then the carry cap by M+",
             f"carry_cap   {cfg.carry_cap}",
             f"clip_z      {cfg.clip_z:g}",
@@ -685,8 +689,8 @@ def show_text(doc: dict, cfg: Config, source: str) -> str:
     return "\n".join(lines)
 
 
-GO_LIVE_ALPHA, GO_LIVE_BETA, GO_LIVE_TAU = 0.292, 0.10, 0.005
-GO_LIVE_MAX_ROUNDS, GO_LIVE_FUTILITY_ROUNDS, GO_LIVE_FUTILITY_EDGE = 4, 2, 0.0025
+GO_LIVE_ALPHA, GO_LIVE_BETA, GO_LIVE_TAU = 0.314, 0.10, 0.005
+GO_LIVE_MAX_ROUNDS, GO_LIVE_FUTILITY_ROUNDS, GO_LIVE_FUTILITY_EDGE = 4, 1, 0.0025
 
 
 def next_round_notes(track: Track, cfg: Config) -> list[str]:
@@ -697,7 +701,7 @@ def next_round_notes(track: Track, cfg: Config) -> list[str]:
     if cfg.max_rounds is not None:
         left = cfg.max_rounds - track.rounds
         notes.append("its next round is its last before the round limit: dropped then unless it crowns" if left <= 1 else
-                     f"{left} rounds left before the round limit")
+                     f"{left} round{'s' if left != 1 else ''} left before the round limit")
     return notes
 
 
@@ -830,9 +834,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             outcome = settle([Seat(0, "r000000", track, args.rounds > 0, Obs(SCORED, args.delta, args.se))], cfg)[0]
             if cfg.mixture:
                 print(f"evidence for better {track.plus(cfg):+.4f} -> {outcome.track.plus(cfg):+.4f} (I {outcome.track.sum_w:.1f}, "
-                      f"Y {outcome.track.sum_wd:+.3f}) after {outcome.track.rounds} rounds: {outcome.reason} (as the only entry of the round)")
+                      f"Y {outcome.track.sum_wd:+.3f}) {after_rounds(outcome.track.rounds)}: {outcome.reason} (as the only entry of the round)")
             else:
-                print(f"running score {args.score:+.4f} -> {outcome.track.score:+.4f} after {outcome.track.rounds} rounds: "
+                print(f"running score {args.score:+.4f} -> {outcome.track.score:+.4f} {after_rounds(outcome.track.rounds)}: "
                       f"{outcome.reason} (as the only entry of the round)")
     else:
         if not args.se > 0 or args.paths < 1 or args.max_rounds < 1:
