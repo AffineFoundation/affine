@@ -38,6 +38,7 @@ SEAT_RELEASED = "seat_released"
 SEATS_FRONTED = "seats_fronted"
 SEATS_RESTORED = "seats_restored"  # seats at the back with a valid file at a round open return to normal
 SEATS_DROPPED = "seats_dropped"  # definitive no-file/not-valid evidence at a seat's turn
+SEATS_REQUEUED = "seats_requeued"  # operator: put dropped seats back in registration order and clear their requeue ban
 ROUND_OPENED = "round_opened"
 LEASE_FAILED = "lease_failed"
 ROUND_SETTLED = "round_settled"
@@ -325,6 +326,33 @@ def _seats_dropped(state: State, data: dict, at: int) -> None:
                                     "cleanup": bool(data["cleanup"]), "at": at})
     state.queue_dropped = state.queue_dropped[-500:]
     state.queue_cleanup_done = state.queue_cleanup_done or bool(data["cleanup"])
+
+
+def _seats_requeued(state: State, data: dict, at: int) -> None:
+    """Operator put dropped seats back in the queue, in registration order, and cleared their requeue ban."""
+    del at
+    _need(state.round is None, "seats were requeued while a round was open")
+    _need(str(data.get("reason") or "").strip(), "a requeue has no reason")
+    raw_seats = data["seats"]
+    _need(isinstance(raw_seats, list) and raw_seats, "a requeue names no seats")
+    regs = [Registration.from_dict(raw) for raw in raw_seats]
+    seen: set[RegKey] = set()
+    for reg in regs:
+        key = reg.key
+        _need(key not in seen, f"a requeued seat is named twice: {key}")
+        seen.add(key)
+        _need(key in state.served_regs, f"a requeued seat was not served: {key}")
+        _need(key not in state.queue, f"a requeued seat is already in the queue: {key}")
+        dropped = [row for row in state.queue_dropped if row.get("uid") == reg.uid and row.get("registration_block") == key[1]]
+        _need(bool(dropped), f"a requeued seat has no drop history: {key}")
+        _need(all(row.get("hotkey") == reg.hotkey for row in dropped), f"a requeued seat does not match its drop history: {key}")
+        state.served_regs.discard(key)
+        state.served_hotkeys.discard(reg.hotkey)
+        state.queue[key] = QueueEntry(reg, front=False, demoted=False)
+        state.demote_on_arrival.discard(key)
+        state.front_on_arrival.discard(key)
+    drop_keys = {(reg.uid, reg.registration_block) for reg in regs}
+    state.queue_dropped = [row for row in state.queue_dropped if (row.get("uid"), row.get("registration_block")) not in drop_keys]
 
 
 def _round_opened(state: State, data: dict, at: int) -> None:
@@ -784,6 +812,7 @@ HANDLERS: dict[str, Callable[[State, dict, int], None]] = {
     SEATS_FRONTED: _seats_fronted,
     SEATS_RESTORED: _seats_restored,
     SEATS_DROPPED: _seats_dropped,
+    SEATS_REQUEUED: _seats_requeued,
     ROUND_OPENED: _round_opened,
     LEASE_FAILED: _lease_failed,
     ROUND_SETTLED: _round_settled,

@@ -128,7 +128,7 @@ def test_squat_trim_moves_a_final_not_valid_only_when_its_pair_was_never_valid(b
     assert run(final={"hk1"}, judged_valid=set()) == [(1, 101)], "final, never valid: moved"
     assert run(final=set(), judged_valid=set()) == [], "a held transient verdict, or one short of the fault tries: no move"
     assert run(final={"hk1"}, judged_valid={("hk1-sha", PH)}) == [], "the same bytes were valid under these params: no move"
-    assert run(final={"hk1"}, judged_valid={("hk1-sha", "q" * 64)}) == [(1, 101)], "valid only under other params: moved"
+    assert run(final={"hk1"}, judged_valid={("hk1-sha", "q" * 64)}) == [], "the same bytes were valid under other params: no move"
     assert run(final={"hk1"}, judged_valid=None) == [], "ledger unreadable: no not-valid verdict moves a seat"
     assert run(final={"hk1"}, judged_valid=set(), missing={"hk1"}) == [(1, 101)]
     assert squat_trim(old, verdicts, 10 * DAY, 0, min_wait_s=DAY, age_factor=2.0, final={"hk1"}, judged_valid=set(), params_hash=PH) == []

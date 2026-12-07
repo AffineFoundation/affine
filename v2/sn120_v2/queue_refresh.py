@@ -18,7 +18,8 @@ import json
 from pathlib import Path
 from typing import Any, Mapping
 
-from .canonical import sha256_hex
+from .canonical import is_sha256, sha256_hex
+from .judged_valid import append_judged_valid
 from .errors import InfraError
 from .journal import JOURNAL_FILE
 from .layout import LLMS_TXT, MINING_JSON
@@ -210,18 +211,31 @@ def refresh(
     last_round_note: str = "",
     publish: bool = True,
     run_verdicts: Path | None = None,
+    store: Any = None,
 ) -> dict[str, Any]:
     """Check waiting files (and mid-round chain arrivals) and optionally publish.
 
     ``state`` is a read-only load of the journal. ``run_verdicts`` is the run process's verdict sidecar
     (``run_verdicts_path``): a file the run judged with the same bytes shows the run's verdict. Returns a report with the
-    published snapshot's queue times and counts; it never writes the journal.
+    published snapshot's queue times and counts; it never writes the journal. Valid mid-round verdicts are
+    appended to the private judged-valid ledger when a store is available, so a later params-hash change
+    cannot drop a file this check already found valid.
     """
     from .controller import HeadPublish, public_snapshot
 
     checked_at = now
     view, preview_added = preview_queue(state, chain, params, now)
     verdicts = check_waiting(admission, view, now, read_run_verdicts(run_verdicts))
+    ledger = store or getattr(publisher, "store", None) or getattr(admission, "store", None)
+    if ledger is not None:
+        try:
+            append_judged_valid(
+                ledger,
+                {(v.batch_sha256, params.params_hash) for v in verdicts.values() if v.valid and is_sha256(v.batch_sha256)},
+                now,
+            )
+        except Exception:
+            pass
     valid = sum(verdict.valid for verdict in verdicts.values())
     snapshot = public_snapshot(
         head if head is not None else HeadPublish(),

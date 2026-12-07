@@ -46,6 +46,7 @@ from .dedup import cluster_entries, cluster_past_kings, normalized_rollouts, sta
 from .errors import BatchRejected, ConfigError, HeadMismatchError, InfraError, LeaseError, V2Error, VerifyError
 from .headlog import apply_lora, fold_due, fold_head, genesis_head, lora_ref
 from .journal import JOURNAL_FILE, Journal, pull
+from .judged_valid import append_judged_valid
 from .judging import SprtRound, check_result, decide, duplicate_decision, legacy_parent_one_sample, score_confirmation
 from .params import GenesisSpec, Params
 from .payout import payees
@@ -77,6 +78,7 @@ from .state import (
     SEATS_DEMOTED,
     SEATS_DROPPED,
     SEATS_FRONTED,
+    SEATS_REQUEUED,
     SEATS_RESTORED,
     SPRT_DROPPED,
     SPRT_SETTLED,
@@ -450,6 +452,33 @@ class Controller:
             raise V2Error(f"no seat went to the front: it needs a reason and seats of the queue (not in the queue: {missing})")
         self._log(SEATS_FRONTED, {"keys": [list(key) for key in keys], "reason": reason}, now)
 
+    def requeue_seats(self, regs: Sequence[Registration], reason: str, now: int) -> None:
+        """Operator action, between rounds only: put dropped seats back in registration order and clear their requeue ban.
+
+        Nothing is charged or counted. Each seat must be a served, dropped registration that is not already
+        in the queue. It returns as a normal-zone seat (not demoted, not at the front).
+        """
+        if self.state.round is not None:
+            raise V2Error(f"round {self.state.round.round_id} is open; seats are requeued only between rounds")
+        if not regs or not reason.strip():
+            raise V2Error("no seat was requeued: it needs a reason and the dropped registrations")
+        seen: set[RegKey] = set()
+        for reg in regs:
+            key = reg.key
+            if key in seen:
+                raise V2Error(f"no seat was requeued: seat {key} is named twice")
+            seen.add(key)
+            if key not in self.state.served_regs:
+                raise V2Error(f"no seat was requeued: seat {key} was not served")
+            if key in self.state.queue:
+                raise V2Error(f"no seat was requeued: seat {key} is already in the queue")
+            dropped = [row for row in self.state.queue_dropped if row.get("uid") == reg.uid and row.get("registration_block") == key[1]]
+            if not dropped:
+                raise V2Error(f"no seat was requeued: seat {key} has no drop history")
+            if any(row.get("hotkey") != reg.hotkey for row in dropped):
+                raise V2Error(f"no seat was requeued: seat {key} does not match its drop history")
+        self._log(SEATS_REQUEUED, {"seats": [reg.to_dict() for reg in regs], "reason": reason.strip()}, now)
+
     # ------------------------------------------------------------ duplicate evidence (outside replayed State)
 
     def _dedup_note(self, text: str) -> None:
@@ -494,34 +523,16 @@ class Controller:
         """The (batch_sha256, params_hash) pairs once judged valid, after this check's valid pairs are appended.
 
         The ledger is private and only appended, like the first-seen ledger, and it never blocks a round. When
-        it cannot be read, or is malformed, it is not written and None is returned: the squat rule then moves no
-        seat for a not-valid verdict at this open. A failed write keeps the pairs read and this process's pairs.
+        it cannot be read, or is malformed, it is not written and None is returned: the squat and drop rules then
+        move no seat for a not-valid verdict at this open. A failed write keeps the pairs read and this process's
+        pairs. A sha is protected under every later parameters hash.
         """
         params_hash = self.params.params_hash
         current = {(v.batch_sha256, params_hash) for v in verdicts.values() if v.valid and is_sha256(v.batch_sha256)}
         self._valid_seen |= current
-        try:
-            raw = json.loads(self.store.get(layout.QUEUE_JUDGED_VALID))
-        except KeyError:
-            raw = {}
-        except Exception as exc:
-            self._dedup_note(f"judged-valid ledger cannot be read ({type(exc).__name__}); no seat moves back for a not-valid file")
+        known = append_judged_valid(self.store, self._valid_seen, now, note=self._dedup_note)
+        if known is None:
             return None
-        if not isinstance(raw, dict) or not all(
-            isinstance(by_sha, dict) and all(is_sha256(sha) and type(at) is int for sha, at in by_sha.items())
-            for by_sha in raw.values()
-        ):
-            self._dedup_note("judged-valid ledger is malformed; left unchanged; no seat moves back for a not-valid file")
-            return None
-        known = {(sha, ph) for ph, by_sha in raw.items() for sha in by_sha}
-        added = sorted(pair for pair in self._valid_seen if pair not in known)
-        if added:
-            for sha, ph in added:
-                raw.setdefault(ph, {})[sha] = now
-            try:
-                self.store.put(layout.QUEUE_JUDGED_VALID, canonical_json(raw))
-            except Exception as exc:
-                self._dedup_note(f"judged-valid ledger cannot be written ({type(exc).__name__}); kept in memory")
         return known | self._valid_seen
 
     def _first_seen(self) -> dict[str, int]:
