@@ -372,7 +372,6 @@ def cmd_refresh_public_queue(args: argparse.Namespace) -> int:
             chain=current_chain, head=stack.head, publisher=stack.publisher,
             cache=cache_path(context.state_dir), irt_snapshot=current_irt, publish=True,
             run_verdicts=run_verdicts_path(context.state_dir),
-            store=getattr(stack, "store", None),
         )
         shown = {key: report[key] for key in (
             "published", "phase", "round_id", "files_checked_at", "length", "valid_files", "preview_added"
