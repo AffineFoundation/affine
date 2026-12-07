@@ -52,7 +52,7 @@ from .payout import payees
 from .public import phase as public_phase
 from .public import last_round_view, public_text, round_report, snapshot, winner_stats
 from .recite import PoolIndex, fail_reason as recite_fail_reason, measure_batch
-from .queue import SyncPlan, cleanup_drops, plan_sync, restore_valid, select_round, split_among_boxes, squat_trim, waiting
+from .queue import RegKey, SyncPlan, cleanup_drops, plan_sync, restore_valid, select_round, split_among_boxes, squat_trim, waiting
 from .sampling import make_round_seed, train_seed
 from .seams import Admission, Folder, ObjectStore, Publisher, RoundRunner, TaskSampler
 from .state import (
@@ -279,6 +279,7 @@ class Controller:
         self._stop_asked = False
         self._close_publish_pending = False
         self._waiting_for_seats: bool | None = None  # from the actual admission result; never inferred from batch_cap
+        self._refused_at_open: set[RegKey] = set()  # definitive current-rule freeze refusals, reset for each open
         self._file_notes: dict[str, str] = {}  # what the log last said of each seat's file, by hotkey; this process only
         self._published: object = None  # what the last snapshot showed of the queue and its files
         self._published_at: int | None = None  # how many records the journal had at the last snapshot that reached the store
@@ -705,12 +706,13 @@ class Controller:
         except BatchRejected as exc:
             refused = f"the recipe step: {' '.join(str(exc).split())}"
         if not refused:
-            return (batch, False) if self.params.queue_drop_at_turn else batch
+            return batch
         read = f"{batch.batch_sha256[:SHA_SHOWN]} valid, then refused by {refused}"
         checked = self._verdicts.get(reg.hotkey)
         same = checked.batch_sha256 == batch.batch_sha256 if checked is not None and checked.batch_sha256 else None
         print(freeze_log(reg.uid, round_id, verdict_note(checked), read, same), file=sys.stderr, flush=True)
-        return (None, True) if self.params.queue_drop_at_turn else None
+        self._refused_at_open.add(reg.key)
+        return None
 
     def check_files(self, now: int) -> Mapping[str, Verdict]:
         """Admission's verdict on the stored file of every waiting seat, kept for the public snapshot.
@@ -754,6 +756,7 @@ class Controller:
         older than the files that it draws tasks for.
         """
         state, params = self.state, self.params
+        self._refused_at_open = set()
         if state.round is not None:
             raise V2Error("a round is already open")
         if not params.recipe.image_digests:
@@ -783,7 +786,8 @@ class Controller:
         picked = select_round(state.queue, verdicts, lambda reg: self._freeze(reg, round_id), params.batch_cap - len(seats),
                               **({"skip_hotkeys": {c.hotkey for c in carried}, "first_pos": len(seats)} if params.sprt else {}),
                               **({"drop_at_turn": True, "missing": self._missing, "final": self._final,
-                                  "judged_valid": self._judged_valid, "params_hash": params.params_hash} if params.queue_drop_at_turn else {}))
+                                  "judged_valid": self._judged_valid, "params_hash": params.params_hash,
+                                  "refused": self._refused_at_open.__contains__} if params.queue_drop_at_turn else {}))
         pending_cleanup, pending_walk = [], []
         if params.queue_drop_at_turn:
             # No state is changed by selection or cleanup until a round is definitely written.
@@ -826,9 +830,9 @@ class Controller:
                                      now, (), picked.skipped, decision, duplicate_decisions=tuple(duplicate_rows),
                                      duplicate_clusters=tuple(duplicate_clusters), first_seen=first_seen,
                                      parent=parent, excluded_training_prompts=len(excluded), **self._sprt_open(params))
-                self._close(NULL, [], now)
                 journal_drops()
                 self._log(ROUND_OPENED, {"round": record.to_dict()}, now)
+                self._close(NULL, [], now)
                 return []
             return []
         if callable(entropy):

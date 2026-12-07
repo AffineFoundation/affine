@@ -12,7 +12,7 @@ from sn120_v2.journal import JOURNAL_FILE, JournalRecord, read_journal
 from sn120_v2.params import Params
 from sn120_v2.queue import cleanup_drops, select_round
 from sn120_v2.sim import SimWorld, sim_params
-from sn120_v2.state import SEATS_DROPPED, State, apply, load
+from sn120_v2.state import ROUND_CLOSED, ROUND_OPENED, SEATS_DROPPED, State, apply, load
 from sn120_v2.types import Verdict
 
 PH = "p" * 64
@@ -28,6 +28,7 @@ def bad(hotkey):
 
 
 def drop_pick(build, queue, *, cap=3, missing=(), final=(), judged_valid=(), verdicts=None, freeze=None, **kw):
+    kw.setdefault("refused", lambda key: False)
     return select_round(queue, verdicts if verdicts is not None else {}, freeze or (lambda reg: build.batch(reg)), cap,
                         drop_at_turn=True, missing=missing, final=final, judged_valid=judged_valid, params_hash=PH, **kw)
 
@@ -52,9 +53,10 @@ def test_recipe_refusal_drops_but_infra_none_skips(build):
     queue = build.queue(build.seat(1), build.seat(2), build.seat(3))
 
     def freeze(reg):
-        return (None, reg.uid == 1) if reg.uid < 3 else (build.batch(reg), False)
+        return None if reg.uid < 3 else build.batch(reg)
 
-    picked = drop_pick(build, queue, freeze=freeze, verdicts=build.verdicts("hk1", "hk2", "hk3"))
+    picked = drop_pick(build, queue, freeze=freeze, verdicts=build.verdicts("hk1", "hk2", "hk3"),
+                       refused=lambda key: key[0] == 1)
     assert picked.dropped == (((1, 101), REFUSED),)
     assert picked.skipped == ((2, 102),)
     assert [entry.reg.uid for entry in picked.entries] == [3]
@@ -171,6 +173,37 @@ def test_set_params_refuses_an_open_round_and_changed_names_only_new_field(tmp_p
         w.controller.set_params(dataclasses.replace(w.params, queue_drop_at_turn=True), w.clock())
     before, after = w.params, dataclasses.replace(w.params, queue_drop_at_turn=True)
     assert changed_params(before, after) == {"queue_drop_at_turn": {"before": False, "after": True}}
+
+
+def test_duplicate_null_close_orders_drops_open_close_and_replays(tmp_path):
+    from sn120_v2 import layout
+
+    w = SimWorld(tmp_path, sim_params(n_min_start=2, batch_cap=3, dedup_enabled=True, queue_drop_at_turn=True))
+    w.register(1, 0.0)
+    w.register(2, 0.0)
+    w.register(3, 0.0)
+    raw = w.store.get(layout.miner_object("hk1"))
+    w.store.put(layout.miner_object("hk2"), raw)
+    w.store.put(layout.miner_object("hk3"), raw)
+    assert w.controller.open_round(w.clock(), "e") == []
+    kinds = [r.kind for r in read_journal(w.root / JOURNAL_FILE)]
+    assert kinds[-3:] == [SEATS_DROPPED, ROUND_OPENED, ROUND_CLOSED]
+    assert w.controller.state.round is None and len(w.controller.state.rounds) == 1
+    assert load(w.root / JOURNAL_FILE) == w.controller.state
+
+
+def test_queue_refresh_replays_and_publishes_drop_history(tmp_path):
+    from sn120_v2.queue_refresh import refresh
+
+    w = world(tmp_path)
+    w.register(1, None)
+    w.register(2, 0.0)
+    w.controller.set_params(dataclasses.replace(w.params, queue_drop_at_turn=True), w.clock())
+    w.round()
+    state = load(w.root / JOURNAL_FILE)
+    report = refresh(state=state, params=state.params, admission=w.admission, now=w.clock(), publish=False)
+    assert report["snapshot"]["queue"]["drop_at_turn"] is True
+    assert report["snapshot"]["queue"]["dropped"][0]["uid"] == 1
 
 
 def test_params_default_omitted_and_bool_checked():

@@ -64,6 +64,7 @@ def select_round(
     final: Collection[str] = frozenset(),
     judged_valid: Collection[tuple[str, str]] | None = None,
     params_hash: str = "",
+    refused: Callable[[RegKey], bool] = lambda key: False,
 ) -> Selection:
     """Walk the queue and admit up to ``cap`` seats that have a valid frozen file.
 
@@ -86,13 +87,10 @@ def select_round(
             continue
         verdict = verdicts.get(reg.hotkey)
         batch = freeze(reg) if verdict is not None and verdict.valid else None
-        refused = False
-        if drop_at_turn and isinstance(batch, tuple):
-            batch, refused = batch
         if batch is None:
             reason = invalid_reason(reg.hotkey, verdict, missing=missing, final=final,
                                     judged_valid=judged_valid, params_hash=params_hash) if drop_at_turn else None
-            if refused:
+            if drop_at_turn and refused(reg.key):
                 reason = "batch refused at its turn"
             if reason is None:
                 skipped.append(reg.key)
