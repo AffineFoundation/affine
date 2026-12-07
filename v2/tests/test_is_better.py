@@ -953,7 +953,7 @@ K1_PARAMS = {"sprt_test": "mixture", "sprt_alpha": 0.314, "sprt_tau": 0.005, "sp
              "sprt_futility_rounds": 1, "sprt_futility_edge": 0.0025}
 K1_HASH = "83a63befdde998a7a3752e6310d9a7dea88749e7dc790c570b315d8695f9c36d"
 EARLY_DROP_ROUND_1_CHANGELOG = (
-    "2026-12-07: Early drop after round 1. An entry whose weighted edge is still below the early-drop cutoff after its first "
+    "- 2026-12-07: Early drop after round 1. An entry whose weighted edge is still below the early-drop cutoff after its first "
     "round is dropped then, instead of after 2 rounds. A crown still needs at least 2 rounds, each entry still gets at most 4 "
     "rounds, and the crown bound is retuned so the false-crown rate still matches the previous rule."
 )
