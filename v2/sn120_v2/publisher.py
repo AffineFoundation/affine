@@ -301,7 +301,7 @@ SPRT_CHANGELOG = (
 
 
 IS_BETTER_CHANGELOG = (
-    "- 2026-12-06: Is-better test. The running score now asks whether an entry is better than the king at all, instead of testing for a fixed 1-point gain. Evidence is the weighted average of the entry's paired deltas over the rounds it plays; it crowns when the evidence for better reaches the crown bound after at least 2 rounds and is dropped when the evidence for worse reaches the drop bound. Each entry gets at most 4 rounds of evidence, and an entry whose weighted edge is still below the early-drop cutoff after 2 rounds is dropped early. Entries carried at the switch keep their evidence. Carry seats, gates, restarts on a crown and immediate pay are unchanged; the false-crown rate is tuned to match the previous rule.",
+    "- 2026-12-07: Is-better test. The running score now asks whether an entry is better than the king at all, instead of testing for a fixed 1-point gain. Evidence is the weighted average of the entry's paired deltas over the rounds it plays; it crowns when the evidence for better reaches the crown bound after at least 2 rounds and is dropped when the evidence for worse reaches the drop bound. Each entry gets at most 4 rounds of evidence, and an entry whose weighted edge is still below the early-drop cutoff after 2 rounds is dropped early. Entries carried at the switch keep their evidence. Carry seats, gates, restarts on a crown and immediate pay are unchanged; the false-crown rate is tuned to match the previous rule.",
 )
 
 

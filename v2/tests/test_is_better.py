@@ -798,7 +798,7 @@ def test_wald_publish_does_not_name_the_is_better_test(tmp_path):
     assert "is-better" not in llms.lower() and IS_BETTER_CHANGELOG[0] not in llms and "crown_bound" not in mining(world)["sprt"]
     assert IS_BETTER_CHANGELOG[0] not in rule_changelog(world.params)
     assert IS_BETTER_CHANGELOG[0] == (
-        "- 2026-12-06: Is-better test. The running score now asks whether an entry is better than the king at all, instead "
+        "- 2026-12-07: Is-better test. The running score now asks whether an entry is better than the king at all, instead "
         "of testing for a fixed 1-point gain. Evidence is the weighted average of the entry's paired deltas over the rounds "
         "it plays; it crowns when the evidence for better reaches the crown bound after at least 2 rounds and is dropped "
         "when the evidence for worse reaches the drop bound. Each entry gets at most 4 rounds of evidence, and an entry "
