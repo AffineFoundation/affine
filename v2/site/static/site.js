@@ -20,7 +20,7 @@
   const pill = (s, c, t) => `<span class="pill ${c}"${t ? ` title="${esc(t)}"` : ''}>${esc(s)}</span>`;
   const score = (x, d, t) => x == null ? mute('—') : `<span class="${x > 0 ? 'up' : x < 0 ? 'dn' : 'mute'}" title="${esc(t)}">${sgn(x, d)}</span>`;
   const RESULT = {
-    winner: ['WINNER', 'up', 'Beat the head M by more than the winner bar.'],
+    winner: ['WINNER', 'up', 'Crowned under the crown rule of its round: since 2026-12-05T22:21:51Z the SPRT running score (llms.txt section 6), paid at the crown with no confirm round; before, z above the z bar.'],
     lost: ['LOST', 'dn', 'Had a fair tournament and did not win. The registration is used up.'],
     no_decision: ['NO DECISION', 'wait', 'Our infrastructure failed. Not charged; the seat goes back to the front of the queue.'],
     skip: ['SKIP', 'private', 'The file was missing or invalid when the round froze it. Not charged; the seat keeps its place.'],
@@ -41,6 +41,7 @@
     front: ['front', 'wait', 'Sent back to the front, not charged: a failure on our side, or the time of the round ended first.'],
     demoted: ['back of queue', 'wait', 'Moved to the back: no valid file for too long. A seat with a valid file is never moved back.'],
     held: ['held', 'wait', 'Parked for the operator after repeated infrastructure failures. Not charged.'],
+    pending: ['pending', 'wait', 'On chain, but not yet a waiting seat or leased in the open round. No file verdict yet.'],
   };
   const V1 = document.body.dataset.page === 'v1', DATA = V1 ? 'v1-data.json' : 'site-data.json';
   let D = null, filter = '';
@@ -62,11 +63,11 @@
     head: { h: 'Head', w: 132, r: r => key(r.head, 8, 0) + (r.current ? ' ' + pill('current', 'up') : ''), t: 'Head version id.' },
     files: { h: 'Files', w: 136, r: files, t: 'Published for a winner only: the batch, and the hash of the LoRA.' },
     reg: { h: 'Reg block', w: 88, n: 1, r: r => esc(r.registration_block ?? '—') },
-    check: { h: 'File', w: 96, r: r => r.file_valid ? pill('valid', 'up', 'The stored file passes every check.') : mute('no valid file', 'This seat is skipped, is not charged, and keeps its place.'), t: 'Live check of the stored file. It never shows file content.' },
-    flags: { h: 'Status', w: 170, r: r => r.flags.map(f => pill(...FLAG[f])).join(' ') || mute('waiting') },
+    check: { h: 'File', w: 96, r: r => r.status === 'pending' ? mute('not seated') : r.file_valid ? pill('valid', 'up', 'The stored file passes every check.') : mute('no valid file', 'This seat is skipped, is not charged, and keeps its place.'), t: 'Live check of the stored file. It never shows file content.' },
+    flags: { h: 'Status', w: 170, r: r => r.status === 'pending' ? pill(...FLAG.pending) : r.flags.map(f => pill(...FLAG[f])).join(' ') || mute('waiting') },
     result: { h: 'Result', w: 112, r: r => pill(...(r.status == null ? NO_RESULT : RESULT[r.status] || [r.status, 'private', ''])) },
     gain: { h: 'Gain', w: 76, n: 1, r: r => score(r.delta == null ? null : 100 * r.delta, 2, `Pass rate minus the pass rate of M, in percentage points (standard error ${(100 * r.se).toFixed(2)})`), t: 'LoRA pass rate minus head pass rate, in percentage points.' },
-    bar: { h: 'vs bar', w: 68, n: 1, r: r => score(r.z == null ? null : r.z - D.z_bar, 2, `z minus the winner bar (${D.z_bar})`), t: 'z minus the winner bar. Above zero clears the bar.' },
+    bar: { h: 'vs old bar', w: 68, n: 1, r: r => score(r.z == null ? null : r.z - D.z_bar, 2, `z minus the z bar of the rule before 2026-12-05T22:21:51Z (${D.z_bar}); history only, not the live crown rule`), t: 'History only: z minus the z bar that decided crowns before 2026-12-05T22:21:51Z. Since then a crown needs the SPRT running score (llms.txt section 6), not one round\'s z, and is paid at the crown.' },
     capHit: { h: 'Cap-hit', w: 68, n: 1, r: r => pct(r.cap_rate), t: 'Share of answers that hit the token cap. Such an answer is not passed.' },
     look: { h: 'Dropped', w: 68, n: 1, r: r => r.look == null ? mute('—') : 'look ' + (r.look + 1), t: 'The early look at which this LoRA was dropped, if any.' },
     sha: { h: 'Batch sha256', w: 100, r: r => key(r.sha, 8, 0) },
@@ -280,7 +281,7 @@
     tile('c-z', z && `${z.round_id} z ${sgn(z.best_z)}`, {
       include: [0, d.z_bar], ref: d.z_bar, fmt: v => sgn(v, v % 1 ? 1 : 0),
       series: [{ bar: 1, v: i => rs[i].best_z, c: i => TONE[rs[i].outcome] || 'var(--accepted)', hollow: i => !TONE[rs[i].outcome] }],
-      tip: i => tip(rs[i], [[rs[i].outcome === 'applied' ? 'winner z' : 'best z', rs[i].best_z == null ? '—' : sgn(rs[i].best_z)], ['winner bar', 'z > ' + d.z_bar], ['batches', rs[i].seats]]),
+      tip: i => tip(rs[i], [[rs[i].outcome === 'applied' ? 'winner z' : 'best z', rs[i].best_z == null ? '—' : sgn(rs[i].best_z)], ['z bar before 2026-12-05T22:21:51Z (history)', 'z > ' + d.z_bar + '; live crown rule: SPRT running score (llms.txt section 6)'], ['batches', rs[i].seats]]),
     });
     tile('c-pass', pass && `${pass.round_id} M ${share(pass.null_pass)}`, {
       bound: [0, 1], least: .01, fmt: whole,
@@ -311,7 +312,8 @@
   }
   function render() {
     if (V1) return renderV1();
-    const d = D, r = d.round, q = d.queue.rows, waits = q.filter(x => !x.flags.includes('leased')), ready = waits.filter(x => x.file_valid).length;
+    const d = D, r = d.round, waits = d.queue.rows, pending = d.queue.pending || [], leased = d.queue.leased || [];
+    const q = [...leased, ...waits, ...pending], ready = waits.filter(x => x.file_valid).length;
     const live = {
       id: r.id || '—', state: d.phase, seats: r.seats == null ? '—' : `${r.seats} / ${r.cap}`, tasks: r.tasks,
       head: clip(d.head, 8, 0), bar: 'z > ' + d.z_bar, cap: d.max_output_tokens.toLocaleString('en-US'), next: ready + ' ready',
@@ -320,8 +322,8 @@
     document.querySelector('#round .reading').innerHTML = 'env ' + esc(d.env) + (r.opened_at ? ' · opened ' + ago(r.opened_at) : '');
     fill('kings', d.kings, `${d.kings.length} of ${d.kings_window} places`);
     // every count in the summary comes from the listed rows, so it can never disagree with them
-    const hidden = d.queue.total - q.length;
-    fill('queue', q, `${q.length - waits.length} in the round · ${ready} waiting with a valid file · ${waits.length - ready} waiting without`,
+    const hidden = d.queue.total - waits.length;
+    fill('queue', q, `${leased.length} in the round · ${ready} waiting with a valid file · ${waits.length - ready} waiting without · ${pending.length} pending registration${pending.length === 1 ? '' : 's'}`,
       hidden > 0 ? `+${hidden} more registrations wait behind these and are not listed.` : '');
     const f = filter.trim().toLowerCase(), hist = match(d.history, f);
     fill('history', hist, f ? `${hist.length} of ${d.history.length} results` : `${hist.length} results`);
