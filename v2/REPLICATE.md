@@ -61,7 +61,7 @@ Two bounds from alpha = 0.08 and beta = 0.1: the upper bound A = ln((1 - beta) /
 
 ### The is-better test (`sprt.test` = `mixture`)
 
-On 2026-12-06 the subnet owner chose to replace the running score above with the is-better test. The validator switches when its params set `sprt_test` = `mixture`; from then `sprt.test` in https://affine.io/mining.json is `mixture` and the rule changelog of llms.txt has the 2026-12-06 entry. Until then the running score above decides. Read `sprt.test`; do not assume either test.
+On 2026-12-06 the subnet owner chose to replace the running score above with the is-better test. The validator switches when its params set `sprt_test` = `mixture`; from then `sprt.test` in https://affine.io/mining.json is `mixture` and the rule changelog of llms.txt has the 2026-12-07 entry. Until then the running score above decides. Read `sprt.test`; do not assume either test.
 
 The test asks whether an entry is better than the king at all (H0: edge <= 0 against edge > 0), not whether it reaches a fixed gain. With the same paired delta d, standard error se and clipped z as above, one round adds
 
