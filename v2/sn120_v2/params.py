@@ -269,6 +269,7 @@ class Params(Record):
         "anchor_hi_share", "anchor_z_veto", "anchor_min_scored", "merge_after_confirm",
         "sprt_alpha", "sprt_beta", "sprt_delta1", "sprt_shared_sd", "sprt_min_rounds", "sprt_carry_cap", "sprt_clip_z",
         "sprt_test", "sprt_tau", "sprt_max_rounds", "sprt_futility_rounds", "sprt_futility_edge",
+        "queue_drop_at_turn",
     )
 
     netuid: int = 120
@@ -441,6 +442,7 @@ class Params(Record):
     max_infra_attempts: int = 3  # no_decision outcomes before an entry is held for the operator
     squat_min_wait_s: int = 86400
     squat_age_factor: float = 2.0
+    queue_drop_at_turn: bool = False
     apply_retry_s: int = 300
     apply_max_attempts: int = 12
 
