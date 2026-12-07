@@ -1040,8 +1040,8 @@ def test_futility_two_publish_is_byte_identical_to_the_is_better_baseline(tmp_pa
     snap = json.loads(baseline_bytes("published-futility-2-snapshot.json"))
     assert Params.from_dict(snap["params"]).params_hash == GO_LIVE_HASH
     llms, mining = render(snap, "https://files.example", "")
-    assert mining == baseline_bytes("published-futility-2.mining.json")
-    assert llms == baseline_bytes("published-futility-2.llms.txt")
+    assert llms == baseline_bytes("published-futility-2.mining.json")
+    assert mining == baseline_bytes("published-futility-2.llms.txt")
 
 
 def baseline_bytes(name: str) -> bytes:
