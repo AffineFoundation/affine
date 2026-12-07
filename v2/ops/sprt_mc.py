@@ -6,8 +6,8 @@ noise R ~ N(0, shared_z) common to every entry; an entry's z = mu + R + N(0, 1).
 In ``plant_share`` of the rounds one new seat is a planted entry with mu drawn uniformly from (0, 0.5, 1.0, 1.5, 2.0).
 After a crown the true effects are unchanged (restart of the others is the rule's, not the model's).
 
-``--test mixture`` runs the is-better test (``GO_LIVE``: alpha 0.292, beta 0.10, tau 0.005, at most 4 rounds, early drop
-after 2 rounds below a running edge of 0.25 pt); ``--compare`` runs the live Wald rule and the is-better go-live numbers
+``--test mixture`` runs the is-better test (``GO_LIVE``: alpha 0.314, beta 0.10, tau 0.005, at most 4 rounds, early drop
+after its first round below a running edge of 0.25 pt); ``--compare`` runs the live Wald rule and the is-better go-live numbers
 on the same seed and prints both. Each report also counts the drops by reason and the rounds a planted mu = 0 entry
 and a null entry (mu <= 0) play before they leave.
 
@@ -31,7 +31,8 @@ from sn120_v2.sprt import CROWNED, DROPPED, MISSED, SCORED, Config, Obs, Seat, T
 SE = 0.01
 PLANTED = (0.0, 0.5, 1.0, 1.5, 2.0)
 LIVE = dict(alpha=0.08, beta=0.1, delta1=0.010, shared_sd=0.006, min_rounds=2, carry_cap=4, clip_z=4.0)
-GO_LIVE = LIVE | dict(alpha=0.292, beta=0.10, test="mixture", tau=0.005, max_rounds=4, futility_rounds=2, futility_edge=0.0025)
+GO_LIVE = LIVE | dict(alpha=0.314, beta=0.10, test="mixture", tau=0.005, max_rounds=4, futility_rounds=1, futility_edge=0.0025)
+PREVIOUS_GO_LIVE = GO_LIVE | dict(alpha=0.292, futility_rounds=2)
 MODEL = dict(seats=6, shared_z=0.6, mu_mean=-0.02, mu_sd=0.30, plant_share=0.10)
 
 
@@ -131,6 +132,7 @@ def main(argv: list[str] | None = None) -> int:
     for name, value in (LIVE | MODEL).items():
         parser.add_argument(f"--{name.replace('_', '-')}", type=type(value), default=value)
     parser.add_argument("--test", choices=("wald", "mixture"), default="wald")
+    parser.add_argument("--previous-go-live", action="store_true", help="compare against the previous is-better go-live numbers: alpha 0.292, early drop after 2 rounds")
     parser.add_argument("--tau", type=float, default=GO_LIVE["tau"])
     parser.add_argument("--max-rounds", type=int, default=None, help="round limit (default none)")
     parser.add_argument("--futility-rounds", type=int, default=None, help="mixture: early drop from this many rounds on (default off)")
@@ -140,6 +142,8 @@ def main(argv: list[str] | None = None) -> int:
     model = {name: getattr(args, name) for name in MODEL}
     if args.compare:
         configs = {"wald (live)": Config(**LIVE), "mixture (go-live)": Config(**GO_LIVE)}
+        if args.previous_go_live:
+            configs["mixture (previous go-live)"] = Config(**PREVIOUS_GO_LIVE)
     else:
         configs = {args.test: Config(**{name: getattr(args, name) for name in LIVE}, test=args.test, tau=args.tau,
                                      max_rounds=args.max_rounds, futility_rounds=args.futility_rounds,

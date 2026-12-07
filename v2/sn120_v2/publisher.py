@@ -68,6 +68,7 @@ from .params import (
     Recipe,
 )
 from .sprt import MISS_MAX as SPRT_MISS_MAX
+from .sprt import after_rounds
 from .sprt import screen_target as sprt_screen_target
 from .state import REARM_MAX
 from .public import CUT_ADDRESS, CUT_LOGIN, CUT_QUERY, CUT_SECRET, HISTORY_PREVIEW, NOT_JUDGED, NOT_VALID, QUEUE_PREVIEW, TEXT_LIMIT, VALID, WINNER_STATS_SCHEMA, enrich_winner_stats, validate_confirmation_stats, validate_winner_stats, winner_stats_from_snapshot
@@ -305,6 +306,11 @@ IS_BETTER_CHANGELOG = (
 )
 
 
+EARLY_DROP_ROUND_1_CHANGELOG = (
+    "- 2026-12-07: Early drop after round 1. An entry whose weighted edge is still below the early-drop cutoff after its first round is dropped then, instead of after 2 rounds. A crown still needs at least 2 rounds, each entry still gets at most 4 rounds, and the crown bound is retuned so the false-crown rate still matches the previous rule.",
+)
+
+
 SPRT_GO_LIVE = "2026-12-05T22:21:51Z"  # the first params with ``sprt_alpha`` took effect then; earlier crowns kept the old rule
 
 
@@ -376,7 +382,8 @@ def sprt_contract(params: Params | None = None) -> dict[str, Any]:
 def rule_changelog(params: Params) -> tuple[str, ...]:
     """The rule changelog; the merge-after-confirmation and SPRT entries are listed only while that rule is on."""
     return (RULE_CHANGELOG + (MERGE_AFTER_CONFIRM_CHANGELOG if params.merge_after_confirm else ())
-            + (SPRT_CHANGELOG if params.sprt else ()) + (IS_BETTER_CHANGELOG if params.sprt_mixture else ()))
+            + (SPRT_CHANGELOG if params.sprt else ()) + (IS_BETTER_CHANGELOG if params.sprt_mixture else ())
+            + (EARLY_DROP_ROUND_1_CHANGELOG if params.sprt_mixture and params.sprt_futility_rounds == 1 else ()))
 
 
 def bound_name(params: Params) -> str:
@@ -388,12 +395,12 @@ def mixture_rule_lines(params: Params) -> list[str]:
     """The is-better win rule (llms.txt section 6, ``sprt_test`` = mixture)."""
     cfg = params.sprt_config()
     limit = ("There is no limit on the rounds an entry may carry." if cfg.max_rounds is None else
-             f"Each entry gets at most `sprt_max_rounds` = {cfg.max_rounds} rounds of evidence (rounds since its last restart); an "
+             f"Each entry gets at most `sprt_max_rounds` = {cfg.max_rounds} round{'s' if cfg.max_rounds != 1 else ''} of evidence (rounds since its last restart); an "
              "entry that reaches that limit without a crown is dropped, unpaid.")
     early = [] if cfg.futility_rounds is None else [
         f"- Early drop: an entry whose weighted running edge Y / I is still below `sprt_futility_edge` = {show(cfg.futility_edge)}",
-        f"  ({show(round(cfg.futility_edge * 100, 6))} pt) after `sprt_futility_rounds` = {cfg.futility_rounds} rounds since its last restart is dropped early, unpaid.",
-        f"  A crown still needs at least {cfg.min_rounds} rounds. Each round the crown is checked first; then the drop bound and",
+        f"  ({show(round(cfg.futility_edge * 100, 6))} pt) after `sprt_futility_rounds` = {cfg.futility_rounds} round{'s' if cfg.futility_rounds != 1 else ''} since its last restart is dropped early, unpaid.",
+        f"  A crown still needs at least {cfg.min_rounds} round{'s' if cfg.min_rounds != 1 else ''}. Each round the crown is checked first; then the drop bound and",
         "  the early drop; then the round limit; then the carry cap.",
     ]
     return [
@@ -417,7 +424,7 @@ def mixture_rule_lines(params: Params) -> list[str]:
         f"- Two bounds, from `sprt_alpha` = {show(cfg.alpha)} and `sprt_beta` = {show(cfg.beta)}: the crown bound ln(1 / alpha) =",
         f"  {cfg.crown_bound:.3f} and the drop bound ln(1 / beta) = {cfg.drop_bound:.3f}. `sprt_delta1` is not used by this test. In",
         "  simulation about 1.5 percent of entries with no gain crown, the same as under the previous rule.",
-        f"- Crown: an entry with M+ at or above the crown bound after at least `sprt_min_rounds` = {cfg.min_rounds} rounds crowns. At",
+        f"- Crown: an entry with M+ at or above the crown bound after at least `sprt_min_rounds` = {cfg.min_rounds} round{'s' if cfg.min_rounds != 1 else ''} crowns. At",
         "  most one crown per round: the highest M+; ties go to the higher pooled delta, then the earlier first round, then the",
         "  earlier queue position. The crowned entry's LoRA of that round is applied and paid at once, with the existing",
         "  apply-and-pay path; there is no separate confirm round. Its LoRA and batch file are published then, never before.",
@@ -457,16 +464,16 @@ def sprt_rule_lines(params: Params) -> list[str]:
         f"  `sprt_delta1` = {show(cfg.delta1)}. k counts the rounds it was scored in. An entry needs se > 0.",
         f"- Two bounds, from `sprt_alpha` = {show(cfg.alpha)} and `sprt_beta` = {show(cfg.beta)}: the upper bound",
         f"  A = ln((1 - beta) / alpha) = {cfg.upper:.4f} and the lower bound B = ln(beta / (1 - alpha)) = {cfg.lower:.4f}.",
-        f"- Crown: an entry with S >= A after at least `sprt_min_rounds` = {cfg.min_rounds} rounds crowns. At most one crown per",
+        f"- Crown: an entry with S >= A after at least `sprt_min_rounds` = {cfg.min_rounds} round{'s' if cfg.min_rounds != 1 else ''} crowns. At most one crown per",
         "  round: the highest S; ties go to the higher pooled delta, then the earlier first round, then the earlier queue",
         "  position. The crowned entry's LoRA of that round is applied and paid at once, with the existing apply-and-pay path;",
         "  there is no separate confirm round. Its LoRA and batch file are published then, never before.",
         "- Drop: an entry with S <= B is dropped, unpaid, and does not play again.",
-        f"- Carry: any other entry (B < S, including S >= A with fewer than {cfg.min_rounds} rounds) carries to the next round with S",
+        f"- Carry: any other entry (B < S, including S >= A with fewer than {cfg.min_rounds} round{'s' if cfg.min_rounds != 1 else ''}) carries to the next round with S",
         f"  and k kept. Carried entries take the first seats, highest S first, up to `sprt_carry_cap` = {cfg.carry_cap}; an entry",
         "  over that cap is dropped, unpaid. New queue seats fill the rest of `batch_cap`. A carried hotkey takes no queue seat",
         "  and is not charged again. " + ("There is no limit on the rounds an entry may carry." if cfg.max_rounds is None else
-                                         f"An entry that reaches `sprt_max_rounds` = {cfg.max_rounds} rounds without a crown is dropped, unpaid."),
+                                         f"An entry that reaches `sprt_max_rounds` = {cfg.max_rounds} round{'s' if cfg.max_rounds != 1 else ''} without a crown is dropped, unpaid."),
         "- Restart on a crown: when an entry crowns, every other entry that would carry restarts at S = 0, k = 0 against the new",
         "  king.",
         "- A carried entry with no decision in a round for an infrastructure reason keeps S and k; after 2 such rounds in a row it",
@@ -1879,11 +1886,11 @@ def _onboarding_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
     check = f"`python v2/miner/affine_miner.py check --mining-json {mining} --hotkey <ss58> batch.json`"
     if params.sprt_mixture:
         crown = ("evidence for better M+ over the rounds it plays that reaches the crown bound after at least "
-                 f"`sprt_min_rounds` = {params.sprt_min_rounds} rounds (this snapshot: crown bound = {params.sprt_config().crown_bound:.4f}; "
+                 f"`sprt_min_rounds` = {params.sprt_min_rounds} round{'s' if params.sprt_min_rounds != 1 else ''} (this snapshot: crown bound = {params.sprt_config().crown_bound:.4f}; "
                  "`sprt` in mining.json). It is dropped when its evidence for worse reaches the drop bound and otherwise carries to the next round")
     elif params.sprt:
         crown = ("a running score S over the rounds it plays that reaches the upper bound A after at least "
-                 f"`sprt_min_rounds` = {params.sprt_min_rounds} rounds (this snapshot: A = {params.sprt_config().upper:.4f}; "
+                 f"`sprt_min_rounds` = {params.sprt_min_rounds} round{'s' if params.sprt_min_rounds != 1 else ''} (this snapshot: A = {params.sprt_config().upper:.4f}; "
                  "`sprt` in mining.json). It is dropped at the lower bound B and otherwise carries to the next round")
     elif params.crown_gate != "argmax_symmetric":
         crown = "the crown gate in the live params"
@@ -2699,7 +2706,7 @@ def _replicate_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         "  shares the LoRA seed), live params and `params_hash`, and `--round` for the mining.json head. Keep screens",
         *([
         "  disjoint from training prompts. Even a re-screened z=2 on 1200 tasks is noisy: the official running score adds",
-        f"  one clipped step per round on {params.n_tasks} fresh tasks and must reach {bound_name(params)} after at least {params.sprt_min_rounds} rounds.",
+        f"  one clipped step per round on {params.n_tasks} fresh tasks and must reach {bound_name(params)} {after_rounds(params.sprt_min_rounds, True)}.",
         ] if params.sprt else [
         "  disjoint from training prompts. Even confirmed z=2 on 1200 tasks is noisy: official z must exceed",
         f"  `z_crown` on {params.n_tasks} tasks and then pass next-round confirmation.",
@@ -2811,7 +2818,7 @@ def llms_text(doc: Mapping[str, Any]) -> str:
     url = doc["contract"]["public_url"]
     if params.sprt:
         winner_action = (f"Each entry keeps a running score over the rounds it plays; it crowns at {bound_name(params)} after at least "
-                         f"{params.sprt_min_rounds} rounds and its LoRA is applied and paid at once. Others carry or are dropped.")
+                         f"{params.sprt_min_rounds} round{'s' if params.sprt_min_rounds != 1 else ''} and its LoRA is applied and paid at once. Others carry or are dropped.")
     elif params.merge_after_confirm:
         winner_action = ("The winner becomes a pending crown and is not merged into the head until next round's fresh paired confirmation passes. "
                          "Only confirmed crowns are merged and paid.")

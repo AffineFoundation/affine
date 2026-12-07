@@ -1,0 +1,930 @@
+{
+ "confirmations": {
+  "bands": [
+   {
+    "band": "z < 1.0",
+    "hi": 1.0,
+    "lo": null,
+    "n": 0,
+    "paid": 0,
+    "rate": null
+   },
+   {
+    "band": "1.0 <= z < 1.25",
+    "hi": 1.25,
+    "lo": 1.0,
+    "n": 0,
+    "paid": 0,
+    "rate": null
+   },
+   {
+    "band": "1.25 <= z < 1.5",
+    "hi": 1.5,
+    "lo": 1.25,
+    "n": 0,
+    "paid": 0,
+    "rate": null
+   },
+   {
+    "band": "1.5 <= z < 2.0",
+    "hi": 2.0,
+    "lo": 1.5,
+    "n": 0,
+    "paid": 0,
+    "rate": null
+   },
+   {
+    "band": "z >= 2.0",
+    "hi": null,
+    "lo": 2.0,
+    "n": 0,
+    "paid": 0,
+    "rate": null
+   }
+  ],
+  "cumulative": [
+   {
+    "min_z": 0.5,
+    "n": 0,
+    "paid": 0,
+    "rate": null
+   },
+   {
+    "min_z": 1.0,
+    "n": 0,
+    "paid": 0,
+    "rate": null
+   },
+   {
+    "min_z": 1.25,
+    "n": 0,
+    "paid": 0,
+    "rate": null
+   },
+   {
+    "min_z": 1.5,
+    "n": 0,
+    "paid": 0,
+    "rate": null
+   },
+   {
+    "min_z": 2.0,
+    "n": 0,
+    "paid": 0,
+    "rate": null
+   }
+  ],
+  "first_round_id": null,
+  "highest_unpaid_z": null,
+  "last_round_id": null,
+  "lowest_paid_z": null,
+  "rows": [],
+  "total": {
+   "n": 0,
+   "no_decision": 0,
+   "paid": 0,
+   "pending": 0,
+   "rate": null
+  }
+ },
+ "confirmations_note": "history: crowns before 2026-12-05T22:21:51Z, next-round confirmation rule; not the current rule",
+ "contract": {
+  "batch_file": {
+   "forbidden_text": [
+    "<|im_start|>",
+    "<|im_end|>",
+    "<|endoftext|>"
+   ],
+   "private_object": "private/ff/v1/miners/HOTKEY/batch.json",
+   "public_files": "crowned winners only; waiting and losing files, stage plans and counts stay private",
+   "train_allowed_in": [
+    "affine-batch-v2",
+    "affine-batch-v3",
+    "affine-batch-v4"
+   ],
+   "upload_headers": {
+    "Content-Type": "application/octet-stream"
+   },
+   "v4": {
+    "cost": "sum over stages of steps * (grpo_tokens + sft_tokens) + grpo_tokens",
+    "format": "affine-batch-v4",
+    "max_stages": 5,
+    "sft": "official verification requires a known prompt with official reward exactly 1",
+    "stage_keys": [
+     "train",
+     "groups",
+     "sft"
+    ],
+    "stage_train_keys": [
+     "adam_eps",
+     "group_size",
+     "length_penalty",
+     "lora_lr",
+     "lr_decay",
+     "min_lr_ratio",
+     "minibatches",
+     "pack",
+     "sample_temperature",
+     "sft_weight",
+     "steps",
+     "target_len",
+     "warmup_steps"
+    ],
+    "steps": "epochs (full passes) over the stage",
+    "top_level_keys": [
+     "version",
+     "hotkey",
+     "stages",
+     "train"
+    ]
+   },
+   "versions": [
+    "affine-batch-v1",
+    "affine-batch-v2",
+    "affine-batch-v3",
+    "affine-batch-v4"
+   ]
+  },
+  "candidate_evaluation": {
+   "arithmetic": "the install fold kernel named in the head chain; the final base manifest hash is checked before install",
+   "explanation": "Each candidate is tested as the merged model round_bf16(fp32 king master + your LoRA update), built with the same arithmetic as the install fold; the model that is tested is bit-for-bit the model that is installed. Before this change the LoRA was applied at serving time on top of the rounded bf16 king, which rounded most of a small update away.",
+   "merged": true,
+   "model": "round_bf16(fp32 king master + your LoRA update)",
+   "tested_equals_installed": true
+  },
+  "code": "https://github.com/AffineFoundation/affine/tree/v2/v2",
+  "crown_confirmation": {
+   "enabled": false,
+   "note": "the next-round confirmation rule applied only to crowns before 2026-12-05T22:21:51Z; crowns are now paid at the crown (contract.sprt)",
+   "replaced_by": "contract.sprt",
+   "retired": true,
+   "retired_at": "2026-12-05T22:21:51Z"
+  },
+  "duplicate_policy": {
+   "dropped_status": "duplicate",
+   "enabled": true,
+   "kl_max_tokens": 8192,
+   "kl_public_round_entry_fields": [
+    "kl_seq",
+    "kl_seq_se",
+    "kl_tok",
+    "kl_k",
+    "kl_tokens"
+   ],
+   "kl_rollouts": 128,
+   "kl_time_limit_s": 1200,
+   "max_kl_tok": 0.25,
+   "max_kl_tok_rule": "Behaviour KL ceiling: an entry whose measured KL vs head exceeds max_kl_tok nats/token cannot crown; a pending crown above it fails confirmation unpaid.",
+   "min_kl_seq": 0.0,
+   "min_kl_seq_rule": "KL(new||head) summed over the first 8192 completion tokens of each of the kl_k sampled rollouts, divided by the total number of those tokens (the published kl_tok), must be at least 0.0014 nats per token, else the entry is a charged null_update. The public round output publishes every entry's kl_seq, kl_seq_se, kl_tok, kl_k and kl_tokens.",
+   "min_kl_tok": 0.0014,
+   "min_signal_rollouts": "min_signal_rollouts; no implicit effective recipe.minibatches floor",
+   "min_step_norm": 0.0,
+   "min_step_norm_rule": "no minimum norm; only a non-finite stored step_norm is null_update",
+   "null_update_status": "null_update",
+   "priority": [
+    "first_seen_unix",
+    "queue_pos"
+   ],
+   "public_cluster_member_fields": [
+    "queue_pos",
+    "uid",
+    "hotkey",
+    "batch_sha256",
+    "stage",
+    "similarity",
+    "first_seen_unix"
+   ],
+   "recite_max_share": 0.05,
+   "recite_rule": "Anti-recitation: a batch whose training targets reproduce pool task text or reference answers (more than recite_max_share of target 10-grams found in active-pool task text, excluding the row's own prompt) cannot crown, and a pending crown whose batch fails this at confirmation fails confirmation unpaid.",
+   "stage_a": {
+    "comparison": "intersection / min(size of each distinct normalized (prompt, output) set)",
+    "exact_batch_sha256": true,
+    "normalize": "strip and collapse whitespace; ignore rewards",
+    "past_kings": "current payout window",
+    "rollout_overlap_min": 0.5
+   },
+   "stage_b": {
+    "metric": "cosine of scaled LoRA delta-W, computed from A and B without materializing delta-W",
+    "own_or_mixed_train_seed_min": 0.002,
+    "shared_verified_train_seed_min": 0.135
+   },
+   "stages": {
+    "exact_batch": "same batch sha256 as the keeper in this round",
+    "lora_cosine": "LoRA update cosine with a keeper in this round",
+    "past_king_exact": "same batch sha256 as a past king in the payout window",
+    "past_king_rollout": "normalized rollout overlap with a past king in the payout window",
+    "rollout_overlap": "normalized rollout overlap with a keeper in this round"
+   }
+  },
+  "generator_task_check": {
+   "broken_categories": [
+    "bad_key",
+    "ambiguous",
+    "ill_posed",
+    "multi_answer",
+    "format_mismatch",
+    "truncated",
+    "needs_figure",
+    "proof"
+   ],
+   "guide": "https://affine.io/generator/generator-guide.md",
+   "published": "verdict category only, never reasoning or answers",
+   "rule": "every scored Generator task gets deterministic checks; every task that passes the 2-6/8 king rule gets an LLM judge; if any task a miner submitted in an epoch is judged broken (wrong answer/logical error, or ambiguous/underspecified with no single answer, missing figure, multi-answer, ill-posed, format mismatch, proof, truncated), that miner's Generator score for that epoch is 0 and none of its tasks enter the pool",
+   "sidelined_ledger": "https://affine.io/generator/sidelined.jsonl"
+  },
+  "links_url": "",
+  "miner_settable": [
+   {
+    "allowed": "a number from 1e-12 to 10, both ends included",
+    "choices": [],
+    "decided": true,
+    "default": 1e-05,
+    "high": 10.0,
+    "integer": false,
+    "key": "lora_lr",
+    "low": 1e-12
+   },
+   {
+    "allowed": "a number from 1e-12 to 10, both ends included",
+    "choices": [],
+    "decided": true,
+    "default": 1e-08,
+    "high": 10.0,
+    "integer": false,
+    "key": "adam_eps",
+    "low": 1e-12
+   },
+   {
+    "allowed": "a whole number from 1 to 1e+06, both ends included",
+    "choices": [],
+    "decided": true,
+    "default": 1,
+    "high": 1000000.0,
+    "integer": true,
+    "key": "steps",
+    "low": 1.0
+   },
+   {
+    "allowed": "a whole number from 1 to 1e+06, both ends included",
+    "choices": [],
+    "decided": true,
+    "default": 1,
+    "high": 1000000.0,
+    "integer": true,
+    "key": "minibatches",
+    "low": 1.0
+   },
+   {
+    "allowed": "a whole number from 2 to 1e+06, both ends included",
+    "choices": [],
+    "decided": true,
+    "default": 0,
+    "high": 1000000.0,
+    "integer": true,
+    "key": "group_size",
+    "low": 2.0
+   },
+   {
+    "allowed": "a number from 1e-06 to 1e+06, both ends included",
+    "choices": [],
+    "decided": true,
+    "default": 1.0,
+    "high": 1000000.0,
+    "integer": false,
+    "key": "sample_temperature",
+    "low": 1e-06
+   },
+   {
+    "allowed": "a whole number from 1 to 64, both ends included",
+    "choices": [],
+    "decided": true,
+    "default": 16,
+    "high": 64.0,
+    "integer": true,
+    "key": "rank",
+    "low": 1.0
+   },
+   {
+    "allowed": "a number from 1e-06 to 1e+06, both ends included",
+    "choices": [],
+    "decided": true,
+    "default": 32.0,
+    "high": 1000000.0,
+    "integer": false,
+    "key": "alpha",
+    "low": 1e-06
+   },
+   {
+    "allowed": "a list: a non-empty subset of q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj, in_proj_qkv, in_proj_z, out_proj; a list with in_proj_z must hold in_proj_qkv too",
+    "choices": [
+     "q_proj",
+     "k_proj",
+     "v_proj",
+     "o_proj",
+     "gate_proj",
+     "up_proj",
+     "down_proj",
+     "in_proj_qkv",
+     "in_proj_z",
+     "out_proj"
+    ],
+    "decided": true,
+    "default": [
+     "q_proj",
+     "k_proj",
+     "v_proj",
+     "o_proj",
+     "gate_proj",
+     "up_proj",
+     "down_proj"
+    ],
+    "high": 0.0,
+    "integer": false,
+    "key": "target_modules",
+    "low": 0.0
+   },
+   {
+    "allowed": "a number from 1e-12 to 1e+06, both ends included",
+    "choices": [],
+    "decided": true,
+    "default": 1000000.0,
+    "high": 1000000.0,
+    "integer": false,
+    "key": "global_norm_cap",
+    "low": 1e-12
+   },
+   {
+    "allowed": "a number from 0 to 1e+06, both ends included",
+    "choices": [],
+    "decided": true,
+    "default": 1.0,
+    "high": 1000000.0,
+    "integer": false,
+    "key": "sft_weight",
+    "low": 0.0
+   },
+   {
+    "allowed": "a number from 0 to 10, both ends included",
+    "choices": [],
+    "decided": true,
+    "default": 0.0,
+    "high": 10.0,
+    "integer": false,
+    "key": "length_penalty",
+    "low": 0.0
+   },
+   {
+    "allowed": "a whole number from 1 to 65536, both ends included",
+    "choices": [],
+    "decided": true,
+    "default": 65536,
+    "high": 65536.0,
+    "integer": true,
+    "key": "target_len",
+    "low": 1.0
+   },
+   {
+    "allowed": "a whole number from 0 to 1e+06, both ends included",
+    "choices": [],
+    "decided": true,
+    "default": 0,
+    "high": 1000000.0,
+    "integer": true,
+    "key": "warmup_steps",
+    "low": 0.0
+   },
+   {
+    "allowed": "one of: constant, cosine, linear",
+    "choices": [
+     "constant",
+     "cosine",
+     "linear"
+    ],
+    "decided": true,
+    "default": "constant",
+    "high": 0.0,
+    "integer": false,
+    "key": "lr_decay",
+    "low": 0.0,
+    "scalar": true
+   },
+   {
+    "allowed": "a number from 0 to 1, both ends included",
+    "choices": [],
+    "decided": true,
+    "default": 0.0,
+    "high": 1.0,
+    "integer": false,
+    "key": "min_lr_ratio",
+    "low": 0.0
+   },
+   {
+    "allowed": "a whole number from 0 to 1, both ends included",
+    "choices": [],
+    "decided": true,
+    "default": 0,
+    "high": 1.0,
+    "integer": true,
+    "key": "pack",
+    "low": 0.0
+   }
+  ],
+  "null_model": "null",
+  "objects": {
+   "active_pool": "public/pool/active/ACTIVE_SHA.json",
+   "base_file": "public/bases/BASE_HASH/FILE",
+   "confirmation_stats": "public/confirmation-stats.json",
+   "current_head": "public/head.json",
+   "head_manifest": "public/heads/VERSION_ID.json",
+   "irt_snapshot": "public/irt/SNAPSHOT_ID.json",
+   "llms_txt": "public/llms.txt",
+   "lora_file": "public/loras/LORA_HASH/FILE",
+   "master_file": "public/masters/MASTER_DIGEST/FILE",
+   "mining_json": "public/mining.json",
+   "pool_guard": "public/pool/guard/GUARD_SHA.jsonl",
+   "pool_ranking": "public/pool/ranking/ROUND_ID.json",
+   "pool_rotation": "public/pool/rotation/ROUND_ID.json",
+   "pool_summary": "public/pool/summary.json",
+   "reserve_manifest": "public/pool/reserve/MANIFEST.jsonl",
+   "retired_pool": "public/pool/retired.json",
+   "round_file": "public/rounds/ROUND_ID/round.json",
+   "winner_batch": "public/rounds/ROUND_ID/batch.json",
+   "winner_stats": "public/winner-stats.json"
+  },
+  "outcome_codes": {
+   "fail": "F",
+   "infra_error": "E",
+   "not_run": "-",
+   "pass": "P",
+   "token_cap": "C"
+  },
+  "params_hash": "7aa16bdbe9f5e1247dfd98f6664142e4f4ca59e0ae1f34f91290c375d9c77458",
+  "pool_rotation_doc": "https://github.com/AffineFoundation/affine/blob/v2/v2/POOL_ROTATION.md",
+  "public_url": "https://files.example",
+  "read_links": "public/read_links.json",
+  "recipe_id": "71d983b46f0b84d537fb6415b91b9dee991127ef926d7f67916acd2e207372ac",
+  "sprt": {
+   "bounds": "crown_bound = ln(1 / sprt_alpha); drop_bound = ln(1 / sprt_beta); sprt_delta1 is not used",
+   "carry_rule": "not crowned and not dropped: carried with I, Y and k, highest M_plus first, at most sprt_carry_cap; over the cap dropped",
+   "crown_rule": "k >= sprt_min_rounds AND M_plus >= crown_bound; at most one per round: highest M_plus; ties: higher pooled delta, earlier first round, lower queue_pos",
+   "drop_rule": "M_minus >= drop_bound; or k >= sprt_futility_rounds AND Y / I < sprt_futility_edge when sprt_futility_rounds is set; then k >= sprt_max_rounds when that is set",
+   "enabled": true,
+   "evidence": "a = 1 + sprt_tau**2 * I; M_plus = ln 2 - ln(a) / 2 + sprt_tau**2 * Y**2 / (2 * a) + ln Phi(sprt_tau * Y / sqrt(a)); M_minus = the same with -Y",
+   "no_decision_max": 2,
+   "numbers": "the top-level sprt object of mining.json (test, alpha, beta, tau, shared_sd, crown_bound, drop_bound, max_rounds, futility_rounds, futility_edge, min_rounds, carry_cap, clip_z)",
+   "order": "crown first; then the drop bound or the early drop; then the round limit; then the carry cap by M_plus",
+   "payout": "immediate apply-and-pay of the crowned entry's LoRA of its crown round; no confirm round",
+   "public_carried_fields": [
+    "uid",
+    "first_round_id",
+    "rounds",
+    "score",
+    "pooled_delta"
+   ],
+   "restart_rule": "on a crown every other carried entry restarts at I = Y = 0, k = 0",
+   "rule": "sprt",
+   "score": "M_plus",
+   "since": "2026-12-05T22:21:51Z",
+   "step": "w = 1 / (se**2 + sprt_shared_sd**2); I += w; Y += w * clip(d / se, -sprt_clip_z, sprt_clip_z) * se",
+   "test": "mixture"
+  },
+  "training": {
+   "per_stage_cost": "sum over stages of steps * (grpo_tokens + sft_tokens) + grpo_tokens; each stage's resolved steps applies to its GRPO and SFT trained tokens, plus one GRPO q_old rescoring pass",
+   "sft_official_verification": "each SFT prompt must be known to the official grader and its output must have official reward exactly 1",
+   "sft_weight": "token-mean cross-entropy multiplier; stage train may set it only when its opt-in MinerBound is published",
+   "stage_train_keys": [
+    "adam_eps",
+    "group_size",
+    "length_penalty",
+    "lora_lr",
+    "lr_decay",
+    "min_lr_ratio",
+    "minibatches",
+    "pack",
+    "sample_temperature",
+    "sft_weight",
+    "steps",
+    "target_len",
+    "warmup_steps"
+   ],
+   "steps": "epochs (full passes) over the batch or v4 stage, not gradient-update counts",
+   "train_time_budget_s": 6000,
+   "train_time_counted_from": "the start of the lease",
+   "train_time_rule": "Your batch must finish training on a single B300 within 100 minutes (counted from the start of the lease) or it fails: the entry is charged, cannot win and is not paid (status `timed_out`). Everything inside those 100 minutes is up to you (data, steps, learning rate, batching, optimizer settings), within the stated format limits.",
+   "train_timeout_status": "timed_out",
+   "trainer_options": {
+    "defaults": {
+     "length_penalty": 0.0,
+     "lr_decay": "constant",
+     "min_lr_ratio": 0.0,
+     "pack": 0,
+     "target_len": 65536,
+     "warmup_steps": 0
+    },
+    "keys": [
+     "length_penalty",
+     "target_len",
+     "warmup_steps",
+     "lr_decay",
+     "min_lr_ratio",
+     "pack"
+    ],
+    "length_shaping": "shaped = reward - length_penalty * max(0, L - target_len) / target_len, applied to GRPO rewards before group advantages, in training only; L = output tokens as tokenized for training, before any training cut; the scorer is unchanged; admission's signal and trainable-row checks use the official rewards; SFT rows are not shaped",
+    "lr_schedule": "per optimizer, total updates = steps * min(minibatches, active rows); warmup update u < warmup_steps uses lora_lr * (u + 1) / warmup_steps; the remaining D updates decay to floor = lora_lr * min_lr_ratio at the last, with p = k / (D - 1): linear lora_lr - (lora_lr - floor) * p, cosine floor + (lora_lr - floor) * (1 + cos(pi p)) / 2, constant lora_lr; one remaining update uses lora_lr",
+    "pack": "speed only: the same math within float tolerance, and 0 reproduces the unpacked path exactly; 1 runs length-sorted right-padded micro-batches, exact by causality, of at most pack_max_tokens tokens each, padding counted",
+    "pack_max_tokens": 69632,
+    "pack_max_tokens_rule": "validator-owned, not miner-settable; 0 = train_max_context_tokens",
+    "published": [
+     "length_penalty",
+     "target_len",
+     "warmup_steps",
+     "lr_decay",
+     "min_lr_ratio",
+     "pack"
+    ],
+    "sft": "the SFT mix is unchanged",
+    "usable": "a key is usable only while its MinerBound is published in miner_settable",
+    "where": "top-level train or a v4 stage train; each stage has a fresh Adam, so the schedule and the length shaping are per stage"
+   }
+  },
+  "training_time_floor": null,
+  "upload": null
+ },
+ "env": "math",
+ "generated_at": 1000003,
+ "head": {
+  "base_files": {
+   "model.bin": "50933431bd6adbaf7fe31d7ab89e93ed43104aeb15593902d7e84801c558f456"
+  },
+  "head": {
+   "applied_at": 1000002,
+   "base_fp32_master_digest": "381a0e2f3cece8013968ed00e9366392841d5f274fd018b07e0077b82e2d7ffa",
+   "base_hash": "41fc02d192f5040690eaa9b20006bb47fc750854f4d409b55b6219e6ed411e0c",
+   "folded": true,
+   "loras": [],
+   "parent_version_id": null,
+   "round_id": "genesis",
+   "version_id": "11bd14fd7b692386c59359f3810c68ad7c2d6a399296b7ce4a8fadf7cedce827"
+  },
+  "lora_files": {},
+  "master_files": {
+   "master.bin": "6f96783278392018223fc0fcc21a0b2b253b4d8cc88c8872ae0c0bce1c3fa5d4"
+  }
+ },
+ "heads": [
+  {
+   "applied_at": 1000002,
+   "folded": true,
+   "round_id": "genesis",
+   "version_id": "11bd14fd7b692386c59359f3810c68ad7c2d6a399296b7ce4a8fadf7cedce827"
+  }
+ ],
+ "history": [],
+ "irt_snapshot_id": "",
+ "kings": [],
+ "last_round": null,
+ "netuid": 120,
+ "null_prune_from_round": "",
+ "paid_kings": [],
+ "params": {
+  "anchor_n": 300,
+  "apply_max_attempts": 12,
+  "apply_retry_s": 300,
+  "batch_cap": 6,
+  "budget_usd_per_hour": 200.0,
+  "burn_uid": 0,
+  "calibration_tol": 0.003,
+  "cap_hit_floor": 0.33,
+  "cap_hit_margin": 0.02,
+  "crown_gate": "argmax_symmetric",
+  "dedup_cos_own_seed": 0.002,
+  "dedup_cos_shared_seed": 0.135,
+  "dedup_enabled": true,
+  "dedup_rollout_overlap": 0.5,
+  "drop_alpha": 0.05,
+  "dtype": "bfloat16",
+  "env": "math",
+  "env_pin": "",
+  "eval_chunk_tasks": 500,
+  "eval_merged": true,
+  "eval_time_budget_s": 3600,
+  "fold_every_k": 1,
+  "irt_draw_rule": "sqrt_fisher",
+  "irt_explore_frac": 0.1,
+  "irt_middle_band": [
+   0.2,
+   0.8
+  ],
+  "kings_window": 10,
+  "kl_max_tokens": 8192,
+  "kv_cache_dtype": "fp8",
+  "lease_timeout_s": 16200,
+  "looks": [
+   0.25,
+   0.5,
+   1.0
+  ],
+  "max_answer_only_frac": 0.05,
+  "max_answer_repeat_count": 32,
+  "max_answer_repeat_frac": 0.1,
+  "max_batch_bytes": 536870912,
+  "max_context_tokens": 69632,
+  "max_infra_attempts": 3,
+  "max_kl_tok": 0.25,
+  "max_loras_per_box": 32,
+  "max_num_seqs": 512,
+  "max_output_tokens": 65536,
+  "max_prompts": 20000,
+  "max_rollouts": 20000,
+  "max_stages": 5,
+  "max_train_token_steps": 0,
+  "min_cover": 0.95,
+  "min_kl_tok": 0.0014,
+  "min_pool_prompt_frac": 0.0,
+  "min_reasoning_tokens": 32,
+  "min_scored_tasks": 100,
+  "min_signal_rollouts": 1,
+  "min_step_norm": 0.0,
+  "n_gpus": 8,
+  "n_min_start": 1,
+  "n_tasks": 2000,
+  "netuid": 120,
+  "null_prune_from_round": "r000098",
+  "null_samples_per_task": 2,
+  "promote_reserve_s": 600,
+  "reasoning_token_share": 0.5,
+  "recipe": {
+   "alpha": 32.0,
+   "code_digest": "2f38961e9bdff064cf2c67ff67f8b7522a3f3d3148f620cf415d284458f721c4",
+   "derail_tail": 64,
+   "derail_threshold": -3.0,
+   "derail_window": 32,
+   "dropout": 0.0,
+   "dual_clip": 3.0,
+   "global_norm_cap": 1000000.0,
+   "group_size": 0,
+   "image_digests": [
+    "9a4b16ff282b21baf44350e54c852ed59586b9efb6fe09e5cd2f1e288f4c108a"
+   ],
+   "kl": 0.0,
+   "length_penalty": 0.0,
+   "lora_lr": 1e-05,
+   "lr_decay": "constant",
+   "max_grad_norm": 1.0,
+   "method": "grpo-lora",
+   "min_lr_ratio": 0.0,
+   "miner_bounds": [
+    {
+     "choices": [],
+     "decided": true,
+     "high": 10.0,
+     "integer": false,
+     "key": "lora_lr",
+     "low": 1e-12
+    },
+    {
+     "choices": [],
+     "decided": true,
+     "high": 10.0,
+     "integer": false,
+     "key": "adam_eps",
+     "low": 1e-12
+    },
+    {
+     "choices": [],
+     "decided": true,
+     "high": 1000000.0,
+     "integer": true,
+     "key": "steps",
+     "low": 1.0
+    },
+    {
+     "choices": [],
+     "decided": true,
+     "high": 1000000.0,
+     "integer": true,
+     "key": "minibatches",
+     "low": 1.0
+    },
+    {
+     "choices": [],
+     "decided": true,
+     "high": 1000000.0,
+     "integer": true,
+     "key": "group_size",
+     "low": 2.0
+    },
+    {
+     "choices": [],
+     "decided": true,
+     "high": 1000000.0,
+     "integer": false,
+     "key": "sample_temperature",
+     "low": 1e-06
+    },
+    {
+     "choices": [],
+     "decided": true,
+     "high": 64.0,
+     "integer": true,
+     "key": "rank",
+     "low": 1.0
+    },
+    {
+     "choices": [],
+     "decided": true,
+     "high": 1000000.0,
+     "integer": false,
+     "key": "alpha",
+     "low": 1e-06
+    },
+    {
+     "choices": [
+      "q_proj",
+      "k_proj",
+      "v_proj",
+      "o_proj",
+      "gate_proj",
+      "up_proj",
+      "down_proj",
+      "in_proj_qkv",
+      "in_proj_z",
+      "out_proj"
+     ],
+     "decided": true,
+     "high": 0.0,
+     "integer": false,
+     "key": "target_modules",
+     "low": 0.0
+    },
+    {
+     "choices": [],
+     "decided": true,
+     "high": 1000000.0,
+     "integer": false,
+     "key": "global_norm_cap",
+     "low": 1e-12
+    },
+    {
+     "choices": [],
+     "decided": true,
+     "high": 1000000.0,
+     "integer": false,
+     "key": "sft_weight",
+     "low": 0.0
+    },
+    {
+     "choices": [],
+     "decided": true,
+     "high": 10.0,
+     "integer": false,
+     "key": "length_penalty",
+     "low": 0.0
+    },
+    {
+     "choices": [],
+     "decided": true,
+     "high": 65536.0,
+     "integer": true,
+     "key": "target_len",
+     "low": 1.0
+    },
+    {
+     "choices": [],
+     "decided": true,
+     "high": 1000000.0,
+     "integer": true,
+     "key": "warmup_steps",
+     "low": 0.0
+    },
+    {
+     "choices": [
+      "constant",
+      "cosine",
+      "linear"
+     ],
+     "decided": true,
+     "high": 0.0,
+     "integer": false,
+     "key": "lr_decay",
+     "low": 0.0,
+     "scalar": true
+    },
+    {
+     "choices": [],
+     "decided": true,
+     "high": 1.0,
+     "integer": false,
+     "key": "min_lr_ratio",
+     "low": 0.0
+    },
+    {
+     "choices": [],
+     "decided": true,
+     "high": 1.0,
+     "integer": true,
+     "key": "pack",
+     "low": 0.0
+    }
+   ],
+   "pack": 0,
+   "ppo_clip": 0.2,
+   "rank": 16,
+   "sample_temperature": 1.0,
+   "sft_weight": 1.0,
+   "steps": 1,
+   "support_top_k": 20,
+   "support_top_p": 0.95,
+   "target_len": 65536,
+   "target_modules": [
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj"
+   ],
+   "train_max_context_tokens": 69632,
+   "train_max_output_tokens": 65536,
+   "warmup_steps": 0
+  },
+  "recite_max_share": 0.05,
+  "reward_tolerance": 0.0,
+  "rotation_active_size": 10000,
+  "rotation_enabled": true,
+  "rotation_rule": "info-guard",
+  "round_time_limit_s": 15000,
+  "samples_per_task": 1,
+  "sprt_alpha": 0.292,
+  "sprt_futility_edge": 0.0025,
+  "sprt_futility_rounds": 2,
+  "sprt_max_rounds": 4,
+  "sprt_tau": 0.005,
+  "sprt_test": "mixture",
+  "squat_age_factor": 2.0,
+  "squat_min_wait_s": 10800,
+  "temperature": 1.0,
+  "top_k": 20,
+  "top_p": 0.95,
+  "train_seed_scope": "round",
+  "train_time_budget_s": 6000,
+  "weights_cadence_s": 3600,
+  "weights_rate_limit_blocks": 100,
+  "z_bar": 0.5,
+  "z_field_bar": 0.0
+ },
+ "params_hash": "7aa16bdbe9f5e1247dfd98f6664142e4f4ca59e0ae1f34f91290c375d9c77458",
+ "phase": "IDLE",
+ "queue": {
+  "carried": [],
+  "files": {
+   "checked_at": null,
+   "hotkeys": 0,
+   "not_judged": 0,
+   "not_valid": 0,
+   "seats": 0,
+   "valid": 0,
+   "verdicts": []
+  },
+  "files_checked_at": null,
+  "length": 0,
+  "line": [],
+  "next": [],
+  "pending": []
+ },
+ "recipe_id": "1f2b8670e209d4a08eb4653878a7dc443719aa1598d177ed3d8aa054a9446bcd",
+ "round": null,
+ "schema": "sn120-v2-public-1",
+ "service": {
+  "next_open_at": null,
+  "reason": "waiting for seats",
+  "state": "idle"
+ },
+ "snapshot_digest": "b50d094df643d7ae0cdfa09c75337ab017323c9a77e086df15f37a7c79168332",
+ "sprt": {
+  "alpha": 0.292,
+  "beta": 0.1,
+  "carried": [],
+  "carry_cap": 4,
+  "clip_z": 4.0,
+  "crown_bound": 1.2310014767138555,
+  "drop_bound": 2.302585092994046,
+  "dropped_at_open": [],
+  "futility_edge": 0.0025,
+  "futility_rounds": 2,
+  "max_rounds": 4,
+  "min_rounds": 2,
+  "params_note": "the sprt_* parameters at their default (sprt_beta, sprt_delta1, sprt_shared_sd, sprt_min_rounds, sprt_carry_cap, sprt_clip_z, sprt_tau, sprt_futility_edge) are omitted from mining.json params, so that params_hash stays the same; their values are listed here (beta, delta1, shared_sd, min_rounds, carry_cap, clip_z, tau, futility_edge)",
+  "screen_target": "The is-better test has no fixed target gain: it asks whether an entry is better than the king at all, from the weighted average of its paired deltas over the rounds it plays. Judge a screen from the pooled delta and the evidence of repeated, disjoint screens (`python -m sn120_v2.sprt step`), not from a z bar; one screen's z is not a crown. Each entry gets at most 4 rounds of evidence (rounds since its last restart). An entry whose weighted running edge is still below 0.25 pp after 2 rounds is dropped early. `python -m sn120_v2.sprt simulate` gives the odds.",
+  "shared_sd": 0.006,
+  "tau": 0.005,
+  "test": "mixture"
+ },
+ "winner_stats": {
+  "generated_at": 1000003,
+  "schema": "sn120-v2-winner-stats-1",
+  "winners": []
+ }
+}
