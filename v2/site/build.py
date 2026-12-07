@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -199,6 +200,9 @@ def sprt_site(params: dict[str, Any]) -> dict[str, Any] | None:
     """The SPRT crown bounds for the page, or None when the params are not in SPRT mode."""
     if not params.get("sprt_alpha"):
         return None
+    if params.get("sprt_test") == "mixture":  # the is-better test: crown at M+ >= ln(1/alpha), drop at M- >= ln(1/beta)
+        return {"test": "mixture", "upper": math.log(1 / params["sprt_alpha"]), "lower": math.log(1 / params["sprt_beta"]),
+                "min_rounds": params["sprt_min_rounds"]}
     upper, lower = sprt_bounds(params["sprt_alpha"], params["sprt_beta"])
     return {"upper": upper, "lower": lower, "min_rounds": params["sprt_min_rounds"]}
 

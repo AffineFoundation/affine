@@ -657,7 +657,9 @@ def decide(
         entries.append(_entry_decision(seat, entry, status, reason, score))
 
     if sprt_round is not None and winner is not None:
-        why = f"entry {winner} crowned: its running score reached the upper bound {params.sprt_config().upper:.4f}"
+        why = (f"entry {winner} crowned: its evidence for better reached the crown bound {params.sprt_config().crown_bound:.4f}"
+               if params.sprt_mixture else
+               f"entry {winner} crowned: its running score reached the upper bound {params.sprt_config().upper:.4f}")
     elif sprt_round is not None and not problems and candidates:
         kept = sum(o.status == sprt.CARRIED for o in outcomes.values())
         why = f"no crown; {kept} {'entry' if kept == 1 else 'entries'} carried to the next round"

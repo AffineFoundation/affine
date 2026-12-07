@@ -300,6 +300,11 @@ SPRT_CHANGELOG = (
 )
 
 
+IS_BETTER_CHANGELOG = (
+    "- 2026-12-07: Is-better test. The running score now asks whether an entry is better than the king at all, instead of testing for a fixed 1-point gain. Evidence is the weighted average of the entry's paired deltas over the rounds it plays; it crowns when the evidence for better reaches the crown bound after at least 2 rounds and is dropped when the evidence for worse reaches the drop bound. Each entry gets at most 4 rounds of evidence, and an entry whose weighted edge is still below the early-drop cutoff after 2 rounds is dropped early. Entries carried at the switch keep their evidence. Carry seats, gates, restarts on a crown and immediate pay are unchanged; the false-crown rate is tuned to match the previous rule.",
+)
+
+
 SPRT_GO_LIVE = "2026-12-05T22:21:51Z"  # the first params with ``sprt_alpha`` took effect then; earlier crowns kept the old rule
 
 
@@ -317,14 +322,41 @@ CONFIRMATIONS_NOTE = f"history: crowns before {SPRT_GO_LIVE}, next-round confirm
 
 def sprt_params_note(params: Params) -> str:
     """mining.json ``sprt.params_note``: which ``sprt_*`` defaults are left out of ``params`` and listed in ``sprt``."""
-    names = [name for name in SPRT_TABLE_KEYS if getattr(params, name) == Params.__dataclass_fields__[name].default]
+    keys = sprt_table_keys(params)
+    names = [name for name in keys if getattr(params, name) == Params.__dataclass_fields__[name].default]
     return (f"the sprt_* parameters at their default ({', '.join(names)}) are omitted from mining.json params, so that params_hash "
-            f"stays the same; their values are listed here ({', '.join(SPRT_TABLE_KEYS[name] for name in names)})")
+            f"stays the same; their values are listed here ({', '.join(keys[name] for name in names)})")
 
 
-def sprt_contract() -> dict[str, Any]:
+def mixture_contract() -> dict[str, Any]:
+    """mining.json ``contract.sprt`` under the is-better test (``sprt_test`` = mixture). The numbers are in the top-level
+    ``sprt`` object."""
+    return {
+        "enabled": True,
+        "since": SPRT_GO_LIVE,
+        "rule": "sprt",
+        "test": "mixture",
+        "numbers": "the top-level sprt object of mining.json (test, alpha, beta, tau, shared_sd, crown_bound, drop_bound, max_rounds, futility_rounds, futility_edge, min_rounds, carry_cap, clip_z)",
+        "payout": "immediate apply-and-pay of the crowned entry's LoRA of its crown round; no confirm round",
+        "step": "w = 1 / (se**2 + sprt_shared_sd**2); I += w; Y += w * clip(d / se, -sprt_clip_z, sprt_clip_z) * se",
+        "evidence": "a = 1 + sprt_tau**2 * I; M_plus = ln 2 - ln(a) / 2 + sprt_tau**2 * Y**2 / (2 * a) + ln Phi(sprt_tau * Y / sqrt(a)); M_minus = the same with -Y",
+        "bounds": "crown_bound = ln(1 / sprt_alpha); drop_bound = ln(1 / sprt_beta); sprt_delta1 is not used",
+        "crown_rule": "k >= sprt_min_rounds AND M_plus >= crown_bound; at most one per round: highest M_plus; ties: higher pooled delta, earlier first round, lower queue_pos",
+        "drop_rule": "M_minus >= drop_bound; or k >= sprt_futility_rounds AND Y / I < sprt_futility_edge when sprt_futility_rounds is set; then k >= sprt_max_rounds when that is set",
+        "order": "crown first; then the drop bound or the early drop; then the round limit; then the carry cap by M_plus",
+        "carry_rule": "not crowned and not dropped: carried with I, Y and k, highest M_plus first, at most sprt_carry_cap; over the cap dropped",
+        "restart_rule": "on a crown every other carried entry restarts at I = Y = 0, k = 0",
+        "no_decision_max": SPRT_MISS_MAX,
+        "public_carried_fields": ["uid", "first_round_id", "rounds", "score", "pooled_delta"],
+        "score": "M_plus",
+    }
+
+
+def sprt_contract(params: Params | None = None) -> dict[str, Any]:
     """mining.json ``contract.sprt``: the live crown rule (SPRT running score, paid at the crown). The numbers are in the
     top-level ``sprt`` object."""
+    if params is not None and params.sprt_mixture:
+        return mixture_contract()
     return {
         "enabled": True,
         "since": SPRT_GO_LIVE,
@@ -344,7 +376,69 @@ def sprt_contract() -> dict[str, Any]:
 def rule_changelog(params: Params) -> tuple[str, ...]:
     """The rule changelog; the merge-after-confirmation and SPRT entries are listed only while that rule is on."""
     return (RULE_CHANGELOG + (MERGE_AFTER_CONFIRM_CHANGELOG if params.merge_after_confirm else ())
-            + (SPRT_CHANGELOG if params.sprt else ()))
+            + (SPRT_CHANGELOG if params.sprt else ()) + (IS_BETTER_CHANGELOG if params.sprt_mixture else ()))
+
+
+def bound_name(params: Params) -> str:
+    """The bound a crown must reach, in words: the Wald upper bound, or the crown bound of the is-better test."""
+    return "the crown bound" if params.sprt_mixture else "the upper bound"
+
+
+def mixture_rule_lines(params: Params) -> list[str]:
+    """The is-better win rule (llms.txt section 6, ``sprt_test`` = mixture)."""
+    cfg = params.sprt_config()
+    limit = ("There is no limit on the rounds an entry may carry." if cfg.max_rounds is None else
+             f"Each entry gets at most `sprt_max_rounds` = {cfg.max_rounds} rounds of evidence (rounds since its last restart); an "
+             "entry that reaches that limit without a crown is dropped, unpaid.")
+    early = [] if cfg.futility_rounds is None else [
+        f"- Early drop: an entry whose weighted running edge Y / I is still below `sprt_futility_edge` = {show(cfg.futility_edge)}",
+        f"  ({show(round(cfg.futility_edge * 100, 6))} pt) after `sprt_futility_rounds` = {cfg.futility_rounds} rounds since its last restart is dropped early, unpaid.",
+        f"  A crown still needs at least {cfg.min_rounds} rounds. Each round the crown is checked first; then the drop bound and",
+        "  the early drop; then the round limit; then the carry cap.",
+    ]
+    return [
+        "- Win rule, is-better test (`sprt_alpha` set, `sprt_test` = mixture): duplicates are removed first (the existing",
+        "  dedup), and the round has one round-wide training seed. The cap-hit (`cap_hit_floor`/`cap_hit_margin`), cover,",
+        "  full-draw and `min_scored_tasks` checks, the KL bounds, the anchor veto and the recite check apply in every round an",
+        "  entry plays; an entry that fails one is dropped, unpaid, with a public reason. There is no z bar in this mode;",
+        "  `z_bar`, `z_crown` and `z_field_bar` are not used.",
+        "- The test asks whether an entry is better than the king at all. Every round the entry is trained again from its",
+        "  frozen batch on the current king with that round's seed, and scored on that round's fresh draw. With its paired",
+        f"  delta d and se against the king: z = clip(d / se, -{show(cfg.clip_z)}, +{show(cfg.clip_z)}) (`sprt_clip_z`), the clipped delta",
+        f"  is z * se, and its weight is 1 / v with v = se^2 + `sprt_shared_sd`^2 = se^2 + {show(cfg.shared_sd)}^2 (a shared sd of",
+        f"  {show(cfg.shared_sd * 100)} pt). The entry keeps I, the sum of the weights, and Y, the weighted sum of its clipped deltas, over",
+        "  the rounds it plays; Y / I is the weighted average of its paired deltas. k counts the rounds it was scored in. An",
+        "  entry needs se > 0.",
+        f"- Evidence, with `sprt_tau` = {show(cfg.tau)} ({show(cfg.tau * 100)} pt) and a = 1 + tau^2 * I: the evidence for better is",
+        "  M+ = ln 2 - ln(a) / 2 + tau^2 * Y^2 / (2a) + ln Phi(tau * Y / sqrt(a)), where Phi is the standard normal distribution",
+        "  function; the evidence for worse M- is the same with -Y. M+ is the log of a likelihood ratio for \"better than the",
+        "  king\" against \"not better\", averaged over gains of the size tau; it stays valid at every round, so looking each",
+        "  round is allowed.",
+        f"- Two bounds, from `sprt_alpha` = {show(cfg.alpha)} and `sprt_beta` = {show(cfg.beta)}: the crown bound ln(1 / alpha) =",
+        f"  {cfg.crown_bound:.3f} and the drop bound ln(1 / beta) = {cfg.drop_bound:.3f}. `sprt_delta1` is not used by this test. In",
+        "  simulation about 1.5 percent of entries with no gain crown, the same as under the previous rule.",
+        f"- Crown: an entry with M+ at or above the crown bound after at least `sprt_min_rounds` = {cfg.min_rounds} rounds crowns. At",
+        "  most one crown per round: the highest M+; ties go to the higher pooled delta, then the earlier first round, then the",
+        "  earlier queue position. The crowned entry's LoRA of that round is applied and paid at once, with the existing",
+        "  apply-and-pay path; there is no separate confirm round. Its LoRA and batch file are published then, never before.",
+        "- Drop: an entry with M- at or above the drop bound is dropped, unpaid, and does not play again.",
+        *early,
+        f"- Carry: any other entry carries to the next round with I, Y and k kept. Carried entries take the first seats,",
+        f"  highest M+ first, up to `sprt_carry_cap` = {cfg.carry_cap}; an entry over that cap is dropped, unpaid. New queue seats",
+        "  fill the rest of `batch_cap`. A carried hotkey takes no queue seat and is not charged again. " + limit,
+        "- Restart on a crown: when an entry crowns, every other entry that would carry restarts at I = Y = 0, k = 0 against",
+        "  the new king.",
+        "- A carried entry with no decision in a round for an infrastructure reason keeps I, Y and k; after 2 such rounds in a",
+        "  row it is dropped, unpaid. A carried entry whose private pinned copy of its batch is missing or does not match its",
+        "  sha256 is dropped, unpaid, with a public reason.",
+        "- Entries carried when this test took over keep their evidence: I and Y are computed from their own rounds since their",
+        "  last restart.",
+        "- Public: `sprt` in mining.json has the numbers above and the carried entries (uid, first round, rounds, score = M+,",
+        "  pooled delta); a round's `sprt` block has each entry's status and reason. A carried entry's batch file and LoRA",
+        "  stay private. `contract.sprt` in mining.json states this rule (step, evidence, bounds, crown, drop, carry, restart,",
+        "  payout) in machine-readable form; `contract.crown_confirmation` is a retired marker (`retired: true`) of the",
+        f"  next-round confirmation rule, which applied only to crowns made before {SPRT_GO_LIVE}.",
+    ]
 
 
 def sprt_rule_lines(params: Params) -> list[str]:
@@ -371,7 +465,8 @@ def sprt_rule_lines(params: Params) -> list[str]:
         f"- Carry: any other entry (B < S, including S >= A with fewer than {cfg.min_rounds} rounds) carries to the next round with S",
         f"  and k kept. Carried entries take the first seats, highest S first, up to `sprt_carry_cap` = {cfg.carry_cap}; an entry",
         "  over that cap is dropped, unpaid. New queue seats fill the rest of `batch_cap`. A carried hotkey takes no queue seat",
-        "  and is not charged again. There is no limit on the rounds an entry may carry.",
+        "  and is not charged again. " + ("There is no limit on the rounds an entry may carry." if cfg.max_rounds is None else
+                                         f"An entry that reaches `sprt_max_rounds` = {cfg.max_rounds} rounds without a crown is dropped, unpaid."),
         "- Restart on a crown: when an entry crowns, every other entry that would carry restarts at S = 0, k = 0 against the new",
         "  king.",
         "- A carried entry with no decision in a round for an infrastructure reason keeps S and k; after 2 such rounds in a row it",
@@ -426,8 +521,16 @@ RECIPE_NOTES = {
 # rule before SPRT as not used. ``check_pair`` reads the same rows back.
 SPRT_TABLE_KEYS = {"sprt_alpha": "alpha", "sprt_beta": "beta", "sprt_delta1": "delta1", "sprt_shared_sd": "shared_sd",
                    "sprt_min_rounds": "min_rounds", "sprt_carry_cap": "carry_cap", "sprt_clip_z": "clip_z"}
+MIXTURE_TABLE_KEYS = {**SPRT_TABLE_KEYS, "sprt_test": "test", "sprt_tau": "tau", "sprt_max_rounds": "max_rounds",
+                      "sprt_futility_rounds": "futility_rounds", "sprt_futility_edge": "futility_edge"}
+NOT_USED_UNDER_MIXTURE = "(not used by the is-better test)"
 SPRT_NOT_USED = ("z_bar", "z_field_bar", "z_crown", "confirm_next_round", "merge_after_confirm")
 NOT_USED_UNDER_SPRT = "(not used under SPRT)"
+
+
+def sprt_table_keys(params: Params) -> dict[str, str]:
+    """The ``sprt_*`` rows of the parameter table and their key in the ``sprt`` object of mining.json."""
+    return MIXTURE_TABLE_KEYS if params.sprt_mixture else SPRT_TABLE_KEYS
 
 
 def table_params(params: Params, sprt_block: Any = None) -> list[tuple[str, Any]]:
@@ -436,19 +539,21 @@ def table_params(params: Params, sprt_block: Any = None) -> list[tuple[str, Any]
     With SPRT off this is the params of mining.json minus the fields left out at their default. In SPRT mode every
     ``sprt_*`` field is a row with its effective value (from ``sprt_block``, the ``sprt`` object of mining.json, when
     it has the value), and each parameter of ``SPRT_NOT_USED`` that is a row says so after its value."""
-    rows = []
+    rows, keys = [], sprt_table_keys(params)
     for f in dataclasses.fields(params):
         name, value = f.name, getattr(params, f.name)
         if name.startswith("_") or name == "recipe" or (name.startswith("anchor_") and params.anchor_n == 0):
             continue
         left_out = name in Params.LEFT_OUT_AT_DEFAULT and (name == "null_samples_per_task" or name == "min_kl_tok" or name.startswith("rotation_") or name == "confirm_next_round" or name == "merge_after_confirm" or name == "z_crown" or name.startswith("sprt_") or name in ("recite_max_share", "max_kl_tok")) and value == f.default
-        if params.sprt and name in SPRT_TABLE_KEYS:
-            if isinstance(sprt_block, Mapping) and SPRT_TABLE_KEYS[name] in sprt_block:
-                value = sprt_block[SPRT_TABLE_KEYS[name]]
+        if params.sprt and name in keys:
+            if isinstance(sprt_block, Mapping) and keys[name] in sprt_block:
+                value = sprt_block[keys[name]]
         elif left_out:
             continue
         if params.sprt and name in SPRT_NOT_USED:
             value = f"{show(value)} {NOT_USED_UNDER_SPRT}"
+        if params.sprt_mixture and name == "sprt_delta1":
+            value = f"{show(value)} {NOT_USED_UNDER_MIXTURE}"
         rows.append((name, value))
     return rows
 
@@ -768,7 +873,7 @@ def contract(params: Params, public_url: str, links_url: str = "") -> dict[str, 
                 "no_decision_retest_max": REARM_MAX} if params.merge_after_confirm else {}),
         } if params.confirm_next_round else dict(CROWN_CONFIRMATION_RETIRED) if params.sprt else {
             "enabled": False, "payout": "historical immediate apply-and-pay; no parent slot or training-prompt exclusion"},
-        **({"sprt": sprt_contract()} if params.sprt and not params.confirm_next_round else {}),
+        **({"sprt": sprt_contract(params)} if params.sprt and not params.confirm_next_round else {}),
         "null_model": NULL_MODEL,
         "generator_task_check": copy.deepcopy(GENERATOR_TASK_CHECK),
         "public_url": public_url,
@@ -1772,7 +1877,11 @@ def _onboarding_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
     base = (doc["contract"].get("public_url") or "https://affine.io").rstrip("/")
     mining = f"{base}/{layout.MINING_JSON.rsplit('/', 1)[-1]}"
     check = f"`python v2/miner/affine_miner.py check --mining-json {mining} --hotkey <ss58> batch.json`"
-    if params.sprt:
+    if params.sprt_mixture:
+        crown = ("evidence for better M+ over the rounds it plays that reaches the crown bound after at least "
+                 f"`sprt_min_rounds` = {params.sprt_min_rounds} rounds (this snapshot: crown bound = {params.sprt_config().crown_bound:.4f}; "
+                 "`sprt` in mining.json). It is dropped when its evidence for worse reaches the drop bound and otherwise carries to the next round")
+    elif params.sprt:
         crown = ("a running score S over the rounds it plays that reaches the upper bound A after at least "
                  f"`sprt_min_rounds` = {params.sprt_min_rounds} rounds (this snapshot: A = {params.sprt_config().upper:.4f}; "
                  "`sprt` in mining.json). It is dropped at the lower bound B and otherwise carries to the next round")
@@ -2051,8 +2160,13 @@ def _scoring_lines(params: Params) -> list[str]:
                     f"  retired. {'`z_bar` and `z_field_bar` are ignored.' if params.z_crown is None else '`z_field_bar` is ignored; `z_bar` still gates confirmation.'} Early drops are disabled, so every candidate is scored on the full",
                     "  draw or shared stop-limit prefix. The cap-hit (`cap_hit_floor`/`cap_hit_margin`), full-draw, cover and",
                 ] if params.crown_bar == 0 else [
+                    *([
+                    "  Merged evaluation is unchanged. Is-better test: each round adds the clipped paired delta to the entry's",
+                    "  evidence; it crowns at the crown bound after the minimum rounds (section 6). There is no z bar;",
+                    ] if params.sprt_mixture else [
                     "  Merged evaluation is unchanged. SPRT running score: each round adds a step from the clipped paired z to the",
                     "  entry's running score; it crowns at the upper bound after the minimum rounds (section 6). There is no z bar;",
+                    ]),
                     "  `z_bar` and `z_field_bar` are ignored. Early drops are disabled, so every candidate is scored on the full draw or",
                     "  shared stop-limit prefix. The cap-hit",
                     "  (`cap_hit_floor`/`cap_hit_margin`), full-draw, cover and",
@@ -2337,7 +2451,7 @@ def _judging_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
             "- Estimator: d_t = LoRA pass rate - null M pass rate on task t. delta = sum(w_t * d_t) / sum(w_t), with the",
             "  published sampling weights w_t. se = sqrt(n / (n - 1) * sum((w_t * (d_t - delta))^2)) / sum(w_t). z = delta / se.",
         ]),
-        *(sprt_rule_lines(params) if params.sprt else _win_rule_lines(params)),
+        *(mixture_rule_lines(params) if params.sprt_mixture else sprt_rule_lines(params) if params.sprt else _win_rule_lines(params)),
         *_anchor_lines(params),
         *(["  With no crown, M stays and there is no new king."] if params.sprt else [
         "- The eligible LoRA with the highest delta wins. A tie goes to the miner that was earlier in the queue.",
@@ -2585,7 +2699,7 @@ def _replicate_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         "  shares the LoRA seed), live params and `params_hash`, and `--round` for the mining.json head. Keep screens",
         *([
         "  disjoint from training prompts. Even a re-screened z=2 on 1200 tasks is noisy: the official running score adds",
-        f"  one clipped step per round on {params.n_tasks} fresh tasks and must reach the upper bound after at least {params.sprt_min_rounds} rounds.",
+        f"  one clipped step per round on {params.n_tasks} fresh tasks and must reach {bound_name(params)} after at least {params.sprt_min_rounds} rounds.",
         ] if params.sprt else [
         "  disjoint from training prompts. Even confirmed z=2 on 1200 tasks is noisy: official z must exceed",
         f"  `z_crown` on {params.n_tasks} tasks and then pass next-round confirmation.",
@@ -2696,7 +2810,7 @@ def llms_text(doc: Mapping[str, Any]) -> str:
     numbers = [(f"`{name}`", value) for name, value in table_params(params)]
     url = doc["contract"]["public_url"]
     if params.sprt:
-        winner_action = ("Each entry keeps a running score over the rounds it plays; it crowns at the upper bound after at least "
+        winner_action = (f"Each entry keeps a running score over the rounds it plays; it crowns at {bound_name(params)} after at least "
                          f"{params.sprt_min_rounds} rounds and its LoRA is applied and paid at once. Others carry or are dropped.")
     elif params.merge_after_confirm:
         winner_action = ("The winner becomes a pending crown and is not merged into the head until next round's fresh paired confirmation passes. "
@@ -2722,6 +2836,8 @@ def llms_text(doc: Mapping[str, Any]) -> str:
         ] if params.null_samples_per_task is not None else [
             "round and a null copy of M are scored on the same public tasks with the same seeds. At most one LoRA wins,",
         ]),
+        f"and only if its evidence for better over the rounds it plays reaches the crown bound {params.sprt_config().crown_bound:.4f}."
+        if params.sprt_mixture else
         f"and only if its running score over the rounds it plays reaches the upper bound A = {params.sprt_config().upper:.4f}."
         if params.sprt else
         f"and only if it beats M by more than the tie tolerance" + (f" and has z strictly above {show(params.crown_bar)}." if params.crown_gate == "argmax_symmetric" and params.crown_bar > 0 else ".")
@@ -2768,7 +2884,7 @@ def llms_text(doc: Mapping[str, Any]) -> str:
         "Each value is pinned into a round when the round starts. The `train_seed_scope` formula is in section 2.",
         "The duplicate and null-update parameters are explained in `Duplicate and null batches` (section 5), and the",
         "machine-readable `contract.duplicate_policy` block repeats their thresholds and public evidence schema.",
-        *([f"The `sprt_*` rows are the SPRT running score (section 6). The ones at their default ({', '.join(f'`{name}`' for name in SPRT_TABLE_KEYS if getattr(params, name) == Params.__dataclass_fields__[name].default)}) are left out of mining.json `params`, so that",
+        *([f"The `sprt_*` rows are the {'is-better test' if params.sprt_mixture else 'SPRT running score'} (section 6). The ones at their default ({', '.join(f'`{name}`' for name in sprt_table_keys(params) if getattr(params, name) == Params.__dataclass_fields__[name].default)}) are left out of mining.json `params`, so that",
            "`params_hash` stays the same; the `sprt` object of mining.json lists all of them. A row marked",
            f"\"{NOT_USED_UNDER_SPRT}\" belongs to the rule before {SPRT_GO_LIVE} and does not decide a crown now."] if params.sprt else []),
         "",

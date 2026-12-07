@@ -284,7 +284,7 @@
     tile('c-z', z && `${z.round_id} z ${sgn(z.best_z)}`, {
       include: [0, d.crown_bar ?? d.z_bar], ref: d.crown_bar ?? d.z_bar, fmt: v => sgn(v, v % 1 ? 1 : 0),
       series: [{ bar: 1, v: i => rs[i].best_z, c: i => TONE[rs[i].outcome] || 'var(--accepted)', hollow: i => !TONE[rs[i].outcome] }],
-      tip: i => tip(rs[i], [[rs[i].outcome === 'applied' ? 'winner z' : 'best z', rs[i].best_z == null ? '—' : sgn(rs[i].best_z)], d.sprt ? ['crown', `running score S ≥ ${d.sprt.upper.toFixed(2)} after ≥ ${d.sprt.min_rounds} rounds (the dashed line is the z bar of the rule before 2026-12-05T22:21:51Z)`] : ['crown bar', 'z > ' + (d.crown_bar ?? d.z_bar)], ['batches', rs[i].seats]]),
+      tip: i => tip(rs[i], [[rs[i].outcome === 'applied' ? 'winner z' : 'best z', rs[i].best_z == null ? '—' : sgn(rs[i].best_z)], d.sprt ? ['crown', `${d.sprt.test === 'mixture' ? 'evidence for better M+' : 'running score S'} ≥ ${d.sprt.upper.toFixed(2)} after ≥ ${d.sprt.min_rounds} rounds (the dashed line is the z bar of the rule before 2026-12-05T22:21:51Z)`] : ['crown bar', 'z > ' + (d.crown_bar ?? d.z_bar)], ['batches', rs[i].seats]]),
     });
     tile('c-pass', pass && `${pass.round_id} M ${share(pass.null_pass)}`, {
       bound: [0, 1], least: .01, fmt: whole,
