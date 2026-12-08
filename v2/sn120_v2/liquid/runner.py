@@ -147,7 +147,7 @@ def training_gpus(job: Job) -> tuple[int, ...]:
 
 
 def liquid_parts(work: Path, *, vgpu, pool, fold_input=None, grades=None, train_spawn=Child, serve=None,
-                 train_devices: Sequence[int] | None = None):
+                 train_devices: Sequence[int] | None = None, job=None, job_draw=None):
     """Prod parts with liquid-only physical-device and port isolation."""
     def spawn(argv, env, log):
         return train_spawn(argv, physical_env(env, devices=train_devices), log)
@@ -158,6 +158,10 @@ def liquid_parts(work: Path, *, vgpu, pool, fold_input=None, grades=None, train_
                               spawn=old.spawn, http=old.http, settings=old.settings, sleep=old.sleep,
                               room=old.room, fold_input=old.fold_input, vgpu=vgpu)
     evaluator.resident = built.resident
+    evaluator._liquid_job = job
+    if job is not None and job_draw is not None:
+        evaluator._liquid_priorities = [job.task_schedule.index(task) if job.task_schedule else index
+                                        for index, task in enumerate(job_draw.task_ids)]
     return dataclasses.replace(built, evaluator=evaluator)
 
 
@@ -622,7 +626,7 @@ class LiquidRunner:
                                       self.contract.head.base_fp32_master_digest, "liquid-replication")
                 fold = FoldInputs(self.work, genesis)
             self.built = liquid_parts(self.work, vgpu=self.job.vgpu, pool=pool_for_draw(self.draw.task_ids), fold_input=fold,
-                                      train_devices=training_gpus(self.job))
+                                      train_devices=training_gpus(self.job), job=self.job, job_draw=self.draw)
             self.built.evaluator.visible_gpus = list(training_gpus(self.job))
         else:
             base = self.contract.head.base_hash  # injected fake parts need no tokenizer

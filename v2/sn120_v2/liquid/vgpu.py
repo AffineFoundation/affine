@@ -5,6 +5,7 @@ import dataclasses
 import functools
 import os
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
@@ -161,16 +162,35 @@ class VGpuEvaluator(prod_evaluator.VllmEvaluator):
             else:
                 os.environ["CUDA_VISIBLE_DEVICES"] = previous
 
+    def _rollout(self, request, url, job, written):
+        # Position in the secret schedule is execution metadata only. Lower
+        # vLLM priority values run first; no prompt, seed or parameter changes.
+        priorities = getattr(self, "_liquid_priorities", None)
+        if priorities is None:
+            return super()._rollout(request, url, job, written)
+        original_body = prod_evaluator.chat_body
+        def body(model, messages, seed, params):
+            result = original_body(model, messages, seed, params)
+            result["priority"] = priorities[job[2]]
+            return result
+        prod_evaluator.chat_body = body
+        try:
+            with self._liquid_priority_lock:
+                return super()._rollout(request, url, job, written)
+        finally:
+            prod_evaluator.chat_body = original_body
+
     def _start_one(self, head, params, table, gpu, model=prod_evaluator.NULL_MODEL, base_dir=None):
         """Thin wrapper: prod owns startup, reuse, health and model switching."""
         self._liquid_params = params
+        self._liquid_priority_lock = threading.Lock()
         slot = gpu  # always explicit from SoloWorker; no thread-shared slot mode
         if slot >= self.vgpu.slots:
             raise ConfigError(f"liquid slot {slot} is outside its layout")
         original_spawn = self.spawn
         try:
             self.spawn = lambda argv, env, log: original_spawn(
-                with_memory_share(argv, self.vgpu.shares[slot]),
+                [*with_memory_share(argv, self.vgpu.shares[slot]), "--scheduling-policy=priority"],
                 physical_env(prod_evaluator.server_env(slot, self.config.work_dir / f"slot{slot}")),
                 log.with_name(f"vllm-slot{slot}.log"),
             )

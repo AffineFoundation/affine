@@ -46,6 +46,25 @@ def test_slot_memory_budget_uses_injected_driver():
         raise AssertionError("over-budget slot was accepted")
 
 
+def test_liquid_rollout_adds_schedule_priority_without_changing_sampling(build, monkeypatch):
+    evaluator = object.__new__(VGpuEvaluator)
+    evaluator._liquid_priorities = [17, 3, 11]
+    evaluator._liquid_priority_lock = __import__("threading").Lock()
+    bodies = []
+    evaluator.http = lambda url, body, timeout: bodies.append(body) or {"choices": [{"message": {"content": "synthetic"}, "finish_reason": "stop"}]}
+    evaluator.settings = SimpleNamespace(retries=0)
+    evaluator.capture = None
+    evaluator.pool = SimpleNamespace(task=lambda task: SimpleNamespace(messages=lambda: []))
+    request = SimpleNamespace(task_ids=("a", "b", "c"), round_seed="0" * 64,
+                              deadline=0, params=build.params(n_tasks=3))
+    evaluator._rollout(request, "http://engine", ("null", 0, 1), [])
+    body = bodies[0]
+    assert body["priority"] == 3
+    from sn120_v2.gpu.evaluator import chat_body
+    expected = chat_body("null", [], body["seed"], request.params)
+    assert {key: value for key, value in body.items() if key != "priority"} == expected
+
+
 def test_prod_start_wrapper_maps_two_slots_to_device_zero(build, tmp_path):
     spawns = []
     layout = VGpuLayout()
