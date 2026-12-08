@@ -70,7 +70,8 @@ def test_prod_start_wrapper_maps_two_slots_to_device_zero(build, tmp_path):
     for slot in (0, 1):
         assert evaluator._start_one(build.head(), build.params(), 1, slot, base_dir=tmp_path).endswith(str(8100 + slot))
     assert [int(env["CUDA_VISIBLE_DEVICES"]) for argv, env, log in spawns] == [0, 0]
-    assert [float(argv[argv.index("--gpu-memory-utilization") + 1]) for argv, env, log in spawns] == [0.45, 0.45]
+    assert [float(argv[argv.index("--gpu-memory-utilization") + 1]) for argv, env, log in spawns] == [0.55, 0.35]
+    assert all("--enable-prefix-caching" in argv for argv, _, _ in spawns)
     assert {log.name for argv, env, log in spawns} == {"vllm-slot0.log", "vllm-slot1.log"}
 
 

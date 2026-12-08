@@ -42,7 +42,7 @@ def test_strict_job_validation_and_vgpu_defaults(tmp_path, build):
         dataclasses.replace(job(tmp_path, build), irt_snapshot=None)
     with pytest.raises(ConfigError):
         dataclasses.replace(job(tmp_path, build), serve_mode="lora")
-    assert VGpuLayout().shares == (0.45, 0.45)
+    assert VGpuLayout().shares == (0.55, 0.35)
     assert VGpuLayout(slots=1, king_slot=0, shares=(1.0,)).slots == 1
 
 

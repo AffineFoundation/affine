@@ -19,7 +19,9 @@ class VGpuLayout(Record):
     slots: int = 2
     train_slot: int = 0
     king_slot: int = 1
-    shares: tuple[float, ...] = (0.45, 0.45)
+    # Own-king seats give the longer challenger stream the larger share.
+    # Network pooled jobs replace this layout with their dedicated placement.
+    shares: tuple[float, ...] = (0.55, 0.35)
     device: int = 0
     free_timeout_s: float = 120.0
 
