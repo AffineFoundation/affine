@@ -53,8 +53,11 @@ outcome codes, gates, merged hash, code/install hashes and UTC timings.
 
 `autoscaler.py` turns a whole node into N ordinary per-GPU workers. Its config
 defaults to `enabled=false`; `run` requires both that setting and `--execute`.
-It selects secure **B300-only** one- or eight-GPU offers by cheapest
-USD/GPU-hour, preferring one GPU at a tie. GPU names in records are audit
+It selects **B300-only** one- or eight-GPU offers by cheapest USD/GPU-hour
+within `tier_preference`, default `("spot", "secure")`; secure is tried only
+when spot cannot fit. One GPU wins a price tie. Every rental event records its
+tier. Spot disappearance requeues the lease and records a preemption event;
+it does **not** prove billing stopped. GPU names in records are audit
 metadata only and do not affect pooling or scheduling. Exact IDs in its own durable ledger are the only pods it can
 remove. Release verifies absence. Rentals and notifications are JSONL outbox
 events for an operator/agent to relay; this module never posts them itself.
@@ -173,14 +176,64 @@ b, SE, correction, lambda and admission/rejection counts.
 to be bound to the actual sealed confirmation evidence path. It is injected
 and faked in tests; no production journal read/write has been added here.
 
-## One-pod parity
+## Public eight-GPU smoke
 
-`parity.py job` builds a replay with the original public seed, IRT snapshot,
-head and params. `parity.py run` evaluates an already-local batch; it does not
-rent. `compare` requires sealed per-task outcomes from both runs, the prod
-training report, matching LoRA/invalid/KL/cap evidence, and passes only when
-`|delta_liquid-delta_prod| < 2*paired_SE(difference)`. The original orchestrator
-also supports `plan`, `run --execute`, `status`, and `release-all --execute`.
+This smoke test has no parity replay and no private miner batch. Its only
+batch input is the operator-supplied public r000284 UID 702 file whose SHA-256
+starts `6d20871b`. Supply that file and the public `mining.json` and IRT
+snapshot locally on the control box. The driver checks the batch bytes, builds
+eight distinct pooled jobs on the current head, uses `own1` king and merged
+serving, and records its explicit `n_tasks=50` / `train_time_budget_s=600`
+overrides in every job and result. They are not ordinary runner defaults.
+
+On the pod, use the operator-supplied pinned prod-freeze requirements (do not
+substitute a different package set), Python 3.12 and torch cu130:
+
+```sh
+uv venv /root/liq/venv --python 3.12
+uv pip install --python /root/liq/venv/bin/python -r /root/liq/prod-freeze-requirements.txt
+uv pip install --python /root/liq/venv/bin/python torch==2.14.0 --index-url https://download.pytorch.org/whl/cu130
+```
+
+Copy only the requested source checkout and public inputs; do not copy a
+wallet, signing key, R2 environment, or other pod credentials. From the
+control box, set the path variables without printing any environment values,
+then run:
+
+```sh
+python -m sn120_v2.liquid.smoke run \
+  --ssh 'ssh -i /path/to/pod-key root@POD_HOST' \
+  --known-hosts /path/to/pod-known-hosts \
+  --remote-root /root/liq/fleet \
+  --batch /path/to/public-r000284-uid702.json \
+  --contract /path/to/public-mining.json \
+  --irt-snapshot /path/to/public-irt-snapshot.json \
+  --block-hash BLOCK_HASH --hotkey PUBLIC_HOTKEY --registration-block REGISTRATION_BLOCK \
+  --pod-id smoke --vllm-version VLLM_VERSION \
+  --state-dir /path/to/smoke-state --kill-after-heartbeat 0
+```
+
+The eight foreground SSH worker commands run beside the coordinator poll;
+they are not detached background jobs. Resume the identical command and input
+files after interruption. Durable jobs, leases and pool snapshots are reused;
+changed inputs are refused. Each heartbeat/progress/result/pool file uses the
+same `FileTransport`. `--lease-ttl-s 120` is the smoke default. The kill test
+waits for an observed heartbeat, kills only the recorded foreground worker
+PID, expires/requeues its lease, and rejects a late old-lease record. It does
+not claim rental billing stopped. A separate `kill-worker --gpu N` command is
+available after preparing durable state.
+
+The report contains worker/lease/last-heartbeat UTC, phase, per-phase wall
+times, canonical records, trusted pool snapshot digest, and per-component
+pass/fail. Use `python -m sn120_v2.liquid.smoke report` with the same SSH,
+remote-root, pod-id and state-dir arguments. Append `--wipe` to `run`, or use
+the same arguments with the `wipe` subcommand, to remove disposable pod
+artifacts and print only a relative-path verification listing. No task text,
+gold answers, miner batch contents, seeds, environment values or secrets are
+logged.
+
+On 2026-12-08 every Lium B300, spot and secure, was whole-node only (`-c 1`
+was refused). The actual smoke rental unit is therefore an 8x whole node.
 
 ## Environment and safety
 

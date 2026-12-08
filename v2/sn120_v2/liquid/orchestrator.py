@@ -89,12 +89,17 @@ class Node(Record):
     splittable: bool | None = None
     whole_node_usd_hour: float | None = None
     gpu_type: str = ""
+    tier: str = ""
 
     def __post_init__(self):
         if not self.node or self.usd_per_gpu_hour <= 0 or self.free_gpus < 1 or "B300" not in self.gpu_type.upper():
-            raise ConfigError("invalid Lium node; liquid currently supports secure B300 offers only")
+            raise ConfigError("invalid Lium node; liquid supports B300 offers only")
         if self.whole_node_usd_hour is not None and self.whole_node_usd_hour <= 0:
             raise ConfigError("whole-node price must be positive")
+        tier = self.tier or ("secure" if self.secure else "spot")
+        if tier not in ("spot", "secure") or self.secure != (tier == "secure"):
+            raise ConfigError("Lium node tier and secure flag disagree")
+        object.__setattr__(self, "tier", tier)
 
     @property
     def slots(self) -> int:
@@ -110,13 +115,17 @@ class Node(Record):
 class Limits(Record):
     usd_per_hour_cap: float = 300.0
     max_parallel: int = 1
-    secure_tier: bool = True
+    secure_tier: bool = False
+    tier_preference: tuple[str, ...] = ("spot", "secure")
     max_infra_attempts: int = 3
     ttl_s: int = 28800
 
     def __post_init__(self):
         if self.usd_per_hour_cap <= 0 or self.max_parallel < 1 or self.max_infra_attempts < 1 or self.ttl_s < 60:
             raise ConfigError("invalid liquid resource limits")
+        if (not self.tier_preference or len(set(self.tier_preference)) != len(self.tier_preference)
+                or any(tier not in ("spot", "secure") for tier in self.tier_preference)):
+            raise ConfigError("liquid tier preference must contain unique spot/secure tiers")
 
 
 def queue_from_public(doc: Mapping[str, Any]) -> list[Seat]:
@@ -172,7 +181,8 @@ def make_job(seat: Seat, contract: Contract, snapshot: Mapping[str, Any], *, blo
 
 def seat_key(seat: Seat | Mapping[str, Any] | ResultRecord | Job) -> str:
     get = (lambda key: getattr(seat, key)) if isinstance(seat, (Seat, ResultRecord, Job)) else seat.__getitem__
-    return sha256_hex(canonical_json([get("hotkey"), get("uid"), get("registration_block"), get("batch_sha256")]))
+    return sha256_hex(canonical_json([get("hotkey"), get("uid"), get("registration_block"), get("batch_sha256"),
+                                      getattr(seat, "job_index", 0)]))
 
 
 def _pick(data: Mapping, names: Sequence[str], default=None):
@@ -182,30 +192,33 @@ def _pick(data: Mapping, names: Sequence[str], default=None):
     return default
 
 
-def parse_nodes(raw: Any, *, secure_only: bool = True) -> list[Node]:
+def parse_nodes(raw: Any, *, secure_only: bool = False, tier: str | None = None) -> list[Node]:
     rows = raw if isinstance(raw, list) else _pick(raw if isinstance(raw, Mapping) else {}, ("nodes", "data", "instances"), [])
     nodes = []
     for row in rows if isinstance(rows, list) else []:
         if not isinstance(row, Mapping):
             continue
-        secure = bool(_pick(row, ("secure", "is_secure", "secure_tier"), False))
-        if secure_only and not secure:
+        row_tier = str(row.get("tier") or tier or ("secure" if _pick(row, ("secure", "is_secure", "secure_tier"), False) else "spot")).lower()
+        if row_tier not in ("spot", "secure") or (secure_only and row_tier != "secure") or (tier and row_tier != tier):
             continue
+        secure = row_tier == "secure"
         try:
             node = Node(str(_pick(row, ("node", "name", "id", "machine_id"), "")),
                         float(_pick(row, ("usd_per_gpu_hour", "price_per_gpu_hour", "gpu_price", "price_per_hour"), 0)),
                         int(_pick(row, ("free_gpus", "available_gpus", "gpus_free", "available_gpu_count"), 0)), secure,
                         _pick(row, ("splittable", "can_split", "is_splittable")),
                         float(_pick(row, ("whole_node_usd_hour", "total_price_per_hour"), 0)) or None,
-                        str(_pick(row, ("gpu_type", "gpu_name", "gpu_model", "gpu"), "")))
+                        str(_pick(row, ("gpu_type", "gpu_name", "gpu_model", "gpu"), "")), row_tier)
         except (ValueError, TypeError):
             continue
         nodes.append(node)
     return nodes
 
 
-def lium_ls_argv(binary: str = "lium") -> list[str]:
-    return [binary, "ls", "--tier", "secure", "--format", "json"]
+def lium_ls_argv(binary: str = "lium", *, tier: str = "spot") -> list[str]:
+    if tier not in ("spot", "secure"):
+        raise ConfigError("Lium listing tier must be spot or secure")
+    return [binary, "ls", "--tier", tier, "--format", "json"]
 
 
 def lium_up_argv(node: Node, *, gpus: int, name: str, ttl_s: int, binary: str = "lium") -> list[str]:
@@ -352,8 +365,11 @@ class CliProvider:
         except ValueError as exc:
             raise InfraError("Lium returned malformed JSON") from exc
 
-    def nodes(self, secure=True):
-        return parse_nodes(self._json(lium_ls_argv(self.binary)), secure_only=secure)
+    def nodes(self, secure=None, *, tier_preference=("spot", "secure")):
+        if secure is not None:
+            tier_preference = ("secure",) if secure else ("spot",)
+        return [node for tier in tier_preference
+                for node in parse_nodes(self._json(lium_ls_argv(self.binary, tier=tier)), tier=tier)]
 
     def rent(self, node: Node, *, gpus: int, name: str, ttl_s: int) -> Mapping[str, Any]:
         data = self._json(lium_up_argv(node, gpus=gpus, name=name, ttl_s=ttl_s, binary=self.binary))
@@ -424,14 +440,19 @@ def plan_costs(nodes: Sequence[Node], seats: Sequence[Seat], limits: Limits, *, 
     if not nodes or not seats:
         return {"nodes": [], "batches": len(seats), "usd_per_hour": 0.0, "eta_seconds": 0, "fits_cap": True}
     picked, cost, capacity = [], 0.0, 0
-    for node in sorted(nodes, key=lambda n: (n.hourly_cost / n.slots, n.node)):
-        if capacity >= min(len(seats), limits.max_parallel):
+    for tier in limits.tier_preference:
+        candidates = [node for node in nodes if node.tier == tier]
+        for node in sorted(candidates, key=lambda n: (n.hourly_cost / n.slots, n.node)):
+            if capacity >= min(len(seats), limits.max_parallel):
+                break
+            if not check_budget(live_usd_hour + cost, node.hourly_cost, limits.usd_per_hour_cap).allowed:
+                continue
+            picked.append({"node": node.node, "gpus": node.slots, "usd_per_hour": node.hourly_cost,
+                           "whole_node": node.splittable is False, "tier": node.tier})
+            cost += node.hourly_cost
+            capacity += node.slots
+        if picked:
             break
-        if not check_budget(live_usd_hour + cost, node.hourly_cost, limits.usd_per_hour_cap).allowed:
-            continue
-        picked.append({"node": node.node, "gpus": node.slots, "usd_per_hour": node.hourly_cost, "whole_node": node.splittable is False})
-        cost += node.hourly_cost
-        capacity += node.slots
     waves = -(-len(seats) // capacity) if capacity else None
     return {"nodes": picked, "batches": len(seats), "usd_per_hour": cost, "slots": capacity,
             "waves": waves, "eta_seconds": waves * 25200 if waves is not None else None,
@@ -724,7 +745,7 @@ class Orchestrator:
                 raise
             pod_id = _pod_id(pod)
             self.state["pods"][pod_id] = {"status": "rented", "usd_per_hour": node.hourly_cost,
-                                          "node": node.node, "gpus": node.slots, "jobs": []}
+                                          "node": node.node, "gpus": node.slots, "jobs": [], "tier": node.tier}
             job.update(status="rented", pod_id=pod_id, runner_id=expected.runner_id,
                        head=contract_head(expected), job=dataclasses.replace(
                            expected, pod_id=pod_id).to_dict() if expected.decision.preset == "pooled" else expected.to_dict())
@@ -812,8 +833,37 @@ class Orchestrator:
             self._release(pod_id)
 
     def rental_log(self, event: str, pod_id: str, usd_hour: float):
+        tier = self.state["pods"].get(pod_id, {}).get("tier", "")
         with (self.path.parent / "rentals.jsonl").open("a", encoding="utf-8") as out:
-            out.write(json.dumps({"at": utc_now(self.clock), "event": event, "pod_id": pod_id, "usd_per_hour": usd_hour}) + "\n")
+            out.write(json.dumps({"at_utc": utc_now(self.clock), "event": event, "pod_id": pod_id,
+                                  "usd_per_hour": usd_hour, "tier": tier}) + "\n")
+
+    def pod_disappeared(self, pod_id: str) -> list[str]:
+        """Provider observation: requeue leases, but never infer billing ended."""
+        with self.lock:
+            pod = self.state["pods"].get(pod_id)
+            if pod is None or pod.get("status") == "released":
+                raise ConfigError("pod disappearance requires an owned active rental")
+            pod["status"] = "disappeared"
+            pod["disappeared_at_utc"] = utc_now(self.clock)
+            requeued = []
+            for key, job in self.state["jobs"].items():
+                if job.get("pod_id") == pod_id and job.get("status") in ("rented", "dispatched", "running"):
+                    job["infra_attempts"] += 1
+                    self.requeue(key, "pod_disappeared_lease_requeued")
+                    requeued.append(key)
+            self.rental_log("pod_disappeared_preempted" if pod.get("tier") == "spot" else "pod_disappeared", pod_id,
+                            pod["usd_per_hour"])
+            _append_disappearance(self.path.parent / "preemptions.jsonl", {
+                "at_utc": utc_now(self.clock), "event": "pod_disappeared", "pod_id": pod_id,
+                "tier": pod.get("tier", ""), "billing_stopped_verified": False, "requeued": requeued})
+            self.save()
+            return requeued
+
+
+def _append_disappearance(path: Path, row: Mapping[str, Any]) -> None:
+    with path.open("a", encoding="utf-8") as out:
+        out.write(json.dumps(dict(row), sort_keys=True, allow_nan=False) + "\n")
 
 
 def head_from_public(doc: Mapping[str, Any]) -> str:
@@ -878,7 +928,8 @@ def run_cli(args, seats: Sequence[Seat], *, batch_reader: Callable[[Seat], bytes
     while pending := [key for key, job in control.state["jobs"].items()
                       if key in by_key and job["status"] == "queued" and job["infra_attempts"] < limits.max_infra_attempts]:
         nodes = sorted((dataclasses.replace(node, splittable=False) if node.node in split_unsupported else node
-                        for node in control.provider.nodes(secure=limits.secure_tier)), key=lambda n: (n.hourly_cost / n.slots, n.node))
+                        for node in control.provider.nodes(tier_preference=limits.tier_preference)),
+                       key=lambda n: (limits.tier_preference.index(n.tier), n.hourly_cost / n.slots, n.node))
         waves, cost, slots = [], control.live_cost(), control.active_slots()
         for node in nodes:
             room = min(node.slots, limits.max_parallel - slots, len(pending) - sum(len(group) for _, group in waves))
@@ -951,7 +1002,7 @@ def run_cli(args, seats: Sequence[Seat], *, batch_reader: Callable[[Seat], bytes
                 # scheduling: a crash must never leave an unknown billable pod.
                 with control.lock:
                     control.state["pods"][pod_id] = {"status": "rented", "usd_per_hour": node.hourly_cost,
-                                                     "node": node.node, "gpus": node.slots, "jobs": list(keys)}
+                                                     "node": node.node, "gpus": node.slots, "jobs": list(keys), "tier": node.tier}
                     control.rental_log("rented", pod_id, node.hourly_cost)
                     control.save()
                 with control.lock:

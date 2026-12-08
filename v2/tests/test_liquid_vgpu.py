@@ -1,6 +1,7 @@
 """CPU fakes for liquid slot startup and cleanup; no real GPU is queried."""
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,7 +11,10 @@ from sn120_v2.errors import ConfigError
 from sn120_v2.gpu.evaluator import VllmEvaluator
 from sn120_v2.liquid.runner import LiquidSoloRunner, cleanup
 from sn120_v2.liquid.schema import VGpuLayout
-from sn120_v2.liquid.vgpu import VGpuEvaluator, check_slot_memory, gpu_name, with_memory_share
+from sn120_v2.liquid.vgpu import (VGpuEvaluator, check_slot_memory, driver_memory, gpu_name,
+                                  physical_env, physical_gpu, serve_settings, with_memory_share)
+from sn120_v2.liquid.runner import liquid_parts
+from sn120_v2.gpu.evaluator import ServeSettings
 
 
 def test_vgpu_argv_injection_replaces_only_memory_share():
@@ -20,7 +24,9 @@ def test_vgpu_argv_injection_replaces_only_memory_share():
     assert with_memory_share(original[:3], 0.45)[-2:] == ["--gpu-memory-utilization", "0.45"]
 
 
-def test_gpu_name_is_read_only_audit_metadata():
+def test_gpu_name_is_read_only_audit_metadata(monkeypatch):
+    monkeypatch.delenv("SN120_LIQUID_PHYSICAL_GPU", raising=False)
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     calls = []
     def command(argv, **kwargs):
         calls.append(argv)
@@ -66,6 +72,76 @@ def test_prod_start_wrapper_maps_two_slots_to_device_zero(build, tmp_path):
     assert [int(env["CUDA_VISIBLE_DEVICES"]) for argv, env, log in spawns] == [0, 0]
     assert [float(argv[argv.index("--gpu-memory-utilization") + 1]) for argv, env, log in spawns] == [0.45, 0.45]
     assert {log.name for argv, env, log in spawns} == {"vllm-slot0.log", "vllm-slot1.log"}
+
+
+def test_physical_gpu_precedence_and_spawn_ports_cache_paths(build, tmp_path, monkeypatch):
+    assert physical_gpu({"CUDA_VISIBLE_DEVICES": "3"}) == 3
+    assert physical_gpu({"SN120_LIQUID_PHYSICAL_GPU": "5", "CUDA_VISIBLE_DEVICES": "3"}) == 5
+    assert physical_env({"CUDA_VISIBLE_DEVICES": "0"}, environ={"SN120_LIQUID_PHYSICAL_GPU": "7"})["CUDA_VISIBLE_DEVICES"] == "7"
+    for bad in ("", "0,1", "-1"):
+        try:
+            physical_gpu({"CUDA_VISIBLE_DEVICES": bad})
+        except ConfigError:
+            pass
+        else:
+            raise AssertionError("ambiguous physical GPU was accepted")
+    assert serve_settings(SimpleNamespace(first_port=8100), 2).first_port == 8132
+    monkeypatch.setenv("SN120_LIQUID_PHYSICAL_GPU", "1")
+    spawns, memory = [], []
+    class Spawn:
+        def __init__(self, argv, env, log):
+            spawns.append((argv, env, log))
+        def alive(self): return True
+        def stop(self): pass
+    class Store:
+        root = tmp_path
+        def get(self, key): return b"{}"
+    evaluator = VGpuEvaluator(Store(), SimpleNamespace(work_dir=tmp_path, image_digest=build.image), None, None,
+                              spawn=Spawn, http=lambda url, body, timeout: {},
+                              settings=SimpleNamespace(first_port=8100, start_timeout_s=0, free_timeout_s=0, clients_per_server=1),
+                              memory_reader=lambda device: memory.append(device) or (0, 200000), vgpu=VGpuLayout())
+    for slot in (0, 1):
+        assert evaluator._start_one(build.head(), build.params(), 1, slot, base_dir=tmp_path).endswith(str(8116 + slot))
+    assert [env["CUDA_VISIBLE_DEVICES"] for _, env, _ in spawns] == ["1", "1"]
+    assert {env["TRITON_CACHE_DIR"].split("/slot")[-1].split("/")[0] for _, env, _ in spawns} == {"0", "1"}
+    assert memory == [1, 1]
+    assert gpu_name(run=lambda argv, **kwargs: SimpleNamespace(stdout="NVIDIA B300\n")) == "NVIDIA B300"
+    assert evaluator.settings.first_port == 8116
+
+
+def test_merge_child_sees_physical_gpu(build, tmp_path, monkeypatch):
+    monkeypatch.setenv("SN120_LIQUID_PHYSICAL_GPU", "4")
+    evaluator = object.__new__(VGpuEvaluator)
+    evaluator.physical = 4
+    def parent(self, round_id, head, lora, params, gpu):
+        assert gpu == 0
+        assert __import__("os").environ["CUDA_VISIBLE_DEVICES"] == "4"
+        return "merged"
+    monkeypatch.setattr(VllmEvaluator, "build_merged", parent)
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    assert evaluator.build_merged("round", None, None, None, 0) == "merged"
+    assert "CUDA_VISIBLE_DEVICES" not in __import__("os").environ
+
+
+def test_train_spawn_and_bootstrap_preserve_physical_mapping(tmp_path, monkeypatch):
+    monkeypatch.setenv("SN120_LIQUID_PHYSICAL_GPU", "6")
+    captured = []
+    from sn120_v2.liquid import runner
+    original = runner.parts
+    def fake_parts(*args, **kwargs):
+        kwargs["train_spawn"]([], {"CUDA_VISIBLE_DEVICES": "0"}, None)
+        return dataclasses.make_dataclass("Parts", [("evaluator", object), ("resident", object)])(
+            evaluator=SimpleNamespace(store=None, config=None, pool=None, grader=None, spawn=None, http=None,
+                                      settings=SimpleNamespace(first_port=8100), sleep=None, room=None, fold_input=None),
+            resident=None)
+    try:
+        monkeypatch.setattr(runner, "parts", fake_parts)
+        monkeypatch.setattr(runner, "PooledVGpuEvaluator", lambda **kwargs: SimpleNamespace())
+        liquid_parts(tmp_path, vgpu=VGpuLayout(), pool=None,
+                     train_spawn=lambda argv, env, log: captured.append(env) or object())
+    finally:
+        runner.parts = original
+    assert captured[-1]["CUDA_VISIBLE_DEVICES"] == "6"
 
 
 def test_slot_one_king_starts_before_slot_zero_training_ends(build):

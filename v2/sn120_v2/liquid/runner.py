@@ -11,6 +11,7 @@ import argparse
 import contextlib
 import dataclasses
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -38,11 +39,26 @@ from .schema import Job, ResultRecord, write_result
 
 def contract_head(job: Job) -> str:
     return contract_for(job).head.version_id
-from .vgpu import VGpuEvaluator, gpu_name
+from .vgpu import VGpuEvaluator, gpu_name, physical_env, physical_gpu
 from .pooled import (PoolIdentity, PoolSample, PoolSnapshot, append_rows, eligible_rows,
                      pooled_score_tasks, read_snapshot, reorder_draw, row_key, sampling_params_digest)
 
 RECORD = "record.json"
+
+
+def shared_cache(job: Job) -> tuple[Path, Path] | tuple[None, None]:
+    """Content-addressed shared head/master locations; workers never write them."""
+    shared = os.environ.get("SN120_LIQUID_SHARED", "")
+    if not shared:
+        return None, None
+    contract = contract_for(job)
+    return (Path(shared) / "cache" / contract.head.base_hash,
+            Path(shared) / "cache" / contract.head.base_fp32_master_digest)
+
+
+def fetch_head(job: Job, work: Path):
+    source, master = shared_cache(job)
+    return fetch(contract_for(job), work, source_dir=source, master_dir=master)
 
 
 def file_pool_exchange(work: Path, timeout_s: float = 300.0):
@@ -99,9 +115,11 @@ def king_bank(job: Job, draw, outcomes) -> dict:
 
 
 def liquid_parts(work: Path, *, vgpu, pool, fold_input=None, grades=None, train_spawn=Child, serve=None):
-    """Replace only the evaluator class; trainer/store/fold remain prod's parts."""
+    """Prod parts with liquid-only physical-device and port isolation."""
+    def spawn(argv, env, log):
+        return train_spawn(argv, physical_env(env), log)
     built = parts(work, gpus=vgpu.slots, pool=pool, fold_input=fold_input, grades=grades,
-                  train_spawn=train_spawn, serve=serve)
+                  train_spawn=spawn, serve=serve)
     old = built.evaluator
     evaluator = PooledVGpuEvaluator(store=old.store, config=old.config, pool=old.pool, grader=old.grader,
                               spawn=old.spawn, http=old.http, settings=old.settings, sleep=old.sleep,
@@ -284,7 +302,7 @@ class PodKingPool:
     """Pod-local append store plus optional interactive trusted-host exchange."""
     def __init__(self, job: Job, work: Path, identity: PoolIdentity, *, exchange=None):
         self.job, self.work, self.identity, self.exchange = job, work, identity, exchange
-        self.gpu_name = gpu_name(job.vgpu.device)
+        self.gpu_name = gpu_name()
         self.rows: dict[tuple, PoolSample] = {}
         self.tokens: dict[tuple, int] = {}
         self.merged_hashes: dict[str, str] = {}
@@ -407,9 +425,17 @@ class LiquidSoloRunner(SoloRunner):
 class LiquidRunner:
     def __init__(self, job: Job, work: Path, *, built=None, clock: Callable[[], float] = time.time, pool_exchange=None, pod_id: str = ""):
         self.job, self.work, self.clock = job, work.resolve(), clock
-        self.gpu_name = gpu_name(job.vgpu.device)
+        self.gpu_name = gpu_name()
         self.contract = contract_for(job)
         self.params = self.contract.params
+        self.smoke_overrides = dict(job.smoke_overrides)
+        if "n_tasks" in self.smoke_overrides:
+            # Smoke-only: shorten the draw before construction, never the prod default.
+            self.params = dataclasses.replace(self.params, n_tasks=self.smoke_overrides["n_tasks"],
+                                              eval_chunk_tasks=min(self.params.eval_chunk_tasks,
+                                                                   self.smoke_overrides["n_tasks"]),
+                                              min_scored_tasks=min(self.params.min_scored_tasks,
+                                                                  self.smoke_overrides["n_tasks"]))
         self.draw = draw_for_job(job, self.params)
         if self.job.decision.preset == "pooled":
             self.draw = reorder_draw(self.draw, self.job.task_schedule)
@@ -432,6 +458,13 @@ class LiquidRunner:
         # training cards. All training jobs run on slot 0; slot 1 serves king.
         self.local, self.notes = local_params(self.params, image, code, self.job.vgpu.slots, round_clock=False)
         self.local = dataclasses.replace(self.local, train_time_budget_s=self.params.train_time_budget_s)
+        if getattr(self, "smoke_overrides", None):
+            self.local = dataclasses.replace(
+                self.local,
+                train_time_budget_s=self.smoke_overrides.get("train_time_budget_s", self.local.train_time_budget_s))
+            self.notes.append({"what": "smoke-overrides",
+                               "text": "Explicit public-batch smoke overrides: " + ", ".join(
+                                   f"{name}={value}" for name, value in sorted(self.smoke_overrides.items()))})
         self.notes.append({"what": "liquid-round-clock",
                            "text": "Evaluation has no round limit on one B300; the prod training budget is unchanged."})
         if self.job.king_mode == "own1":
@@ -464,12 +497,17 @@ class LiquidRunner:
         frozen = FrozenBatch(self.job.hotkey, self.batch.sha256, key, self.batch.format, self.batch.n_prompts,
                              self.batch.n_rollouts, dict(self.batch.train), self.batch.stage_recipes(self.params.recipe))
         seat = Entry(0, Registration(self.job.uid, self.job.hotkey, self.job.registration_block), frozen)
+        if "train_steps" in getattr(self, "smoke_overrides", {}):
+            # Smoke-only trainer recipe override, still executed by prod Trainer.
+            self.local = dataclasses.replace(self.local, recipe=dataclasses.replace(
+                self.local.recipe, steps=self.smoke_overrides["train_steps"]))
         now = int(self.clock())
         self.ticket = RoundTicket("liquid", self.job.runner_id, "liquid-pod", self.contract.head, self.local,
                                   self.draw, (seat,), now, now + self.local.lease_timeout_s)
         return image, code
 
     def run(self):
+        started = time.monotonic()
         image, code = self.prepare()
         runner = LiquidSoloRunner(self.built.trainer, self.built.evaluator, self.clock, image)
         runner._liquid_job = self.job
@@ -485,7 +523,11 @@ class LiquidRunner:
             if not isinstance(scheduler, LiquidSoloScheduler) or scheduler.stop_decision is None:
                 raise
             return self.early_drop_record(scheduler.stop_decision, code, image)
-        return self.record_from_box(result, code, image)
+        record = self.record_from_box(result, code, image)
+        return dataclasses.replace(record, wall_s=time.monotonic() - started,
+                                   gpu_hours=(time.monotonic() - started) / 3600,
+                                   phase_wall_s=phase_timings(self.work), gpu_name=self.gpu_name,
+                                   smoke_overrides=self.smoke_overrides)
 
 
     def _pool_record_fields(self, mine) -> dict:
@@ -512,7 +554,8 @@ class LiquidRunner:
                             self.job.round_seed, self.job.block_hash, digest(self.draw.to_dict()), "no_decision",
                             "liquid futility; not a full-draw prod loss", z=decision.z, delta=decision.delta, se=decision.se,
                             n=decision.n, stopped_at_look=decision.n, stop_reason=decision.reason,
-                            code_digest=code, install_digest=image, king_mode=self.job.king_mode, serve_mode=self.job.serve_mode)
+                            code_digest=code, install_digest=image, king_mode=self.job.king_mode, serve_mode=self.job.serve_mode,
+                            smoke_overrides=self.smoke_overrides)
         scheduler = getattr(self.built.evaluator, "_solo_scheduler", None)
         if isinstance(scheduler, PooledSoloScheduler):
             score = scheduler.pool_score
@@ -576,6 +619,26 @@ class LiquidRunner:
                             challenger_outcomes=mine.outcomes, **self._pool_record_fields(mine))
 
 
+def phase_timings(work: Path) -> dict[str, float]:
+    """Read only prod's phase metadata, never rollout or batch contents."""
+    result: dict[str, float] = {}
+    path = work / "logs" / "phases.jsonl"
+    if not path.is_file():
+        return result
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            row = json.loads(line)
+            phase, wall = row["phase"], float(row["wall_s"])
+        except (ValueError, TypeError, KeyError):
+            continue
+        if phase == "train":
+            result["train"] = wall
+        elif phase.startswith("eval"):
+            result["eval"] = result.get("eval", 0.0) + wall
+            result["setup"] = result.get("setup", 0.0) + float(row.get("serve_s", 0.0))
+    return result
+
+
 def cleanup(work: Path, *, keep: Path | None = None) -> None:
     """Delete job, batch, frozen batch, weights, rollouts, logs and all caches."""
     for path in sorted(work.rglob("*"), key=lambda p: len(p.parts), reverse=True):
@@ -623,7 +686,7 @@ def main(argv: list[str] | None = None) -> int:
             raise ConfigError("job.json must be inside work")
         if not Path(job.batch_path).resolve().is_relative_to(work):
             raise ConfigError("batch_path must be inside work")
-        fetch(contract_for(job), work)
+        fetch_head(job, work)
         record = LiquidRunner(job, work, pool_exchange=file_pool_exchange(work) if job.decision.preset == "pooled" else None).run()
         code = 0
     except Invalid as exc:
@@ -639,7 +702,7 @@ def main(argv: list[str] | None = None) -> int:
             return code
         record = failure_record(job, f"infrastructure: {type(exc).__name__}", "infra")
     elapsed = time.monotonic() - started
-    record = dataclasses.replace(record, wall_s=elapsed, gpu_hours=elapsed / 3600, gpu_name=gpu_name(job.vgpu.device))
+    record = dataclasses.replace(record, wall_s=elapsed, gpu_hours=elapsed / 3600, gpu_name=gpu_name())
     destination = work / RECORD
     write_result(record, destination)
     cleanup(work, keep=destination)

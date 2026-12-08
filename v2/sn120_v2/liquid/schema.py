@@ -60,8 +60,24 @@ class Job(Record):
     pod_id: str = ""
     vllm_version: str = ""
     king_pool_estimator: str = "cluster"
+    # Public smoke retries reuse a batch and need distinct coordinator seats.
+    job_index: int = 0
+    # Empty except for the explicitly opt-in public-batch smoke command.
+    smoke_overrides: dict[str, Any] = dataclasses.field(default_factory=dict)
+    # Optional single-worker affinity for the eight-seat public smoke.
+    worker_affinity: str = ""
 
     def __post_init__(self) -> None:
+        if self.smoke_overrides:
+            if set(self.smoke_overrides) - {"n_tasks", "train_time_budget_s", "train_steps"}:
+                raise ConfigError("unknown liquid smoke override")
+            if any(isinstance(value, bool) or not isinstance(value, int) or value < 1
+                   for value in self.smoke_overrides.values()):
+                raise ConfigError("liquid smoke overrides must be positive integers")
+            if self.decision.preset != "pooled" or self.serve_mode != "merged":
+                raise ConfigError("smoke overrides are confined to pooled merged serving")
+        if self.job_index < 0:
+            raise ConfigError("liquid job index must be nonnegative")
         if not self.runner_id or not self.hotkey or not self.round_seed or not self.batch_path:
             raise ConfigError("liquid job needs runner_id, hotkey, round_seed and batch_path")
         if self.uid < 0 or self.registration_block < 0 or not is_sha256(self.batch_sha256) or not is_sha256(self.block_hash):
@@ -129,6 +145,8 @@ class ResultRecord(Record):
     train_report: dict[str, Any] = dataclasses.field(default_factory=dict)
     wall_s: float = 0.0
     gpu_hours: float = 0.0
+    phase_wall_s: dict[str, float] = dataclasses.field(default_factory=dict)
+    smoke_overrides: dict[str, Any] = dataclasses.field(default_factory=dict)
     code_digest: str = ""
     install_digest: str = ""
     # Recorded hardware identity only; never a pool-eligibility input.

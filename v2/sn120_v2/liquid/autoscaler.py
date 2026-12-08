@@ -33,6 +33,7 @@ class Config:
     max_usd_per_hour: float = 300.0
     max_workers: int = 32
     lease_ttl_s: int = 28800
+    tier_preference: tuple[str, ...] = ("spot", "secure")
 
     def __post_init__(self):
         if not math.isfinite(self.t_batch_h) or self.t_batch_h <= 0:
@@ -43,6 +44,7 @@ class Config:
             raise ConfigError("max_usd_per_hour must be positive")
         if self.max_workers < 1 or self.lease_ttl_s < 60:
             raise ConfigError("invalid worker or lease limit")
+        _validate_tiers(self.tier_preference)
 
 
 @dataclass(frozen=True)
@@ -61,11 +63,16 @@ def worker_target(queue_depth: int, t_batch_h: float, target_drain_h: float, max
     return min(max_workers, math.ceil(queue_depth * t_batch_h / target_drain_h))
 
 
+def _validate_tiers(tiers: Sequence[str]) -> None:
+    if not tiers or len(set(tiers)) != len(tiers) or any(tier not in ("spot", "secure") for tier in tiers):
+        raise ConfigError("tier preference must contain unique spot/secure tiers")
+
+
 def offers(nodes: Sequence[Node]) -> list[Offer]:
-    """Only available secure B300 1x/8x shapes; cheapest GPU-hour, then 1x."""
+    """Only B300 1x/8x shapes, cheapest USD/GPU-hour within each tier."""
     result = []
     for node in nodes:
-        if not node.secure or not node.gpu_type or "B300" not in node.gpu_type.upper():
+        if node.tier not in ("spot", "secure") or not node.gpu_type or "B300" not in node.gpu_type.upper():
             continue
         if node.free_gpus == 1:
             result.append(Offer(node, 1, node.usd_per_gpu_hour))
@@ -74,20 +81,34 @@ def offers(nodes: Sequence[Node]) -> list[Offer]:
     return sorted(result, key=lambda offer: (offer.usd_per_hour / offer.gpus, offer.gpus != 1, offer.node.node))
 
 
+def tiered_offers(nodes: Sequence[Node], tiers: Sequence[str]) -> list[Offer]:
+    _validate_tiers(tiers)
+    return [offer for tier in tiers for offer in offers(nodes) if offer.node.tier == tier]
+
+
 def choose_offers(nodes: Sequence[Node], needed: int, *, active_workers: int,
                   active_usd_hour: float, config: Config) -> list[Offer]:
     chosen = []
     workers, cost = active_workers, active_usd_hour
-    for offer in offers(nodes):
-        if workers >= active_workers + needed:
+    target = active_workers + needed
+    for tier in config.tier_preference:
+        available = [offer for offer in offers(nodes) if offer.node.tier == tier]
+        fitting = [offer for offer in available if workers + offer.gpus <= config.max_workers
+                   and check_budget(cost, offer.usd_per_hour, config.max_usd_per_hour).allowed]
+        if not fitting:
+            continue
+        for offer in fitting:
+            if workers >= target:
+                break
+            if workers + offer.gpus > config.max_workers:
+                continue
+            if not check_budget(cost, offer.usd_per_hour, config.max_usd_per_hour).allowed:
+                continue
+            chosen.append(offer)
+            workers += offer.gpus
+            cost += offer.usd_per_hour
+        if chosen:
             break
-        if workers + offer.gpus > config.max_workers:
-            continue
-        if not check_budget(cost, offer.usd_per_hour, config.max_usd_per_hour).allowed:
-            continue
-        chosen.append(offer)
-        workers += offer.gpus
-        cost += offer.usd_per_hour
     return chosen
 
 
@@ -176,16 +197,17 @@ class Autoscaler:
             return {"enabled": self.config.enabled, "queue_depth": queue_depth, "target_workers": target,
                     "active_workers": workers, "active_usd_per_hour": cost,
                     "steady_state_workers": max(0.0, (lambda_reg_h - prod_rate_h) * self.config.t_batch_h),
-                    "lambda_reg_h": lambda_reg_h, "prod_rate_h": prod_rate_h, "t_batch_h": self.config.t_batch_h,
                     "target_drain_h": self.config.target_drain_h, "net_drain_rate_h": drain_rate,
                     "estimated_drain_h": queue_depth / drain_rate if drain_rate > 0 else None,
-                    "rent": [{"node": offer.node.node, "gpus": offer.gpus, "usd_per_hour": offer.usd_per_hour}
+                    "rent": [{"node": offer.node.node, "gpus": offer.gpus, "usd_per_hour": offer.usd_per_hour,
+                              "tier": offer.node.tier}
                              for offer in selected], "release": release}
 
     def _event(self, event: str, pod_id: str, pod: Mapping[str, Any]):
         record = {"at_utc": utc_now(self.clock), "event": event, "pod_id": pod_id,
                   "node": pod["node"], "to": DEVOPS,
-                  "gpus": int(pod["gpus"]), "usd_per_hour": float(pod["usd_per_hour"])}
+                  "gpus": int(pod["gpus"]), "usd_per_hour": float(pod["usd_per_hour"]),
+                  "tier": pod.get("tier", "spot")}
         for filename in ("rentals.jsonl", "notifications.jsonl"):
             with (self.directory / filename).open("a", encoding="utf-8") as output:
                 output.write(json.dumps(record, sort_keys=True, allow_nan=False) + "\n")
@@ -243,7 +265,7 @@ class Autoscaler:
                     workers -= int(pod["gpus"])
                     cost -= float(pod["usd_per_hour"])
             if workers < target:
-                nodes = self.provider.nodes(secure=True)
+                nodes = self.provider.nodes(tier_preference=self.config.tier_preference)
                 for offer in choose_offers(nodes, target - workers, active_workers=workers,
                                            active_usd_hour=cost, config=self.config):
                     # Check immediately before each external side effect. The
@@ -261,7 +283,7 @@ class Autoscaler:
                         raise InfraError("provider returned an autoscaler ledger ID twice")
                     pod = {"status": "idle", "node": offer.node.node, "gpus": offer.gpus,
                            "usd_per_hour": offer.usd_per_hour, "rented_at": utc_now(self.clock),
-                           "lease_expires_at": None}
+                           "lease_expires_at": None, "tier": offer.node.tier}
                     self.state["pods"][pod_id] = pod
                     # Durable exact ID precedes logging, notification or dispatch.
                     self.save()

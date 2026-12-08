@@ -14,7 +14,7 @@ from sn120_v2.canonical import digest, sha256_hex
 from sn120_v2.errors import ConfigError, InfraError
 from sn120_v2.irt import IRTSampler, draw_from_snapshot
 from sn120_v2.liquid.orchestrator import (Limits, Node, Orchestrator, Seat, check_budget, draw_seed,
-                                         lium_rm_argv, main, make_job, ordering_state, run_cli, seat_key, contract_head)
+                                         lium_rm_argv, main, make_job, ordering_state, plan_costs, run_cli, seat_key, contract_head)
 from sn120_v2.liquid.schema import Job, ResultRecord
 from sn120_v2.liquid import runner as runner_module
 from sn120_v2.replicate import Contract
@@ -75,7 +75,29 @@ def setup_control(tmp_path, build, *, limits=Limits(max_parallel=2), fail_first=
     return control, provider, seats, jobs, dispatches
 
 
-def test_cap_and_exact_id_release(tmp_path, build):
+def test_spot_preferred_then_secure_and_disappearance_requeues_without_billing_claim(tmp_path, build):
+    secure = Node("secure", 1, 1, secure=True, gpu_type="NVIDIA B300")
+    spot = Node("spot", 0.5, 1, secure=False, gpu_type="NVIDIA B300")
+    limits = Limits()
+    plan = plan_costs([secure, spot], [object()], limits)
+    assert plan["nodes"][0]["tier"] == "spot"
+    plan = plan_costs([secure], [object()], limits)
+    assert plan["nodes"][0]["tier"] == "secure"
+    control, provider, seats, jobs, _ = setup_control(tmp_path, build, n=1)
+    key = seat_key(seats[0])
+    control.state["pods"]["spot-pod"] = {"status": "rented", "usd_per_hour": 0.5, "gpus": 1,
+                                          "node": "spot", "tier": "spot"}
+    control.state["jobs"][key].update(status="running", pod_id="spot-pod")
+    assert control.pod_disappeared("spot-pod") == [key]
+    assert control.state["jobs"][key]["status"] == "queued"
+    row = json.loads((tmp_path / "state/preemptions.jsonl").read_text())
+    assert row["billing_stopped_verified"] is False
+    rental = json.loads((tmp_path / "state/rentals.jsonl").read_text())
+    assert rental["event"] == "pod_disappeared_preempted" and rental["tier"] == "spot"
+    assert not provider.released
+
+
+
     assert not check_budget(295, 6, 300).allowed
     assert lium_rm_argv("exact-pod-id") == ["lium", "rm", "exact-pod-id"]
     control, provider, seats, jobs, _ = setup_control(tmp_path, build, limits=Limits(usd_per_hour_cap=10), n=1)
@@ -220,7 +242,7 @@ def test_ssh_pooled_two_chunk_exchange_and_final_snapshot(tmp_path, build):
 
     def runner():
         original_gpu_name = runner_module.gpu_name
-        runner_module.gpu_name = lambda device: "NVIDIA B300"
+        runner_module.gpu_name = lambda device=None: "NVIDIA B300"
         store = PodKingPool(job, remote, identity, exchange=file_pool_exchange(remote, timeout_s=5))
         runner_module.gpu_name = original_gpu_name
         for chunk in range(2):
@@ -286,7 +308,7 @@ def test_run_cli_split_failure_uses_whole_node_and_refuses_dry_run(tmp_path, bui
             raise InfraError("synthetic split unsupported")
         return original_rent(node, gpus=gpus, name=name, ttl_s=ttl_s)
     provider.rent = rent
-    provider.nodes = lambda secure=True: [Node("node", 5, 2, splittable=None, whole_node_usd_hour=10, gpu_type="NVIDIA B300")]
+    provider.nodes = lambda secure=True, **kwargs: [Node("node", 5, 2, splittable=None, whole_node_usd_hour=10, gpu_type="NVIDIA B300")]
     mining = tmp_path / "mining.json"
     mining.write_text(json.dumps(jobs[0].contract))
     head = tmp_path / "head.json"

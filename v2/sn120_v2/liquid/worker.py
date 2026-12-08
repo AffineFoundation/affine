@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import argparse
 import os
+import dataclasses
+import shutil
 import time
 from pathlib import Path
 
@@ -15,11 +17,12 @@ from ..errors import ConfigError
 from .coordinator import LocalWorkerTransport, WorkerLoop
 from .orchestrator import remote_job
 from .pooled import PoolSample
-from .runner import LiquidRunner, cleanup
-from .schema import Job
+from .runner import LiquidRunner, cleanup, fetch_head, shared_cache
+from .schema import Job, write_result
 
 
 def process_job(job: Job, work: Path, *, pool_exchange=None):
+    fetch_head(job, work)
     return LiquidRunner(job, work, pool_exchange=pool_exchange).run()
 
 
@@ -36,9 +39,15 @@ def read_snapshot_envelope(path: Path, lease_id: str, sequence: int) -> bytes:
     return raw
 
 
-def localized_job(job: Job, root: Path, lease_id: str) -> Job:
-    inputs = root / "inputs"
-    local = remote_job(job, remote_work=str(inputs))
+def localized_job(job: Job, root: Path, lease_id: str, worker_name: str | None = None) -> Job:
+    inbox = root / (worker_name or os.environ.get("SN120_LIQUID_WORKER", "inputs")) / "inbox"
+    paths = {name: str(inbox / f"{lease_id}-{suffix}") for name, suffix in (
+        ("batch_path", "batch.json"), ("irt_snapshot_path", "irt-snapshot.json"),
+        ("king_bank_path", "king-bank.json"), ("king_pool_path", "king-pool.json"))}
+    local = dataclasses.replace(job, **{name: path for name, path in paths.items() if getattr(job, name)})
+    if not Path(local.batch_path).is_file() and (root / "inputs" / "batch.json").is_file():
+        # Compatibility with the pre-fleet local bridge only.
+        local = remote_job(job, remote_work=str(root / "inputs"))
     if file_sha256(local.batch_path) != job.batch_sha256:
         raise ConfigError("leased batch bytes do not match the dispatched digest")
     for name in (local.irt_snapshot_path, local.king_bank_path, local.king_pool_path):
@@ -49,8 +58,11 @@ def localized_job(job: Job, root: Path, lease_id: str) -> Job:
     return local
 
 
-def run(root: Path, worker_name: str, *, poll_s: float = 30.0, sleep=time.sleep,
-        should_drain=lambda: False, processor=process_job) -> None:
+def run(root: Path, worker_name: str, *, poll_s: float = 30.0, heartbeat_s: float = 30.0,
+        sleep=time.sleep, should_drain=lambda: False, processor=process_job,
+        pool_timeout_s: float = 300.0) -> None:
+    if pool_timeout_s <= poll_s * 2:
+        raise ConfigError("pool timeout must exceed two coordinator polling intervals")
     transport = LocalWorkerTransport(root)
     loop = WorkerLoop(transport, pod_id=worker_name.rsplit(":", 1)[0], gpu_idx=int(worker_name.rsplit(":", 1)[1]))
     work = root / worker_name / "work"
@@ -58,66 +70,128 @@ def run(root: Path, worker_name: str, *, poll_s: float = 30.0, sleep=time.sleep,
 
     def process(job: Job, lease):
         lease_id = lease["lease_id"]
-        lease_work = work / lease_id
-        lease_work.mkdir(parents=True, exist_ok=True)
-        job_path = lease_work / "job.json"
-        job = localized_job(job, root, lease_id)
-        job_path.write_bytes(job.to_json() + b"\n")
-        record_path = lease_work / "record.json"
-        sequence = 0
-
-        def exchange(rows):
-            nonlocal sequence
-            current = sequence
-            transport._write(
-                worker_name, "outbox", f"{lease_id}-pool-request-{current}.json",
-                {"schema": "sn120-liquid-worker-message-v1", "kind": "king_pool",
-                 "worker_id": worker_name, "lease_id": lease_id, "sequence": current,
-                 "rows": [row.to_dict() for row in rows]},
-            )
-            deadline = time.monotonic() + 30.0
-            while time.monotonic() < deadline:
-                snapshot_path = root / worker_name / "inbox" / f"{lease_id}-pool-{current}.json"
-                if snapshot_path.exists():
-                    message = read_snapshot_envelope(snapshot_path, lease_id, current)
-                    sequence += 1
-                    return message
-                sleep(0.1)
-            raise ConfigError("timed out waiting for a coordinator king pool snapshot")
-
-        runner_processor = (lambda received, directory: processor(received, directory, pool_exchange=exchange))
-        try:
-            record = runner_processor(job, lease_work) if job.decision.preset == "pooled" else processor(job, lease_work)
-        except Exception:
-            # Leave the lease and job available for diagnosis; the coordinator
-            # expiry fence retries it on a fresh worker without duplicating results.
-            raise
-        rows = []
-        for path in sorted((lease_work / "king_pool").glob("*/*.jsonl")):
-            for line in path.read_text(encoding="utf-8").splitlines():
-                if line.strip():
-                    rows.append(PoolSample.from_json(line).to_dict())
-        loop.king_rows[lease_id] = tuple(rows)
-        from .runner import cleanup
-        from .schema import write_result
-        write_result(record, record_path)
-        cleanup(lease_work, keep=record_path)
+        record, rows = process_one(job, work, transport, worker_name, lease_id,
+                                   processor=processor, pool_timeout_s=pool_timeout_s, sleep=sleep)
+        loop.king_rows[lease_id] = rows
         return record
 
-    loop.run(process, poll_s=poll_s, sleep=sleep, should_drain=should_drain)
+    loop.run(process, poll_s=poll_s, heartbeat_s=heartbeat_s, sleep=sleep, should_drain=should_drain)
+
+
+def worker_evidence(job: Job) -> dict[str, int]:
+    """Observable launch metadata only; no batch, seed or environment values."""
+    from .vgpu import physical_gpu
+    from ..gpu.evaluator import ServeSettings
+    physical = physical_gpu()
+    return {"physical_gpu": physical, "vllm_first_port": ServeSettings().first_port + 16 * physical}
+
+
+def process_one(job: Job, work: Path, transport: LocalWorkerTransport, worker_name: str,
+                lease_id: str, *, processor=process_job, pool_timeout_s: float = 900.0,
+                sleep=time.sleep):
+    evidence = worker_evidence(job)
+    lease_work = work / lease_id
+    lease_work.mkdir(parents=True, exist_ok=True)
+    job = localized_job(job, root=transport.local_root, lease_id=lease_id, worker_name=worker_name)
+    transport.heartbeat(worker_name, lease_id, progress={"phase": "fetch", **evidence})
+    (lease_work / "job.json").write_bytes(job.to_json() + b"\n")
+    record_path = lease_work / "record.json"
+    sequence = 0
+
+    def exchange(rows):
+        nonlocal sequence
+        current = sequence
+        transport._write(
+            worker_name, "outbox", f"{lease_id}-pool-request-{current}.json",
+            {"schema": "sn120-liquid-worker-message-v1", "kind": "king_pool",
+             "worker_id": worker_name, "lease_id": lease_id, "sequence": current,
+             "rows": [row.to_dict() for row in rows]},
+        )
+        deadline = time.monotonic() + pool_timeout_s
+        while time.monotonic() < deadline:
+            snapshot_path = transport.local_root / worker_name / "inbox" / f"{lease_id}-pool-{current}.json"
+            if snapshot_path.exists():
+                message = read_snapshot_envelope(snapshot_path, lease_id, current)
+                snapshot_path.unlink()
+                sequence += 1
+                return message
+            sleep(0.1)
+        raise ConfigError("timed out waiting for a coordinator king pool snapshot")
+
+    runner_processor = (lambda received, directory: processor(received, directory, pool_exchange=exchange))
+    record = runner_processor(job, lease_work) if job.decision.preset == "pooled" else processor(job, lease_work)
+    rows = []
+    for path in sorted((lease_work / "king_pool").glob("*/*.jsonl")):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                rows.append(PoolSample.from_json(line).to_dict())
+    write_result(record, record_path)
+    cleanup(lease_work, keep=record_path)
+    unlink_shared_links(lease_work, shared_cache(job))
+    return record, tuple(rows)
+
+
+def unlink_shared_links(work: Path, sources: tuple[Path | None, Path | None]) -> None:
+    """Remove this lease's links, never a file in the verified shared cache."""
+    identities = {source.name for source in sources if source is not None}
+    cache = work / "cache"
+    for identity in identities:
+        target = cache / identity
+        if target.is_dir():
+            shutil.rmtree(target)
+
+
+def run_once(root: Path, worker_name: str, lease_id: str, *, pool_timeout_s: float = 900.0,
+             processor=process_job, sleep=time.sleep):
+    """Execute exactly the coordinator's named lease, then return over SSH."""
+    if not pool_timeout_s > 60:
+        raise ConfigError("pool timeout must exceed the coordinator polling interval")
+    transport = LocalWorkerTransport(root)
+    selected = next((message for message in transport.read_inbox(worker_name)
+                     if message.get("kind") == "lease" and not message.get("cancelled")
+                     and (message.get("lease") or {}).get("lease_id") == lease_id), None)
+    if selected is None:
+        raise ConfigError("named liquid lease is not available to this worker")
+    loop = WorkerLoop(transport, pod_id=worker_name.rsplit(":", 1)[0],
+                      gpu_idx=int(worker_name.rsplit(":", 1)[1]))
+    work = root / worker_name / "work"
+    work.mkdir(parents=True, exist_ok=True)
+
+    def process(job, lease):
+        record, rows = process_one(job, work, transport, worker_name, lease_id,
+                                   processor=processor, pool_timeout_s=pool_timeout_s, sleep=sleep)
+        loop.king_rows[lease_id] = rows
+        return record
+
+    loop._process(process, Job.from_dict(selected["job"]), selected["lease"], heartbeat_s=30.0,
+                  progress=worker_evidence(Job.from_dict(selected["job"])))
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="python -m sn120_v2.liquid.worker", description=__doc__)
-    parser.add_argument("--root", required=True)
+    parser.add_argument("--root", required="run-once" not in (argv or []))
     parser.add_argument("--poll-s", type=float, default=30.0)
+    parser.add_argument("--heartbeat-s", type=float, default=30.0)
+    parser.add_argument("--pool-timeout-s", type=float, default=300.0)
     parser.add_argument("--worker", default=os.environ.get("SN120_LIQUID_WORKER", ""))
+    commands = parser.add_subparsers(dest="command")
+    once = commands.add_parser("run-once")
+    once.add_argument("--root", required=True)
+    once.add_argument("--worker", required=True)
+    once.add_argument("--lease", required=True)
+    once.add_argument("--pool-timeout-s", type=float, default=900.0)
+    if argv is not None and "run-once" not in argv and "--worker" not in argv:
+        argv = [*argv, "--worker", os.environ.get("SN120_LIQUID_WORKER", "")]
     args = parser.parse_args(argv)
     root = Path(args.root).resolve()
+    if args.command == "run-once":
+        run_once(root, args.worker, args.lease, pool_timeout_s=args.pool_timeout_s)
+        return 0
     worker = args.worker or root.name.replace("gpu-", f"{os.environ.get('SN120_LIQUID_POD_ID', 'local-pod')}:")
     if not args.worker and "SN120_LIQUID_POD_ID" not in os.environ:
         raise ConfigError("SN120_LIQUID_POD_ID or --worker=pod_id:gpu_idx is required")
-    run(root, worker, poll_s=args.poll_s)
+    run(root, worker, poll_s=args.poll_s, heartbeat_s=args.heartbeat_s,
+        pool_timeout_s=args.pool_timeout_s)
     return 0
 
 

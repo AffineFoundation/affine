@@ -1,6 +1,7 @@
 """CPU bootstrap planning tests; nvidia-smi and Popen are always fake."""
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,8 +19,123 @@ def test_pure_plan_has_one_work_log_and_visible_device_per_gpu(tmp_path):
     assert not (tmp_path / "work").exists()
     default = runner_plan(1, tmp_path / "work", tmp_path / "logs", python="python-test")[0]
     assert default.argv == ("python-test", "-m", "sn120_v2.liquid.worker", "--root",
-                            str(tmp_path / "work"), "--poll-s", "30")
+                            str(tmp_path / "work"), "--poll-s", "30", "--pool-timeout-s", "900")
     assert "bootstrap.sh" not in default.argv
+
+
+def test_bootstrap_exports_physical_worker_and_shared_cache(tmp_path):
+    def command(argv, **kwargs):
+        return SimpleNamespace(returncode=0, stdout="GPU 0: fake\nGPU 1: fake\n")
+    spawns = []
+    bootstrap(tmp_path / "work", tmp_path / "logs", command=command,
+              spawn=lambda argv, **kwargs: spawns.append(kwargs["env"]) or SimpleNamespace(pid=len(spawns)))
+    assert [env["SN120_LIQUID_PHYSICAL_GPU"] for env in spawns] == ["0", "1"]
+    assert {env["SN120_LIQUID_SHARED"] for env in spawns} == {str(tmp_path / "work" / "shared")}
+    assert [env["SN120_LIQUID_WORKER"] for env in spawns] == ["local-pod:0", "local-pod:1"]
+
+
+def test_wipe_removes_batch_weights_rollouts_and_shared_cache(tmp_path):
+    from sn120_v2.liquid.bootstrap import wipe
+    work, shared = tmp_path / "work", tmp_path / "shared"
+    for path in (work / "gpu-0/work/lease/batch.json", work / "gpu-0/work/lease/merged/model.bin",
+                 work / "gpu-0/work/lease/rollouts/outcomes.json", shared / "cache/head/model.bin"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("synthetic bytes")
+    outside = tmp_path / "keep"
+    outside.write_text("sentinel")
+    (work / "linked").symlink_to(outside)
+    assert wipe(work, shared) == []
+    assert list(work.iterdir()) == [] and list(shared.iterdir()) == []
+    assert outside.read_text() == "sentinel"
+
+
+def test_worker_fetches_verified_head_before_prepare(tmp_path, monkeypatch):
+    from sn120_v2.liquid import worker
+    calls = []
+    monkeypatch.setattr(worker, "fetch_head", lambda job, work: calls.append("fetch"))
+    class Runner:
+        def __init__(self, job, work, **kwargs):
+            calls.append("prepare")
+        def run(self):
+            return "record"
+    monkeypatch.setattr(worker, "LiquidRunner", Runner)
+    assert worker.process_job(object(), tmp_path) == "record"
+    assert calls == ["fetch", "prepare"]
+
+
+def test_shared_prefetch_and_worker_fetch_link_without_mutating_source(tmp_path, build, monkeypatch):
+    import dataclasses
+    from sn120_v2.canonical import sha256_hex
+    from sn120_v2.liquid.runner import fetch_head
+    from sn120_v2.replicate import Contract, manifest_digest
+    ticket = build.ticket(params=build.params(eval_merged=True))
+    contract = contract_for_build(build, ticket)
+    source = tmp_path / "shared/cache" / contract.head.base_hash
+    master = tmp_path / "shared/cache" / contract.head.base_fp32_master_digest
+    # Replace only manifest identities/hashes in this synthetic public contract.
+    base_raw = b"synthetic base bytes"
+    master_raw = b"synthetic master bytes"
+    base_files = {"base.bin": sha256_hex(base_raw)}
+    master_files = {"master.bin": sha256_hex(master_raw)}
+    base_id, master_id = manifest_digest(base_files), manifest_digest(master_files)
+    source = tmp_path / "shared/cache" / base_id
+    master = tmp_path / "shared/cache" / master_id
+    source.mkdir(parents=True)
+    master.mkdir(parents=True)
+    (source / "base.bin").write_bytes(base_raw)
+    (master / "master.bin").write_bytes(master_raw)
+    body = dataclasses.asdict(contract.manifest.head)
+    body.update(base_hash=base_id, base_fp32_master_digest=master_id)
+    body.pop("version_id")
+    from sn120_v2.canonical import digest
+    head = type(contract.manifest.head)(version_id=digest(body), **body)
+    manifest = dataclasses.replace(contract.manifest, head=head, base_files=base_files, master_files=master_files)
+    contract = Contract({"params": contract.params.to_dict(), "head": manifest.to_dict()}, contract.params, manifest)
+    from test_liquid_runner import make_job
+    batch = tmp_path / "batch.json"
+    batch.write_bytes(b"synthetic")
+    job = dataclasses.replace(make_job(build, batch), contract=contract.doc)
+    monkeypatch.setenv("SN120_LIQUID_SHARED", str(tmp_path / "shared"))
+    before = {path.relative_to(tmp_path / "shared"): path.read_bytes() for path in (tmp_path / "shared").rglob("*") if path.is_file()}
+    report = fetch_head(job, tmp_path / "worker")
+    assert Path(report["base_dir"]) == tmp_path / "worker/cache" / base_id
+    assert Path(report["master_dir"]) == tmp_path / "worker/cache" / master_id
+    assert (Path(report["base_dir"]) / "base.bin").samefile(source / "base.bin")
+    assert (Path(report["master_dir"]) / "master.bin").samefile(master / "master.bin")
+    after = {path.relative_to(tmp_path / "shared"): path.read_bytes() for path in (tmp_path / "shared").rglob("*") if path.is_file()}
+    assert before == after
+
+
+def contract_for_build(build, ticket):
+    from sn120_v2.replicate import Contract
+    manifest = build.parent(ticket.head).manifest
+    return Contract({"params": ticket.params.to_dict(), "head": manifest.to_dict()}, ticket.params, manifest)
+
+
+def test_run_once_reuses_runner_and_cleanup(tmp_path, build, monkeypatch):
+    from sn120_v2.liquid import worker
+    from sn120_v2.liquid.coordinator import LocalWorkerTransport
+    from sn120_v2.liquid.runner import failure_record
+    from sn120_v2.liquid.schema import ResultRecord
+    from test_liquid_runner import make_job
+    batch = tmp_path / "batch.json"
+    batch.write_bytes(b"synthetic")
+    job = make_job(build, batch)
+    root = tmp_path / "root"
+    transport = LocalWorkerTransport(root)
+    lease_id = "lease-1"
+    inbox = root / "local-pod:0/inbox"
+    inbox.mkdir(parents=True)
+    localized = dataclasses.replace(job, batch_path=str(inbox / f"{lease_id}-batch.json"))
+    (inbox / f"{lease_id}-batch.json").write_bytes(batch.read_bytes())
+    transport._write("local-pod:0", "inbox", f"{lease_id}.json",
+                     {"schema": "sn120-liquid-worker-message-v1", "kind": "lease",
+                      "lease": {"lease_id": lease_id, "worker_id": "local-pod:0"}, "job": localized.to_dict()})
+    record = failure_record(job, "synthetic", "no_decision")
+    monkeypatch.setattr(worker, "process_job", lambda job, work, **kwargs: record)
+    worker.run_once(root, "local-pod:0", lease_id, processor=worker.process_job)
+    messages = transport.read("local-pod:0")
+    assert any(row.get("kind") == "record" for row in messages)
 
 
 def test_nvidia_smi_rows_exclude_mig_children():

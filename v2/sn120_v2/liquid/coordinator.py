@@ -39,6 +39,10 @@ class SshChannel(Protocol):
 
     def read_json(self, pod_id: str, path: str) -> Any: ...
 
+    def read_bytes(self, pod_id: str, path: str) -> bytes | None: ...
+
+    def remove(self, pod_id: str, path: str) -> None: ...
+
 
 @dataclasses.dataclass(frozen=True)
 class HttpPullConfig(Record):
@@ -95,9 +99,11 @@ class FileTransport:
     files are normal; malformed or unrelated messages are ignored on receive.
     """
 
-    def __init__(self, ssh: SshChannel | None, *, remote_root: str = "/var/lib/sn120/liquid", observe_only: bool = False):
+    def __init__(self, ssh: SshChannel | None, *, remote_root: str = "/var/lib/sn120/liquid", observe_only: bool = False,
+                 acknowledge: bool = False):
         self.ssh = ssh
         self.observe_only = observe_only
+        self.acknowledge = acknowledge
         self.pool_sequences: dict[str, int] = {}
         root = PurePosixPath(remote_root)
         if not root.is_absolute() or ".." in root.parts:
@@ -181,8 +187,19 @@ class FileTransport:
             if isinstance(raw, Mapping) and isinstance(raw.get("messages"), list):
                 raw = raw["messages"]
             rows = raw if isinstance(raw, list) else [raw]
-            documents.extend(dict(row) for row in rows if isinstance(row, Mapping))
+            documents.extend(dict(row, _transport_name=name) for row in rows if isinstance(row, Mapping))
         return documents
+
+    def acknowledge_message(self, worker: str, message: Mapping[str, Any]) -> None:
+        """Remove only a message already accepted and durably recorded."""
+        name = message.get("_transport_name")
+        if not self.acknowledge or not isinstance(name, str):
+            return
+        remove = getattr(self.ssh, "remove", None)
+        if remove is None:
+            raise ConfigError("acknowledged file transport requires SSH removal")
+        pod_id, _ = _split_worker(worker)
+        remove(pod_id, _safe_path(self.root, worker, "outbox", name))
 
     def heartbeat(self, worker: str, lease_id: str, *, progress: Mapping[str, Any] | None = None) -> None:
         self._write(worker, "outbox", f"{lease_id}-heartbeat.json",
@@ -340,6 +357,8 @@ class Coordinator:
         self.transport.pool_sequences.pop(old_lease, None)
         row.pop("pool_sequence", None)
         row["lease_id"] = ""
+        row["previous_worker"] = row["worker_id"]
+        row["previous_lease"] = old_lease
         row["worker_id"] = ""
         row["progress"] = {}
         row.pop("expires_at", None)
@@ -396,7 +415,8 @@ class Coordinator:
         if any(row["status"] == "leased" and row["worker_id"] == worker for row in self.state["jobs"].values()):
             return None
         candidates = [row for row in self.state["jobs"].values()
-                      if row["status"] == "queued" and row["head"] == self.state["head"]]
+                      if row["status"] == "queued" and row["head"] == self.state["head"]
+                      and (not row["job"].get("worker_affinity") or row["job"].get("worker_affinity") == worker)]
         if not candidates:
             return None
         row = min(candidates, key=lambda value: (value["order"], value["seat"]))
@@ -451,6 +471,7 @@ class Coordinator:
             return False
         row["expires_at"] = lease["expires_at"] = expiry
         row["progress"] = dict(progress)
+        row["last_heartbeat_utc"] = utc_now(self.clock)
         lease["heartbeats"] += 1
         self.save()
         return True
@@ -461,7 +482,7 @@ class Coordinator:
                 and record.hotkey == job.hotkey and record.uid == job.uid
                 and record.registration_block == job.registration_block
                 and record.head_version_id == row["head"] and record.round_seed == job.round_seed
-                and record.block_hash == job.block_hash)
+                and record.block_hash == job.block_hash and record.smoke_overrides == job.smoke_overrides)
 
     def receive(self, message: Mapping[str, Any]) -> bool:
         if message.get("schema") != MESSAGE_SCHEMA or message.get("kind") != "record":
@@ -529,6 +550,7 @@ class Coordinator:
             for message in self.transport.read(name):
                 if self.heartbeat(message) or self.exchange_pool(message) or self.receive(message):
                     accepted += 1
+                    self.transport.acknowledge_message(name, message)
         return accepted
 
 
@@ -545,17 +567,19 @@ class WorkerLoop:
         self._failed: set[str] = set()
         self._active_lease = ""
 
-    def _heartbeat_loop(self, lease_id: str, stop, interval: float) -> None:
+    def _heartbeat_loop(self, lease_id: str, stop, interval: float, progress: Mapping[str, Any]) -> None:
         while not stop.wait(interval):
             if self._active_lease != lease_id or lease_id in self._cancelled:
                 return
-            self.transport.heartbeat(self.worker, lease_id, progress={"running": True})
+            self.transport.heartbeat(self.worker, lease_id, progress={"running": True, **progress})
 
-    def _process(self, process, job: Job, lease: Mapping[str, Any], *, heartbeat_s: float) -> None:
+    def _process(self, process, job: Job, lease: Mapping[str, Any], *, heartbeat_s: float,
+                 progress: Mapping[str, Any] | None = None) -> None:
         lease_id = str(lease["lease_id"])
         self._active_lease = lease_id
         stop = threading.Event()
-        heartbeat = threading.Thread(target=self._heartbeat_loop, args=(lease_id, stop, heartbeat_s), daemon=True)
+        heartbeat = threading.Thread(target=self._heartbeat_loop,
+                                     args=(lease_id, stop, heartbeat_s, dict(progress or {})), daemon=True)
         heartbeat.start()
         try:
             result = process(job, lease)

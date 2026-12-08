@@ -18,7 +18,7 @@ class Provider:
         self.rented, self.released, self.live = [], [], set()
         self.lock = threading.Lock()
 
-    def nodes(self, secure=True):
+    def nodes(self, secure=None, *, tier_preference=("spot", "secure")):
         return self._nodes
 
     def rent(self, node, *, gpus, name, ttl_s):
@@ -65,9 +65,27 @@ def test_queue_formula_and_worker_cap():
     assert worker_target(0, 2, 1, 8) == 0
 
 
+def test_spot_first_then_secure_fallback_and_tier_events(tmp_path):
+    spot = Node("spot", 2, 8, secure=False, splittable=False, whole_node_usd_hour=16, gpu_type="NVIDIA B300")
+    secure = eight("secure", 8)
+    config = Config(enabled=True, max_workers=8)
+    selected = choose_offers([secure, spot], 8, active_workers=0, active_usd_hour=0, config=config)
+    assert [offer.node.node for offer in selected] == ["spot"]
+    provider = Provider([secure, spot])
+    control = Autoscaler(tmp_path, config=config, provider=provider)
+    assert control.run(8, execute=True)["rented"] == ["own-0"]
+    assert json.loads((tmp_path / "rentals.jsonl").read_text())["tier"] == "spot"
+    control.mark_leased("own-0", lease_expires_at="2027-01-15T08:00:00Z")
+    control.clock = lambda: 1_800_000_001
+    assert control.run(0, execute=True)["released"] == ["own-0"]
+    provider._nodes = [secure]
+    assert choose_offers(provider.nodes(), 8, active_workers=0, active_usd_hour=0, config=config)[0].node.tier == "secure"
+    assert Config().tier_preference == ("spot", "secure")
+
+
 def test_secure_1x_8x_cheapest_gpu_hour_and_tie_prefers_1x():
     foreign = Node("foreign", 0.01, 1, secure=False, gpu_type="NVIDIA B300")
-    assert offers([eight(price=8), one(price=1), foreign]) == offers([one(), eight(price=8)])
+    assert offers([eight(price=8), one(price=1)]) == offers([one(), eight(price=8)])
     with pytest.raises(ConfigError, match="B300"):
         Node("h200", 0.01, 1, gpu_type="NVIDIA H200")
     selected = choose_offers([eight(price=8), one(price=2)], 4,

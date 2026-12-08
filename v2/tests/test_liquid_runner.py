@@ -126,7 +126,7 @@ def test_pool_exchange_records_sha_and_deduplicates_local_rows(build, tmp_path):
     identity = PoolIdentity("a" * 64, "b" * 64, "vllm", "image", "c" * 64)
     exchanges = []
     original_gpu_name = runner_module.gpu_name
-    runner_module.gpu_name = lambda device: "NVIDIA B300"
+    runner_module.gpu_name = lambda device=None: "NVIDIA B300"
     def exchange(rows):
         exchanges.append(rows)
         return canonical_json(PoolSnapshot(identity.head_hash, tuple(rows), {"test": True}).to_dict()) + b"\n"
@@ -182,6 +182,21 @@ def test_prepare_disables_round_clock_but_preserves_prod_training_budget(build, 
     assert runner.local.train_time_budget_s == runner.params.train_time_budget_s
     assert any(note["what"] == "liquid-round-clock" for note in runner.notes)
     assert runner.ticket.params == runner.local
+
+
+def test_smoke_shortens_draw_before_prepare(build, tmp_path, monkeypatch):
+    (tmp_path / "batch.json").write_bytes(b"synthetic")
+    job = make_job(build, tmp_path / "batch.json")
+    job = dataclasses.replace(job, decision=DecisionSettings(preset="pooled"), task_schedule=("t000", "t001"),
+                              pod_id="pod", vllm_version="v", smoke_overrides={"n_tasks": 2, "train_time_budget_s": 10})
+    monkeypatch.setattr(runner_module, "gpu_name", lambda: "NVIDIA B300")
+    monkeypatch.setattr(runner_module, "draw_from_snapshot", lambda snapshot, seed, n: build.ticket(n_tasks=2).draw)
+    monkeypatch.setattr(runner_module, "install_digest", lambda: "image")
+    runner = LiquidRunner(job, tmp_path)
+    assert runner.params.n_tasks == 2 and runner.params.eval_chunk_tasks == 2
+    assert runner.params.min_scored_tasks == 2
+    assert contract_for(job).params.n_tasks == 8
+    assert runner.smoke_overrides["train_time_budget_s"] == 10
 
 
 def test_one_slot_lora_uses_ordinary_prod_worker(build, tmp_path):
