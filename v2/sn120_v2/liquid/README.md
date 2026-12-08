@@ -198,7 +198,9 @@ starts `6d20871b`. Supply that file and the public `mining.json` and IRT
 snapshot locally on the control box. The driver checks the batch bytes, builds
 eight distinct pooled jobs on the current head, uses `own1` king and merged
 serving, and records its explicit `n_tasks=50` / `train_time_budget_s=600`
-overrides in every job and result. They are not ordinary runner defaults.
+overrides in every job and result. They are not ordinary runner defaults. The
+budget may be increased up to the production value (`6000` seconds); increasing
+`--train-steps` makes training longer, not shorter.
 
 On the pod, use the operator-supplied pinned prod-freeze requirements (do not
 substitute a different package set), Python 3.12 and torch cu130:
@@ -231,7 +233,12 @@ The eight foreground SSH worker commands run beside the coordinator poll;
 they are not detached background jobs. Resume the identical command and input
 files after interruption. Durable jobs, leases and pool snapshots are reused;
 changed inputs are refused. Each heartbeat/progress/result/pool file uses the
-same `FileTransport`. `--lease-ttl-s 120` is the smoke default. After a failed
+same `FileTransport`. `--lease-ttl-s 600` is the smoke default. Acceptance
+emits an immediate heartbeat and continues on a background thread throughout
+fetch, admission and model loading. Workers record vLLM server PIDs, reap their
+descendants on exit, and clear exact `nvidia-smi` compute PIDs on their physical
+GPU before a replacement seat. An intentional kill-test SSH termination is
+expected; the supervisor continues with the replacement lease. After a failed
 run exhausts a durable job's infrastructure retries, it is `infra_exhausted`;
 rerunning that state reports failure without launching another worker. **Use a
 fresh state directory to retry.** The kill test

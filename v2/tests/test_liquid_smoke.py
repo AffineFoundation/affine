@@ -104,6 +104,18 @@ def test_public_batch_job_identity_and_explicit_overrides(tmp_path, build, monke
                       hotkey="public-hotkey", registration_block=42, pod_id="pod", vllm_version="vllm-test")
     assert len(jobs) == 8 and len({job.runner_id for job in jobs}) == 8
     assert all(job.uid == 702 and job.smoke_overrides == {"n_tasks": 50, "train_time_budget_s": 600} for job in jobs)
+    allowed = smoke_jobs(contract, snapshot, batch_path=batch, batch_sha256="6d20871b" + "0" * 56,
+                         block_hash="0" * 64, hotkey="public-hotkey", registration_block=42,
+                         pod_id="pod", vllm_version="vllm-test",
+                         train_time_budget_s=contract.params.train_time_budget_s, train_steps=1)
+    assert allowed[0].smoke_overrides == {"n_tasks": 50,
+                                          "train_time_budget_s": contract.params.train_time_budget_s,
+                                          "train_steps": 1}
+    with pytest.raises(ConfigError, match="production training budget"):
+        smoke_jobs(contract, snapshot, batch_path=batch, batch_sha256="6d20871b" + "0" * 56,
+                   block_hash="0" * 64, hotkey="public-hotkey", registration_block=42,
+                   pod_id="pod", vllm_version="vllm-test",
+                   train_time_budget_s=contract.params.train_time_budget_s + 1)
     assert all(job.task_schedule == jobs[0].task_schedule and job.round_seed == jobs[0].round_seed for job in jobs)
     assert all(job.irt_snapshot is None and job.irt_snapshot_path for job in jobs)
     assert len({__import__("sn120_v2.liquid.orchestrator", fromlist=["seat_key"]).seat_key(job) for job in jobs}) == 8
@@ -436,8 +448,8 @@ def test_worker_command_is_one_valid_detached_pid_guarded_launch(tmp_path, build
     run = prepared_run(tmp_path, build, monkeypatch)
     lease = {"lease_id": "lease-0"}
     run._worker_command(0, lease)
-    assert len(run.channel.commands) == 4
-    mkdir, launch, wait, cleanup = run.channel.commands
+    assert len(run.channel.commands) == 6
+    mkdir, before, launch, wait, reap, cleanup = run.channel.commands
     assert mkdir.startswith("mkdir -p -- ")
     assert launch.startswith("setsid sh -c ")
     script = shlex.split(launch)[3]
@@ -447,10 +459,36 @@ def test_worker_command_is_one_valid_detached_pid_guarded_launch(tmp_path, build
     assert "exec cd" not in script
     assert script.endswith(".log 2>&1")
     assert "while kill -0" in wait
+    assert "nvidia-smi --id=0 --query-compute-apps=pid" in reap
+    assert "kill -TERM" in reap and "kill -KILL" in reap
     assert cleanup.startswith("rm -f -- ")
 
 
-def test_worker_cli_option_compatibility(tmp_path, monkeypatch):
+def test_intentional_kill_is_expected_and_unexpected_failure_still_fails(tmp_path, build, monkeypatch):
+    from sn120_v2.errors import InfraError
+    from sn120_v2.liquid import smoke
+    run = prepared_run(tmp_path, build, monkeypatch)
+    lease = run.control.lease("pod:0")
+    run.control.heartbeat({"schema": "sn120-liquid-worker-message-v1", "kind": "heartbeat",
+                           "worker_id": "pod:0", "lease_id": lease["lease_id"], "progress": {"phase": "train"}})
+    def failed(*args, **kwargs):
+        raise InfraError("intentional foreground session termination")
+    def failed(command, **kwargs):
+        if "worker run-once" in command or "while kill -0" in command:
+            raise InfraError("intentional foreground session termination")
+        return ""
+    run.channel.remote = failed
+    run.kill_worker(0)
+    run.supervise(0)
+    assert run.worker_errors == []
+    events = [json.loads(line) for line in (tmp_path / "state/events.jsonl").read_text().splitlines()]
+    assert any(row["event"] == "expected_killed_session" for row in events)
+    assert not any(row["event"] == "worker_command_failed" for row in events)
+    run.supervise(1)
+    assert run.worker_errors == [(1, "InfraError")]
+    assert smoke.parser().parse_args(["run", *cli_args(run, "run")[1:]]).lease_ttl_s == 600
+
+
     from sn120_v2.liquid import worker
     calls = []
     monkeypatch.setattr(worker, "run", lambda *args, **kwargs: calls.append((args, kwargs)))
@@ -528,6 +566,32 @@ def test_smoke_prefetch_uses_estimate_and_valid_disk_command(tmp_path, build, mo
     with pytest.raises(InfraError, match="insufficient free disk"):
         run.prefetch()
     assert not any("bootstrap prefetch" in command for command in run.channel.commands)
+
+
+def test_worker_reaps_detached_server_tree_and_reuses_only_its_gpu(tmp_path, monkeypatch):
+    import signal
+    from sn120_v2.liquid import worker
+    proc = tmp_path / "proc"
+    for pid, parent in ((300, 1), (301, 300), (302, 301), (999, 1)):
+        (proc / str(pid)).mkdir(parents=True)
+        (proc / str(pid) / "stat").write_text(f"{pid} (synthetic) S {parent} " + "0 " * 17 + "42 0")
+    directory = tmp_path / "lease/server-children"
+    directory.mkdir(parents=True)
+    (directory / "server-300.json").write_text(json.dumps({"pid": 300, "started_ns": 42}))
+    (directory / "server-999.json").write_text(json.dumps({"pid": 999, "started_ns": 41}))
+    killed = []
+    record_kill = lambda pid, sig: killed.append((pid, sig)) or (proc / str(pid) / "stat").unlink(missing_ok=True)
+    worker.reap_server_children(tmp_path / "lease", kill=record_kill, proc_root=proc,
+                                active=lambda pid, root: (root / str(pid) / "stat").exists())
+    assert {pid for pid, sig in killed if sig == signal.SIGTERM} == {300, 301, 302}
+    assert not list(directory.glob("server-*.json"))
+    worker.reap_server_children(tmp_path / "lease", kill=record_kill, proc_root=proc,
+                                active=lambda pid, root: (root / str(pid) / "stat").exists())
+    assert not list((directory / "retained").iterdir())
+    killed.clear()
+    result = SimpleNamespace(returncode=0, stdout="401\n402\ninvalid\n")
+    worker.reap_gpu(3, command=lambda *args, **kwargs: result, kill=record_kill)
+    assert {pid for pid, sig in killed if sig == signal.SIGTERM} == {401, 402}
 
 
 def test_smoke_report_does_not_mark_pending_components_passed(tmp_path, build, monkeypatch):

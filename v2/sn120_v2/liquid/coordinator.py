@@ -601,6 +601,9 @@ class WorkerLoop:
                  progress: Mapping[str, Any] | None = None) -> None:
         lease_id = str(lease["lease_id"])
         self._active_lease = lease_id
+        # Acceptance is observable immediately, before fetch, admission or model
+        # loading can occupy the runner for longer than the lease TTL.
+        self.transport.heartbeat(self.worker, lease_id, progress={"running": True, **dict(progress or {})})
         stop = threading.Event()
         heartbeat = threading.Thread(target=self._heartbeat_loop,
                                      args=(lease_id, stop, heartbeat_s, dict(progress or {})), daemon=True)

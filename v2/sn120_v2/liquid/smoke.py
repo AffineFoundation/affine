@@ -68,8 +68,8 @@ def smoke_jobs(contract: Contract, snapshot: Mapping, *, batch_path: Path, batch
     if (not isinstance(snapshot, Mapping) or not isinstance(block_hash, str)
             or len(block_hash) != 64 or any(char not in "0123456789abcdefABCDEF" for char in block_hash)):
         raise ConfigError("smoke needs a public IRT snapshot and 64-character block hash")
-    if king_mode not in ("own", "own1") or not 1 <= n_tasks <= 50 or not 1 <= train_time_budget_s <= 600:
-        raise ConfigError("smoke is capped at 50 tasks, 600 train seconds, and own/own1 king")
+    if king_mode not in ("own", "own1") or not 1 <= n_tasks <= 50 or not 1 <= train_time_budget_s <= contract.params.train_time_budget_s:
+        raise ConfigError("smoke is capped at 50 tasks, the production training budget, and own/own1 king")
     if train_steps is not None and not 1 <= train_steps <= 10:
         raise ConfigError("smoke training steps must be between one and ten")
     overrides = {"n_tasks": n_tasks, "train_time_budget_s": train_time_budget_s}
@@ -185,6 +185,8 @@ class SmokeRun:
         # Filled only from worker heartbeats, never from the requested layout.
         self.launch_evidence = {"physical_gpus": set(), "ports": set()}
         self.worker_errors = []
+        self.expected_kills: set[int] = set()
+        self.waiting_kill_heartbeats: set[int] = set()
 
     def event(self, event: str, **fields) -> None:
         _append(self.state_dir / "events.jsonl", {"at_utc": utc_now(self.clock), "event": event, **fields})
@@ -271,6 +273,14 @@ class SmokeRun:
     def pid_path(self, gpu: int, lease_id: str = "worker") -> str:
         return self.args.remote_root + f"/gpu-{gpu}/{lease_id}.pid"
 
+    def clear_gpu(self, gpu: int) -> None:
+        """Reap exact compute PIDs, including vLLM's detached EngineCore."""
+        command = (f"pids=$(nvidia-smi --id={gpu} --query-compute-apps=pid --format=csv,noheader); "
+                   "for pid in $pids; do case \"$pid\" in (*[!0-9]*|'') ;; (*) kill -TERM -- \"$pid\" ;; esac; done; "
+                   "sleep 2; "
+                   "for pid in $pids; do case \"$pid\" in (*[!0-9]*|'') ;; (*) kill -KILL -- \"$pid\" 2>/dev/null || : ;; esac; done")
+        self.channel.remote(command)
+
     def _worker_command(self, gpu: int, lease: Mapping) -> None:
         root = PurePosixPath(self.args.remote_root)
         worker = f"{self.pod_id}:{gpu}"
@@ -284,6 +294,7 @@ class SmokeRun:
             f"--lease {shlex.quote(lease_id)} --pool-timeout-s {self.args.pool_timeout_s} "
             f"> {shlex.quote(str(root / f'gpu-{gpu}' / f'{lease_id}.log'))} 2>&1")
         self.channel.remote(f"mkdir -p -- {shlex.quote(str(root / f'gpu-{gpu}'))}")
+        self.clear_gpu(gpu)
         pid_path = self.pid_path(gpu, lease_id)
         # One foreground SSH session owns the exact process group. A
         # replacement lease has a different file and cannot erase this cleanup.
@@ -292,6 +303,7 @@ class SmokeRun:
         try:
             self.channel.remote(f"while kill -0 -- $(cat {shlex.quote(pid_path)}) 2>/dev/null; do sleep 1; done")
         finally:
+            self.clear_gpu(gpu)
             self.channel.remote(f"rm -f -- {shlex.quote(pid_path)}")
 
     def worker_main(self, gpu: int) -> None:
@@ -307,11 +319,29 @@ class SmokeRun:
                          else self.control.lease(worker))
             if lease is None:
                 return
+            with self.lock:
+                if gpu in self.waiting_kill_heartbeats:
+                    row = self.control.state["jobs"][lease["seat"]]
+                    if not row.get("last_heartbeat_utc"):
+                        self.control.reconcile()
+                        self.sleep(self.args.poll_s)
+                        continue
+                    self.waiting_kill_heartbeats.discard(gpu)
             # An interrupted controller must not start a second process while
             # the foreground worker from its previous SSH session is alive.
             while self.pid_active(gpu, str(lease["lease_id"])):
                 self.sleep(self.args.poll_s)
             self._worker_command(gpu, lease)
+            with self.lock:
+                killed = gpu in self.expected_kills
+                self.expected_kills.discard(gpu)
+            if killed:
+                # The deliberate kill test ends this SSH with a signal. Its
+                # nonzero status is not a failure of the other seven workers.
+                self.control.reconcile()
+                # Its replacement needs an immediate acceptance heartbeat;
+                # main-loop polling handles the short expiry/requeue window.
+                self.waiting_kill_heartbeats.add(gpu)
             self.sleep(self.args.poll_s)
 
     def pid_active(self, gpu: int, lease_id: str) -> bool:
@@ -326,8 +356,13 @@ class SmokeRun:
             self.worker_main(gpu)
         except Exception as exc:
             with self.lock:
-                self.worker_errors.append((gpu, type(exc).__name__))
-                self.event("worker_command_failed", gpu=gpu, error=type(exc).__name__)
+                if gpu in self.expected_kills:
+                    self.expected_kills.discard(gpu)
+                    self.waiting_kill_heartbeats.add(gpu)
+                    self.event("expected_killed_session", gpu=gpu, error=type(exc).__name__)
+                else:
+                    self.worker_errors.append((gpu, type(exc).__name__))
+                    self.event("worker_command_failed", gpu=gpu, error=type(exc).__name__)
 
     def dispatch(self) -> list[str]:
         """Eight independent foreground SSH sessions, all polled by the host."""
@@ -364,7 +399,14 @@ class SmokeRun:
         pid_path = self.pid_path(gpu, old_lease)
         command = (f"test -s {shlex.quote(pid_path)} && "
                    f"kill -TERM -- -$(cat {shlex.quote(pid_path)})")
-        self.channel.remote(command)
+        with self.lock:
+            self.expected_kills.add(gpu)
+        try:
+            self.channel.remote(command)
+        except Exception:
+            with self.lock:
+                self.expected_kills.discard(gpu)
+            raise
         self.event("worker_killed", worker=worker, previous_lease=old_lease)
         while row["status"] == "leased":
             self.sleep(min(1, self.control.lease_ttl_s))
@@ -504,7 +546,7 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument("--train-time-budget-s", type=int, default=600)
     run.add_argument("--train-steps", type=int)
     run.add_argument("--king", choices=("own1", "own"), default="own1")
-    run.add_argument("--lease-ttl-s", type=float, default=120)
+    run.add_argument("--lease-ttl-s", type=float, default=600)
     run.add_argument("--poll-s", type=float, default=5)
     run.add_argument("--wall-timeout-s", type=float, default=7200)
     run.add_argument("--scratch-gib-per-gpu", type=int, default=200)
@@ -520,7 +562,7 @@ def parser() -> argparse.ArgumentParser:
         command.add_argument("--pod-id", default="smoke")
         command.add_argument("--remote-code", default="/root/liq/affine/v2")
         command.add_argument("--remote-python", default="/root/liq/venv/bin/python")
-        command.add_argument("--lease-ttl-s", type=float, default=120)
+        command.add_argument("--lease-ttl-s", type=float, default=600)
     return result
 
 

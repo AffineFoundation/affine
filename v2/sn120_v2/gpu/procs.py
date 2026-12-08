@@ -8,6 +8,7 @@ the whole process group and ``wait_gpus_free`` checks the driver's report.
 from __future__ import annotations
 
 import os
+import json
 import signal
 import subprocess
 import time
@@ -35,8 +36,19 @@ class Child:
 
     def __init__(self, argv: Sequence[str], env: Mapping[str, str], log: Path, grace_s: float = 30.0):
         self.grace_s = grace_s
+        self.pid_path = None
         with open(log, "ab") as out:
             self.proc = subprocess.Popen(list(argv), env=dict(env), stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+        pid_root = os.environ.get("SN120_LIQUID_CHILD_PID_DIR")
+        if pid_root:
+            # vLLM may detach EngineCore from this process group. The exact API
+            # server PID lets its worker reap all descendants on every exit.
+            self.pid_path = Path(pid_root) / f"server-{self.proc.pid}.json"
+            temporary = self.pid_path.with_suffix(".tmp")
+            temporary.parent.mkdir(parents=True, exist_ok=True)
+            temporary.write_text(json.dumps({"pid": self.proc.pid, "ppid": os.getpid(),
+                                             "started_ns": self.started_ns}) + "\n", encoding="ascii")
+            temporary.replace(self.pid_path)
 
     def alive(self) -> bool:
         return self.proc.poll() is None
@@ -48,14 +60,18 @@ class Child:
             return None
 
     def stop(self) -> None:
-        for sig in (signal.SIGTERM, signal.SIGKILL):
-            try:
-                os.killpg(self.proc.pid, sig)
-            except ProcessLookupError:
-                break
-            if self.wait(self.grace_s) is not None:
-                break
-        self.proc.wait()
+        try:
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    os.killpg(self.proc.pid, sig)
+                except ProcessLookupError:
+                    break
+                if self.wait(self.grace_s) is not None:
+                    break
+            self.proc.wait()
+        finally:
+            if self.pid_path is not None:
+                self.pid_path.unlink(missing_ok=True)
 
 
 def gpu_env(gpu_ids: Iterable[int], environ: Mapping[str, str] | None = None) -> dict[str, str]:

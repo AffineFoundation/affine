@@ -264,11 +264,33 @@ def test_background_heartbeat_and_exception_release_active_lease(tmp_path, build
     worker.run_once(lambda received, lease: time.sleep(0.06) or result_for(received), heartbeat_s=0.01)
     assert any(message.get("progress") == {"running": True}
                for _, _, message in control.transport.sent)
+    first = next(message for _, _, message in control.transport.sent
+                 if message.get("kind") == "heartbeat" and message.get("progress") == {"running": True})
+    assert first["progress"] == {"running": True}
+
+def test_direct_lease_acceptance_heartbeats_before_a_blocking_fetch(tmp_path, build):
+    control, _, _, _ = setup(tmp_path, build)
+    transport = LocalWorkerTransport(tmp_path / "remote")
+    local = Coordinator(tmp_path / "local.json", transport=transport)
+    original = make_job(tmp_path, build)
+    Path(original.batch_path).write_bytes(b"private-test-bytes")
+    local.enqueue(original)
+    lease = local.lease(pod_id="pod-a", gpu_idx=0)
+    worker = WorkerLoop(transport, pod_id="pod-a", gpu_idx=0)
+    observed = []
+    def blocking(received, current):
+        observed.extend(document for document in transport._read_box("pod-a:0", "outbox")
+                        if document.get("kind") == "heartbeat")
+        raise RuntimeError("synthetic blocked fetch")
+    with pytest.raises(RuntimeError, match="blocked fetch"):
+        worker._process(blocking, original, lease, heartbeat_s=3600,
+                        progress={"phase": "fetch", "physical_gpu": 0})
+    assert observed[0]["progress"] == {"running": True, "phase": "fetch", "physical_gpu": 0}
+
+
+def test_worker_loop_exception_releases_active_lease(tmp_path, build):
+    control, _, _, _ = setup(tmp_path, build)
     control.lease(pod_id="pod-b", gpu_idx=0)
-    second = make_job(tmp_path, build, 2)
-    Path(second.batch_path).write_bytes(b"failure-test-input")
-    control.enqueue(second)
-    assert control.lease(pod_id="pod-b", gpu_idx=0) is not None
     failing = WorkerLoop(control.transport, pod_id="pod-b", gpu_idx=0)
     with pytest.raises(RuntimeError):
         failing.run_once(lambda received, lease: (_ for _ in ()).throw(RuntimeError("synthetic")))

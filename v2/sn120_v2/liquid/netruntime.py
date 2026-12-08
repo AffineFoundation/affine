@@ -197,8 +197,11 @@ class NodeBootstrap:
         worker = f"{self.pod_id}:{gpu}"
         work, pid, log = root / worker, root / worker / "worker.pid", root / worker / "worker.log"
         guard = f"if test -s {shlex.quote(str(pid))} && kill -0 $(cat {shlex.quote(str(pid))}) 2>/dev/null; then exit 0; fi; "
+        clear_gpu = (f"pids=$(nvidia-smi --id={gpu} --query-compute-apps=pid --format=csv,noheader); "
+                     "for process in $pids; do case \"$process\" in (*[!0-9]*|'') ;; (*) kill -TERM -- \"$process\" ;; esac; done; sleep 2; "
+                     "for process in $pids; do case \"$process\" in (*[!0-9]*|'') ;; (*) kill -KILL -- \"$process\" 2>/dev/null || : ;; esac; done; ")
         command = (
-            f"mkdir -p -- {shlex.quote(str(work))}; cd {shlex.quote(str(code))}; " + guard +
+            f"mkdir -p -- {shlex.quote(str(work))}; cd {shlex.quote(str(code))}; " + guard + clear_gpu +
             f"SN120_RESERVE_DIR={shlex.quote(str(root / 'reserve'))} SN120_LIQUID_SHARED={shlex.quote(str(root / 'shared'))} "
             f"SN120_LIQUID_WORKER={shlex.quote(worker)} SN120_LIQUID_PHYSICAL_GPU={gpu} CUDA_VISIBLE_DEVICES={gpu} "
             f"PYTHONPATH=. setsid sh -c 'printf \"%s\\n\" $$ > {shlex.quote(str(pid))}; "

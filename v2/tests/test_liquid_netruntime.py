@@ -174,6 +174,8 @@ def test_bootstrap_guard_keeps_each_foreground_gpu_worker(tmp_path):
         assert "setsid" in command and f"node-a:{gpu}" in command
         assert "kill -0" in command and "CUDA_VISIBLE_DEVICES=" + str(gpu) in command
         assert "worker.pid" in command
+        assert f"nvidia-smi --id={gpu} --query-compute-apps=pid" in command
+        assert "kill -TERM" in command and "kill -KILL" in command
 
 
 def test_candidate_lora_cleanup_matches_production_pending_path(tmp_path, build):

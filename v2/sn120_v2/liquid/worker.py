@@ -6,9 +6,14 @@ service, prod journal access, or signer is needed on the worker.
 from __future__ import annotations
 
 import argparse
+import atexit
 import os
 import dataclasses
+import json
 import shutil
+import signal
+import subprocess
+import threading
 import sys
 import time
 from pathlib import Path
@@ -20,6 +25,93 @@ from .orchestrator import remote_job
 from .pooled import PoolSample
 from .runner import LiquidRunner, cleanup, fetch_head, shared_cache
 from .schema import Job, write_result
+
+
+def server_descendants(root_pid: int, *, proc_root: Path = Path("/proc")) -> set[int]:
+    """Find current descendants without depending on ps or a process session."""
+    parents: dict[int, int] = {}
+    for entry in proc_root.iterdir() if proc_root.is_dir() else ():
+        if not entry.name.isdecimal():
+            continue
+        try:
+            fields = (entry / "stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()
+            parents[int(entry.name)] = int(fields[1])
+        except (OSError, ValueError, IndexError):
+            continue
+    found, frontier = set(), {root_pid}
+    while frontier:
+        children = {pid for pid, parent in parents.items() if parent in frontier and pid not in found}
+        found.update(children)
+        frontier = children
+    return found
+
+
+def terminate_pids(pids, *, kill=os.kill, wait=lambda: None) -> None:
+    """Best-effort exact-PID cleanup; callers verify GPU memory independently."""
+    remaining = set(pids)
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        for pid in sorted(remaining):
+            try:
+                kill(pid, sig)
+            except ProcessLookupError:
+                remaining.discard(pid)
+            except PermissionError:
+                pass
+        wait()
+        if not remaining:
+            break
+
+
+def process_start_ns(pid: int, *, proc_root: Path = Path("/proc")) -> int | None:
+    try:
+        return int((proc_root / str(pid) / "stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def reap_server_children(work: Path, *, kill=os.kill, wait=lambda: None,
+                         descendants=server_descendants, proc_root: Path = Path("/proc"),
+                         active=lambda pid, proc_root: (proc_root / str(pid)).exists()) -> None:
+    """Reap vLLM servers and EngineCore descendants that outlived their groups."""
+    directory = work / "server-children"
+    keep = directory / "retained"
+    keep.mkdir(parents=True, exist_ok=True)
+    targets: set[int] = set()
+    for path in list(directory.glob("server-*.json")) + list(keep.glob("server-*.json")):
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+            pid = int(record["pid"])
+        except (OSError, ValueError, KeyError, TypeError):
+            pid = 0
+        if pid > 1 and active(pid, proc_root) and isinstance(record.get("started_ns"), int) and record.get("started_ns") == process_start_ns(pid, proc_root=proc_root):
+            targets.add(pid)
+            targets.update(descendants(pid, proc_root=proc_root))
+            path.replace(keep / path.name)
+            continue
+        path.unlink(missing_ok=True)
+    terminate_pids(targets, kill=kill, wait=wait)
+
+
+def reap_gpu(gpu: int, *, command=subprocess.run, kill=os.kill, wait=lambda: None) -> None:
+    """Before a new seat, clear only compute PIDs reported on this physical GPU."""
+    try:
+        result = command(["nvidia-smi", f"--id={gpu}", "--query-compute-apps=pid", "--format=csv,noheader"],
+                         capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ConfigError("cannot inspect the leased physical GPU before reuse") from exc
+    if result.returncode:
+        raise ConfigError("cannot inspect the leased physical GPU before reuse")
+    pids = {int(line.strip()) for line in result.stdout.splitlines()
+            if line.strip().isdecimal() and int(line.strip()) > 1}
+    terminate_pids(pids, kill=kill, wait=wait)
+
+
+def reap_after_exit(work: Path, gpu: int) -> None:
+    """Exact server descendants plus GPU cleanup; never masks a runner result."""
+    try:
+        reap_server_children(work)
+    finally:
+        reap_gpu(gpu)
 
 
 def process_job(job: Job, work: Path, *, pool_exchange=None):
@@ -71,8 +163,16 @@ def run(root: Path, worker_name: str, *, poll_s: float = 30.0, heartbeat_s: floa
 
     def process(job: Job, lease):
         lease_id = lease["lease_id"]
-        record, rows = process_one(job, work, transport, worker_name, lease_id,
-                                   processor=processor, pool_timeout_s=pool_timeout_s, sleep=sleep)
+        previous = os.environ.get("SN120_LIQUID_CHILD_PID_DIR")
+        os.environ["SN120_LIQUID_CHILD_PID_DIR"] = str(work / lease_id / "server-children")
+        try:
+            record, rows = process_one(job, work, transport, worker_name, lease_id,
+                                       processor=processor, pool_timeout_s=pool_timeout_s, sleep=sleep)
+        finally:
+            if previous is None:
+                os.environ.pop("SN120_LIQUID_CHILD_PID_DIR", None)
+            else:
+                os.environ["SN120_LIQUID_CHILD_PID_DIR"] = previous
         loop.king_rows[lease_id] = tuple(row.to_dict() if hasattr(row, "to_dict") else row for row in rows)
         return record
 
@@ -93,6 +193,10 @@ def process_one(job: Job, work: Path, transport: LocalWorkerTransport, worker_na
     evidence = worker_evidence(job)
     lease_work = work / lease_id
     lease_work.mkdir(parents=True, exist_ok=True)
+    physical = int(evidence["physical_gpu"])
+    # Do not launch another model beside orphaned servers from an earlier lease.
+    reap_gpu(physical)
+    atexit.register(reap_after_exit, lease_work, physical)
     job = localized_job(job, root=transport.local_root, lease_id=lease_id, worker_name=worker_name)
     transport.heartbeat(worker_name, lease_id, progress={"phase": "fetch", **evidence})
     (lease_work / "job.json").write_bytes(job.to_json() + b"\n")
@@ -124,7 +228,10 @@ def process_one(job: Job, work: Path, transport: LocalWorkerTransport, worker_na
         raise ConfigError("timed out waiting for a coordinator king pool snapshot")
 
     runner_processor = (lambda received, directory: processor(received, directory, pool_exchange=exchange))
-    record = runner_processor(job, lease_work) if job.decision.preset == "pooled" else processor(job, lease_work)
+    try:
+        record = runner_processor(job, lease_work) if job.decision.preset == "pooled" else processor(job, lease_work)
+    finally:
+        reap_after_exit(lease_work, physical)
     rows = []
     for path in sorted((lease_work / "king_pool").glob("*/*.jsonl")):
         for line in path.read_text(encoding="utf-8").splitlines():
@@ -164,8 +271,16 @@ def run_once(root: Path, worker_name: str, lease_id: str, *, pool_timeout_s: flo
     work.mkdir(parents=True, exist_ok=True)
 
     def process(job, lease):
-        record, rows = process_one(job, work, transport, worker_name, lease_id,
-                                   processor=processor, pool_timeout_s=pool_timeout_s, sleep=sleep)
+        previous = os.environ.get("SN120_LIQUID_CHILD_PID_DIR")
+        os.environ["SN120_LIQUID_CHILD_PID_DIR"] = str(work / lease_id / "server-children")
+        try:
+            record, rows = process_one(job, work, transport, worker_name, lease_id,
+                                       processor=processor, pool_timeout_s=pool_timeout_s, sleep=sleep)
+        finally:
+            if previous is None:
+                os.environ.pop("SN120_LIQUID_CHILD_PID_DIR", None)
+            else:
+                os.environ["SN120_LIQUID_CHILD_PID_DIR"] = previous
         loop.king_rows[lease_id] = tuple(row.to_dict() if hasattr(row, "to_dict") else row for row in rows)
         return record
 

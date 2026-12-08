@@ -146,6 +146,8 @@ def test_run_once_reuses_runner_and_cleanup(tmp_path, build, monkeypatch):
                       "lease": {"lease_id": lease_id, "worker_id": "local-pod:0"}, "job": localized.to_dict()})
     record = failure_record(job, "synthetic", "no_decision")
     monkeypatch.setattr(worker, "process_job", lambda job, work, **kwargs: record)
+    monkeypatch.setattr(worker, "reap_after_exit", lambda work, gpu: None)
+    monkeypatch.setattr(worker, "reap_gpu", lambda gpu: None)
     worker.run_once(root, "local-pod:0", lease_id, processor=worker.process_job)
     messages = transport.read("local-pod:0")
     assert any(row.get("kind") == "record" for row in messages)
