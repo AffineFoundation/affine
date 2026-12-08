@@ -130,7 +130,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         shared.mkdir(parents=True, exist_ok=True)
         source = shared / "cache" / contract.head.base_hash
         master = shared / "cache" / contract.head.base_fp32_master_digest
-        report = fetch(contract, shared.parent, source_dir=source if source.is_dir() else None,
+        report = fetch(contract, shared, source_dir=source if source.is_dir() else None,
                        master_dir=master if master.is_dir() else None)
         print(f"verified base={report['base_dir']} files={report['base_files']}")
         if "master_dir" in report:

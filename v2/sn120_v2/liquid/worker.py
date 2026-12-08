@@ -9,6 +9,7 @@ import argparse
 import os
 import dataclasses
 import shutil
+import sys
 import time
 from pathlib import Path
 
@@ -173,8 +174,9 @@ def run_once(root: Path, worker_name: str, lease_id: str, *, pool_timeout_s: flo
 
 
 def main(argv=None) -> int:
+    actual_argv = sys.argv[1:] if argv is None else list(argv)
     parser = argparse.ArgumentParser(prog="python -m sn120_v2.liquid.worker", description=__doc__)
-    parser.add_argument("--root", required="run-once" not in (argv or []))
+    parser.add_argument("--root", required="run-once" not in actual_argv)
     parser.add_argument("--poll-s", type=float, default=30.0)
     parser.add_argument("--heartbeat-s", type=float, default=30.0)
     parser.add_argument("--pool-timeout-s", type=float, default=300.0)
@@ -185,9 +187,9 @@ def main(argv=None) -> int:
     once.add_argument("--worker", required=True)
     once.add_argument("--lease", required=True)
     once.add_argument("--pool-timeout-s", type=float, default=900.0)
-    if argv is not None and "run-once" not in argv and "--worker" not in argv:
-        argv = [*argv, "--worker", os.environ.get("SN120_LIQUID_WORKER", "")]
-    args = parser.parse_args(argv)
+    if "run-once" not in actual_argv and "--worker" not in actual_argv:
+        actual_argv = [*actual_argv, "--worker", os.environ.get("SN120_LIQUID_WORKER", "")]
+    args = parser.parse_args(actual_argv)
     root = Path(args.root).resolve()
     if args.command == "run-once":
         run_once(root, args.worker, args.lease, pool_timeout_s=args.pool_timeout_s)

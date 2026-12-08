@@ -231,7 +231,10 @@ The eight foreground SSH worker commands run beside the coordinator poll;
 they are not detached background jobs. Resume the identical command and input
 files after interruption. Durable jobs, leases and pool snapshots are reused;
 changed inputs are refused. Each heartbeat/progress/result/pool file uses the
-same `FileTransport`. `--lease-ttl-s 120` is the smoke default. The kill test
+same `FileTransport`. `--lease-ttl-s 120` is the smoke default. After a failed
+run exhausts a durable job's infrastructure retries, it is `infra_exhausted`;
+rerunning that state reports failure without launching another worker. **Use a
+fresh state directory to retry.** The kill test
 waits for an observed heartbeat, kills only the recorded foreground worker
 PID, expires/requeues its lease, and rejects a late old-lease record. It does
 not claim rental billing stopped. A separate `kill-worker --gpu N` command is

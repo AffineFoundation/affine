@@ -35,6 +35,9 @@ from .schema import Job
 PUBLIC_ROUND = "r000284"
 PUBLIC_UID = 702
 PUBLIC_BATCH_SHA256_PREFIX = "6d20871b"
+# mining.json has no byte counts. This explicit conservative estimate is only
+# for free-disk preflight; fetch still verifies every manifest byte and digest.
+ESTIMATED_HEAD_BYTES = 200 * 1024 ** 3
 COMPONENTS = ("bootstrap", "eight_workers", "physical_gpus", "ports", "physical_usage",
               "prefetch_shared_cache", "train", "merged_serve", "king_challenger_scoring",
               "record", "pool_publish_merge_snapshot", "lease_heartbeat_complete", "kill_requeue", "cleanup_wipe")
@@ -226,12 +229,10 @@ class SmokeRun:
 
     def prefetch(self) -> None:
         contract = Contract.load(self.args.contract)
-        required_bytes = int(contract.doc.get("base_bytes", 0)) + int(contract.doc.get("master_bytes", 0))
-        if required_bytes <= 0:
-            raise ConfigError("smoke preflight needs public base/master byte sizes")
+        required_bytes = ESTIMATED_HEAD_BYTES
         minimum_free = 2 * required_bytes + self.args.scratch_gib_per_gpu * 8 * 1024 ** 3
         command = (f"{shlex.quote(self.args.remote_python)} -c "
-                   f"'import shutil; print(shutil.disk_usage({str(self.args.remote_root)!r}).free)'")
+                   f'"import shutil; print(shutil.disk_usage({str(self.args.remote_root)!r}).free)"')
         try:
             free = int(self.channel.remote(f"mkdir -p -- {shlex.quote(self.args.remote_root)}; {command}").strip())
         except (InfraError, ValueError):
@@ -276,7 +277,7 @@ class SmokeRun:
         lease_id = str(lease["lease_id"])
         command = (
             f"cd {shlex.quote(self.args.remote_code)} && "
-            f"PYTHONPATH=. SN120_LIQUID_PHYSICAL_GPU={gpu} CUDA_VISIBLE_DEVICES={gpu} "
+            f"exec env PYTHONPATH=. SN120_LIQUID_PHYSICAL_GPU={gpu} CUDA_VISIBLE_DEVICES={gpu} "
             f"SN120_LIQUID_SHARED={shlex.quote(str(root / 'shared'))} "
             f"{shlex.quote(self.args.remote_python)} -m sn120_v2.liquid.worker run-once "
             f"--root {shlex.quote(str(root))} --worker {shlex.quote(worker)} "
@@ -286,7 +287,8 @@ class SmokeRun:
         pid_path = self.pid_path(gpu, lease_id)
         # One foreground SSH session owns the exact process group. A
         # replacement lease has a different file and cannot erase this cleanup.
-        self.channel.remote(f"setsid sh -c 'printf \"%s\\n\" $$ > {shlex.quote(pid_path)}; exec {command}'")
+        script = f'printf "%s\\n" $$ > {shlex.quote(pid_path)}; {command}'
+        self.channel.remote(f"setsid sh -c {shlex.quote(script)}")
         try:
             self.channel.remote(f"while kill -0 -- $(cat {shlex.quote(pid_path)}) 2>/dev/null; do sleep 1; done")
         finally:
@@ -393,7 +395,7 @@ class SmokeRun:
                   "bootstrap env pins SN120_LIQUID_PHYSICAL_GPU and CUDA_VISIBLE_DEVICES")
         component(self.report, "ports", self.launch_evidence["ports"] == {8100 + 16 * gpu for gpu in range(8)},
                   "disjoint per-worker vLLM port bases")
-        component(self.report, "physical_usage", all(used.get(str(gpu), used.get(gpu, 0)) > 0 for gpu in range(8)),
+        component(self.report, "physical_usage", all(used.get(str(gpu), 0) > 0 for gpu in range(8)),
                   "nvidia-smi observed compute applications on all eight GPUs")
         if not self.pool.snapshot_path.is_file():
             component(self.report, "pool_publish_merge_snapshot", False, "no canonical snapshot")
@@ -456,7 +458,9 @@ class SmokeRun:
                     except InfraError:
                         self.event("pod_observation_failed", error="InfraError", billing_stopped_verified=False)
                         break
-                    self.report["physical_usage"][gpu] = max(self.report["physical_usage"].get(gpu, 0), len(pids))
+                    gpu_key = str(gpu)
+                    self.report["physical_usage"][gpu_key] = max(
+                        self.report["physical_usage"].get(gpu_key, 0), len(pids))
                 last_log = time.monotonic()
             self.sleep(self.args.poll_s)
         if self.worker_errors:

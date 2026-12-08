@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from sn120_v2.canonical import canonical_json, digest, sha256_hex
 from sn120_v2.irt import IRTSampler
 from sn120_v2.liquid.pooled import PoolIdentity, PoolSnapshot
@@ -104,7 +106,7 @@ def lifecycle(build, tmp_path, *, mode="own", slots=2, serve_mode="merged"):
         from sn120_v2.irt import draw_from_snapshot
         real_job = make_job(build, tmp_path / "batch.json", mode="bank", bank=bank)
         runner._liquid_job = real_job
-        runner._liquid_bank = read_king_bank(bank, real_job, ticket.draw, ticket.params.null_samples)
+        runner._liquid_bank = read_king_bank(bank, real_job, ticket.draw, ticket.params.null_samples_per_task)
     result = runner.run(ticket)
     return result, events
 
@@ -160,7 +162,7 @@ def test_prepare_disables_round_clock_but_preserves_prod_training_budget(build, 
     monkeypatch.setattr(replicate, "NO_ROUND_LIMIT_S", 10**9)
     monkeypatch.setattr(runner_module, "NO_ROUND_LIMIT_S", 10**9)
     (tmp_path / "batch.json").write_bytes(b"synthetic")
-    job = make_job(build, tmp_path / "batch.json")
+    job = dataclasses.replace(make_job(build, tmp_path / "batch.json"), king_mode="own1")
     runner = LiquidRunner.__new__(LiquidRunner)
     runner.job, runner.work = job, tmp_path
     runner.contract, runner.params = contract_for(job), contract_for(job).params
@@ -168,9 +170,11 @@ def test_prepare_disables_round_clock_but_preserves_prod_training_budget(build, 
     runner.clock = lambda: 1000
     runner.draw = draw_for_job(job, runner.params)
     runner.built = SimpleNamespace(store=SimpleNamespace(put=lambda key, raw: None),
-                                   trainer=SimpleNamespace(), evaluator=SimpleNamespace())
-    monkeypatch.setattr(runner_module, "LazyPool", lambda factory: SimpleNamespace(close=lambda: None))
-    monkeypatch.setattr(runner_module, "pool_grader", lambda admission, grade_pool: None)
+                                   trainer=SimpleNamespace(), evaluator=SimpleNamespace(pool="evaluator-pool"))
+    admission = SimpleNamespace(close=lambda: None)
+    graders = []
+    monkeypatch.setattr(runner_module, "LazyPool", lambda factory: admission)
+    monkeypatch.setattr(runner_module, "pool_grader", lambda pool, grades, *, chunk: graders.append((pool, grades, chunk)) or "grader")
     monkeypatch.setattr(runner_module, "check_batch", lambda raw, hotkey, params, tokens, grader: SimpleNamespace(
         sha256=job.batch_sha256, format="affine-batch-v4", n_prompts=1, n_rollouts=1,
         train={}, stage_recipes=lambda recipe: ()))
@@ -182,6 +186,35 @@ def test_prepare_disables_round_clock_but_preserves_prod_training_budget(build, 
     assert runner.local.train_time_budget_s == runner.params.train_time_budget_s
     assert any(note["what"] == "liquid-round-clock" for note in runner.notes)
     assert runner.ticket.params == runner.local
+    assert runner.local.null_samples_per_task == 1
+    assert graders == [("evaluator-pool", admission, runner_module.GRADE_WORKERS)]
+
+
+def test_run_passes_local_null_sample_count_to_king_bank(build, tmp_path, monkeypatch):
+    runner = LiquidRunner.__new__(LiquidRunner)
+    runner.job = SimpleNamespace(king_bank_path="bank", king_mode="bank")
+    runner.work = tmp_path
+    runner.local = SimpleNamespace(null_samples_per_task=1)
+    runner.built = SimpleNamespace(trainer="trainer", evaluator=SimpleNamespace(pool="pool"))
+    runner.pool = None
+    runner.draw = "draw"
+    runner.ticket = "ticket"
+    runner.gpu_name = "NVIDIA B300"
+    runner.clock = lambda: 1000
+    runner.smoke_overrides = {}
+    runner.prepare = lambda: ("image", "code")
+    banks = []
+    monkeypatch.setattr(runner_module, "read_king_bank",
+                        lambda path, job, draw, null_samples: banks.append((path, draw, null_samples)) or ())
+    class Solo:
+        def __init__(self, trainer, evaluator, clock, image):
+            pass
+        def run(self, ticket):
+            raise AssertionError("bank wiring must happen before the runner starts")
+    monkeypatch.setattr(runner_module, "LiquidSoloRunner", Solo)
+    with pytest.raises(AssertionError, match="before the runner starts"):
+        runner.run()
+    assert banks == [("bank", "draw", 1)]
 
 
 def test_smoke_shortens_draw_before_prepare(build, tmp_path, monkeypatch):

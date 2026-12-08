@@ -104,6 +104,19 @@ def test_shared_prefetch_and_worker_fetch_link_without_mutating_source(tmp_path,
     assert (Path(report["master_dir"]) / "master.bin").samefile(master / "master.bin")
     after = {path.relative_to(tmp_path / "shared"): path.read_bytes() for path in (tmp_path / "shared").rglob("*") if path.is_file()}
     assert before == after
+    fetched = []
+    def verify(_contract, destination, **_kwargs):
+        fetched.append(destination)
+        return {"base_dir": str(destination / "cache" / base_id), "base_files": 1,
+                "master_dir": str(destination / "cache" / master_id), "master_files": 1}
+    monkeypatch.setattr("sn120_v2.replicate.fetch", verify)
+    contract_path = tmp_path / "mining.json"
+    from sn120_v2.canonical import canonical_json
+    contract_path.write_bytes(canonical_json(contract.doc) + b"\n")
+    from sn120_v2.liquid.bootstrap import main
+    assert main(["prefetch", "--contract", str(contract_path),
+                 "--shared", str(tmp_path / "shared")]) == 0
+    assert fetched == [tmp_path / "shared"]
 
 
 def contract_for_build(build, ticket):

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import shlex
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -314,7 +315,7 @@ def test_eight_synchronous_smoke_commands_and_full_report(tmp_path, build, monke
         run.control.poll(worker_name)
     assert len(commands) == 8 and len({gpu for gpu, _ in commands}) == 8
     assert len(run.control.state["results"]) == 8
-    run.report["physical_usage"] = {gpu: 1 for gpu in range(8)}
+    run.report["physical_usage"] = {str(gpu): 1 for gpu in range(8)}
     run.verify_phases()
     assert run.report["components"]["record"]["status"] == "pass"
     assert run.report["components"]["physical_usage"]["status"] == "pass"
@@ -428,6 +429,25 @@ def test_run_completes_without_stale_launcher(tmp_path, build, monkeypatch):
     assert report["components"]["physical_gpus"]["status"] == "pass"
     assert report["components"]["ports"]["status"] == "pass"
     assert report["components"]["eight_workers"]["status"] == "pass"
+    assert set(report["physical_usage"]) == {str(gpu) for gpu in range(8)}
+
+
+def test_worker_command_is_one_valid_detached_pid_guarded_launch(tmp_path, build, monkeypatch):
+    run = prepared_run(tmp_path, build, monkeypatch)
+    lease = {"lease_id": "lease-0"}
+    run._worker_command(0, lease)
+    assert len(run.channel.commands) == 4
+    mkdir, launch, wait, cleanup = run.channel.commands
+    assert mkdir.startswith("mkdir -p -- ")
+    assert launch.startswith("setsid sh -c ")
+    script = shlex.split(launch)[3]
+    assert script.count("python -m sn120_v2.liquid.worker run-once") == 1
+    assert script.startswith('printf "%s\\n" $$ > ')
+    assert "&& exec env PYTHONPATH=. SN120_LIQUID_PHYSICAL_GPU=0 CUDA_VISIBLE_DEVICES=0 " in script
+    assert "exec cd" not in script
+    assert script.endswith(".log 2>&1")
+    assert "while kill -0" in wait
+    assert cleanup.startswith("rm -f -- ")
 
 
 def test_worker_cli_option_compatibility(tmp_path, monkeypatch):
@@ -439,6 +459,24 @@ def test_worker_cli_option_compatibility(tmp_path, monkeypatch):
     monkeypatch.setattr(worker, "run_once", lambda *args, **kwargs: calls.append((args, kwargs)))
     assert worker.main(["run-once", "--root", str(tmp_path), "--worker", "pod:7", "--lease", "lease-7"]) == 0
     assert calls[1][0][1:3] == ("pod:7", "lease-7")
+
+
+def test_worker_default_cli_uses_actual_sys_argv(tmp_path, monkeypatch):
+    from sn120_v2.liquid import worker
+    calls = []
+    monkeypatch.setattr(worker, "run_once", lambda *args, **kwargs: calls.append((args, kwargs)))
+    monkeypatch.setattr("sys.argv", ["worker", "run-once", "--root", str(tmp_path),
+                                     "--worker", "pod:0", "--lease", "lease-0"])
+    assert worker.main() == 0
+    assert calls[0][0][1:3] == ("pod:0", "lease-0")
+    calls.clear()
+    monkeypatch.setattr(worker, "run", lambda *args, **kwargs: calls.append((args, kwargs)))
+    monkeypatch.setattr("sys.argv", ["worker", "--root", str(tmp_path), "--worker", "pod:0"])
+    assert worker.main() == 0
+    assert calls[0][0][:2] == (tmp_path, "pod:0")
+    monkeypatch.setattr("sys.argv", ["worker"])
+    with pytest.raises(SystemExit):
+        worker.main()
 
 
 @pytest.mark.skip(reason="TODO: bounded fake lifecycle for resume retry")
@@ -473,12 +511,30 @@ def test_shared_link_cleanup_preserves_source(tmp_path):
     assert not linked.exists()
 
 
+def test_smoke_prefetch_uses_estimate_and_valid_disk_command(tmp_path, build, monkeypatch):
+    from sn120_v2.liquid import smoke
+    contract = contract_for(build)
+    contract.doc.pop("base_bytes")
+    contract.doc.pop("master_bytes")
+    monkeypatch.setattr(smoke.Contract, "load", lambda path: contract)
+    run = SmokeRun(args(tmp_path, build), channel=Channel())
+    run.prefetch()
+    disk = next(command for command in run.channel.commands if "shutil.disk_usage" in command)
+    assert shlex.split(disk)[-2:] == [
+        "-c", "import shutil; print(shutil.disk_usage('/root/liq/fleet').free)"]
+    run.args.scratch_gib_per_gpu = 1_000_000
+    from sn120_v2.errors import InfraError
+    run.channel.commands.clear()
+    with pytest.raises(InfraError, match="insufficient free disk"):
+        run.prefetch()
+    assert not any("bootstrap prefetch" in command for command in run.channel.commands)
+
+
 def test_smoke_report_does_not_mark_pending_components_passed(tmp_path, build, monkeypatch):
     run = prepared_run(tmp_path, build, monkeypatch)
     run.channel.remote = lambda command, **kwargs: ("101\n" if "query-compute-apps" in command
                                                     else str(10 ** 15) if "disk_usage" in command else "")
     run.prefetch()
     assert run.report["components"]["bootstrap"]["status"] == "pass"
-    assert run.report["components"]["eight_workers"]["status"] == "pending"
     assert run.report["components"]["eight_workers"]["status"] == "pending"
 

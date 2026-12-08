@@ -477,7 +477,7 @@ class LiquidRunner:
         self.notes.append({"what": "liquid-round-clock",
                            "text": "Evaluation has no round limit on one B300; the prod training budget is unchanged."})
         if self.job.king_mode == "own1":
-            self.local = dataclasses.replace(self.local, null_samples=1)
+            self.local = dataclasses.replace(self.local, null_samples_per_task=1)
         if self.job.serve_mode == "lora":
             self.local = dataclasses.replace(self.local, eval_merged=False)
         if self.built is None:
@@ -501,7 +501,8 @@ class LiquidRunner:
         admission = LazyPool(lambda: GradePool(workers=GRADE_WORKERS, timeout_s=GRADE_TIMEOUT_S))
         try:
             self.batch = check_batch(self.raw, self.job.hotkey, self.params, tokens=tokens,
-                                     grader=pool_grader(admission, admission))
+                                     grader=pool_grader(self.built.evaluator.pool, admission,
+                                                        chunk=GRADE_WORKERS))
         finally:
             admission.close()
         key = layout.frozen_batch("liquid", self.job.hotkey)
@@ -523,7 +524,7 @@ class LiquidRunner:
         image, code = self.prepare()
         runner = LiquidSoloRunner(self.built.trainer, self.built.evaluator, self.clock, image)
         runner._liquid_job = self.job
-        runner._liquid_bank = read_king_bank(self.job.king_bank_path, self.job, self.draw, self.local.null_samples) if self.job.king_mode == "bank" else None
+        runner._liquid_bank = read_king_bank(self.job.king_bank_path, self.job, self.draw, self.local.null_samples_per_task) if self.job.king_mode == "bank" else None
         runner._liquid_pool = self.pool
         if self.pool is not None:
             self.built.evaluator._liquid_pool_store = self.pool
