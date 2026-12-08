@@ -1,0 +1,448 @@
+[
+ {
+  "round_id": "r000001",
+  "outcome": "null",
+  "reason": "no crown; 3 entries carried to the next round",
+  "rows": [
+   {
+    "uid": 1,
+    "queue_pos": 0,
+    "status": "carried",
+    "reason": "carried: running score 0.8844 after 1 rounds",
+    "score": 0.8844387096774193,
+    "rounds": 1,
+    "sum_delta": 0.03125,
+    "sum_var": 0.00048053075396825394,
+    "last_z": 1.4255728899344744,
+    "misses": 0,
+    "first_round_id": "r000001"
+   },
+   {
+    "uid": 2,
+    "queue_pos": 1,
+    "status": "carried",
+    "reason": "carried: running score 0.4608 after 1 rounds",
+    "score": 0.4608,
+    "rounds": 1,
+    "sum_delta": 0.015625,
+    "sum_var": 0.000244140625,
+    "last_z": 1.0,
+    "misses": 0,
+    "first_round_id": "r000001"
+   },
+   {
+    "uid": 3,
+    "queue_pos": 2,
+    "status": "dropped",
+    "reason": "dropped: its se is not positive",
+    "score": 0.0,
+    "rounds": 0,
+    "sum_delta": 0.0,
+    "sum_var": 0.0,
+    "last_z": null,
+    "misses": 0,
+    "first_round_id": "r000001"
+   },
+   {
+    "uid": 4,
+    "queue_pos": 3,
+    "status": "carried",
+    "reason": "carried: running score -1.4095 after 1 rounds",
+    "score": -1.4095260804882512,
+    "rounds": 1,
+    "sum_delta": -0.328125,
+    "sum_var": 0.0034993489583333335,
+    "last_z": -5.54684070985143,
+    "misses": 0,
+    "first_round_id": "r000001"
+   }
+  ],
+  "carried": [
+   [
+    1,
+    "r000001",
+    1,
+    0.8844387096774193
+   ],
+   [
+    2,
+    "r000001",
+    1,
+    0.4608
+   ],
+   [
+    4,
+    "r000001",
+    1,
+    -1.4095260804882512
+   ]
+  ]
+ },
+ {
+  "round_id": "r000002",
+  "outcome": "null",
+  "reason": "no crown; 3 entries carried to the next round",
+  "rows": [
+   {
+    "uid": 1,
+    "queue_pos": 0,
+    "status": "carried",
+    "reason": "carried: running score 1.9244 after 2 rounds",
+    "score": 1.924386250661026,
+    "rounds": 2,
+    "sum_delta": 0.078125,
+    "sum_var": 0.0011897011408730158,
+    "last_z": 1.7602160821154047,
+    "misses": 0,
+    "first_round_id": "r000001"
+   },
+   {
+    "uid": 2,
+    "queue_pos": 1,
+    "status": "carried",
+    "reason": "carried: running score 1.3452 after 2 rounds",
+    "score": 1.3452387096774192,
+    "rounds": 2,
+    "sum_delta": 0.046875,
+    "sum_var": 0.000724671378968254,
+    "last_z": 1.4255728899344744,
+    "misses": 0,
+    "first_round_id": "r000001"
+   },
+   {
+    "uid": 4,
+    "queue_pos": 2,
+    "status": "dropped",
+    "reason": "dropped: running score -2.7360 reached the lower bound -2.2192",
+    "score": -2.7359515475934213,
+    "rounds": 2,
+    "sum_delta": -0.78125,
+    "sum_var": 0.007432725694444444,
+    "last_z": -7.224956747275378,
+    "misses": 0,
+    "first_round_id": "r000001"
+   },
+   {
+    "uid": 5,
+    "queue_pos": 3,
+    "status": "carried",
+    "reason": "carried: running score -1.3264 after 1 rounds",
+    "score": -1.3264254671051703,
+    "rounds": 1,
+    "sum_delta": -0.453125,
+    "sum_var": 0.00393337673611111,
+    "last_z": -7.224956747275378,
+    "misses": 0,
+    "first_round_id": "r000002"
+   }
+  ],
+  "carried": [
+   [
+    1,
+    "r000001",
+    2,
+    1.924386250661026
+   ],
+   [
+    2,
+    "r000001",
+    2,
+    1.3452387096774192
+   ],
+   [
+    5,
+    "r000002",
+    1,
+    -1.3264254671051703
+   ]
+  ]
+ },
+ {
+  "round_id": "r000003",
+  "outcome": "null",
+  "reason": "no crown; 2 entries carried to the next round",
+  "rows": [
+   {
+    "uid": 1,
+    "queue_pos": 0,
+    "status": "carried",
+    "reason": "carried: running score 2.3852 after 3 rounds",
+    "score": 2.385186250661026,
+    "rounds": 3,
+    "sum_delta": 0.09375,
+    "sum_var": 0.0014338417658730158,
+    "last_z": 1.0,
+    "misses": 0,
+    "first_round_id": "r000001"
+   },
+   {
+    "uid": 2,
+    "queue_pos": 1,
+    "status": "dropped",
+    "reason": "dropped: its se is not positive",
+    "score": 1.3452387096774192,
+    "rounds": 2,
+    "sum_delta": 0.046875,
+    "sum_var": 0.000724671378968254,
+    "last_z": 1.4255728899344744,
+    "misses": 0,
+    "first_round_id": "r000001"
+   },
+   {
+    "uid": 5,
+    "queue_pos": 2,
+    "status": "dropped",
+    "reason": "dropped: running score -2.6918 reached the lower bound -2.2192",
+    "score": -2.691795165147999,
+    "rounds": 2,
+    "sum_delta": -0.828125,
+    "sum_var": 0.007653614831349204,
+    "last_z": -6.148170459575759,
+    "misses": 0,
+    "first_round_id": "r000002"
+   },
+   {
+    "uid": 6,
+    "queue_pos": 3,
+    "status": "carried",
+    "reason": "carried: running score 0.4608 after 1 rounds",
+    "score": 0.4608,
+    "rounds": 1,
+    "sum_delta": 0.015625,
+    "sum_var": 0.000244140625,
+    "last_z": 1.0,
+    "misses": 0,
+    "first_round_id": "r000003"
+   }
+  ],
+  "carried": [
+   [
+    1,
+    "r000001",
+    3,
+    2.385186250661026
+   ],
+   [
+    6,
+    "r000003",
+    1,
+    0.4608
+   ]
+  ]
+ },
+ {
+  "round_id": "r000004",
+  "outcome": "applied",
+  "reason": "entry 0 crowned: its running score reached the upper bound 2.4204",
+  "rows": [
+   {
+    "uid": 1,
+    "queue_pos": 0,
+    "status": "crowned",
+    "reason": "crowned: running score 3.5141 reached the upper bound 2.4204 after 4 rounds",
+    "score": 3.5141462506610264,
+    "rounds": 4,
+    "sum_delta": 0.15625,
+    "sum_var": 0.0023639012896825395,
+    "last_z": 2.04939015319192,
+    "misses": 0,
+    "first_round_id": "r000001"
+   },
+   {
+    "uid": 6,
+    "queue_pos": 1,
+    "status": "restarted",
+    "reason": "restarted against the new king (running score 1.5007 after 2 rounds before the crown)",
+    "score": 0.0,
+    "rounds": 0,
+    "sum_delta": 0.0,
+    "sum_var": 0.0,
+    "last_z": null,
+    "misses": 0,
+    "first_round_id": "r000003"
+   },
+   {
+    "uid": 7,
+    "queue_pos": 2,
+    "status": "restarted",
+    "reason": "restarted against the new king (running score -1.3374 after 1 rounds before the crown)",
+    "score": 0.0,
+    "rounds": 0,
+    "sum_delta": 0.0,
+    "sum_var": 0.0,
+    "last_z": null,
+    "misses": 0,
+    "first_round_id": "r000004"
+   }
+  ],
+  "carried": [
+   [
+    6,
+    "r000003",
+    0,
+    0.0
+   ],
+   [
+    7,
+    "r000004",
+    0,
+    0.0
+   ]
+  ]
+ },
+ {
+  "round_id": "r000005",
+  "outcome": "null",
+  "reason": "no crown; 1 entry carried to the next round",
+  "rows": [
+   {
+    "uid": 6,
+    "queue_pos": 0,
+    "status": "dropped",
+    "reason": "dropped: its se is not positive",
+    "score": 0.0,
+    "rounds": 0,
+    "sum_delta": 0.0,
+    "sum_var": 0.0,
+    "last_z": null,
+    "misses": 0,
+    "first_round_id": "r000003"
+   },
+   {
+    "uid": 7,
+    "queue_pos": 1,
+    "status": "carried",
+    "reason": "carried: running score -1.3654 after 1 rounds",
+    "score": -1.3653696980428287,
+    "rounds": 1,
+    "sum_delta": -0.375,
+    "sum_var": 0.0037202380952380946,
+    "last_z": -6.148170459575759,
+    "misses": 0,
+    "first_round_id": "r000004"
+   },
+   {
+    "uid": 8,
+    "queue_pos": 2,
+    "status": "dropped",
+    "reason": "dropped: its se is not positive",
+    "score": 0.0,
+    "rounds": 0,
+    "sum_delta": 0.0,
+    "sum_var": 0.0,
+    "last_z": null,
+    "misses": 0,
+    "first_round_id": "r000005"
+   }
+  ],
+  "carried": [
+   [
+    7,
+    "r000004",
+    1,
+    -1.3653696980428287
+   ]
+  ]
+ },
+ {
+  "round_id": "r000006",
+  "outcome": "null",
+  "reason": "no crown; 1 entry carried to the next round",
+  "rows": [
+   {
+    "uid": 7,
+    "queue_pos": 0,
+    "status": "dropped",
+    "reason": "dropped: running score -2.7749 reached the lower bound -2.2192",
+    "score": -2.77489577853108,
+    "rounds": 2,
+    "sum_delta": -0.703125,
+    "sum_var": 0.007219587053571428,
+    "last_z": -5.54684070985143,
+    "misses": 0,
+    "first_round_id": "r000004"
+   },
+   {
+    "uid": 9,
+    "queue_pos": 1,
+    "status": "carried",
+    "reason": "carried: running score 0.8844 after 1 rounds",
+    "score": 0.8844387096774193,
+    "rounds": 1,
+    "sum_delta": 0.03125,
+    "sum_var": 0.00048053075396825394,
+    "last_z": 1.4255728899344744,
+    "misses": 0,
+    "first_round_id": "r000006"
+   },
+   {
+    "uid": 10,
+    "queue_pos": 2,
+    "status": "dropped",
+    "reason": "dropped: its se is not positive",
+    "score": 0.0,
+    "rounds": 0,
+    "sum_delta": 0.0,
+    "sum_var": 0.0,
+    "last_z": null,
+    "misses": 0,
+    "first_round_id": "r000006"
+   }
+  ],
+  "carried": [
+   [
+    9,
+    "r000006",
+    1,
+    0.8844387096774193
+   ]
+  ]
+ },
+ {
+  "round_id": "r000007",
+  "outcome": "null",
+  "reason": "no crown; 2 entries carried to the next round",
+  "rows": [
+   {
+    "uid": 9,
+    "queue_pos": 0,
+    "status": "carried",
+    "reason": "carried: running score 1.3452 after 2 rounds",
+    "score": 1.3452387096774192,
+    "rounds": 2,
+    "sum_delta": 0.046875,
+    "sum_var": 0.000724671378968254,
+    "last_z": 1.0,
+    "misses": 0,
+    "first_round_id": "r000006"
+   },
+   {
+    "uid": 11,
+    "queue_pos": 1,
+    "status": "carried",
+    "reason": "carried: running score -1.3264 after 1 rounds",
+    "score": -1.3264254671051703,
+    "rounds": 1,
+    "sum_delta": -0.453125,
+    "sum_var": 0.00393337673611111,
+    "last_z": -7.224956747275378,
+    "misses": 0,
+    "first_round_id": "r000007"
+   }
+  ],
+  "carried": [
+   [
+    9,
+    "r000006",
+    2,
+    1.3452387096774192
+   ],
+   [
+    11,
+    "r000007",
+    1,
+    -1.3264254671051703
+   ]
+  ]
+ }
+]

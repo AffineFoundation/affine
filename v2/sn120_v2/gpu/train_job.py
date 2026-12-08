@@ -23,6 +23,21 @@ train in a new seeded order and cuts them into ``minibatches`` groups, with
 one Adam update for each group. The Adam state goes from one update to the
 next. q_old, the mask and the token count of every row come from the head
 before the first update. ``train`` picks one of the two.
+
+Trainer options of the recipe (every default keeps the path above exactly):
+
+  length shaping  ``length_penalty`` > 0: each GRPO reward becomes
+                  reward - length_penalty * max(0, L - target_len) / target_len,
+                  L = the output tokens as tokenized for training, before any
+                  cut; advantages come from the shaped rewards (``encode``,
+                  ``batch.shape``). SFT rows are not shaped.
+  lr schedule     ``warmup_steps``, ``lr_decay`` and ``min_lr_ratio`` set the
+                  learning rate of each Adam update (``schedule.lr_at``).
+  packing         ``pack`` 1 runs the rows in length-sorted right-padded
+                  micro-batches of at most ``pack_max_tokens`` tokens, padding
+                  counted: one forward and one backward per micro-batch
+                  (``packing``). Each row keeps its own loss normalization; the
+                  result equals the unpacked path within float tolerance.
 """
 
 from __future__ import annotations
@@ -51,8 +66,9 @@ except ImportError:
 from ..canonical import canonical_json
 from ..errors import BatchRejected, InfraError
 from ..params import Recipe
-from .batch import END_OF_TURN, derail_keep, fit_tokens, render_prompt_ids
+from .batch import END_OF_TURN, derail_keep, fit_tokens, render_prompt_ids, shape
 from .metrics import resource_metrics
+from .schedule import option_values, set_lr, updates_per_pass
 
 LOGIT_CHUNK = 2048  # tokens per pass through the output layer: a memory knob, with no effect on the result
 OPTIMIZER = "adam, fresh per LoRA, betas 0.9/0.999, eps from recipe (default 1e-8), weight decay 0"
@@ -336,16 +352,17 @@ def encode(tokenizer, rows: Sequence[dict], recipe: Recipe, release_text: bool =
         raise InfraError(f"the tokenizer has no {END_OF_TURN} token")
     prompts: dict[str, list[int]] = {}
     out, dropped = [], 0
-    for row in rows:
+    outputs = [tokenizer.encode(row["output"], add_special_tokens=False) for row in rows]
+    advantage = shape(rows, outputs, recipe) if recipe.length_penalty > 0 else [row["advantage"] for row in rows]
+    for row, output, row_advantage in zip(rows, outputs, advantage):
         if row["prompt"] not in prompts:
             prompts[row["prompt"]] = render_prompt_ids(tokenizer, row["prompt"])
         prompt_ids = prompts[row["prompt"]]
-        output = tokenizer.encode(row["output"], add_special_tokens=False)
         tokens, capped, cut = fit_tokens(len(prompt_ids), output, eos, recipe.train_max_output_tokens, recipe.train_max_context_tokens)
         if not tokens:  # no output token is left inside the training caps
             dropped += 1
             continue
-        out.append({"prompt_ids": prompt_ids, "tokens": tokens, "capped": capped, "truncated": cut, "advantage": row["advantage"], **({"kind": row["kind"]} if "kind" in row else {})})
+        out.append({"prompt_ids": prompt_ids, "tokens": tokens, "capped": capped, "truncated": cut, "advantage": row_advantage, **({"kind": row["kind"]} if "kind" in row else {})})
     if release_text:
         for row in rows:
             row.pop("prompt", None)
@@ -354,6 +371,7 @@ def encode(tokenizer, rows: Sequence[dict], recipe: Recipe, release_text: bool =
 
 
 def run(job: dict, out_dir: Path, devices: Sequence[str] | None = None, release_text: bool = False) -> dict:
+    from . import packing  # it builds on this module
     recipe, started = Recipe.from_dict(job["recipe"]), time.monotonic()
     torch.manual_seed(job["seed"])
     rows, dropped = (encode(transformers.AutoTokenizer.from_pretrained(job["base_dir"], local_files_only=True), job["rows"], recipe, release_text=True)
@@ -374,9 +392,9 @@ def run(job: dict, out_dir: Path, devices: Sequence[str] | None = None, release_
     loaded = time.monotonic()
     losses, grad_norms, trained = [], [], 0
     with ThreadPoolExecutor(len(replicas)) as pool:
-        for _ in range(recipe.steps):
+        for step in range(recipe.steps):
             shares = [active[i :: len(replicas)] for i in range(len(replicas))]
-            results = list(pool.map(lambda pair: pair[0].train_rows(pair[1], len(active)), zip(replicas, shares)))
+            results = list(pool.map(lambda pair: packing.train_rows(pair[0], pair[1], len(active)), zip(replicas, shares)))
             for other in replicas[1:]:
                 for mine, theirs in zip(first.weights, other.weights):
                     if theirs.grad is not None:
@@ -385,6 +403,7 @@ def run(job: dict, out_dir: Path, devices: Sequence[str] | None = None, release_
             norm = float(torch.nn.utils.clip_grad_norm_(first.weights, recipe.max_grad_norm))
             if not math.isfinite(norm):
                 raise BatchRejected("training gave a gradient that is not finite")
+            set_lr(optimizer, recipe, step, recipe.steps)  # one update per step
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
             for other in replicas[1:]:
@@ -396,15 +415,19 @@ def run(job: dict, out_dir: Path, devices: Sequence[str] | None = None, release_
     facts = {"losses": losses, "grad_norms": grad_norms, "trained_tokens": trained, "rows": len(rows)}
     # Rows cut to a training token cap, and rows with no output token left inside the caps.
     facts.update(truncated_rows=sum(row["truncated"] for row in rows), dropped_rows=dropped)
+    packed = packing.pack_facts(replicas, recipe) if recipe.pack else {}  # a default job keeps its old report
+    if packed:
+        facts.update(packing=packed)
     result = save(first, recipe, job, out_dir, facts)
     # Times and sizes for the box log. They are not part of the LoRA files: a LoRA hash never depends on a clock.
     result.update(load_s=loaded - started, step_s=time.monotonic() - loaded, n_gpus=len(replicas), rows=len(rows))
-    result.update(forward_tokens=sum(len(row["prompt_ids"]) + len(row["tokens"]) for row in active) * recipe.steps)
+    result.update(forward_tokens=sum(len(row["prompt_ids"]) + len(row["tokens"]) for row in active) * recipe.steps, **packed)
     return result
 
 
 def run_minibatches(job: dict, out_dir: Path, devices: Sequence[str] | None = None, release_text: bool = False) -> dict:
     """``run`` for a recipe with more than one minibatch. What differs from ``run`` has a comment."""
+    from . import packing
     recipe, started = Recipe.from_dict(job["recipe"]), time.monotonic()
     torch.manual_seed(job["seed"])
     rows, dropped = (encode(transformers.AutoTokenizer.from_pretrained(job["base_dir"], local_files_only=True), job["rows"], recipe, release_text=True)
@@ -425,15 +448,16 @@ def run_minibatches(job: dict, out_dir: Path, devices: Sequence[str] | None = No
     order = random.Random(job["seed"])  # the order of the rows in each pass: the same in every run of this job
     loaded = time.monotonic()
     losses, grad_norms, trained = [], [], 0
+    total = recipe.steps * updates_per_pass(len(active), recipe.minibatches)  # every update of this optimizer, known before the first
     with ThreadPoolExecutor(len(replicas)) as pool:
         # Before the first update, under the head: a row of a later minibatch would else take its old policy from a model that has moved.
-        list(pool.map(lambda pair: score_old(*pair), zip(replicas, [active[i :: len(replicas)] for i in range(len(replicas))])))
+        list(pool.map(lambda pair: packing.score_old(*pair), zip(replicas, [active[i :: len(replicas)] for i in range(len(replicas))])))
         for _ in range(recipe.steps):
             trained = 0
             for group in minibatches_of(active, recipe.minibatches, order):
                 shares = [group[i :: len(replicas)] for i in range(len(replicas))]  # a copy with no row of this minibatch gives no gradient
                 # The loss of a minibatch is divided by the count of its trained rows. ``run`` divides by all trained rows of the file.
-                results = list(pool.map(lambda pair: pair[0].train_rows(bring(*pair), len(group)), zip(replicas, shares)))
+                results = list(pool.map(lambda pair: packing.train_rows(pair[0], bring(*pair), len(group)), zip(replicas, shares)))
                 for other in replicas[1:]:
                     for mine, theirs in zip(first.weights, other.weights):
                         if theirs.grad is not None:
@@ -442,6 +466,7 @@ def run_minibatches(job: dict, out_dir: Path, devices: Sequence[str] | None = No
                 norm = float(torch.nn.utils.clip_grad_norm_(first.weights, recipe.max_grad_norm))
                 if not math.isfinite(norm):
                     raise BatchRejected("training gave a gradient that is not finite")
+                set_lr(optimizer, recipe, len(losses), total)
                 optimizer.step()
                 optimizer.zero_grad(set_to_none=True)
                 for other in replicas[1:]:
@@ -456,11 +481,14 @@ def run_minibatches(job: dict, out_dir: Path, devices: Sequence[str] | None = No
     # ``minibatches`` and a nondefault ``adam_eps`` are recipe values that ``save`` does not know. The report takes
     # ``facts`` last: these recipe values stand in the report in place of the ones from ``save``.
     used = tuple(key for key in ("lora_lr", "adam_eps", "steps", "alpha", "group_size", "sample_temperature", "rank", "max_grad_norm", "global_norm_cap", "minibatches") if key != "adam_eps" or recipe.adam_eps != 1e-8)
-    facts.update(recipe_values={key: getattr(recipe, key) for key in used})
+    facts.update(recipe_values={key: getattr(recipe, key) for key in used} | option_values(recipe))
+    packed = packing.pack_facts(replicas, recipe) if recipe.pack else {}
+    if packed:
+        facts.update(packing=packed)
     result = save(first, recipe, job, out_dir, facts)
     result.update(load_s=loaded - started, step_s=time.monotonic() - loaded, n_gpus=len(replicas), rows=len(rows), updates=len(losses))
     # The pass for q_old is one more run of every row through the model.
-    result.update(forward_tokens=sum(len(row["prompt_ids"]) + len(row["tokens"]) for row in active) * (recipe.steps + 1))
+    result.update(forward_tokens=sum(len(row["prompt_ids"]) + len(row["tokens"]) for row in active) * (recipe.steps + 1), **packed)
     return result
 
 
@@ -507,6 +535,7 @@ def save(replica: Replica, recipe: Recipe, job: dict, out_dir: Path, facts: dict
     used = {key: getattr(recipe, key) for key in ("lora_lr", "adam_eps", "steps", "alpha", "group_size", "sample_temperature", "rank", "max_grad_norm", "global_norm_cap")}
     if recipe.adam_eps == 1e-8:
         used.pop("adam_eps")  # a default-eps report keeps the old layout; a chosen epsilon is always recorded
+    used.update(option_values(recipe))  # the same for every trainer option
     # step_norm_before_cap is the norm that training gave; step_norm is the norm of the stored LoRA.
     report = {"optimizer": OPTIMIZER if recipe.adam_eps != 1e-8 else "adam, fresh per LoRA, betas 0.9/0.999, eps 1e-8, weight decay 0", "seed": job["seed"], "step_norm": norm, "step_norm_before_cap": uncapped, "recipe_values": used, **facts}
     if "stages" in facts:

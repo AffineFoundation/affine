@@ -73,6 +73,8 @@ class SimAdmission:
 
     def __init__(self, store: LocalStore) -> None:
         self.store = store
+        self.missing_hotkeys: frozenset[str] = frozenset()  # as ``StoreAdmission``: no object at the last check
+        self.final_hotkeys: frozenset[str] = frozenset()  # every sim verdict is final
 
     def upload(self, hotkey: str, quality: float = 0.0, train: Mapping[str, Any] | None = None, valid: bool = True, cap_rate: float = 0.0) -> None:
         body = {"hotkey": hotkey, "quality": quality, "cap_rate": cap_rate, "train": dict(train or {}), "valid": valid}
@@ -88,6 +90,8 @@ class SimAdmission:
     def verdicts(self, hotkeys: Sequence[str]) -> dict[str, Verdict]:
         found = {hotkey: self._read(hotkey) for hotkey in hotkeys}
         rule = lambda body: "" if body["valid"] else "sim_invalid"
+        self.missing_hotkeys = frozenset(h for h, f in found.items() if not f)
+        self.final_hotkeys = frozenset(h for h, f in found.items() if f)
         return {h: Verdict(h, bool(f[1]["valid"]), batch_sha256=sha256_hex(f[0]), rule=rule(f[1])) for h, f in found.items() if f}
 
     def freeze(self, reg: Registration, round_id: str) -> FrozenBatch | None:

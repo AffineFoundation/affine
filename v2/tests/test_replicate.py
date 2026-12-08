@@ -845,7 +845,7 @@ def test_the_document_names_every_command_option_and_difference(world):
     for warning in (
         "git clone https://github.com/AffineFoundation/affine", "git switch v2", "python3.12 -m venv .venv",
         "python -m pip install -e './v2[gpu,envs,r2]'", "tens of GB", "`master` / `master_files`",
-        "max_train_token_steps = steps × tokens", "Minibatches do **not** multiply", "22,130,000", "steps=16", "1,383,125",
+        "max_train_token_steps = steps × tokens", "Minibatches do **not** multiply", "**0 means no cap**", "steps=16", "1,000,000", "single B300", "`timed_out`",
         "does NOT train and does NOT measure `kl_seq` or `kl_tok`", "passing file check is NOT a passing KL gate",
         "params.min_kl_seq", "params.min_kl_tok", "kl_rollouts` (default **128**)", "kl_max_tokens` (**8192**", "sample-0",
         "win_vs_null", "cap_hit", "--first-tasks N", "one-GPU smoke test", "decided: true", "recipe_id",

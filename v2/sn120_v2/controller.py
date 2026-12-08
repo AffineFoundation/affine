@@ -37,7 +37,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from . import layout
+from . import layout, sprt
 from .admission import FORMATS, SHA_SHOWN, freeze_log, verdict_log, verdict_note
 from .afterking import PUBLISH, Beside, Overlap
 from .anchors import eligible_records, gate_draw, gate_outcomes, interleave, select
@@ -46,13 +46,14 @@ from .dedup import cluster_entries, cluster_past_kings, normalized_rollouts, sta
 from .errors import BatchRejected, ConfigError, HeadMismatchError, InfraError, LeaseError, V2Error, VerifyError
 from .headlog import apply_lora, fold_due, fold_head, genesis_head, lora_ref
 from .journal import JOURNAL_FILE, Journal, pull
-from .judging import check_result, decide, duplicate_decision, legacy_parent_one_sample, score_confirmation
+from .judged_valid import append_judged_valid
+from .judging import SprtRound, check_result, decide, duplicate_decision, legacy_parent_one_sample, score_confirmation
 from .params import GenesisSpec, Params
 from .payout import payees
 from .public import phase as public_phase
 from .public import last_round_view, public_text, round_report, snapshot, winner_stats
 from .recite import PoolIndex, fail_reason as recite_fail_reason, measure_batch
-from .queue import SyncPlan, plan_sync, select_round, split_among_boxes, squat_trim, waiting
+from .queue import RegKey, SyncPlan, cleanup_drops, plan_sync, restore_valid, select_round, split_among_boxes, squat_trim, waiting
 from .sampling import make_round_seed, train_seed
 from .seams import Admission, Folder, ObjectStore, Publisher, RoundRunner, TaskSampler
 from .state import (
@@ -75,7 +76,12 @@ from .state import (
     ROUND_SETTLED,
     SEAT_RELEASED,
     SEATS_DEMOTED,
+    SEATS_DROPPED,
     SEATS_FRONTED,
+    SEATS_REQUEUED,
+    SEATS_RESTORED,
+    SPRT_DROPPED,
+    SPRT_SETTLED,
     V1_IMPORTED,
     Lease,
     RoundRecord,
@@ -85,18 +91,22 @@ from .state import (
     load,
     replay,
     revert_refusal,
+    sprt_track,
 )
 from .store import delete_pending, get_record, log_time, promote_fold, promote_lora, publish_head, put_record, timed
 from .types import NO_DECISION as ENTRY_NO_DECISION
 from .types import (
     NOT_SCORED,
     NULL_MODEL,
+    Carried,
     Confirmation,
+    Entry,
     SCORED,
     EntryDecision,
     ParentEval,
     PendingKing,
     SKIP,
+    TIMED_OUT,
     BoxResult,
     ChainSnapshot,
     Draw,
@@ -113,6 +123,12 @@ from .types import (
 )
 
 Leases = list[tuple[RoundTicket, BoxResult]]
+# merge_after_confirm: automatic re-arms of one deferred crown after an infrastructure no_decision round. 0 is off.
+# Each one is an ordinary CROWN_REARMED record. Both caps hold: at most AUTO_REARM_MAX automatic re-arms, and at most
+# state.REARM_MAX re-arms per crown in total, operator and automatic together; after an operator re-arm only one
+# automatic re-arm is left.
+AUTO_REARM_MAX = 2
+AUTO_REARM_REASON = "auto: infra no_decision"
 
 
 @dataclasses.dataclass
@@ -257,10 +273,15 @@ class Controller:
         self._retry_at = 0
         self._verdicts: dict[str, Verdict] = {}  # admission's last check of the waiting files, for the public snapshot
         self._verdicts_at: int | None = None
+        self._missing: frozenset[str] = frozenset()  # admission's last check: hotkeys with no object in the store
+        self._final: frozenset[str] = frozenset()  # admission's last check: hotkeys whose verdict is final
+        self._judged_valid: set[tuple[str, str]] | None = None  # (sha, params hash) pairs once valid; None: ledger unreadable
+        self._valid_seen: set[tuple[str, str]] = set()  # the same pairs as judged valid by this process
         self._registrations: ChainSnapshot | None = None  # latest already-read chain view, for pending rows only
         self._stop_asked = False
         self._close_publish_pending = False
         self._waiting_for_seats: bool | None = None  # from the actual admission result; never inferred from batch_cap
+        self._refused_at_open: set[RegKey] = set()  # definitive current-rule freeze refusals, reset for each open
         self._file_notes: dict[str, str] = {}  # what the log last said of each seat's file, by hotkey; this process only
         self._published: object = None  # what the last snapshot showed of the queue and its files
         self._published_at: int | None = None  # how many records the journal had at the last snapshot that reached the store
@@ -369,6 +390,23 @@ class Controller:
                 raise V2Error("a round is open; set the parameters when it has closed (a decided round takes new digests only)")
         if not self.state.heads:
             raise V2Error("the journal has no genesis yet; give the parameters to bootstrap")
+        if params.sprt != self.params.sprt:
+            if params.sprt and self.state.pending_king is not None:
+                raise V2Error("the SPRT mode cannot be turned on while a crown is pending; wait for a round close that "
+                              "leaves no pending crown")
+            if record is not None:
+                raise V2Error("the SPRT mode is turned on or off between rounds only")
+        elif params.sprt_decision_changed(self.params):
+            if record is not None:
+                raise V2Error("the SPRT test, tau, alpha, beta or round limit change between rounds only")
+            if self.state.pending_king is not None:
+                raise V2Error("the SPRT test, tau, alpha, beta or round limit cannot change while a crown is pending; wait "
+                              "for a round close that leaves no pending crown")
+        if params.queue_drop_at_turn != self.params.queue_drop_at_turn:
+            if record is not None:
+                raise V2Error("the queue drop mode is turned on or off between rounds only")
+            if self.state.pending_king is not None:
+                raise V2Error("the queue drop mode cannot change while a crown is pending; wait for a round close that leaves no pending crown")
         self._log(PARAMS_SET, {"params": params.to_dict()}, now)
         # set-params runs in its own process, but a controller may also keep
         # running (the loop uses this method between rounds). Keep its live
@@ -414,6 +452,33 @@ class Controller:
             raise V2Error(f"no seat went to the front: it needs a reason and seats of the queue (not in the queue: {missing})")
         self._log(SEATS_FRONTED, {"keys": [list(key) for key in keys], "reason": reason}, now)
 
+    def requeue_seats(self, regs: Sequence[Registration], reason: str, now: int) -> None:
+        """Operator action, between rounds only: put dropped seats back in registration order and clear their requeue ban.
+
+        Nothing is charged or counted. Each seat must be a served, dropped registration that is not already
+        in the queue. It returns as a normal-zone seat (not demoted, not at the front).
+        """
+        if self.state.round is not None:
+            raise V2Error(f"round {self.state.round.round_id} is open; seats are requeued only between rounds")
+        if not regs or not reason.strip():
+            raise V2Error("no seat was requeued: it needs a reason and the dropped registrations")
+        seen: set[RegKey] = set()
+        for reg in regs:
+            key = reg.key
+            if key in seen:
+                raise V2Error(f"no seat was requeued: seat {key} is named twice")
+            seen.add(key)
+            if key not in self.state.served_regs:
+                raise V2Error(f"no seat was requeued: seat {key} was not served")
+            if key in self.state.queue:
+                raise V2Error(f"no seat was requeued: seat {key} is already in the queue")
+            dropped = [row for row in self.state.queue_dropped if row.get("uid") == reg.uid and row.get("registration_block") == key[1]]
+            if not dropped:
+                raise V2Error(f"no seat was requeued: seat {key} has no drop history")
+            if any(row.get("hotkey") != reg.hotkey for row in dropped):
+                raise V2Error(f"no seat was requeued: seat {key} does not match its drop history")
+        self._log(SEATS_REQUEUED, {"seats": [reg.to_dict() for reg in regs], "reason": reason.strip()}, now)
+
     # ------------------------------------------------------------ duplicate evidence (outside replayed State)
 
     def _dedup_note(self, text: str) -> None:
@@ -453,6 +518,22 @@ class Controller:
             except Exception as exc:
                 # This private evidence is optional; its cache outage cannot reject an otherwise valid file.
                 self._dedup_note(f"first-seen ledger cannot be written ({type(exc).__name__}); using queue ties")
+
+    def _update_judged_valid(self, verdicts: Mapping[str, Verdict], now: int) -> set[tuple[str, str]] | None:
+        """The (batch_sha256, params_hash) pairs once judged valid, after this check's valid pairs are appended.
+
+        The ledger is private and only appended, like the first-seen ledger, and it never blocks a round. When
+        it cannot be read, or is malformed, it is not written and None is returned: the squat and drop rules then
+        move no seat for a not-valid verdict at this open. A failed write keeps the pairs read and this process's
+        pairs. A sha is protected under every later parameters hash.
+        """
+        params_hash = self.params.params_hash
+        current = {(v.batch_sha256, params_hash) for v in verdicts.values() if v.valid and is_sha256(v.batch_sha256)}
+        self._valid_seen |= current
+        known = append_judged_valid(self.store, self._valid_seen, now, note=self._dedup_note)
+        if known is None:
+            return None
+        return known | self._valid_seen
 
     def _first_seen(self) -> dict[str, int]:
         try:
@@ -586,9 +667,12 @@ class Controller:
         if parent is None or not self.params.confirm_next_round:
             return frozenset()
         pending = parent.pending
+        return self._batch_task_exclusions(layout.winner_batch(pending.crown_round_id), pending.batch_sha256)
+
+    def _batch_task_exclusions(self, key: str, batch_sha256: str) -> frozenset[str]:
         try:
-            raw = self.store.get(layout.winner_batch(pending.crown_round_id))
-            if sha256_hex(raw) != pending.batch_sha256:
+            raw = self.store.get(key)
+            if sha256_hex(raw) != batch_sha256:
                 raise VerifyError("the pending crown's winner batch does not match its batch sha256")
             body = json.loads(raw)
             if body.get("version") not in FORMATS:
@@ -638,6 +722,7 @@ class Controller:
         checked = self._verdicts.get(reg.hotkey)
         same = checked.batch_sha256 == batch.batch_sha256 if checked is not None and checked.batch_sha256 else None
         print(freeze_log(reg.uid, round_id, verdict_note(checked), read, same), file=sys.stderr, flush=True)
+        self._refused_at_open.add(reg.key)
         return None
 
     def check_files(self, now: int) -> Mapping[str, Verdict]:
@@ -651,8 +736,24 @@ class Controller:
         lines, self._file_notes = verdict_log(seats, verdicts, self._file_notes, now)
         print("\n".join(lines), file=sys.stderr, flush=True)
         self._verdicts, self._verdicts_at = verdicts, now
+        self._missing = frozenset(getattr(self.admission, "missing_hotkeys", frozenset()))
+        self._final = frozenset(getattr(self.admission, "final_hotkeys", frozenset()))
         self._update_first_seen(verdicts, now)
+        self._judged_valid = self._update_judged_valid(verdicts, now)
+        self._write_run_verdicts(verdicts, now)
         return verdicts
+
+    def _write_run_verdicts(self, verdicts: Mapping[str, Verdict], now: int) -> None:
+        """Keep this check's public verdict fields beside the journal, so the queue refresh shows the same verdicts."""
+        from .queue_refresh import run_verdicts_path, write_run_verdicts
+
+        path = getattr(self.journal, "path", None)
+        if path is None:
+            return
+        try:
+            write_run_verdicts(run_verdicts_path(Path(path).parent), verdicts, now)
+        except Exception as exc:
+            print(f"run verdicts sidecar cannot be written ({type(exc).__name__})", file=sys.stderr, flush=True)
 
     def open_round(
         self, now: int, entropy: str | Callable[[], str], boxes: Sequence[str] = ("box-0",), clock: Callable[[], int] | None = None
@@ -666,6 +767,7 @@ class Controller:
         older than the files that it draws tasks for.
         """
         state, params = self.state, self.params
+        self._refused_at_open = set()
         if state.round is not None:
             raise V2Error("a round is already open")
         if not params.recipe.image_digests:
@@ -677,21 +779,54 @@ class Controller:
         started = time.monotonic()
         with timed("open: the check of the waiting files"):
             verdicts = self.check_files(now)
-        moved = squat_trim(state.queue, verdicts, now, state.turns_last_day(now), params.squat_min_wait_s, params.squat_age_factor)
+        moved = [] if params.queue_drop_at_turn else squat_trim(state.queue, verdicts, now, state.turns_last_day(now), params.squat_min_wait_s, params.squat_age_factor,
+                           missing=self._missing, final=self._final, judged_valid=self._judged_valid, params_hash=params.params_hash)
+        restored = restore_valid(state.queue, verdicts)
+        if set(moved) & set(restored):
+            raise V2Error(f"a seat would be moved back and restored in one open: {sorted(set(moved) & set(restored))}")
         if moved:
             self._log(SEATS_DEMOTED, {"keys": [list(key) for key in moved]}, now)
+        if restored:
+            self._log(SEATS_RESTORED, {"keys": [list(key) for key in restored], "reason": "valid file at the open check"}, now)
         round_id = f"r{state.round_seq + 1:06d}"
-        picked = select_round(state.queue, verdicts, lambda reg: self._freeze(reg, round_id), params.batch_cap)
-        self._waiting_for_seats = len(picked.entries) < params.n_min_start
-        if len(picked.entries) < params.n_min_start:
+        cleanup = (cleanup_drops(state.queue, verdicts, missing=self._missing, final=self._final, judged_valid=self._judged_valid,
+                                params_hash=params.params_hash) if params.queue_drop_at_turn and not state.queue_cleanup_done else [])
+        # SPRT: carried entries take the first seats, highest score first; the queue fills the rest exactly as before.
+        carried = self._admit_carried(round_id, now) if params.sprt else ()
+        seats = [Entry(pos, c.reg, c.batch) for pos, c in enumerate(carried)]
+        picked = select_round(state.queue, verdicts, lambda reg: self._freeze(reg, round_id), params.batch_cap - len(seats),
+                              **({"skip_hotkeys": {c.hotkey for c in carried}, "first_pos": len(seats)} if params.sprt else {}),
+                              **({"drop_at_turn": True, "missing": self._missing, "final": self._final,
+                                  "judged_valid": self._judged_valid, "params_hash": params.params_hash,
+                                  "refused": self._refused_at_open.__contains__} if params.queue_drop_at_turn else {}))
+        pending_cleanup, pending_walk = [], []
+        if params.queue_drop_at_turn:
+            # No state is changed by selection or cleanup until a round is definitely written.
+            pending_cleanup = [row for row in cleanup if row[0] not in {c.reg.key for c in carried}]
+            cleanup_keys = {key for key, _ in cleanup}
+            pending_walk = [row for row in picked.dropped if row[0] not in cleanup_keys]
+        def journal_drops() -> None:
+            if not params.queue_drop_at_turn:
+                return
+            for rows, flag in ((pending_cleanup, True), (pending_walk, False)):
+                if flag and state.queue_cleanup_done:
+                    continue
+                if not flag and not rows:
+                    continue
+                self._log(SEATS_DROPPED, {"keys": [list(key) for key, _ in rows],
+                                          "reasons": {f"{key[0]},{key[1]}": reason for key, reason in rows},
+                                          "round_id": round_id, "cleanup": flag}, now)
+        self._waiting_for_seats = len(seats) + len(picked.entries) < params.n_min_start
+        if len(seats) + len(picked.entries) < params.n_min_start:
             return []
         parent = self._parent_slot()
         excluded = self._training_task_exclusions(parent)
         # Stage A: immediately after freeze and before entropy, tickets and any training GPU work.
+        # Carried entries passed it in their first round; only the new queue seats run it.
         with timed(f"dedup stage A of {round_id}"):
             kept, duplicate_rows, duplicate_clusters, first_seen = self._stage_a(picked.entries, now)
-        picked = dataclasses.replace(picked, entries=tuple(kept))
-        if len(picked.entries) < params.n_min_start:
+        picked = dataclasses.replace(picked, entries=(*seats, *kept))
+        if len(picked.entries) < params.n_min_start and not seats:
             if duplicate_rows:
                 # No undersized ticket: charge the copies, return genuine survivors to the front, and preserve the
                 # ordinary ROUND_CLOSED accounting. This also closes an all-past-king selection with no lease.
@@ -705,7 +840,8 @@ class Controller:
                 record = RoundRecord(round_id, head.version_id, params.params_hash, params.recipe_id, "", "", 0,
                                      now, (), picked.skipped, decision, duplicate_decisions=tuple(duplicate_rows),
                                      duplicate_clusters=tuple(duplicate_clusters), first_seen=first_seen,
-                                     parent=parent, excluded_training_prompts=len(excluded))
+                                     parent=parent, excluded_training_prompts=len(excluded), **self._sprt_open(params))
+                journal_drops()
                 self._log(ROUND_OPENED, {"round": record.to_dict()}, now)
                 self._close(NULL, [], now)
                 return []
@@ -747,14 +883,91 @@ class Controller:
             len(draw.task_ids) - len(draw.anchor_ids), now, tuple(leases), picked.skipped,
             rotation=rotation, anchor_ids=draw.anchor_ids, anchor_p=draw.anchor_p, duplicate_decisions=tuple(duplicate_rows), duplicate_clusters=tuple(duplicate_clusters),
             first_seen=first_seen, parent=parent, excluded_training_prompts=len(excluded),
+            **self._sprt_open(params, carried),
         )
         data = {"round": record.to_dict()}
         if rotation is not None:
             data["rotation"] = rotation
+        journal_drops()
         self._log(ROUND_OPENED, data, now)
         log_time(f"open: round {round_id} is open, {len(picked.entries)} seats. From the file check to here", started)
         self._after(f"open: the public files of round {round_id}", self._publish, now, PUBLISH)
         return tickets
+
+    def _sprt_open(self, params: Params, carried: Sequence[Carried] = ()) -> dict[str, Any]:
+        """SPRT fields of a round record at open: on, the seated carried entries and the drops not yet shown."""
+        if not params.sprt:
+            return {}
+        return {"sprt": True, "carried": tuple(carried), "sprt_dropped": tuple(self.state.sprt_pending_drops),
+                **({"sprt_mixture_tau": params.sprt_tau} if params.sprt_mixture else {})}
+
+    def _admit_carried(self, round_id: str, now: int) -> tuple[Carried, ...]:
+        """SPRT: the carried entries that take the first seats of this round, in seat order (highest score first).
+
+        A carried entry whose pinned copy is missing or does not match its sha256, or that is over a lowered carry cap,
+        is dropped, unpaid, with a public reason (one ``sprt_dropped`` record).
+        """
+        dropped, admitted = [], []
+        for c in self.state.carried:
+            try:
+                ok = self.store.exists(c.batch.uri) and self.store.sha256(c.batch.uri) == c.batch_sha256
+            except Exception:  # noqa: BLE001 - any read failure of the pinned copy drops the entry
+                ok = False
+            reason = ("dropped: its pinned batch copy is missing or does not match its sha256" if not ok else
+                      f"dropped: {sprt.OVER_CAP}" if len(admitted) >= self.params.sprt_carry_cap else "")
+            if reason:
+                dropped.append({"uid": c.uid, "hotkey": c.hotkey, "registration_block": c.reg.registration_block,
+                                "status": sprt.DROPPED, "reason": reason})
+            else:
+                admitted.append(c)
+        if dropped:
+            self._log(SPRT_DROPPED, {"round_id": round_id, "rows": dropped}, now)
+        return tuple(admitted)
+
+    def _sprt_round(self, record: RoundRecord) -> SprtRound | None:
+        """SPRT inputs of a round, from its record only: each carried seat's first round and running evidence."""
+        if not record.sprt:
+            return None
+        positions = {entry.reg.key: entry.queue_pos for lease in record.leases for entry in lease.entries}
+        return SprtRound(record.round_id, {positions[c.reg.key]: (c.first_round_id, sprt_track(self.state, c)) for c in record.carried})
+
+    def _settle_sprt(self, record: RoundRecord, outcome: str, now: int, reason: str) -> None:
+        """SPRT: journal the round's settlement once, before the close: every tracked entry's outcome and so the carried
+        set. A new entry that carries gets a private pinned copy of its frozen batch first. No decision (or an abandoned
+        apply): every carried entry missed the round and keeps its score."""
+        if not record.sprt or record.sprt_settled is not None:
+            return
+        decision = record.decision
+        seats = {entry.queue_pos: entry for lease in record.leases for entry in lease.entries}
+        before = {c.reg.key: c for c in record.carried}
+        infra = decision is None or outcome == ABANDONED or decision.n_tasks == 0
+        why = public_text(reason or (decision.reason if decision is not None else "") or "no decision")
+        if infra:
+            positions = {entry.reg.key: pos for pos, entry in seats.items()}
+            rows = [sprt.outcome_row(o) for o in sprt.no_decision(
+                [(positions[c.reg.key], c.first_round_id, sprt_track(self.state, c)) for c in record.carried], why, self.params.sprt_config())]
+        else:
+            rows = [dict(row) for row in decision.sprt]
+        full = []
+        for row in rows:
+            seat = seats[row["queue_pos"]]
+            old = before.get(seat.reg.key)
+            uri = old.batch.uri if old is not None else seat.batch.uri
+            if old is None and row["status"] in sprt.ALIVE:
+                uri = layout.carried_batch(record.round_id, seat.reg.hotkey)
+                try:
+                    self.store.copy(seat.batch.uri, uri)
+                    if self.store.sha256(uri) != seat.batch.batch_sha256:
+                        raise VerifyError("the pinned copy does not match its sha256")
+                except Exception as exc:  # noqa: BLE001 - the next open drops an entry whose pinned copy is bad
+                    print(f"carried entry of {record.round_id}: seat {row['queue_pos']} pinned copy failed ({type(exc).__name__})",
+                          file=sys.stderr, flush=True)
+            track = sprt.row_track(row)
+            full.append({**row, "uid": seat.reg.uid, "hotkey": seat.reg.hotkey, "registration_block": seat.reg.registration_block,
+                         "batch_sha256": seat.batch.batch_sha256, "uri": uri,
+                         "first_round_id": old.first_round_id if old is not None else record.round_id,
+                         "pooled_delta": track.pooled_delta, "pooled_se": track.pooled_se})
+        self._log(SPRT_SETTLED, {"round_id": record.round_id, "infra": infra, "reason": why if infra else "", "rows": full}, now)
 
     def _with_anchors(self, draw: Draw, excluded: frozenset[str]) -> Draw:
         """Add the round's anchors (``sn120_v2.anchors``) to the gate draw. Off, or without a pool: the draw itself."""
@@ -864,7 +1077,9 @@ class Controller:
                 return self._close(NULL, [], now, self._lease_failures())
             return self._close(NO_DECISION, [], now, self._lease_failures())
         gates = self._crown_gates(pairs)
-        decision = decide(pairs, gates=gates)
+        sprt_round = self._sprt_round(record)
+        sym = {"sprt_round": sprt_round} if sprt_round is not None else {}
+        decision = decide(pairs, gates=gates, **sym)
         # The null-only first pass supplies exclusions. The second pass consumes stage-B evidence before
         # creating any candidate or choosing a winner. It is deterministic and replays from the journal.
         seats = {entry.queue_pos: entry for ticket, _ in pairs for entry in ticket.entries}
@@ -881,11 +1096,11 @@ class Controller:
                 with timed(f"dedup stage B of {record.round_id}"):
                     drops, clusters = stage_b(list(seats.values()), artifacts, first, pairs[0][0].params,
                                               self.store.get, expected, excluded, self._dedup_note)
-                decision = decide(pairs, drops, clusters, gates=gates)
+                decision = decide(pairs, drops, clusters, gates=gates, **sym)
         except Exception as exc:  # a whole-stage error must never block or crash the round
             self._dedup_note(f"dedup stage B failed open with no drops: {type(exc).__name__}: {exc}")
             drops, clusters = [], []
-            decision = decide(pairs, gates=gates)
+            decision = decide(pairs, gates=gates, **sym)
         decision = dataclasses.replace(
             decision,
             entries=tuple(sorted((*decision.entries, *record.duplicate_decisions), key=lambda row: row.queue_pos)),
@@ -1328,14 +1543,19 @@ class Controller:
         return True
 
     def _close(self, outcome: str, pairs: Leases, now: int, reason: str = "") -> None:
-        # Includes no-result/no-decision and duplicate-only closes: an unscoreable pending crown expires unpaid.
+        # Includes no-result/no-decision and duplicate-only closes: an unscoreable pending crown is unpaid; after an
+        # infrastructure no_decision it may be re-armed for a later round (_auto_rearm, state.REARM_MAX in total).
         self._resolve_confirmation(pairs, now)
+        self._settle_sprt(self.state.round, outcome, now, reason)
         record, params, queue = self.state.round, self.params, self.state.queue
         decision = record.decision
         counted = {e.queue_pos for _, result in pairs for e in result.entries if e.counted_for_seat}
         served, front, attempted, held, released = [], [], [], [], []
+        carried = {c.reg.key for c in record.carried}
         for entry in decision.entries if decision else ():
             key = [entry.uid, entry.registration_block]
+            if tuple(key) in carried:
+                continue  # SPRT: a carried entry's turn was charged in its first round; sprt_settled settles it
             if entry.status == SKIP:
                 released.append(key)
             elif entry.charged and outcome != ABANDONED:
@@ -1348,7 +1568,11 @@ class Controller:
                         held.append(key)
         started = time.monotonic()
         snapshot_id = self.state.snapshot_id
-        if outcome in (APPLIED, NULL) and pairs:
+        # A round whose every trained batch timed out scored no null M: there is no ledger to fold into the task table
+        # or the rotation. It closes like an unscored round (pool_runtime.unscored_rotation). A round with no timed_out
+        # entry keeps the rule it always had.
+        unscored = bool(decision) and any(e.status == TIMED_OUT for e in decision.entries) and not any(result.null_outcomes for _, result in pairs)
+        if outcome in (APPLIED, NULL) and pairs and not unscored:
             snapshot_id = self._update_sampler(pairs, outcome)
         closed = dataclasses.replace(record, outcome=outcome, closed_at=now)
         report = round_report(closed, pairs) | {"note": public_text(reason), "wall_s": self._wall(pairs, now)}
@@ -1361,7 +1585,7 @@ class Controller:
         report["new_head_version_id"] = self.state.head.version_id if moved else None
         self.store.put(layout.round_file(record.round_id), canonical_json(report))
         data = {"round_id": record.round_id, "outcome": outcome, "reason": reason, "snapshot_id": snapshot_id}
-        if self.pool is not None and self._rotation is not None and outcome in (APPLIED, NULL) and pairs:
+        if self.pool is not None and self._rotation is not None and outcome in (APPLIED, NULL) and pairs and not unscored:
             closed_rotation = self._rotation
             for index, (ticket, result) in enumerate(pairs):
                 closed_rotation = self.pool.close(closed_rotation, gate_draw(ticket.draw).task_ids,
@@ -1369,7 +1593,7 @@ class Controller:
                                                   publish=index == len(pairs) - 1)
             data["rotation_state_sha"] = closed_rotation.digest()
             self._rotation = closed_rotation
-        elif self.pool is not None and outcome in (NO_DECISION, ABANDONED) and record.rotation is not None:
+        elif self.pool is not None and (outcome in (NO_DECISION, ABANDONED) or unscored) and record.rotation is not None:
             # ROUND_OPENED already advances replayed state to this exact artifact.
             # Advance the long-lived runtime too, but do not fold an unscored ledger.
             from .pool_runtime import load_rotation
@@ -1378,6 +1602,10 @@ class Controller:
             self._rotation = opened_rotation
         data |= {"served": served, "front": front, "attempted": attempted, "held": held, "released": released}
         self._log(ROUND_CLOSED, data, now)
+        try:
+            self._auto_rearm(record.round_id, outcome, now)
+        except Exception as exc:  # a re-arm is never worth a broken close: the round is closed and journaled already
+            self.last_error = f"automatic re-arm failed: {type(exc).__name__}: {exc}"
         if self.rollout_publisher is not None:
             # Side effect only: enqueue after the journal commit. The publisher
             # catches/retries all store failures and cannot delay round close.
@@ -1493,6 +1721,56 @@ class Controller:
         self._publish(now)
         return self.state.manifest
 
+    # ------------------------------------------------------------ operator: crown re-arm
+
+    def rearm_confirmation(self, round_id: str, reason: str, now: int) -> PendingKing:
+        """Journal CROWN_REARMED (idle only): the deferred crown that round ``round_id`` failed to decide is pending again.
+
+        The crown is read from the journal (that round's pinned parent), never from operator input. Its winner batch
+        in the store must still hash to the crown's batch sha256. The next round to open pins it and confirms it as usual.
+        """
+        from .state import CROWN_REARMED, rearm_batch_refusal, rearm_refusal
+
+        if self.state.round is not None:
+            raise V2Error(f"round {self.state.round.round_id} is open; a re-arm needs an idle controller")
+        if not reason.strip():
+            raise V2Error("a crown re-arm needs a reason")
+        refusal = rearm_refusal(self.state, round_id)
+        if refusal:
+            raise V2Error(refusal)
+        pending = next(record for record in reversed(self.state.rounds) if record.round_id == round_id).parent.pending
+        refusal = rearm_batch_refusal(self.store, pending)
+        if refusal:
+            raise V2Error(refusal)
+        self._log(CROWN_REARMED, {"confirmation_round_id": round_id, "pending": pending.to_dict(), "reason": reason}, now)
+        self._publish(now)
+        return pending
+
+    def _auto_rearm(self, round_id: str, outcome: str, now: int) -> None:
+        """With ``AUTO_REARM_MAX`` > 0: re-arm the crown that this just-closed no_decision round could not confirm.
+
+        Only for an unscored infrastructure no_decision of both the round and its confirmation, on the unchanged head,
+        with the crown's winner batch intact; never for ``failed:`` or scored results. The rules are ``rearm_refusal``'s.
+        """
+        from .state import CROWN_REARMED, rearm_batch_refusal, rearm_refusal
+
+        if AUTO_REARM_MAX <= 0 or outcome != NO_DECISION:
+            return
+        record = next((closed for closed in reversed(self.state.rounds) if closed.round_id == round_id), None)
+        if record is None or record.confirmation is None or record.parent is None or rearm_refusal(self.state, round_id):
+            return
+        pending = record.parent.pending
+        automatic = [entry for entry in self.state.rearmed
+                     if (entry["crown_round_id"], entry["new_version_id"]) == (pending.crown_round_id, pending.new_version_id)
+                     and entry["reason"].startswith("auto:")]
+        if len(automatic) >= AUTO_REARM_MAX:
+            return
+        refusal = rearm_batch_refusal(self.store, pending)
+        if refusal:
+            self.last_error = f"automatic re-arm skipped: {refusal}"
+            return
+        self._log(CROWN_REARMED, {"confirmation_round_id": round_id, "pending": pending.to_dict(), "reason": AUTO_REARM_REASON}, now)
+
     # ------------------------------------------------------------ publish
 
     def stop_requested(self, asked: bool) -> None:
@@ -1541,12 +1819,17 @@ class Controller:
         try:
             from .irt import IRTSampler
 
-            self.publisher.publish(public_snapshot(
+            from .queue_refresh import cache_path, merge_cached_queue
+
+            snapshot = public_snapshot(
                 self.head, self.state, self.params, now, self._verdicts, self._verdicts_at, self._registrations,
                 stop_asked=self._stop_asked, close_publish_pending=self._close_publish_pending, waiting_for_seats=self._waiting_for_seats,
                 irt_snapshot=self.sampler.public_snapshot() if isinstance(self.sampler, IRTSampler) else None,
                 last_round_note=self._last_round_note(),
-            ))
+            )
+            # A newer sidecar file-check (including mid-round) must not be overwritten by this publish.
+            snapshot = merge_cached_queue(snapshot, cache_path(self.journal.path.parent))
+            self.publisher.publish(snapshot)
             self._published, self._published_at = shown, records
         except Exception as exc:
             self.last_error = f"publish failed: {exc}"
@@ -1676,8 +1959,9 @@ class Controller:
                     if overlap is not None:
                         self._kept_done(overlap.settle())
                 failed = [entry.reason for entry in result.entries if entry.status == ENTRY_NO_DECISION]
-                if failed and not any(entry.status in (SCORED, NOT_SCORED) for entry in result.entries):
+                if failed and not any(entry.status in (SCORED, NOT_SCORED, TIMED_OUT) for entry in result.entries):
                     # Not one batch trained, so the fault is taken as the box's, not a seat's: the lease fails, and no failure is counted for a seat.
+                    # A timed_out batch trained for the whole training time: the box worked, so its result is used.
                     raise InfraError(f"no training finished in this round: {len(failed)} of {len(result.entries)} batches failed. The first: {failed[0]}")
                 self._proven(wait=True)  # ``HeadLost`` here fails the lease as a fault of the box does: the result is not stored, nobody is charged
                 self.submit_result(result, clock())

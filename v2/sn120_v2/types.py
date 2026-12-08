@@ -10,7 +10,7 @@ Times are whole seconds since the Unix epoch, in UTC.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from .canonical import Record, digest, is_sha256, manifest_digest, sha256_hex, to_jsonable
@@ -35,8 +35,13 @@ SKIP = "skip"  # the frozen batch failed a check: not charged, keeps its place
 NOT_TRAINED = "not_trained"  # the round's training time ended first: not charged, front of the queue, no failure counted
 NOT_SCORED = "not_scored"  # the round's time limit came before the first look: not charged, front of the queue, no failure counted
 # Start of the reason of the one box failure that is counted for a seat. The controller reads it in the box result.
+# Boxes no longer write it (a batch that had the whole training time and did not finish is TIMED_OUT); journals from
+# before keep it, and ``EntryResult.counted_for_seat`` still reads it, so their replay is unchanged.
 OUT_OF_TIME = "this batch had the whole training time of the round"
-# Status of one entry in a round decision (NO_DECISION, SKIP, NOT_TRAINED and NOT_SCORED also apply).
+# The batch had the whole training time from the lease in its first try and was still training when that time ended:
+# the miner's fault. Charged, cannot win, not paid. Both an entry status and a decision status.
+TIMED_OUT = "timed_out"
+# Status of one entry in a round decision (NO_DECISION, SKIP, NOT_TRAINED, NOT_SCORED and TIMED_OUT also apply).
 WINNER = "winner"
 LOST = "lost"
 DUPLICATE = "duplicate"  # a copy of an earlier entry or past king: charged, cannot win
@@ -412,6 +417,72 @@ class PendingKing(Record):
 
 
 @dataclass(frozen=True)
+class Carried(Record):
+    """SPRT running score: an entry carried to later rounds with its running evidence (``sn120_v2.sprt.Track``).
+
+    ``batch`` is a private pinned copy of the entry's frozen batch (``batch.uri`` names it; its sha256 is checked at
+    every open). Its registration was charged in its first round; a carried seat is never charged again. Nothing of a
+    carried entry is public but its uid, first round, rounds, score and pooled delta. Nothing is paid until it crowns.
+    """
+
+    LEFT_OUT_AT_DEFAULT = ("sum_w", "sum_wd")
+
+    reg: Registration
+    batch: FrozenBatch
+    first_round_id: str
+    score: float = 0.0  # S: the running log-likelihood ratio since its first round or its last restart
+    rounds: int = 0  # k: rounds that added a step to S
+    sum_delta: float = 0.0
+    sum_var: float = 0.0  # sum of se^2 over those rounds
+    last_z: float | None = None
+    misses: int = 0  # consecutive rounds with no decision for it
+    # The is-better statistics I = sum 1/v and Y = sum (z * se)/v over the same rounds. None (left out of the JSON): a
+    # record written before they were kept; ``sn120_v2.state.sprt_track`` backfills them from the entry's own rounds.
+    sum_w: float | None = None
+    sum_wd: float | None = None
+
+    def __post_init__(self) -> None:
+        _need(self.batch.hotkey == self.reg.hotkey, "a carried entry's pinned batch belongs to another hotkey")
+        _need((self.sum_w is None) == (self.sum_wd is None), "a carried entry has both sum_w and sum_wd or neither")
+        _need(type(self.rounds) is int and self.rounds >= 0 and type(self.misses) is int and self.misses >= 0,
+              "carried rounds and misses must be integers of at least 0")
+
+    @property
+    def uid(self) -> int:
+        return self.reg.uid
+
+    @property
+    def hotkey(self) -> str:
+        return self.reg.hotkey
+
+    @property
+    def batch_sha256(self) -> str:
+        return self.batch.batch_sha256
+
+    @property
+    def track(self):  # -> sprt.Track (imported lazily: sprt has no record types)
+        from .sprt import Track
+
+        return Track(self.score, self.rounds, self.sum_delta, self.sum_var, self.last_z, self.misses, self.sum_w, self.sum_wd)
+
+    def with_track(self, track) -> "Carried":
+        return replace(self, score=track.score, rounds=track.rounds, sum_delta=track.sum_delta, sum_var=track.sum_var,
+                       last_z=track.last_z, misses=track.misses, sum_w=track.sum_w, sum_wd=track.sum_wd)
+
+    def public(self, tau: float | None = None) -> dict[str, Any]:
+        """The only public facts of a carried entry (mining.json ``sprt.carried``). With ``tau`` (the is-better test) the
+        score is M+ of its evidence, which it must have (``sn120_v2.state.sprt_track``); otherwise the Wald S."""
+        score = self.score
+        if tau is not None:
+            from .sprt import mixture_plus
+
+            _need(self.sum_w is not None, "an is-better score needs the carried entry's sum_w and sum_wd")
+            score = mixture_plus(self.sum_wd, self.sum_w, tau)
+        return {"uid": self.reg.uid, "first_round_id": self.first_round_id, "rounds": self.rounds, "score": score,
+                "pooled_delta": self.track.pooled_delta}
+
+
+@dataclass(frozen=True)
 class ParentEval(Record):
     """The exact old merged head to score in the confirming round."""
 
@@ -504,7 +575,7 @@ class EntryResult(Record):
     """What a box reports for one entry."""
 
     queue_pos: int
-    status: str  # SCORED, NO_DECISION, SKIP, NOT_TRAINED or NOT_SCORED
+    status: str  # SCORED, NO_DECISION, SKIP, NOT_TRAINED, NOT_SCORED or TIMED_OUT
     reason: str = ""
     lora: LoRAArtifact | None = None
     outcomes: tuple[str, ...] = ()  # one string per sample index over the round's task order
@@ -520,7 +591,7 @@ class EntryResult(Record):
     kl_tokens: int | None = None
 
     def __post_init__(self) -> None:
-        _need(self.status in (SCORED, NO_DECISION, SKIP, NOT_TRAINED, NOT_SCORED), f"unknown entry status {self.status!r}")
+        _need(self.status in (SCORED, NO_DECISION, SKIP, NOT_TRAINED, NOT_SCORED, TIMED_OUT), f"unknown entry status {self.status!r}")
         _need((self.status == SCORED) == (self.lora is not None), "exactly the scored entries carry a LoRA")
         _need(self.status == SCORED or bool(self.reason), "a no_decision or skip entry must give a reason")
         check_kl(self, "entry")
@@ -531,6 +602,7 @@ class EntryResult(Record):
 
         A training job that failed is never counted: out of memory, a crash of the job, any other error.
         The box cannot tell whether the box or the file caused it, so the seat does not pay for it.
+        Only results from before ``TIMED_OUT`` carry this reason; a timed-out entry is charged, not counted.
         """
         return self.status == NO_DECISION and self.reason.startswith(OUT_OF_TIME)
 
@@ -607,7 +679,7 @@ class EntryDecision(Record):
     hotkey: str
     registration_block: int
     batch_sha256: str
-    status: str  # WINNER, LOST, DUPLICATE, NULL_UPDATE, NO_DECISION, SKIP, NOT_TRAINED or NOT_SCORED
+    status: str  # WINNER, LOST, DUPLICATE, NULL_UPDATE, TIMED_OUT, NO_DECISION, SKIP, NOT_TRAINED or NOT_SCORED
     reason: str = ""
     lora_hash: str = ""
     score: Score | None = None
@@ -619,13 +691,13 @@ class EntryDecision(Record):
     kl_tokens: int | None = None
 
     def __post_init__(self) -> None:
-        _need(self.status in (WINNER, LOST, DUPLICATE, NULL_UPDATE, NO_DECISION, SKIP, NOT_TRAINED, NOT_SCORED), f"unknown decision status {self.status!r}")
+        _need(self.status in (WINNER, LOST, DUPLICATE, NULL_UPDATE, TIMED_OUT, NO_DECISION, SKIP, NOT_TRAINED, NOT_SCORED), f"unknown decision status {self.status!r}")
         check_kl(self, "decision")
 
     @property
     def charged(self) -> bool:
-        """True when the entry's registration is used up, including a copy or a null update."""
-        return self.status in (WINNER, LOST, DUPLICATE, NULL_UPDATE)
+        """True when the entry's registration is used up, including a copy, a null update or a timed-out batch."""
+        return self.status in (WINNER, LOST, DUPLICATE, NULL_UPDATE, TIMED_OUT)
 
 
 @dataclass(frozen=True)
@@ -641,8 +713,10 @@ class RoundDecision(Record):
     null_cap_rate: float
     reason: str = ""
     # Public evidence only: keeper/dropped identities, SHA, stage, similarity and first_seen; never batch content.
-    LEFT_OUT_AT_DEFAULT = ("duplicate_clusters",)
+    LEFT_OUT_AT_DEFAULT = ("duplicate_clusters", "sprt")
     duplicate_clusters: tuple[dict[str, Any], ...] = ()
+    # SPRT running score: every tracked seat's outcome (``sn120_v2.sprt.outcome_row``); empty when the mode is off.
+    sprt: tuple[dict[str, Any], ...] = ()
 
     def __post_init__(self) -> None:
         winners = [entry.queue_pos for entry in self.entries if entry.status == WINNER]

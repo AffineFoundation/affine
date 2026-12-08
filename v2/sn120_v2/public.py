@@ -21,11 +21,12 @@ from typing import Any, Mapping, Sequence
 
 from .canonical import is_sha256, to_jsonable
 from .errors import V2Error
-from .params import Params
+from .params import TRAINER_OPTION_KEYS, Params
 from .payout import paid_set, payees
 from .queue import waiting
-from .state import APPLIED, NO_DECISION, RoundRecord, State
-from .types import KL_FIELDS, NOT_SCORED, NOT_TRAINED, WINNER, BoxResult, ChainSnapshot, EntryDecision, King, QueueEntry, RoundTicket, Verdict
+from .state import APPLIED, NO_DECISION, RoundRecord, State, carried_public
+from .sprt import mixture_plus, screen_target
+from .types import KL_FIELDS, NOT_SCORED, NOT_TRAINED, TIMED_OUT, WINNER, BoxResult, ChainSnapshot, EntryDecision, King, QueueEntry, RoundTicket, Verdict
 
 SCHEMA = "sn120-v2-public-1"
 WINNER_STATS_SCHEMA = "sn120-v2-winner-stats-1"
@@ -188,6 +189,7 @@ def round_view(record: RoundRecord) -> dict[str, Any]:
         "duplicates": [entry_view(entry) | {"reason": public_text(entry.reason)} for entry in record.duplicate_decisions],
         **({"confirmation": confirmation_view(record.confirmation)} if record.confirmation is not None else {}),
         **({"anchors": anchors_view(record.anchor_ids, record.anchor_p)} if record.anchor_ids else {}),
+        **({"sprt": round_sprt_view(record)} if record.sprt else {}),
     }
     if record.decision is None:
         view["entries"] = sorted([
@@ -217,6 +219,31 @@ def round_view(record: RoundRecord) -> dict[str, Any]:
                                  **{key: block[key] for key in ("guard_ledger_sha", "guard_ledger_count", "guard_pass",
                                                                  "guard_reject", "guard_shortfall", "next_up_eligible")}}
     return view
+
+
+SPRT_RESULT_FIELDS = ("uid", "first_round_id", "status", "reason", "rounds", "score", "pooled_delta")
+
+
+def round_sprt_view(record: RoundRecord) -> dict[str, Any]:
+    """An SPRT round: the carried entries it seated first, every tracked entry's result and the drops shown at its open.
+
+    Each row is a uid, its first round, its status and its running score (S, or M+ of the is-better test, from the
+    round's pinned tau); never a batch or a LoRA.
+    """
+    tau = record.sprt_mixture_tau
+
+    def score(row: Mapping[str, Any]) -> Any:
+        if tau is None or row.get("sum_w") is None or row.get("sum_wd") is None:
+            return row["score"]
+        return mixture_plus(row["sum_wd"], row["sum_w"], tau)
+
+    return {
+        **({"test": "mixture", "tau": tau} if tau is not None else {}),
+        "carried_in": [c.public(tau if c.sum_w is not None else None) for c in record.carried],
+        "dropped_at_open": [dict(row) for row in record.sprt_dropped],
+        "results": [{key: public_text(row[key]) if key == "reason" else score(row) if key == "score" else row[key]
+                     for key in SPRT_RESULT_FIELDS} for row in record.sprt_settled or ()],
+    }
 
 
 def file_verdict(verdict: Verdict | None) -> str:
@@ -329,6 +356,9 @@ def visible_params(params: Params) -> dict[str, Any]:
     shown.setdefault("max_stages", params.max_stages)
     recipe = dict(shown.get("recipe") or {})
     recipe.setdefault("sft_weight", params.recipe.sft_weight)
+    for key in TRAINER_OPTION_KEYS:  # a published trainer option shows its effective default
+        if params.recipe.bound(key) is not None:
+            recipe.setdefault(key, getattr(params.recipe, key))
     shown["recipe"] = recipe
     return shown
 
@@ -363,8 +393,11 @@ def snapshot(
     ``chain`` is the controller's already-read ChainSnapshot, never a new chain request.
     """
     verdicts = verdicts or {}
-    line = line_view(waiting(state.queue), verdicts, params.batch_cap)
-    return {
+    cap = params.batch_cap
+    if params.sprt:  # carried entries take their seats first; the line shares what is left
+        cap = max(1, cap - min(len(state.carried), params.sprt_carry_cap))
+    line = line_view(waiting(state.queue), verdicts, cap)
+    view = {
         "schema": SCHEMA,
         "generated_at": now,
         "netuid": params.netuid,
@@ -387,12 +420,50 @@ def snapshot(
             "line": line,
             "pending": pending_registrations(state, chain, params),
             "files": files_view(waiting(state.queue), verdicts, files_checked_at, params.batch_cap),
+            **({"drop_at_turn": True,
+                "dropped": [{key: row[key] for key in ("uid", "hotkey", "registration_block", "round_id", "reason", "cleanup")}
+                            for row in reversed(state.queue_dropped[-100:])]} if params.queue_drop_at_turn else {}),
         },
         "kings": [king.to_dict() for king in payees(state.kings, params.kings_window)],
         "paid_kings": [{"uid": king.uid, "round_id": king.round_id} for king in paid_set(state.kings, state.null_rounds, params)],
         "confirmations": confirmation_stats(state),
         "null_prune_from_round": params.null_prune_from_round,
     }
+    if params.sprt:
+        view["sprt"] = sprt_view(state, params)
+        view["queue"] |= {"carried": carried_seats(state, params)}
+    return view
+
+
+def sprt_view(state: State, params: Params) -> dict[str, Any]:
+    """mining.json ``sprt``: the rule's numbers and the entries carried to the next round (uid, first round, rounds,
+    running score and pooled delta only; a carried entry's batch and LoRA stay private unless it is crowned).
+    The is-better test (``sprt_test`` mixture) lists its own numbers and M+ as the score."""
+    cfg = params.sprt_config()
+    if cfg.mixture:
+        return {
+            "test": "mixture", "alpha": cfg.alpha, "beta": cfg.beta, "tau": cfg.tau, "shared_sd": cfg.shared_sd,
+            "crown_bound": cfg.crown_bound, "drop_bound": cfg.drop_bound, "max_rounds": cfg.max_rounds,
+            "futility_rounds": cfg.futility_rounds, "futility_edge": cfg.futility_edge,
+            "min_rounds": cfg.min_rounds, "carry_cap": cfg.carry_cap, "clip_z": cfg.clip_z,
+            "screen_target": screen_target(cfg),
+            "carried": [carried_public(state, c) for c in state.carried],
+            "dropped_at_open": [dict(row) for row in state.sprt_pending_drops],
+        }
+    return {
+        "alpha": cfg.alpha, "beta": cfg.beta, "delta1": cfg.delta1, "shared_sd": cfg.shared_sd,
+        "A": cfg.upper, "B": cfg.lower, "min_rounds": cfg.min_rounds, "carry_cap": cfg.carry_cap, "clip_z": cfg.clip_z,
+        **({"max_rounds": cfg.max_rounds} if cfg.max_rounds is not None else {}),
+        "screen_target": screen_target(cfg),
+        "carried": [c.public() for c in state.carried],
+        "dropped_at_open": [dict(row) for row in state.sprt_pending_drops],
+    }
+
+
+def carried_seats(state: State, params: Params) -> list[dict[str, Any]]:
+    """The seats carried entries take first at the next open, highest running score first; over the cap: dropped."""
+    return [carried_public(state, c) | {"seat": seat, "status": "carried" if seat < params.sprt_carry_cap else "over the carry cap"}
+            for seat, c in enumerate(state.carried)]
 
 
 
@@ -429,6 +500,8 @@ def confirmation_stats(state: State) -> dict[str, Any]:
         if winner is None or record.round_id not in under_rule:
             continue
         resolution = resolved.get(record.round_id)
+        if state.pending_king is not None and record.round_id == state.pending_king.crown_round_id:
+            resolution = None  # a re-armed crown: its earlier no_decision is superseded by the confirmation it awaits
         if resolution is None:
             # With the confirmation rule active, only the current crown can still be awaiting its next round.
             if state.pending_king is None or record.round_id != state.pending_king.crown_round_id:
@@ -533,8 +606,8 @@ def _winner_stats(records: Sequence[RoundRecord], kings_seq: Sequence[King], hea
                          if head.round_id == record.round_id and head.parent_version_id == record.head_version_id), None)
         if head is None:
             head = next((head for head in reversed(heads) if head.round_id == record.round_id), None)
-        confirmation = confirmations.get(record.round_id)
         pending_king = king is not None and not isinstance(king, King)
+        confirmation = None if pending_king else confirmations.get(record.round_id)  # a re-armed crown awaits its confirmation again
         if deferred:
             head = None
         applied_at = king.applied_at if king is not None and not deferred else (head.applied_at if head is not None else record.closed_at)
@@ -975,6 +1048,9 @@ def round_text(report: Mapping[str, Any]) -> str:
     waiting = sum(e.get("status") == NOT_TRAINED for e in entries)
     if waiting:
         lines.append(f"not trained: {waiting} of {report['seats']} batches. The training time of the round ended first. They are not charged and are first in the next round.")
+    late = sum(e.get("status") == TIMED_OUT for e in entries)
+    if late:
+        lines.append(f"timed out: {late} of {report['seats']} batches. They had the whole training time and did not finish. They are charged, cannot win and are not paid.")
     cut = sum(e.get("status") == NOT_SCORED for e in entries)
     if cut:
         lines.append(f"not scored: {cut} of {report['seats']} batches. The time limit of the round came before the first look. They are not charged and are first in the next round.")

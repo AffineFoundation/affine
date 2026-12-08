@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
 import shutil
@@ -412,3 +413,50 @@ def test_genesis_command_checks_the_base_hash_writes_the_manifests_and_stages_ch
     with pytest.raises(VerifyError, match="differs"):
         genesis.main(["--out", str(out), "--base-hash", base_hash, "--upload"], open_store=lambda: bad)
     assert not bad.exists(layout.public_master_file(printed["master_digest"], "model.part00.safetensors"))  # the wrong object is removed
+
+
+TRAIN1H = Path(__file__).parents[1] / "ops" / "train1h_params.json"
+
+
+def test_the_job_runs_on_the_cpu_at_both_ends_of_the_train1h_bounds_and_a_blow_up_is_a_rejection(head_dir, tmp_path):
+    """The one-hour params widen every number a miner sets. At each end the job ends ``ok`` with a finite update, or the
+    file is rejected (BatchRejected: a weight or a gradient that is not finite). It never stops with another error.
+    ``steps`` runs at 2 on the CPU: its high end (1e6 updates) is a matter of time, which the hour rule covers."""
+    from sn120_v2.gpu import staged
+    from sn120_v2.params import load_params
+
+    recipe = load_params(TRAIN1H).recipe
+    bounds = {bound.key: bound for bound in recipe.miner_bounds if not bound.choices}
+    seen = {}
+    for end in ("low", "high"):
+        for key, bound in bounds.items():
+            if key == "sft_weight":
+                continue  # only the staged (v4) job reads it: below
+            value = int(getattr(bound, end)) if bound.integer else getattr(bound, end)
+            if key == "steps":
+                value = min(value, 2)
+            out = tmp_path / f"{key}-{end}"
+            job = {"base_dir": str(head_dir), "base_hash": "b" * 64, "dtype": "bfloat16", "seed": 7, "rows": ROWS,
+                   "recipe": dataclasses.replace(recipe, **({"steps": 2, "lora_lr": 1e-4} | {key: value})).to_dict()}
+            try:
+                result = train_job.train(job, out, ["cpu"])
+                lora = load_file(str(out / "adapter_model.safetensors"))
+            except BatchRejected:
+                seen[key, end] = "rejected"
+                continue
+            assert result["status"] == "ok" and math.isfinite(result["step_norm"]), (key, end)
+            assert all(bool(torch.isfinite(tensor).all()) for tensor in lora.values()), (key, end)
+            seen[key, end] = "ok"
+    for value in (bounds["sft_weight"].low, bounds["sft_weight"].high):
+        stage_recipe = dataclasses.replace(recipe, steps=1, lora_lr=1e-4, sft_weight=value).to_dict()
+        rows = [dict(row, kind="grpo") for row in ROWS] + [{"prompt": "x", "output": "abc", "reward": 1.0, "advantage": 0.0, "kind": "sft"}]
+        job = {"base_dir": str(head_dir), "base_hash": "b" * 64, "dtype": "bfloat16", "recipe": stage_recipe, "seed": 7,
+               "stages": [{"recipe": stage_recipe, "rows": rows}]}
+        try:
+            result = staged.run_stages(job, tmp_path / f"sft-{value}", ["cpu"])
+        except BatchRejected:
+            seen["sft_weight", value] = "rejected"
+            continue
+        assert result["status"] == "ok" and math.isfinite(result["step_norm"]), value
+        seen["sft_weight", value] = "ok"
+    assert seen[("rank", "high")] == seen[("rank", "low")] == "ok" and seen[("sft_weight", 0.0)] == "ok"

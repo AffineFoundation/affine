@@ -29,7 +29,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from transformers import AutoTokenizer
 
-from . import judging, layout
+from . import judging, layout, sprt
 from .admission import Grader, HFTokens, Invalid, LazyPool, Tokens, check_batch, pool_grader
 from .canonical import file_sha256, manifest_digest, to_jsonable
 from .envs.math_grader import GradePool
@@ -147,7 +147,7 @@ def local_params(params: Params, image: str, code: str, gpus: int, round_clock: 
         stop = params.round_time_limit_s - params.promote_reserve_s
         note("round-clock", f"No time limit of the round applies. On the box the training ends {params.train_time_budget_s} s after the start of the round and the scoring stops at {stop} s; what is scored by then is the whole test. The limit of one reply ({params.eval_time_budget_s} s) is the same here.")
         changes.update(round_time_limit_s=NO_ROUND_LIMIT_S, lease_timeout_s=NO_ROUND_LIMIT_S, promote_reserve_s=0, train_time_budget_s=NO_ROUND_LIMIT_S - 1)
-    note("one-batch", f"This is a round of one batch. The result says whether this LoRA beats null M by the win rule" + (f": delta above the tie tolerance and z strictly above {params.crown_bar}, with positive standard error" if params.crown_gate == "argmax_symmetric" and params.crown_bar > 0 else "") + f". In a real round the eligible LoRA with the highest delta wins. The training job has all {gpus} GPU(s) of this run; on the box a job has floor({params.n_gpus} / batches of the round) GPUs, at least 1. The LoRA table of the servers (--max-loras) is 1; on the box it is the number of batches of the round.")
+    note("one-batch", f"This is a round of one batch. The result says whether this LoRA beats null M by the win rule" + (f": one round's step of the SPRT running score (the crown needs the score at {'the crown bound' if params.sprt_mixture else 'the upper bound'} after at least {params.sprt_min_rounds} rounds; `sprt` in mining.json), with positive standard error" if params.sprt else f": delta above the tie tolerance and z strictly above {params.crown_bar}, with positive standard error" if params.crown_gate == "argmax_symmetric" and params.crown_bar > 0 else "") + f". In a real round the eligible LoRA with the highest delta wins. The training job has all {gpus} GPU(s) of this run; on the box a job has floor({params.n_gpus} / batches of the round) GPUs, at least 1. The LoRA table of the servers (--max-loras) is 1; on the box it is the number of batches of the round.")
     note("master", "For eval_merged=true the real fp32 master is required and is large (tens of GB): fetch downloads and verifies it, and run builds the official fp32-master + LoRA candidate. For eval_merged=false the master is not required.")
     note("free-gpus", f"Before the scoring starts, only GPUs 0 to {gpus - 1} must be free. The box waits for all of its GPUs.")
     return (dataclasses.replace(params, **changes) if changes else params), notes
@@ -543,6 +543,9 @@ def run_round(
             local.min_kl_tok <= 0 or mine.kl_tok >= local.min_kl_tok,
         ))
     report["win_vs_null"] = {"won": row.status == "winner", "status": row.status, "reason": row.reason or decision.reason, "score": row.score.to_dict() if row.score else None}
+    step = sprt_step(params, row.score)
+    if step is not None:
+        report["sprt_step"] = step
     if row.score is not None:
         n = row.score.n_tasks
         hits = judging.code_count(mine.outcomes, CAP, n)
@@ -553,6 +556,20 @@ def run_round(
     if mine.lora is not None:
         report["lora"] = {"lora_hash": mine.lora.lora_hash, "dir": str(built.store.root.joinpath(*mine.lora.prefix.split("/"))), "train_report": mine.lora.report.to_dict()}
     return report
+
+
+def sprt_step(params: Params, score: Any) -> dict[str, Any] | None:
+    """In SPRT mode: the running-score step this round's delta and se would add (``sn120_v2.sprt``); otherwise None."""
+    cfg = sprt.config_from_params(params)
+    if cfg is None or score is None or not score.se > 0:
+        return None
+    z = score.delta / score.se
+    if cfg.mixture:
+        w, wd = sprt.evidence_step(score.delta, score.se, cfg)
+        return {"test": sprt.MIXTURE, "sum_w": w, "sum_wd": wd, "z": z, "clipped": abs(z) > cfg.clip_z, "crown_bound": cfg.crown_bound,
+                "drop_bound": cfg.drop_bound, "min_rounds": cfg.min_rounds, "text": sprt.step_line(score.delta, score.se, cfg)}
+    return {"step": sprt.llr_step(score.delta, score.se, cfg), "z": z, "clipped": abs(z) > cfg.clip_z, "upper_bound": cfg.upper,
+            "lower_bound": cfg.lower, "min_rounds": cfg.min_rounds, "text": sprt.step_line(score.delta, score.se, cfg)}
 
 
 def head_tokens(directory: Path) -> Tokens:
@@ -622,6 +639,8 @@ def run(args: argparse.Namespace, contract: Contract) -> dict[str, Any]:
         tokens = head_tokens(base)
         grader = pool_grader(built.evaluator.pool, admission, chunk=GRADE_WORKERS)
         result = run_round(raw, args.hotkey, params, local, head, the.draw, built, tokens=tokens, grader=grader)
+        if "sprt_step" in result:
+            say(result["sprt_step"]["text"])
     finally:
         admission.close()
         closer = getattr(built.evaluator.grader, "close", None)

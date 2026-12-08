@@ -1,0 +1,114 @@
+{
+ "note": "step = (delta1 / v) * (clip(d / se, +-clip_z) * se - delta1 / 2), v = se^2 + shared_sd^2; the live params of 2026-12-05T22:21:51Z",
+ "config": {
+  "alpha": 0.08,
+  "beta": 0.1,
+  "delta1": 0.01,
+  "shared_sd": 0.006,
+  "min_rounds": 2,
+  "carry_cap": 4,
+  "clip_z": 4.0,
+  "A": 2.4203681286504293,
+  "B": -2.2192034840549946
+ },
+ "steps": [
+  {
+   "name": "plus 1 pp at se 1.2 pp",
+   "d": 0.01,
+   "se": 0.012,
+   "z": 0.8333333333333334,
+   "clipped": false,
+   "step": 0.27777777777777773
+  },
+  {
+   "name": "plus 0.9 pp at se 0.5 pp",
+   "d": 0.009,
+   "se": 0.005,
+   "z": 1.7999999999999998,
+   "clipped": false,
+   "step": 0.6557377049180326
+  },
+  {
+   "name": "zero at se 1.0 pp",
+   "d": 0.0,
+   "se": 0.01,
+   "z": 0.0,
+   "clipped": false,
+   "step": -0.36764705882352944
+  },
+  {
+   "name": "minus 1 pp at se 1.0 pp",
+   "d": -0.01,
+   "se": 0.01,
+   "z": -1.0,
+   "clipped": false,
+   "step": -1.1029411764705883
+  },
+  {
+   "name": "plus 1.5 pp at se 0.8 pp",
+   "d": 0.015,
+   "se": 0.008,
+   "z": 1.875,
+   "clipped": false,
+   "step": 1.0
+  },
+  {
+   "name": "clipped: z 10 at se 0.5 pp",
+   "d": 0.05,
+   "se": 0.005,
+   "z": 10.0,
+   "clipped": true,
+   "step": 2.4590163934426226
+  },
+  {
+   "name": "clipped low: z -6 at se 1.0 pp",
+   "d": -0.06,
+   "se": 0.01,
+   "z": -6.0,
+   "clipped": true,
+   "step": -3.3088235294117645
+  }
+ ],
+ "sequence": {
+  "rounds": [
+   {
+    "d": 0.012,
+    "se": 0.011
+   },
+   {
+    "d": 0.015,
+    "se": 0.008
+   },
+   {
+    "d": 0.02,
+    "se": 0.01
+   }
+  ],
+  "score_after": [
+   0.445859872611465,
+   1.4458598726114649,
+   2.548801049082053
+  ],
+  "status_after": [
+   "carried",
+   "carried",
+   "crowned"
+  ],
+  "note": "one entry alone; it crowns in round 3, when S first reaches A"
+ },
+ "early": {
+  "rounds": [
+   {
+    "d": 0.05,
+    "se": 0.005
+   }
+  ],
+  "score_after": [
+   2.4590163934426226
+  ],
+  "status_after": [
+   "carried"
+  ],
+  "note": "a clipped first round (z 10 -> 4) passes A but min_rounds is 2: carried, not crowned"
+ }
+}

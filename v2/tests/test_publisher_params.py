@@ -143,6 +143,8 @@ def test_each_param_alone_moves_the_text(tmp_path):
                 continue
             if name == "merge_after_confirm":  # valid only with confirm_next_round; test_merge_after_confirm.py covers its row and text
                 continue
+            if name.startswith("sprt_"):  # valid only with argmax_symmetric and no confirm round; test_sprt.py covers its rows and text
+                continue
             if name.startswith("anchor_"):  # anchor_n > 0 is valid only with crown_gate argmax_symmetric; test_anchors.py covers its rows and text
                 continue
             value, changed = one_changed(record, name)
@@ -182,6 +184,7 @@ def fixed_phrases(params: Params, text: str) -> list[str]:
         irt.FISHER_MASS_RULE,
         irt.SQRT_FISHER_MASS_RULE if params.irt_draw_rule == "sqrt_fisher" else irt.MASS_RULES[params.irt_draw_rule],
         f"at most once each {admission.FAULT_HOLD_S // 60} minutes",
+        *([f"up to {publisher.REARM_MAX} times in total per crown"] if params.merge_after_confirm else []),
         f"after {admission.FAULT_TRIES} failed checks in a row",
         f"After {admission.FAULT_TRIES} counted checks in a row",
         f"No seat is moved when no turn was charged in the last {queue.SECONDS_PER_DAY // 3600} hours.",
@@ -277,8 +280,9 @@ def fixed_phrases(params: Params, text: str) -> list[str]:
         "or when its se is 0.",
         publisher.LOCAL_INSTALL,
         publisher.LOCAL_KL_DEFAULTS,
-        publisher.TRAIN_COST_EXAMPLE,
-        "Worked example: cap 22,130,000 with steps=16 gives 1,383,125 tokens (integer floor).",
+        f"with steps={publisher.EXAMPLE_STEPS}",
+        "at default steps=1",
+        "on a single B300",
         "(0.5 for a 0/1 split)",
         "an even 0/1 split gives 0.5",
         "or 0 when `field_se` is 0.",

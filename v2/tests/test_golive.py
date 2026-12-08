@@ -247,11 +247,11 @@ def test_at_the_end_of_the_training_time_a_running_job_is_stopped_and_the_scorin
     by_uid = {entry.uid: entry for entry in record.decision.entries}
     assert sorted(started) == ["hk1", "hk2", "hk3"], "a stopped job is not started again"
     assert (by_uid[1].status, by_uid[1].score.n_tasks, record.outcome) == ("winner", 64, "applied"), "the trained LoRA had its whole test"
-    assert by_uid[2].status == "no_decision" and "had the whole training time" in by_uid[2].reason
+    assert by_uid[2].status == "timed_out" and "had the whole training time" in by_uid[2].reason and by_uid[2].score is None
     assert by_uid[3].status == "not_trained" and "while this batch trained" in by_uid[3].reason
     queue = world.controller.state.queue
-    assert {key[0]: (seat.front, seat.infra_attempts) for key, seat in queue.items()} == {2: (True, 1), 3: (True, 0)}
-    assert world.controller.state.served_hotkeys == {"hk1"} and world.store.list("pending/") == []
+    assert {key[0]: (seat.front, seat.infra_attempts) for key, seat in queue.items()} == {3: (True, 0)}, "timed_out uses the turn of its seat"
+    assert world.controller.state.served_hotkeys == {"hk1", "hk2"} and world.store.list("pending/") == []
 
 
 def test_a_batch_whose_try_failed_and_whose_next_try_is_cut_by_the_training_time_is_not_counted(tmp_path):
@@ -311,8 +311,8 @@ def cut_by_the_training_time(tmp_path) -> tuple[SimWorld, list]:
     return world, world.controller.open_round(world.clock(), "entropy", clock=world.clock)
 
 
-@pytest.mark.parametrize("late_by, status, counted", [(0, "no_decision", True), (1, "not_trained", False)])
-def test_the_whole_training_time_is_only_that_of_a_pass_that_started_at_the_lease(tmp_path, late_by, status, counted):
+@pytest.mark.parametrize("late_by, status, timed_out", [(0, "timed_out", True), (1, "not_trained", False)])
+def test_the_whole_training_time_is_only_that_of_a_pass_that_started_at_the_lease(tmp_path, late_by, status, timed_out):
     """The real runner at the limit: a pass that starts AT_THE_LEASE_S after the lease is at the lease, one second later it is not."""
     world, (ticket,) = cut_by_the_training_time(tmp_path)
     world.now = ticket.issued_at + AT_THE_LEASE_S + late_by - 1  # the first read of the clock is the start of the pass
@@ -320,8 +320,8 @@ def test_the_whole_training_time_is_only_that_of_a_pass_that_started_at_the_leas
     assert result.started_at - ticket.issued_at == AT_THE_LEASE_S + late_by
     first, second, third = result.entries
     assert (first.status, third.status) == ("scored", "not_trained")
-    assert (second.status, second.counted_for_seat) == (status, counted)
-    assert ("had the whole training time" in second.reason) == counted and ("while this batch trained" in second.reason) != counted
+    assert (second.status, second.counted_for_seat) == (status, False), "no failure is counted for a seat: timed_out is charged instead"
+    assert ("had the whole training time" in second.reason) == timed_out and ("while this batch trained" in second.reason) != timed_out
 
 
 def test_a_pass_that_starts_late_in_the_training_time_counts_nothing_for_a_batch_that_does_not_finish(tmp_path):

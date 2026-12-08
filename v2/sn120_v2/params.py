@@ -58,9 +58,15 @@ class MinerBound(Record):
     """One recipe field that a miner may set under ``train`` in the batch file.
 
     A number must be inside [``low``, ``high``], both ends included. A list
-    must be a non-empty subset of ``choices``. ``decided`` is False while the
-    bound is a placeholder that waits for a decision.
+    must be a non-empty subset of ``choices``. With ``scalar`` a value is one
+    string of ``choices`` (a str recipe field such as ``lr_decay``), never a
+    list. ``decided`` is False while the bound is a placeholder that waits for
+    a decision.
     """
+
+    # ``scalar`` came after the first published bounds. While False it is not written, so every existing bound keeps
+    # its canonical JSON and every stored recipe keeps its ``recipe_id``.
+    LEFT_OUT_AT_DEFAULT = ("scalar",)
 
     key: str  # the recipe field, and the key under "train"
     low: float = 0.0
@@ -68,9 +74,14 @@ class MinerBound(Record):
     integer: bool = False  # the number must be a whole number
     choices: tuple[str, ...] = ()
     decided: bool = False
+    scalar: bool = False  # with choices: the value is one string of choices, not a list
 
     def check(self, value: Any) -> Any:
         """Return the value to store, or raise ``BatchRejected``. A value is never clamped."""
+        if self.choices and self.scalar:
+            if not isinstance(value, str) or value not in self.choices:
+                raise BatchRejected(f"train.{self.key} must be one of {list(self.choices)}")
+            return value
         if self.choices:
             names = list(value) if isinstance(value, (list, tuple)) else []
             known = bool(names) and all(isinstance(name, str) and name in self.choices for name in names)
@@ -93,6 +104,19 @@ class MinerBound(Record):
 # the norm of the whole update.
 # PLACEHOLDER marks a bound the spec does not give. It is not a decision.
 SFT_MINER_BOUND = MinerBound("sft_weight", 0.0, 1.0, decided=True)
+
+# Optional trainer options. They are not in the default recipe: a params file publishes them as miner bounds, and a
+# recipe at their defaults trains exactly as before. ``target_len``'s top is the live train_max_output_tokens.
+LR_DECAYS = ("constant", "cosine", "linear")
+TRAINER_OPTION_MINER_BOUNDS = (
+    MinerBound("length_penalty", 0.0, 10.0, decided=True),
+    MinerBound("target_len", 1, 65536, integer=True, decided=True),
+    MinerBound("warmup_steps", 0, 1_000_000, integer=True, decided=True),
+    MinerBound("lr_decay", choices=LR_DECAYS, decided=True, scalar=True),
+    MinerBound("min_lr_ratio", 0.0, 1.0, decided=True),
+    MinerBound("pack", 0, 1, integer=True, decided=True),
+)
+TRAINER_OPTION_KEYS = tuple(bound.key for bound in TRAINER_OPTION_MINER_BOUNDS)
 
 DEFAULT_MINER_BOUNDS = (
     MinerBound("lora_lr", 1e-6, 1e-4),  # PLACEHOLDER
@@ -121,7 +145,9 @@ class Recipe(Record):
     # ``minibatches`` and ``adam_eps`` came after the first rounds. While at their defaults they are not written
     # (``canonical.to_jsonable``): a stored recipe keeps its JSON form and ``recipe_id``, and code from before the
     # fields can read it.
-    LEFT_OUT_AT_DEFAULT = ("minibatches", "adam_eps", "sft_weight")
+    # The trainer options (length shaping, learning-rate schedule, packing) follow the same rule.
+    LEFT_OUT_AT_DEFAULT = ("minibatches", "adam_eps", "sft_weight", "length_penalty", "target_len", "warmup_steps",
+                           "lr_decay", "min_lr_ratio", "pack", "pack_max_tokens")
 
     method: str = "grpo-lora"
     steps: int = 1  # passes over the whole file
@@ -133,6 +159,16 @@ class Recipe(Record):
     group_size: int = 0  # PLACEHOLDER: rollouts per GRPO group; 0 = use each prompt's rollouts as the file groups them
     sample_temperature: float = 1.0  # temperature the batch's rollouts were sampled at
     sft_weight: float = 1.0  # multiplier of each supervised trace's token-mean cross-entropy
+    # Length shaping of GRPO rewards, in training only: reward - length_penalty * max(0, L - target_len) / target_len.
+    length_penalty: float = 0.0  # 0 = off
+    target_len: int = 65536  # output tokens; no effect while length_penalty is 0
+    # Learning-rate schedule per optimizer update (gpu/schedule.py). The defaults keep lora_lr on every update.
+    warmup_steps: int = 0
+    lr_decay: str = "constant"  # one of LR_DECAYS
+    min_lr_ratio: float = 0.0  # the decay floor, as a share of lora_lr
+    # Packing: 1 runs rows in length-sorted right-padded micro-batches. Same math within float tolerance.
+    pack: int = 0
+    pack_max_tokens: int = 0  # validator-owned budget of one micro-batch, padding counted; 0 = train_max_context_tokens
     rank: int = 16
     alpha: float = 32.0
     dropout: float = 0.0
@@ -154,7 +190,8 @@ class Recipe(Record):
     @property
     def settable_fields(self) -> frozenset[str]:
         """Fields a bound may name; also the public compatibility filter's allowlist."""
-        return frozenset(f.name for f in dataclasses.fields(self)) - {"miner_bounds", "code_digest", "image_digests", "method"}
+        # ``pack_max_tokens`` is validator-owned: a miner's choice of budget could run a box out of memory.
+        return frozenset(f.name for f in dataclasses.fields(self)) - {"miner_bounds", "code_digest", "image_digests", "method", "pack_max_tokens"}
 
     def __post_init__(self) -> None:
         _need(self.steps >= 1, "recipe.steps must be at least 1")
@@ -162,8 +199,16 @@ class Recipe(Record):
         _need(self.rank >= 1, "recipe.rank must be at least 1")
         _need(math.isfinite(self.lora_lr) and self.lora_lr > 0, "recipe.lora_lr must be a positive number")
         _need(math.isfinite(self.adam_eps) and self.adam_eps > 0, "recipe.adam_eps must be a finite positive number")
-        _need(_unit(self.sft_weight), "recipe.sft_weight must be in [0, 1]")
+        _need(math.isfinite(self.sft_weight) and self.sft_weight >= 0, "recipe.sft_weight must be a finite number of at least 0")
         _need(math.isfinite(self.max_grad_norm) and self.max_grad_norm > 0, "recipe.max_grad_norm must be positive")
+        _need(isinstance(self.length_penalty, (int, float)) and math.isfinite(self.length_penalty) and self.length_penalty >= 0,
+              "recipe.length_penalty must be a finite number of at least 0")
+        _need(type(self.target_len) is int and self.target_len >= 1, "recipe.target_len must be an integer of at least 1")
+        _need(type(self.warmup_steps) is int and self.warmup_steps >= 0, "recipe.warmup_steps must be an integer of at least 0")
+        _need(self.lr_decay in LR_DECAYS, f"recipe.lr_decay must be one of {list(LR_DECAYS)}")
+        _need(isinstance(self.min_lr_ratio, (int, float)) and _unit(self.min_lr_ratio), "recipe.min_lr_ratio must be in [0, 1]")
+        _need(self.pack in (0, 1) and type(self.pack) is int, "recipe.pack must be 0 or 1")
+        _need(type(self.pack_max_tokens) is int and self.pack_max_tokens >= 0, "recipe.pack_max_tokens must be an integer of at least 0")
         cap = self.global_norm_cap
         _need(cap is None or (math.isfinite(cap) and cap > 0), "recipe.global_norm_cap must be positive, or null for no cap")
         _need(bool(self.target_modules), "recipe.target_modules must not be empty")
@@ -175,6 +220,7 @@ class Recipe(Record):
               f"miner_bounds must name distinct recipe fields; an unknown or duplicate key needs newer miner tools. Upgrade with: {MINER_UPGRADE_COMMAND}")
         for bound in self.miner_bounds:
             _need(bool(bound.choices) or bound.low <= bound.high, f"bad miner bound for {bound.key!r}")
+            _need(not bound.scalar or bool(bound.choices), f"a scalar miner bound needs choices: {bound.key!r}")
         # The high end of the miner bound is the ceiling for every file: the value of a file that sets none may not be above it.
         ceiling = self.bound("global_norm_cap")
         _need(ceiling is None or (cap is not None and cap <= ceiling.high), "recipe.global_norm_cap must not be above the high end of its miner bound")
@@ -182,6 +228,11 @@ class Recipe(Record):
     @property
     def recipe_id(self) -> str:
         return self.digest()
+
+    @property
+    def pack_budget(self) -> int:
+        """Prompt plus output tokens of one packed micro-batch, padding included."""
+        return self.pack_max_tokens or self.train_max_context_tokens
 
     def bound(self, key: str) -> MinerBound | None:
         """The bound of a miner-settable field, or None when a miner may not set ``key``."""
@@ -217,6 +268,9 @@ class Params(Record):
         "kl_max_tokens", "kl_time_limit_s", "confirm_next_round", "max_stages", "train_tokens_per_s_floor",
         "z_crown", "recite_max_share", "max_kl_tok", "anchor_n", "anchor_min_p", "anchor_min_rollouts", "anchor_hi_p",
         "anchor_hi_share", "anchor_z_veto", "anchor_min_scored", "merge_after_confirm",
+        "sprt_alpha", "sprt_beta", "sprt_delta1", "sprt_shared_sd", "sprt_min_rounds", "sprt_carry_cap", "sprt_clip_z",
+        "sprt_test", "sprt_tau", "sprt_max_rounds", "sprt_futility_rounds", "sprt_futility_edge",
+        "queue_drop_at_turn",
     )
 
     netuid: int = 120
@@ -288,6 +342,32 @@ class Params(Record):
     # With confirm_next_round: a crown is not merged into the head until its LoRA passes the next round's fresh paired
     # re-test on the unchanged head (z > z_bar). A crown that fails is discarded. Omitted from JSON while false.
     merge_after_confirm: bool = False
+    # SPRT running score (``sn120_v2.sprt``). Set ``sprt_alpha``, each entry keeps a running log-likelihood ratio over the
+    # rounds it plays (trained again on the king, scored on fresh tasks each round): it crowns at
+    # A = ln((1 - beta) / alpha) after at least ``sprt_min_rounds`` rounds (paid at once), is dropped at
+    # B = ln(beta / (1 - alpha)) and otherwise carries, in one of up to ``sprt_carry_cap`` carried seats. H1 is a
+    # pass-rate gain of ``sprt_delta1``; ``sprt_shared_sd`` is the per-round noise common to every entry (pass-rate
+    # units); z is clipped at +-``sprt_clip_z``. None = off: everything as before. All seven are omitted from JSON at
+    # their defaults.
+    sprt_alpha: float | None = None
+    sprt_beta: float = 0.1
+    sprt_delta1: float = 0.010
+    sprt_shared_sd: float = 0.006
+    sprt_min_rounds: int = 2
+    sprt_carry_cap: int = 4
+    sprt_clip_z: float = 4.0
+    # The crown test of the SPRT mode: "wald" (the running score S above, the default) or "mixture" (the is-better
+    # test: the normal-mixture likelihood ratio of edge > 0 with a mixing prior of sd ``sprt_tau`` on the edge, crown at
+    # ln(1/sprt_alpha), dropped when the mirror statistic reaches ln(1/sprt_beta); ``sprt_delta1`` is not used there).
+    # ``sprt_max_rounds``: rounds since an entry's last restart without a crown, then it is dropped (None: no limit; both
+    # tests). ``sprt_futility_rounds`` (is-better test only): from that many rounds since the last restart on, an entry
+    # whose running edge Y / I is below ``sprt_futility_edge`` is dropped early (None: off). All five are omitted from
+    # JSON at their defaults.
+    sprt_test: str = "wald"
+    sprt_tau: float = 0.005
+    sprt_max_rounds: int | None = None
+    sprt_futility_rounds: int | None = None
+    sprt_futility_edge: float = 0.0025
     min_kl_seq: float = 0.0  # minimum mean KL(new||head) per sampled rollout; 0 = off
     min_kl_tok: float = 0.0  # minimum summed KL divided by measured completion tokens; 0 = off
     kl_rollouts: int = 128  # deterministic sample-0 subsample; capped completions included
@@ -362,6 +442,8 @@ class Params(Record):
     max_infra_attempts: int = 3  # no_decision outcomes before an entry is held for the operator
     squat_min_wait_s: int = 86400
     squat_age_factor: float = 2.0
+    # Definitively invalid waiting seats leave the queue when their turn comes; omitted while off.
+    queue_drop_at_turn: bool = False
     apply_retry_s: int = 300
     apply_max_attempts: int = 12
 
@@ -494,6 +576,41 @@ class Params(Record):
         _need(not self.merge_after_confirm or self.confirm_next_round, "merge_after_confirm needs confirm_next_round")
         _need(not self.merge_after_confirm or self.fold_every_k == 1, "merge_after_confirm needs fold_every_k = 1")
         _need(not self.eval_merged or self.fold_every_k == 1, "merged-candidate evaluation needs fold_every_k = 1")
+        for name in ("sprt_beta", "sprt_delta1", "sprt_shared_sd", "sprt_clip_z"):
+            value = getattr(self, name)
+            _need(isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value), f"{name} must be a finite number")
+        for name in ("sprt_min_rounds", "sprt_carry_cap"):
+            _need(type(getattr(self, name)) is int, f"{name} must be an integer")
+        _need(isinstance(self.sprt_test, str), "sprt_test must be a string")
+        _need(isinstance(self.sprt_tau, (int, float)) and not isinstance(self.sprt_tau, bool) and math.isfinite(self.sprt_tau),
+              "sprt_tau must be a finite number")
+        _need(self.sprt_max_rounds is None or type(self.sprt_max_rounds) is int, "sprt_max_rounds must be None or an integer")
+        _need(isinstance(self.sprt_futility_edge, (int, float)) and not isinstance(self.sprt_futility_edge, bool)
+              and math.isfinite(self.sprt_futility_edge), "sprt_futility_edge must be a finite number")
+        if self.sprt_futility_rounds is not None:
+            _need(type(self.sprt_futility_rounds) is int and self.sprt_futility_rounds >= 1,
+                  "sprt_futility_rounds must be None or an integer of at least 1")
+            _need(self.sprt_test == "mixture", "sprt_futility_rounds needs sprt_test mixture (the Wald test has no early drop)")
+            _need(self.sprt_max_rounds is None or self.sprt_futility_rounds <= self.sprt_max_rounds,
+                  "sprt_futility_rounds must not be above sprt_max_rounds")
+        if self.sprt_alpha is not None:
+            _need(isinstance(self.sprt_alpha, (int, float)) and not isinstance(self.sprt_alpha, bool) and math.isfinite(self.sprt_alpha),
+                  "sprt_alpha must be None or a finite number")
+            _need(self.crown_gate == "argmax_symmetric", "sprt_alpha applies only to crown_gate argmax_symmetric")
+            _need(not self.confirm_next_round, "the SPRT crown is the confirmation: set confirm_next_round false")
+            _need(not self.merge_after_confirm, "the SPRT crown is the confirmation: set merge_after_confirm false")
+            _need(self.z_crown is None, "the SPRT bounds replace z_crown: leave it unset")
+            _need(0 < self.sprt_alpha < 0.5, "sprt_alpha must be in (0, 0.5)")
+            _need(0 < self.sprt_beta < 0.5, "sprt_beta must be in (0, 0.5)")
+            _need(self.sprt_delta1 > 0, "sprt_delta1 must be above 0")
+            _need(self.sprt_shared_sd >= 0, "sprt_shared_sd must be 0 or more")
+            _need(self.sprt_min_rounds >= 1, "sprt_min_rounds must be at least 1")
+            _need(1 <= self.sprt_carry_cap < self.batch_cap, "sprt_carry_cap must be at least 1 and below batch_cap")
+            _need(self.sprt_clip_z > 0, "sprt_clip_z must be above 0")
+            _need(self.sprt_test in ("wald", "mixture"), "sprt_test must be wald or mixture")
+            _need(self.sprt_tau > 0, "sprt_tau must be above 0")
+            _need(self.sprt_max_rounds is None or self.sprt_max_rounds >= self.sprt_min_rounds,
+                  "sprt_max_rounds must be None or at least sprt_min_rounds")
         _need(self.max_output_tokens < self.max_context_tokens, "max_output_tokens must be below max_context_tokens")
         _need(self.lease_timeout_s > 0 and self.max_infra_attempts >= 1, "lease settings must be positive")
         _need(0 <= self.promote_reserve_s < self.round_time_limit_s, "promote_reserve_s must be below round_time_limit_s")
@@ -508,6 +625,7 @@ class Params(Record):
               "train_time_budget_s must cover max_train_token_steps / train_tokens_per_s_floor, rounded up, plus 600 seconds")
         _need(self.eval_chunk_tasks >= 1, "eval_chunk_tasks must be at least 1")
         _need(self.apply_retry_s > 0 and self.apply_max_attempts >= 1, "apply retry settings must be positive")
+        _need(type(self.queue_drop_at_turn) is bool, "queue_drop_at_turn must be true or false")
         _need(self.kings_window >= 1 and self.burn_uid >= 0, "kings_window >= 1 and burn_uid >= 0")
         _need(isinstance(self.null_prune_from_round, str) and (not self.null_prune_from_round or re.fullmatch(r"r\d{6}", self.null_prune_from_round)), "null_prune_from_round must be empty or rNNNNNN")
         _need(self.weights_cadence_s > 0, "weights_cadence_s must be positive")
@@ -517,6 +635,33 @@ class Params(Record):
     def crown_bar(self) -> float:
         """The bar a crown needs (strict z above it). Confirmation never uses this; it uses ``z_bar``."""
         return self.z_bar if self.z_crown is None else self.z_crown
+
+    @property
+    def sprt(self) -> bool:
+        """SPRT running-score mode is on (``sprt_alpha`` set)."""
+        return self.sprt_alpha is not None
+
+    def sprt_config(self) -> "SprtConfig":
+        """The pure-function view of the SPRT fields (``sn120_v2.sprt.Config``)."""
+        from .sprt import Config as SprtConfig
+
+        _need(self.sprt, "sprt_config needs sprt_alpha")
+        return SprtConfig(self.sprt_alpha, self.sprt_beta, self.sprt_delta1, self.sprt_shared_sd, self.sprt_min_rounds,
+                          self.sprt_carry_cap, self.sprt_clip_z, self.sprt_test, self.sprt_tau, self.sprt_max_rounds,
+                          self.sprt_futility_rounds, self.sprt_futility_edge)
+
+    @property
+    def sprt_mixture(self) -> bool:
+        """The SPRT mode is on with the is-better test (``sprt_test`` mixture)."""
+        return self.sprt and self.sprt_test == "mixture"
+
+    SPRT_DECISION_FIELDS = ("sprt_test", "sprt_tau", "sprt_alpha", "sprt_beta", "sprt_max_rounds", "sprt_futility_rounds",
+                            "sprt_futility_edge")
+
+    def sprt_decision_changed(self, other: "Params | None") -> bool:
+        """Both in SPRT mode and a field of the crown or drop decision (test, tau, alpha, beta, max_rounds, futility) differs."""
+        return (other is not None and self.sprt and other.sprt
+                and any(getattr(self, name) != getattr(other, name) for name in self.SPRT_DECISION_FIELDS))
 
     @property
     def null_samples(self) -> int:

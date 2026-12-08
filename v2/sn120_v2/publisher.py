@@ -62,16 +62,21 @@ from .params import (
     GENESIS_MODEL_REVISION,
     OPTIONAL_TARGET_MODULES,
     TARGET_MODULE_NEEDS,
+    TRAINER_OPTION_KEYS,
     MinerBound,
     Params,
     Recipe,
 )
+from .sprt import MISS_MAX as SPRT_MISS_MAX
+from .sprt import after_rounds
+from .sprt import screen_target as sprt_screen_target
+from .state import REARM_MAX
 from .public import CUT_ADDRESS, CUT_LOGIN, CUT_QUERY, CUT_SECRET, HISTORY_PREVIEW, NOT_JUDGED, NOT_VALID, QUEUE_PREVIEW, TEXT_LIMIT, VALID, WINNER_STATS_SCHEMA, enrich_winner_stats, validate_confirmation_stats, validate_winner_stats, winner_stats_from_snapshot
 from .queue import SECONDS_PER_DAY
 from .sampling import SEED_BITS
 from .seams import ObjectStore
 from .state import ABANDONED, load
-from .types import CAP, DUPLICATE, ERROR, FAIL, NO_DECISION, NOT_RUN, NOT_SCORED, NOT_TRAINED, NULL_MODEL, NULL_UPDATE, PASS, SKIP, HeadManifest, HeadVersion
+from .types import CAP, DUPLICATE, ERROR, FAIL, NO_DECISION, NOT_RUN, NOT_SCORED, NOT_TRAINED, NULL_MODEL, NULL_UPDATE, PASS, SKIP, TIMED_OUT, HeadManifest, HeadVersion
 from .worker import AT_THE_LEASE_S, LocalRunner
 
 REPO = "https://github.com/AffineFoundation/affine"
@@ -81,6 +86,11 @@ REPO = "https://github.com/AffineFoundation/affine"
 READ_LINKS = "public/read_links.json"
 # The local train-and-score tool. The publisher names it and does not import it: the module needs the GPU install.
 REPLICATE_MODULE, REPLICATE_BACKEND, REPLICATE_DOC = "sn120_v2.replicate", "backend", "v2/REPLICATE.md"
+# Sections of REPLICATE.md that llms.txt cites, by heading and GitHub anchor (tests/test_replicate_refs.py checks both).
+REPLICATE_URL = f"{REPO}/blob/v2/{REPLICATE_DOC}"
+REPLICATE_DRAW = f'REPLICATE.md section "7. Reconstruct the official gate draw" ({REPLICATE_URL}#7-reconstruct-the-official-gate-draw)'
+REPLICATE_Z = (f'REPLICATE.md section "8. Why a local z overstates the official result" '
+               f'({REPLICATE_URL}#8-why-a-local-z-overstates-the-official-result)')
 # The rebuild tool needs the GPU install too, so the publisher names it and does not import it. A test compares the names.
 REBUILD_MODULE, FOLD_IMPLEMENTATION_ENV = "sn120_v2.headfold", "SN120_FOLD_IMPLEMENTATION"
 # What a rebuild of the launch model costs a reader. These numbers are measured on that model, not derived from the params.
@@ -90,14 +100,34 @@ REBUILD_COST = (
     "time of one weight shape). `--device cuda:0` runs the product on a GPU; that time is not measured."
 )
 LORA_TABLE = "<batches of the round>"  # what llms.txt prints for --max-loras
-# Worked arithmetic for the train-cost rule, not a per-installation contract value.
-# The current contract's cap and the bounds table remain the authority for a miner.
-TRAIN_COST_EXAMPLE = (
-    "Worked example of the live cap 22,130,000: with steps=16 the token budget is 1,383,125 (integer floor). "
-    "Official check --tokenizer rejects a large/long mixed-reward batch whose steps × kept trained tokens exceeds "
-    "that cap, even if the same file would pass at default steps=1. Do not add long rollouts for KL margin without "
-    "rechecking train_cost with your chosen steps."
-)
+HOUR_S = 60 * 60  # a unit, not a limit: the limit is always params.train_time_budget_s
+EXAMPLE_STEPS = 16  # the steps of the worked train-cost example
+
+
+def train_time_rule(params: Params) -> str:
+    """The training-time rule in one sentence, from ``params`` alone (worker.LocalRunner._train)."""
+    budget = params.train_time_budget_s
+    inside = "the hour" if budget == HOUR_S else f"those {show(budget / 60)} minutes"
+    return (
+        f"Your batch must finish training on a single B300 within {show(budget / 60)} minutes (counted from the start of the "
+        f"lease) or it fails: the entry is charged, cannot win and is not paid (status `{TIMED_OUT}`). Everything inside "
+        f"{inside} is up to you (data, steps, learning rate, batching, optimizer settings), within the stated format limits."
+    )
+
+
+def train_cost_example(params: Params) -> str:
+    """Worked arithmetic for the train-cost rule, from the cap in ``params``; empty when there is no cap."""
+    cap = params.max_train_token_steps
+    if cap <= 0:
+        return ""
+    return (
+        f"Worked example of the cap {cap:,}: with steps={EXAMPLE_STEPS} the token budget is {cap // EXAMPLE_STEPS:,} (integer floor). "
+        "Official check --tokenizer rejects a large/long mixed-reward batch whose steps × kept trained tokens exceeds "
+        "that cap, even if the same file would pass at default steps=1. Do not add long rollouts for KL margin without "
+        "rechecking train_cost with your chosen steps."
+    )
+
+
 LOCAL_INSTALL = (
     "In a clean Python 3.12 venv, `python -m pip install -e './v2[gpu,envs,r2]'`. "
     "If an old torch pin conflicts, use a clean venv: `vllm==0.32.0` requires torch 2.13."
@@ -107,7 +137,7 @@ LOCAL_OPTIONS = ("--host", "--port")  # options of the vLLM server that llms.txt
 # Two texts of modules that the publisher may not import: the training job needs torch and the grader needs sympy,
 # and the publisher runs with the standard library alone. Each is typed here; a test compares it with its source.
 OPTIMIZER = "adam, fresh per LoRA, betas 0.9/0.999, eps from recipe (default 1e-8), weight decay 0"  # gpu/train_job.py
-GRADER_VERSION = "math-verify-0.9.0+lenient-v1"  # envs/math_grader.py
+GRADER_VERSION = "math-verify-0.9.0+lenient-v3"  # envs/math_grader.py
 RETIRED_KING_Z_BAR = 1.5
 # A measured planning example, not a guarantee of a miner's sample.
 SAMPLING_GUIDANCE = ("With 2 rollouts per prompt, one official-head sample of 960 prompts produced 97 mixed-reward groups, a yield of about 10%; "
@@ -176,6 +206,8 @@ RULE_CHANGELOG = (
     "- 2026-11-25 / miner walkthrough / scattered stale guidance → live-pool, reserve, checking, upload, confirmation and payout walkthrough in llms.txt and the miner quickstarts.",
     "- 2026-11-25 / miner-visible v4 edges / `check --grade` now uses the full verified live catalog including `gen:`; public params visibly show `max_stages` and the `sft_weight` default without changing hashes; older checkers name the upgrade command and `from_public_dict` tolerates future bounds; mining.json publication lag is shortened on the producer and at the end of site pull.",
     "- 2026-11-27 / `rotation_rule` / `info` → `info-guard` (`affine-pool-rotation-v3`): a candidate enters the active pool only with a recorded pool-quality guard PASS in the sealed public guard ledger; earlier rounds replay under their own rule versions.",
+    "- 2026-12-04 / trainer options / none → optional `length_penalty`, `target_len`, `warmup_steps`, `lr_decay`, `min_lr_ratio` and `pack` in top-level or v4 stage `train`, each usable only while its MinerBound is published; at their defaults training is unchanged, and the validator-owned `pack_max_tokens` budget is not miner-settable.",
+    "- 2026-12-05 / squat trim + back seats / a seat moved back stayed at the back after a valid file arrived, and one not-valid check could move it → at each round open a seat at the back with a valid file returns to its normal place by registration block; squat-trim moves an aged seat back only when its file is missing or stays not valid, never for a not-valid check of a file once judged valid under the same params.",
 )
 
 V4_RULE_CHANGELOG = (
@@ -264,15 +296,214 @@ MERGE_AFTER_CONFIRM_EXPLANATION = (
 )
 
 
+SPRT_CHANGELOG = (
+    "- 2026-12-05: SPRT running score. Each entry keeps a running score over the rounds it plays (trained again on the king and scored on fresh tasks each round). It crowns when the score reaches the upper bound after at least 2 rounds, is dropped when it reaches the lower bound, and otherwise carries to the next round, taking one of up to 4 carried seats. On a crown the other carried entries restart against the new king. The crown pays immediately; there is no separate confirm round.",
+)
+
+
+IS_BETTER_CHANGELOG = (
+    "- 2026-12-07: Is-better test. The running score now asks whether an entry is better than the king at all, instead of testing for a fixed 1-point gain. Evidence is the weighted average of the entry's paired deltas over the rounds it plays; it crowns when the evidence for better reaches the crown bound after at least 2 rounds and is dropped when the evidence for worse reaches the drop bound. Each entry gets at most 4 rounds of evidence, and an entry whose weighted edge is still below the early-drop cutoff after 2 rounds is dropped early. Entries carried at the switch keep their evidence. Carry seats, gates, restarts on a crown and immediate pay are unchanged; the false-crown rate is tuned to match the previous rule.",
+)
+
+
+QUEUE_DROP_CHANGELOG = (
+    "- 2026-12-07: Queue drop at turn. Seats run in registration order; when a seat's turn comes and its batch file is missing or not valid, the seat is dropped and the next seat runs. At the switch, every waiting seat without a valid file was removed once. Seats are no longer moved to the back.",
+)
+
+
+EARLY_DROP_ROUND_1_CHANGELOG = (
+    "- 2026-12-07: Early drop after round 1. An entry whose weighted edge is still below the early-drop cutoff after its first round is dropped then, instead of after 2 rounds. A crown still needs at least 2 rounds, each entry still gets at most 4 rounds, and the crown bound is retuned so the false-crown rate still matches the previous rule.",
+)
+
+
+SPRT_GO_LIVE = "2026-12-05T22:21:51Z"  # the first params with ``sprt_alpha`` took effect then; earlier crowns kept the old rule
+
+
+# mining.json ``contract.crown_confirmation`` in SPRT mode: the key and ``enabled: false`` stay for existing readers; the
+# current rule is ``contract.sprt``.
+CROWN_CONFIRMATION_RETIRED = {
+    "enabled": False,
+    "retired": True,
+    "retired_at": SPRT_GO_LIVE,
+    "replaced_by": "contract.sprt",
+    "note": f"the next-round confirmation rule applied only to crowns before {SPRT_GO_LIVE}; crowns are now paid at the crown (contract.sprt)",
+}
+CONFIRMATIONS_NOTE = f"history: crowns before {SPRT_GO_LIVE}, next-round confirmation rule; not the current rule"
+
+
+def sprt_params_note(params: Params) -> str:
+    """mining.json ``sprt.params_note``: which ``sprt_*`` defaults are left out of ``params`` and listed in ``sprt``."""
+    keys = sprt_table_keys(params)
+    names = [name for name in keys if getattr(params, name) == Params.__dataclass_fields__[name].default]
+    return (f"the sprt_* parameters at their default ({', '.join(names)}) are omitted from mining.json params, so that params_hash "
+            f"stays the same; their values are listed here ({', '.join(keys[name] for name in names)})")
+
+
+def mixture_contract() -> dict[str, Any]:
+    """mining.json ``contract.sprt`` under the is-better test (``sprt_test`` = mixture). The numbers are in the top-level
+    ``sprt`` object."""
+    return {
+        "enabled": True,
+        "since": SPRT_GO_LIVE,
+        "rule": "sprt",
+        "test": "mixture",
+        "numbers": "the top-level sprt object of mining.json (test, alpha, beta, tau, shared_sd, crown_bound, drop_bound, max_rounds, futility_rounds, futility_edge, min_rounds, carry_cap, clip_z)",
+        "payout": "immediate apply-and-pay of the crowned entry's LoRA of its crown round; no confirm round",
+        "step": "w = 1 / (se**2 + sprt_shared_sd**2); I += w; Y += w * clip(d / se, -sprt_clip_z, sprt_clip_z) * se",
+        "evidence": "a = 1 + sprt_tau**2 * I; M_plus = ln 2 - ln(a) / 2 + sprt_tau**2 * Y**2 / (2 * a) + ln Phi(sprt_tau * Y / sqrt(a)); M_minus = the same with -Y",
+        "bounds": "crown_bound = ln(1 / sprt_alpha); drop_bound = ln(1 / sprt_beta); sprt_delta1 is not used",
+        "crown_rule": "k >= sprt_min_rounds AND M_plus >= crown_bound; at most one per round: highest M_plus; ties: higher pooled delta, earlier first round, lower queue_pos",
+        "drop_rule": "M_minus >= drop_bound; or k >= sprt_futility_rounds AND Y / I < sprt_futility_edge when sprt_futility_rounds is set; then k >= sprt_max_rounds when that is set",
+        "order": "crown first; then the drop bound or the early drop; then the round limit; then the carry cap by M_plus",
+        "carry_rule": "not crowned and not dropped: carried with I, Y and k, highest M_plus first, at most sprt_carry_cap; over the cap dropped",
+        "restart_rule": "on a crown every other carried entry restarts at I = Y = 0, k = 0",
+        "no_decision_max": SPRT_MISS_MAX,
+        "public_carried_fields": ["uid", "first_round_id", "rounds", "score", "pooled_delta"],
+        "score": "M_plus",
+    }
+
+
+def sprt_contract(params: Params | None = None) -> dict[str, Any]:
+    """mining.json ``contract.sprt``: the live crown rule (SPRT running score, paid at the crown). The numbers are in the
+    top-level ``sprt`` object."""
+    if params is not None and params.sprt_mixture:
+        return mixture_contract()
+    return {
+        "enabled": True,
+        "since": SPRT_GO_LIVE,
+        "rule": "sprt",
+        "numbers": "the top-level sprt object of mining.json (alpha, beta, delta1, shared_sd, min_rounds, carry_cap, clip_z, A, B)",
+        "payout": "immediate apply-and-pay of the crowned entry's LoRA of its crown round; no confirm round",
+        "step": "S += (sprt_delta1 / (se**2 + sprt_shared_sd**2)) * (clip(d / se, -sprt_clip_z, sprt_clip_z) * se - sprt_delta1 / 2)",
+        "bounds": "A = ln((1 - sprt_beta) / sprt_alpha) crowns; B = ln(sprt_beta / (1 - sprt_alpha)) drops",
+        "crown_rule": "k >= sprt_min_rounds AND S >= A; at most one per round: highest S; ties: higher pooled delta, earlier first round, lower queue_pos",
+        "carry_rule": "B < S and not crowned: carried with S and k, highest S first, at most sprt_carry_cap; over the cap dropped",
+        "restart_rule": "on a crown every other carried entry restarts at S = 0, k = 0",
+        "no_decision_max": SPRT_MISS_MAX,
+        "public_carried_fields": ["uid", "first_round_id", "rounds", "score", "pooled_delta"],
+    }
+
+
 def rule_changelog(params: Params) -> tuple[str, ...]:
-    """The rule changelog; the merge-after-confirmation entry is listed only while that rule is on."""
-    return RULE_CHANGELOG + (MERGE_AFTER_CONFIRM_CHANGELOG if params.merge_after_confirm else ())
+    """The rule changelog; the merge-after-confirmation and SPRT entries are listed only while that rule is on."""
+    return (RULE_CHANGELOG + (MERGE_AFTER_CONFIRM_CHANGELOG if params.merge_after_confirm else ())
+            + (SPRT_CHANGELOG if params.sprt else ()) + (IS_BETTER_CHANGELOG if params.sprt_mixture else ())
+            + (QUEUE_DROP_CHANGELOG if params.queue_drop_at_turn else ())
+            + (EARLY_DROP_ROUND_1_CHANGELOG if params.sprt_mixture and params.sprt_futility_rounds == 1 else ()))
+
+
+def bound_name(params: Params) -> str:
+    """The bound a crown must reach, in words: the Wald upper bound, or the crown bound of the is-better test."""
+    return "the crown bound" if params.sprt_mixture else "the upper bound"
+
+
+def mixture_rule_lines(params: Params) -> list[str]:
+    """The is-better win rule (llms.txt section 6, ``sprt_test`` = mixture)."""
+    cfg = params.sprt_config()
+    limit = ("There is no limit on the rounds an entry may carry." if cfg.max_rounds is None else
+             f"Each entry gets at most `sprt_max_rounds` = {cfg.max_rounds} round{'s' if cfg.max_rounds != 1 else ''} of evidence (rounds since its last restart); an "
+             "entry that reaches that limit without a crown is dropped, unpaid.")
+    early = [] if cfg.futility_rounds is None else [
+        f"- Early drop: an entry whose weighted running edge Y / I is still below `sprt_futility_edge` = {show(cfg.futility_edge)}",
+        f"  ({show(round(cfg.futility_edge * 100, 6))} pt) after `sprt_futility_rounds` = {cfg.futility_rounds} round{'s' if cfg.futility_rounds != 1 else ''} since its last restart is dropped early, unpaid.",
+        f"  A crown still needs at least {cfg.min_rounds} round{'s' if cfg.min_rounds != 1 else ''}. Each round the crown is checked first; then the drop bound and",
+        "  the early drop; then the round limit; then the carry cap.",
+    ]
+    return [
+        "- Win rule, is-better test (`sprt_alpha` set, `sprt_test` = mixture): duplicates are removed first (the existing",
+        "  dedup), and the round has one round-wide training seed. The cap-hit (`cap_hit_floor`/`cap_hit_margin`), cover,",
+        "  full-draw and `min_scored_tasks` checks, the KL bounds, the anchor veto and the recite check apply in every round an",
+        "  entry plays; an entry that fails one is dropped, unpaid, with a public reason. There is no z bar in this mode;",
+        "  `z_bar`, `z_crown` and `z_field_bar` are not used.",
+        "- The test asks whether an entry is better than the king at all. Every round the entry is trained again from its",
+        "  frozen batch on the current king with that round's seed, and scored on that round's fresh draw. With its paired",
+        f"  delta d and se against the king: z = clip(d / se, -{show(cfg.clip_z)}, +{show(cfg.clip_z)}) (`sprt_clip_z`), the clipped delta",
+        f"  is z * se, and its weight is 1 / v with v = se^2 + `sprt_shared_sd`^2 = se^2 + {show(cfg.shared_sd)}^2 (a shared sd of",
+        f"  {show(cfg.shared_sd * 100)} pt). The entry keeps I, the sum of the weights, and Y, the weighted sum of its clipped deltas, over",
+        "  the rounds it plays; Y / I is the weighted average of its paired deltas. k counts the rounds it was scored in. An",
+        "  entry needs se > 0.",
+        f"- Evidence, with `sprt_tau` = {show(cfg.tau)} ({show(cfg.tau * 100)} pt) and a = 1 + tau^2 * I: the evidence for better is",
+        "  M+ = ln 2 - ln(a) / 2 + tau^2 * Y^2 / (2a) + ln Phi(tau * Y / sqrt(a)), where Phi is the standard normal distribution",
+        "  function; the evidence for worse M- is the same with -Y. M+ is the log of a likelihood ratio for \"better than the",
+        "  king\" against \"not better\", averaged over gains of the size tau; it stays valid at every round, so looking each",
+        "  round is allowed.",
+        f"- Two bounds, from `sprt_alpha` = {show(cfg.alpha)} and `sprt_beta` = {show(cfg.beta)}: the crown bound ln(1 / alpha) =",
+        f"  {cfg.crown_bound:.3f} and the drop bound ln(1 / beta) = {cfg.drop_bound:.3f}. `sprt_delta1` is not used by this test. In",
+        "  simulation about 1.5 percent of entries with no gain crown, the same as under the previous rule.",
+        f"- Crown: an entry with M+ at or above the crown bound after at least `sprt_min_rounds` = {cfg.min_rounds} round{'s' if cfg.min_rounds != 1 else ''} crowns. At",
+        "  most one crown per round: the highest M+; ties go to the higher pooled delta, then the earlier first round, then the",
+        "  earlier queue position. The crowned entry's LoRA of that round is applied and paid at once, with the existing",
+        "  apply-and-pay path; there is no separate confirm round. Its LoRA and batch file are published then, never before.",
+        "- Drop: an entry with M- at or above the drop bound is dropped, unpaid, and does not play again.",
+        *early,
+        f"- Carry: any other entry carries to the next round with I, Y and k kept. Carried entries take the first seats,",
+        f"  highest M+ first, up to `sprt_carry_cap` = {cfg.carry_cap}; an entry over that cap is dropped, unpaid. New queue seats",
+        "  fill the rest of `batch_cap`. A carried hotkey takes no queue seat and is not charged again. " + limit,
+        "- Restart on a crown: when an entry crowns, every other entry that would carry restarts at I = Y = 0, k = 0 against",
+        "  the new king.",
+        "- A carried entry with no decision in a round for an infrastructure reason keeps I, Y and k; after 2 such rounds in a",
+        "  row it is dropped, unpaid. A carried entry whose private pinned copy of its batch is missing or does not match its",
+        "  sha256 is dropped, unpaid, with a public reason.",
+        "- Entries carried when this test took over keep their evidence: I and Y are computed from their own rounds since their",
+        "  last restart.",
+        "- Public: `sprt` in mining.json has the numbers above and the carried entries (uid, first round, rounds, score = M+,",
+        "  pooled delta); a round's `sprt` block has each entry's status and reason. A carried entry's batch file and LoRA",
+        "  stay private. `contract.sprt` in mining.json states this rule (step, evidence, bounds, crown, drop, carry, restart,",
+        "  payout) in machine-readable form; `contract.crown_confirmation` is a retired marker (`retired: true`) of the",
+        f"  next-round confirmation rule, which applied only to crowns made before {SPRT_GO_LIVE}.",
+    ]
+
+
+def sprt_rule_lines(params: Params) -> list[str]:
+    """The SPRT running-score win rule (llms.txt section 6)."""
+    cfg = params.sprt_config()
+    return [
+        "- Win rule, SPRT running score (`sprt_alpha` set): duplicates are removed first (the existing dedup), and the round has",
+        "  one round-wide training seed. The cap-hit (`cap_hit_floor`/`cap_hit_margin`), cover, full-draw and `min_scored_tasks`",
+        "  checks, the KL bounds, the anchor veto and the recite check apply in every round an entry plays; an entry that fails",
+        "  one is dropped, unpaid, with a public reason. There is no z bar in this mode; `z_bar`, `z_crown` and `z_field_bar` are",
+        "  not used.",
+        "- Each entry keeps a running score S over the rounds it plays. Every round it is trained again from its frozen batch on",
+        "  the current king with that round's seed, and scored on that round's fresh draw. With its paired delta d and se against",
+        f"  the king: z = clip(d / se, -{show(cfg.clip_z)}, +{show(cfg.clip_z)}) (`sprt_clip_z`), v = se^2 + `sprt_shared_sd`^2 =",
+        f"  se^2 + {show(cfg.shared_sd)}^2, and S increases by (`sprt_delta1` / v) * (z * se - `sprt_delta1` / 2), with",
+        f"  `sprt_delta1` = {show(cfg.delta1)}. k counts the rounds it was scored in. An entry needs se > 0.",
+        f"- Two bounds, from `sprt_alpha` = {show(cfg.alpha)} and `sprt_beta` = {show(cfg.beta)}: the upper bound",
+        f"  A = ln((1 - beta) / alpha) = {cfg.upper:.4f} and the lower bound B = ln(beta / (1 - alpha)) = {cfg.lower:.4f}.",
+        f"- Crown: an entry with S >= A after at least `sprt_min_rounds` = {cfg.min_rounds} round{'s' if cfg.min_rounds != 1 else ''} crowns. At most one crown per",
+        "  round: the highest S; ties go to the higher pooled delta, then the earlier first round, then the earlier queue",
+        "  position. The crowned entry's LoRA of that round is applied and paid at once, with the existing apply-and-pay path;",
+        "  there is no separate confirm round. Its LoRA and batch file are published then, never before.",
+        "- Drop: an entry with S <= B is dropped, unpaid, and does not play again.",
+        f"- Carry: any other entry (B < S, including S >= A with fewer than {cfg.min_rounds} round{'s' if cfg.min_rounds != 1 else ''}) carries to the next round with S",
+        f"  and k kept. Carried entries take the first seats, highest S first, up to `sprt_carry_cap` = {cfg.carry_cap}; an entry",
+        "  over that cap is dropped, unpaid. New queue seats fill the rest of `batch_cap`. A carried hotkey takes no queue seat",
+        "  and is not charged again. " + ("There is no limit on the rounds an entry may carry." if cfg.max_rounds is None else
+                                         f"An entry that reaches `sprt_max_rounds` = {cfg.max_rounds} round{'s' if cfg.max_rounds != 1 else ''} without a crown is dropped, unpaid."),
+        "- Restart on a crown: when an entry crowns, every other entry that would carry restarts at S = 0, k = 0 against the new",
+        "  king.",
+        "- A carried entry with no decision in a round for an infrastructure reason keeps S and k; after 2 such rounds in a row it",
+        "  is dropped, unpaid. A carried entry whose private pinned copy of its batch is missing or does not match its sha256 is",
+        "  dropped, unpaid, with a public reason.",
+        "- Public: `sprt` in mining.json has the numbers above and the carried entries (uid, first round, rounds, score, pooled",
+        "  delta); a round's `sprt` block has each entry's status and reason. A carried entry's batch file and LoRA stay private.",
+        "  `contract.sprt` in mining.json states this rule (step, bounds, crown, carry, restart, payout) in machine-readable",
+        "  form; `contract.crown_confirmation` is a retired marker (`retired: true`) of the next-round confirmation rule, which",
+        f"  applied only to crowns made before {SPRT_GO_LIVE}.",
+    ]
 
 RECIPE_NOTES = {
     "method": "GRPO on the LoRA weights only; the base weights are frozen",
     "steps": "epochs (full passes) over the batch or each v4 stage; each pass makes `minibatches` updates",
     "minibatches": "updates in each pass; 1 = one update from all rows of your batch or v4 stage",
     "sft_weight": "multiplier of each v4 supervised trace's token-mean cross-entropy",
+    "length_penalty": "length shaping of GRPO rewards in training only (formula below); off at the default",
+    "target_len": "output tokens a GRPO rollout may have before `length_penalty` shapes its reward",
+    "warmup_steps": "optimizer updates of linear warmup at the start of each optimizer (each v4 stage has its own); none at the default",
+    "lr_decay": "learning-rate decay after warmup, per optimizer: constant, cosine or linear",
+    "min_lr_ratio": "decay floor as a share of `lora_lr`, reached at the last update of an optimizer",
+    "pack": "on: run rows in length-sorted right-padded micro-batches; speed only, the same math within float tolerance",
+    "pack_max_tokens": "validator-owned token budget of one packed micro-batch, padding counted; unset = `train_max_context_tokens`",
     "lora_lr": "learning rate of each update",
     "adam_eps": "epsilon of each Adam update; larger values damp small-gradient weights",
     "max_grad_norm": "gradient clip of each update; it does not cap the size of an update (the training procedure, below)",
@@ -296,6 +527,48 @@ RECIPE_NOTES = {
     "code_digest": "sha256 of the training code",
     "image_digests": "worker images that may train and score",
 }
+
+
+# SPRT mode: the parameter table states every ``sprt_*`` value (the defaults are left out of mining.json ``params``,
+# so the ``params_hash`` stays; the ``sprt`` object of mining.json has all of them), and marks the parameters of the
+# rule before SPRT as not used. ``check_pair`` reads the same rows back.
+SPRT_TABLE_KEYS = {"sprt_alpha": "alpha", "sprt_beta": "beta", "sprt_delta1": "delta1", "sprt_shared_sd": "shared_sd",
+                   "sprt_min_rounds": "min_rounds", "sprt_carry_cap": "carry_cap", "sprt_clip_z": "clip_z"}
+MIXTURE_TABLE_KEYS = {**SPRT_TABLE_KEYS, "sprt_test": "test", "sprt_tau": "tau", "sprt_max_rounds": "max_rounds",
+                      "sprt_futility_rounds": "futility_rounds", "sprt_futility_edge": "futility_edge"}
+NOT_USED_UNDER_MIXTURE = "(not used by the is-better test)"
+SPRT_NOT_USED = ("z_bar", "z_field_bar", "z_crown", "confirm_next_round", "merge_after_confirm")
+NOT_USED_UNDER_SPRT = "(not used under SPRT)"
+
+
+def sprt_table_keys(params: Params) -> dict[str, str]:
+    """The ``sprt_*`` rows of the parameter table and their key in the ``sprt`` object of mining.json."""
+    return MIXTURE_TABLE_KEYS if params.sprt_mixture else SPRT_TABLE_KEYS
+
+
+def table_params(params: Params, sprt_block: Any = None) -> list[tuple[str, Any]]:
+    """The rows of the table "Every parameter": (name, value) in field order.
+
+    With SPRT off this is the params of mining.json minus the fields left out at their default. In SPRT mode every
+    ``sprt_*`` field is a row with its effective value (from ``sprt_block``, the ``sprt`` object of mining.json, when
+    it has the value), and each parameter of ``SPRT_NOT_USED`` that is a row says so after its value."""
+    rows, keys = [], sprt_table_keys(params)
+    for f in dataclasses.fields(params):
+        name, value = f.name, getattr(params, f.name)
+        if name.startswith("_") or name == "recipe" or (name.startswith("anchor_") and params.anchor_n == 0):
+            continue
+        left_out = name in Params.LEFT_OUT_AT_DEFAULT and (name == "null_samples_per_task" or name == "min_kl_tok" or name.startswith("rotation_") or name == "confirm_next_round" or name == "merge_after_confirm" or name == "z_crown" or name.startswith("sprt_") or name in ("recite_max_share", "max_kl_tok")) and value == f.default
+        if params.sprt and name in keys:
+            if isinstance(sprt_block, Mapping) and keys[name] in sprt_block:
+                value = sprt_block[keys[name]]
+        elif left_out:
+            continue
+        if params.sprt and name in SPRT_NOT_USED:
+            value = f"{show(value)} {NOT_USED_UNDER_SPRT}"
+        if params.sprt_mixture and name == "sprt_delta1":
+            value = f"{show(value)} {NOT_USED_UNDER_MIXTURE}"
+        rows.append((name, value))
+    return rows
 
 
 def crown_name(params: Params) -> str:
@@ -365,6 +638,8 @@ def reflow(lines: Iterable[str], width: int = 112) -> list[str]:
 
 def bound_text(bound: MinerBound) -> str:
     """The allowed values of one miner-settable field, in words."""
+    if bound.choices and bound.scalar:
+        return "one of: " + ", ".join(bound.choices)
     if bound.choices:
         needs = [f"; a list with {name} must hold {needed} too" for name, needed in TARGET_MODULE_NEEDS if name in bound.choices]
         return "a list: a non-empty subset of " + ", ".join(bound.choices) + "".join(needs)
@@ -419,6 +694,89 @@ def kl_rule(params: Params) -> str:
     return " ".join(rules) + " The public round output publishes every entry's kl_seq, kl_seq_se, kl_tok, kl_k and kl_tokens."
 
 
+TRAINER_OPTION_RULES = {
+    "where": "top-level train or a v4 stage train; each stage has a fresh Adam, so the schedule and the length shaping are per stage",
+    "usable": "a key is usable only while its MinerBound is published in miner_settable",
+    "length_shaping": (
+        "shaped = reward - length_penalty * max(0, L - target_len) / target_len, applied to GRPO rewards before group "
+        "advantages, in training only; L = output tokens as tokenized for training, before any training cut; the scorer "
+        "is unchanged; admission's signal and trainable-row checks use the official rewards; SFT rows are not shaped"
+    ),
+    "lr_schedule": (
+        "per optimizer, total updates = steps * min(minibatches, active rows); warmup update u < warmup_steps uses "
+        "lora_lr * (u + 1) / warmup_steps; the remaining D updates decay to floor = lora_lr * min_lr_ratio at the last, "
+        "with p = k / (D - 1): linear lora_lr - (lora_lr - floor) * p, cosine floor + (lora_lr - floor) * (1 + cos(pi p)) / 2, "
+        "constant lora_lr; one remaining update uses lora_lr"
+    ),
+    "pack": (
+        "speed only: the same math within float tolerance, and 0 reproduces the unpacked path exactly; 1 runs "
+        "length-sorted right-padded micro-batches, exact by causality, of at most pack_max_tokens tokens each, padding counted"
+    ),
+    "pack_max_tokens_rule": "validator-owned, not miner-settable; 0 = train_max_context_tokens",
+    "sft": "the SFT mix is unchanged",
+}
+
+
+def trainer_options_contract(params: Params) -> dict[str, Any]:
+    """The trainer options in machine-readable form: the rules, the recipe defaults and which keys are published."""
+    recipe = params.recipe
+    return {
+        "keys": list(TRAINER_OPTION_KEYS),
+        "published": [key for key in TRAINER_OPTION_KEYS if recipe.bound(key) is not None],
+        "defaults": {key: to_jsonable(getattr(recipe, key)) for key in TRAINER_OPTION_KEYS},
+        "pack_max_tokens": recipe.pack_budget,
+        **TRAINER_OPTION_RULES,
+    }
+
+
+def _trainer_option_lines(params: Params) -> list[str]:
+    """What the trainer does with each published trainer option. A key with no published bound gets no bound text."""
+    recipe = params.recipe
+    published = [key for key in TRAINER_OPTION_KEYS if recipe.bound(key) is not None]
+    if not published:
+        return [
+            "- Trainer options (" + ", ".join(f"`{key}`" for key in TRAINER_OPTION_KEYS) + ") are in the stage allowlist,",
+            "  but this recipe publishes no MinerBound for them, so a file may not set them at either level.",
+        ]
+
+    def bound_of(key: str) -> str:
+        return f"Allowed: {bound_text(recipe.bound(key))}. Default: {show(getattr(recipe, key))}."
+
+    lines = [
+        "- Trainer options. The keys " + ", ".join(f"`{key}`" for key in published) + " may go in top-level `train` or",
+        "  in a v4 stage `train`. Each stage has a fresh Adam, so the schedule and the length shaping are per stage.",
+        "  At their defaults the trainer runs exactly as without them. The SFT mix is unchanged.",
+    ]
+    if "length_penalty" in published or "target_len" in published:
+        lines += [
+            "- Length shaping (`length_penalty`, `target_len`): shaped = reward - `length_penalty` * max(0, L - `target_len`)",
+            "  / `target_len`. L is the count of output tokens as tokenized for training, before any training cut. It is",
+            "  applied to GRPO rewards before the group advantages, in training only. The scorer is unchanged, and",
+            "  admission's signal and trainable-row checks use the official rewards. SFT rows are not shaped.",
+        ]
+        lines += [f"  `{key}`: {bound_of(key)}" for key in ("length_penalty", "target_len") if key in published]
+    schedule = [key for key in ("warmup_steps", "lr_decay", "min_lr_ratio") if key in published]
+    if schedule:
+        lines += [
+            "- Learning-rate schedule (`warmup_steps`, `lr_decay`, `min_lr_ratio`), for each optimizer: total updates =",
+            "  `steps` * min(`minibatches`, active rows). Warmup: update u (from 0) below `warmup_steps` uses",
+            "  `lora_lr` * (u + 1) / `warmup_steps`. Decay runs over the remaining D updates of that stage's optimizer and",
+            "  reaches the floor `lora_lr` * `min_lr_ratio` at the last update, with p = k / (D - 1) for the k-th of them",
+            "  (from 0). Linear: `lora_lr` - (`lora_lr` - floor) * p. Cosine: floor + (`lora_lr` - floor) * (1 + cos(pi p)) / 2.",
+            "  Constant keeps `lora_lr`. One remaining update uses `lora_lr`.",
+        ]
+        lines += [f"  `{key}`: {bound_of(key)}" for key in schedule]
+    if "pack" in published:
+        lines += [
+            "- `pack` changes speed only: the same math within float tolerance, and the default 0 reproduces the unpacked",
+            "  path exactly. With 1 the trainer runs length-sorted right-padded micro-batches, exact by causality. The",
+            f"  budget of one micro-batch is the validator-owned `pack_max_tokens` ({recipe.pack_budget} tokens, padding",
+            "  counted; 0 means `train_max_context_tokens`). A miner may not set it.",
+            f"  `pack`: {bound_of('pack')}",
+        ]
+    return lines
+
+
 def contract(params: Params, public_url: str, links_url: str = "") -> dict[str, Any]:
     """The fixed rules in machine-readable form. Everything is derived from ``params`` and the two public addresses."""
     recipe = params.recipe
@@ -450,9 +808,14 @@ def contract(params: Params, public_url: str, links_url: str = "") -> dict[str, 
             "sft_weight": "token-mean cross-entropy multiplier; stage train may set it only when its opt-in MinerBound is published",
             "sft_official_verification": "each SFT prompt must be known to the official grader and its output must have official reward exactly 1",
             "stage_train_keys": sorted(STAGE_TRAIN_KEYS),
+            "trainer_options": trainer_options_contract(params),
+            "train_time_budget_s": params.train_time_budget_s,
+            "train_time_counted_from": "the start of the lease",
+            "train_timeout_status": TIMED_OUT,
+            "train_time_rule": train_time_rule(params),
         },
         "training_time_floor": (
-            None if params.train_tokens_per_s_floor <= 0 else {
+            None if params.train_tokens_per_s_floor <= 0 or params.max_train_token_steps <= 0 else {
                 "enabled": True,
                 "train_tokens_per_s_floor": params.train_tokens_per_s_floor,
                 "minimum_seconds": math.ceil(params.max_train_token_steps / params.train_tokens_per_s_floor),
@@ -519,8 +882,11 @@ def contract(params: Params, public_url: str, links_url: str = "") -> dict[str, 
             "public_round_fields": ["parent_outcomes", "parent_error", "confirmation"],
             "confirmation_fields": ["parent_version_id", "pending_round_id", "pending_uid", "new_version_id", "delta", "se", "z", "new_pass_rate", "old_pass_rate", "new_head_pass_rate", "old_head_pass_rate", "n_tasks", "excluded_training_prompts", "confirmed", "paid", "payout_status", "reason"]
                 + (["merged"] if params.merge_after_confirm else []),
-            **({"merge_rule": "after_confirmation", "merge_explanation": MERGE_AFTER_CONFIRM_EXPLANATION} if params.merge_after_confirm else {}),
-        } if params.confirm_next_round else {"enabled": False, "payout": "historical immediate apply-and-pay; no parent slot or training-prompt exclusion"},
+            **({"merge_rule": "after_confirmation", "merge_explanation": MERGE_AFTER_CONFIRM_EXPLANATION,
+                "no_decision_retest_max": REARM_MAX} if params.merge_after_confirm else {}),
+        } if params.confirm_next_round else dict(CROWN_CONFIRMATION_RETIRED) if params.sprt else {
+            "enabled": False, "payout": "historical immediate apply-and-pay; no parent slot or training-prompt exclusion"},
+        **({"sprt": sprt_contract(params)} if params.sprt and not params.confirm_next_round else {}),
         "null_model": NULL_MODEL,
         "generator_task_check": copy.deepcopy(GENERATOR_TASK_CHECK),
         "public_url": public_url,
@@ -569,6 +935,10 @@ def mining_document(snapshot: Mapping[str, Any], public_url: str = "", links_url
     if not plain.get("head"):
         raise ContractError("the snapshot has no head")
     HeadManifest.from_dict(plain["head"])  # a head whose ids do not match its content is refused
+    if params.sprt:  # two notes for readers, inside the digested content; SPRT off adds nothing
+        plain["confirmations_note"] = CONFIRMATIONS_NOTE
+        if isinstance(plain.get("sprt"), dict):
+            plain["sprt"] = {**plain["sprt"], "params_note": sprt_params_note(params)}
     return {"snapshot_digest": digest(plain), **plain, "contract": contract(params, public_url, links_url)}
 
 
@@ -628,7 +998,9 @@ def _v4_recipe_lines(params: Params) -> list[str]:
         "- A stage's `train` allowlist is " + ", ".join(stage_keys) + ". Keys outside this list, including",
         "  `rank`, `alpha`, `target_modules`, `global_norm_cap` and `dropout`, belong at top level where their bounds",
         "  permit them, never in a stage. Every stage value must also have a published MinerBound; in this recipe the",
-        "  usable stage keys are " + ", ".join(usable) + ".",
+        "  usable stage keys are " + ", ".join(usable) + ". The trainer options (`length_penalty`, `target_len`,",
+        "  `warmup_steps`, `lr_decay`, `min_lr_ratio`, `pack`) resolve per stage: each stage's fresh Adam starts its own",
+        "  warmup and decay, and its own length shaping.",
         "- `steps` means epochs: full passes over that stage's trainable rows, not gradient-update counts. Each pass",
         "  has `minibatches` updates (fewer when fewer active rows train). Per-stage cost is",
         "  `steps * (grpo_tokens + sft_tokens) + grpo_tokens`; the added GRPO tokens are its q_old rescoring pass.",
@@ -692,7 +1064,8 @@ def _v4_file_lines(params: Params) -> list[str]:
 
 
 def _training_time_floor_lines(params: Params) -> list[str]:
-    if params.train_tokens_per_s_floor <= 0:
+    # With no cost cap there is nothing to reserve time for: the floor would be 0 seconds, so it is not shown.
+    if params.train_tokens_per_s_floor <= 0 or params.max_train_token_steps <= 0:
         return []
     minimum = math.ceil(params.max_train_token_steps / params.train_tokens_per_s_floor)
     return [
@@ -751,8 +1124,10 @@ def _recipe_lines(params: Params) -> list[str]:
         "current head. `recipe_id` is the sha256 of the canonical JSON (sorted keys, no spaces) of the recipe object in",
         "mining.json (`params.recipe`). A new recipe gets a new id, and it is shown here before the next round starts.",
         "The canonical hashed/stored object omits `minibatches` while the value is 1, `adam_eps` while it is the",
-        "default 1e-8, and `sft_weight` while it is the default 1. The public snapshot visibly includes those effective",
-        "`sft_weight` and `max_stages` defaults; decoding it restores the same canonical object and hashes.",
+        "default 1e-8, `sft_weight` while it is the default 1, and the trainer options `length_penalty`, `target_len`,",
+        "`warmup_steps`, `lr_decay`, `min_lr_ratio`, `pack` and `pack_max_tokens` while each is at its default. The",
+        "public snapshot visibly includes the effective `sft_weight` and `max_stages` defaults and the default of each",
+        "published trainer option; decoding it restores the same canonical object and hashes.",
         "",
         *table(("field", "value", "meaning"), rows),
         "",
@@ -774,8 +1149,8 @@ def _recipe_lines(params: Params) -> list[str]:
         "",
         *table(("key", "default", "allowed"), settable),
         "",
-        "- These are the bounds for launch. The bounds are part of the recipe: a change of a bound gives a new",
-        "  `recipe_id`.",
+        "- The bounds are part of the recipe: a change of a bound gives a new `recipe_id`.",
+        *textwrap.wrap("- " + train_time_rule(params), width=118, subsequent_indent="  "),
         "- `decided` means the bound is frozen into `recipe_id`, not that you cannot set the value. You may still set",
         "  `minibatches`, `rank`, `global_norm_cap` and every other field anywhere in its published range above. These",
         "  bounds, not the decided flag alone, are the authority. A bound not yet frozen still leaves the value yours",
@@ -787,7 +1162,9 @@ def _recipe_lines(params: Params) -> list[str]:
         "- Your `train` values are published only if your batch wins. For v4, stage `train` uses the restricted key",
         "  set below; top-level `train` supplies defaults to each stage.",
         "- A file with `train` keys that only v1 had (`lr`, `kl`, `step_mult`, the knobs) is invalid. The seat is",
-        "  skipped and not charged, as with any invalid file (section 4), until the miner uploads a valid file.",
+        *(("  dropped at its turn and not charged, as with any definitively invalid file (section 4).",)
+          if params.queue_drop_at_turn else
+          ("  skipped and not charged, as with any invalid file (section 4), until the miner uploads a valid file.",)),
         "",
         "### What the trainer does with them",
         "",
@@ -813,6 +1190,7 @@ def _recipe_lines(params: Params) -> list[str]:
         f"- Train caps: a rollout above `train_max_output_tokens` ({recipe.train_max_output_tokens}) or",
         f"  `train_max_context_tokens` ({recipe.train_max_context_tokens}, prompt + output) is truncated, not rejected. The",
         "  train report counts the truncated rollouts. A rollout with no output token left is dropped and counted.",
+        *_trainer_option_lines(params),
         "",
         *_training_lines(params),
         *_v4_recipe_lines(params),
@@ -832,6 +1210,17 @@ def _training_lines(params: Params) -> list[str]:
         if params.train_seed_scope == "round"
         else "the same file with the same round seed gets the same A and the same minibatch orders"
     )
+    schedule_text = (
+        "The learning rate of each update follows the schedule of `warmup_steps`, `lr_decay` and `min_lr_ratio` (above)."
+        if any(recipe.bound(key) is not None or getattr(recipe, key) != getattr(Recipe, key)
+               for key in ("warmup_steps", "lr_decay", "min_lr_ratio"))
+        else "The learning rate has no schedule."
+    )
+    shaping_text = []
+    if recipe.bound("length_penalty") is not None or recipe.length_penalty:
+        shaping_text.append("  With length shaping (`length_penalty` above 0, above) the GRPO rewards are shaped before the group means.")
+    if recipe.bound("pack") is not None or recipe.pack:
+        shaping_text.append("  The packed micro-batches of `pack` 1 change how rows run on a GPU, not the loss or the updates.")
     return [
         "### The training procedure",
         "",
@@ -857,6 +1246,7 @@ def _training_lines(params: Params) -> list[str]:
         "- Rows: one row for each rollout of the groups that the file check keeps (section 5), in file order. The",
         "  advantage of a row is its reward minus the mean reward of its group (`group_size`, above). The trainer does",
         "  nothing else to it: no division by a standard deviation and no clip.",
+        *shaping_text,
         "- Tokens of a row. Start from the stored `prompt` field and strip a leading official instruction + blank line",
         "  if present. Render system = the official instruction (section 6), user = the problem; then apply the head's",
         "  chat template with `add_generation_prompt=True`, `tokenize=False` and `enable_thinking=True`, followed by",
@@ -896,8 +1286,8 @@ def _training_lines(params: Params) -> list[str]:
         f"- Steps: {recipe.steps} (`steps`). Minibatches: {recipe.minibatches} (`minibatches`). One step is one pass over all rows that train.",
         "  With one minibatch a pass ends with one update, from all rows. The gradient of the loss of an update, over all A",
         f"  and B together, is clipped to the norm {show(recipe.max_grad_norm)} (`max_grad_norm`). Then comes the update, with the learning",
-        f"  rate {show(recipe.lora_lr)} (`lora_lr`) and epsilon {show(recipe.adam_eps)} (`adam_eps`). The optimizer: {OPTIMIZER}. The learning rate has no",
-        f"  schedule. A gradient that is not finite stops the training: `{SKIP}`.",
+        f"  rate {show(recipe.lora_lr)} (`lora_lr`) and epsilon {show(recipe.adam_eps)} (`adam_eps`). The optimizer: {OPTIMIZER}. {schedule_text}",
+        f"  A gradient that is not finite stops the training: `{SKIP}`.",
         "- The clip does not cap the size of an update. Adam divides each gradient value by its own running size. So",
         "  with the default epsilon the first update moves each weight that has a gradient by about `lora_lr`, whatever",
         "  the norm of the gradient",
@@ -927,7 +1317,8 @@ def _training_lines(params: Params) -> list[str]:
         "  `step_norm_before_cap`. With more than one minibatch the recipe values hold `minibatches` too. `lora_hash` is the",
         "  id of this file set (section 9).",
         f"- A failure of the box in a training (not of the batch) is tried again: at most {BOX_TRIES} tries in all, inside the",
-        f"  training time. Then the entry is `{NO_DECISION}` (section 4).",
+        f"  training time. Then the entry is `{NO_DECISION}` (section 4). A training still running at the end of the",
+        f"  training time is not a failure of the box: see `{TIMED_OUT}` (section 3).",
         f"- What a training of your own repeats: with the same round seed, {seed_repeat}. The trained B can differ",
         "  between two machines, and between two runs on one machine; no run has measured by how much. The tests of",
         "  the code run this training on a CPU, on a very small model. The box runs it on GPUs.",
@@ -957,23 +1348,23 @@ def _round_time_lines(params: Params) -> list[str]:
         f"- Training time: the first {show(train_end / 60)} minutes. Batches train longest-expected-first, with queue order breaking ties.",
         "  Each batch trains on one GPU, up to one training job per GPU at a time; any remaining batch waits for a free GPU.",
         *_training_time_floor_lines(params),
-        "- At the end of the training time no new training starts, and each training that still runs is stopped. Such",
-        f"  a batch is `{NOT_TRAINED}`: you are not charged, your seat is first in the next round, and no failure is counted",
-        "  for the seat. Each GPU starts scoring when its own training is done or stopped; other GPUs may still train.",
-        "- One exception: a batch that started at the lease had the whole training time. If the first try of its",
-        f"  training did not finish in that time, that is a failure of ours: `{NO_DECISION}`. Section 4 says when such a",
-        "  failure is counted for the seat. If a try of its training failed before (a failure of the box) and a later try",
-        f"  is stopped at the end of the training time, the batch is `{NOT_TRAINED}` as above: the box took a part of its time.",
-        f"- The box can start its work on a round later than {AT_THE_LEASE_S} s after the start of the lease, for example when the",
-        "  validator's program started again in the round. Then no batch had the whole training time: a batch that",
-        f"  does not finish is `{NOT_TRAINED}` as above, and no failure is counted for the seat.",
+        *textwrap.wrap("- " + train_time_rule(params), width=118, subsequent_indent="  "),
+        "- At the end of the training time no new training starts, and each training that still runs is stopped. A batch",
+        "  that started at the lease had the whole training time. If the first try of its training is still running at",
+        f"  the end, the batch is `{TIMED_OUT}` as above. Each GPU starts scoring when its own training is done or stopped;",
+        "  other GPUs may still train.",
+        f"- A batch that the box gave less time is `{NOT_TRAINED}`: you are not charged, your seat is first in the next round,",
+        "  and no failure is counted for the seat. This is the case when the training time ended before the batch could",
+        "  start, when a try of its training failed before (a failure of the box) and a later try is stopped at the end",
+        f"  of the training time, and when the box started its work on the round later than {AT_THE_LEASE_S} s after the start",
+        "  of the lease (for example when the validator's program started again in the round).",
         f"- Scoring streams over the draw with no chunk barrier. Null M and every open LoRA answer every task. An open LoRA is a",
         "  LoRA that was not dropped at a look (section 6).",
         "- The stop time cuts every look, the first one too. No rollout may run past the stop time. The common prefix scored",
         f"  by then is truncated to a whole block of {params.eval_chunk_tasks} tasks; an unfinished block is not used. There are no further looks.",
         f"- At the stop time, with the first look ({first_look} tasks) complete: each open LoRA is judged by the win rule of",
         "  section 6 on the complete cutoff blocks that null M and every open LoRA finished. Those tasks are then the whole",
-        f"  test: {('delta above the tie tolerance and z strictly above ' + show(params.crown_bar) + ' can win' if params.crown_bar > 0 else 'delta above the tie tolerance can win') if params.crown_gate == 'argmax_symmetric' else 'z strictly above ' + show(params.z_bar) + ' can win'}. Such an entry is charged, win or lose, as in a full round.",
+        f"  test: {'each entry adds its running-score step of section 6 from them (there is no z bar)' if params.sprt else ('delta above the tie tolerance and z strictly above ' + show(params.crown_bar) + ' can win' if params.crown_bar > 0 else 'delta above the tie tolerance can win') if params.crown_gate == 'argmax_symmetric' else 'z strictly above ' + show(params.z_bar) + ' can win'}. Such an entry is charged, win or lose, as in a full round.",
         f"- At the stop time, with fewer than {first_look} tasks scored: each trained LoRA is `{NOT_SCORED}`. You are not charged,",
         "  your seat is first in the next round, and no failure is counted for the seat.",
         f"- The lease ends {show(params.lease_timeout_s / 60)} minutes after it starts. A box result that arrives after the end of the lease is",
@@ -1114,7 +1505,8 @@ def _state_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         ] if params.null_samples_per_task is not None else [
             "  null M and every LoRA use the same tasks and seeds;",
         ]),
-        "  (5) " + ("crown at most one winner as pending; merge it only after next-round confirmation"
+        "  (5) " + ("update each entry's running score; apply at most one crowned entry; carry the others"
+                   if params.sprt else "crown at most one winner as pending; merge it only after next-round confirmation"
                    if params.merge_after_confirm else "apply at most one winner") + "; (6) publish; (7) start again. Batches cannot use advance knowledge of",
         "  the entropy, round seed or training seeds to target a particular draw or initialization.",
         "",
@@ -1180,19 +1572,20 @@ def _state_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         f"- `{NO_DECISION}`: our infrastructure failed (section 3). You are not charged and you go to the front of the",
         "  queue.",
         "- When the whole round fails on our side (no scores for anyone), every seated batch returns to the front of the queue, is not charged, and the failure is not counted toward max_infra_attempts.",
-        "- A failure is counted for your seat in one case only: your batch had the whole training time of the round",
-        f"  (it started at the lease, and the box started its work on the round at most {AT_THE_LEASE_S} s after the start of the",
-        "  lease), the first try of its training did not finish in that time (section 3), and at least one other batch",
-        "  of the same round finished its training.",
-        f"  Your entry then has the status `{NO_DECISION}` and no scores. When {params.max_infra_attempts} failures",
-        "  are counted for a seat, the seat is held: it takes no turn until the operator releases it. A release also",
-        f"  sets the count to zero. A `{NO_DECISION}` that comes from the scoring (section 6) has scores and is not counted.",
+        *textwrap.wrap(f"- `{TIMED_OUT}`: " + train_time_rule(params) + " Your batch had the whole training time (it started at the"
+                       f" lease, and the box started its work on the round at most {AT_THE_LEASE_S} s after the start of the lease) and"
+                       " the first try of its training was still running at its end (section 3). The entry has no scores. The hotkey's"
+                       " turn is used and the seat does not return to the queue.", width=118, subsequent_indent="  "),
+        f"- Rounds before the `{TIMED_OUT}` status wrote such a batch as `{NO_DECISION}` and counted a failure for the seat;",
+        f"  those records stay as they were. When {params.max_infra_attempts} failures are counted for a seat, the seat is held:",
+        "  it takes no turn until the operator releases it. A release also sets the count to zero. No failure is counted",
+        f"  for a new round. A `{NO_DECISION}` that comes from the scoring (section 6) has scores and is not counted.",
         "- A training job that failed is never counted for your seat: out of memory on the box, a crash of the job,",
         "  any other error of the training. The box tries the training again (section 3). If each try fails, your",
         f"  entry has the status `{NO_DECISION}` and no scores, and its `reason` starts with `training failed`. You are not",
         "  charged and you go to the front of the queue.",
         "- A round with no result: the box failed, not a seat. This is the case when the training failed for at least",
-        "  one batch and finished for no batch, when the box stopped with an error, when its result did not arrive",
+        f"  one batch and no batch finished its training or was `{TIMED_OUT}`, when the box stopped with an error, when its result did not arrive",
         "  before the end of the lease, or when the operator ended the round. Ordinarily nobody is charged, no failure",
         "  is counted for a seat, and each seat of the round goes to the front of the queue. The next round starts",
         f"  {duration(params.apply_retry_s)} after the",
@@ -1201,7 +1594,8 @@ def _state_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         "  entries have no `status`; the `note` is only in the round file. If Stage A already found duplicates, those",
         f"  copies remain charged `{DUPLICATE}` and lose their seats even when every lease fails. Their terminal entries",
         "  are shown; every other seat stays uncharged and goes to the front, and the same retry delay applies.",
-        f"- A round that has a result also gets the outcome `{NO_DECISION}` when none of its entries was charged. Each entry",
+        f"- A round that has a result also gets the outcome `{NO_DECISION}` when none of its entries was charged. A round whose",
+        f"  charged entries are all `{TIMED_OUT}` has the outcome `null`: the head stays and nobody is paid. Each entry",
         "  then has a `status`, and the status of your entry says what applies to your seat.",
         f"- `{NOT_TRAINED}`: the training time of the round ended before your batch was trained (section 3). You are not",
         "  charged and you go to the front of the queue. It is not counted as a failure, so it never holds a seat.",
@@ -1224,16 +1618,33 @@ def _state_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         "- A seat that has a valid file stored keeps its place and is never moved back. While your entry is not",
         "  evaluated, you may replace your file as often as you like (section 5): a new valid file does not change",
         "  your place.",
-        "- If your file is missing or invalid when the validator picks the entries of a round, your seat is skipped. You are not charged, and you",
-        "  keep your place, with one exception: squat-trim.",
-        "- Squat-trim moves a seat to the back of the queue. It applies only to a seat that has no valid file stored",
-        "  when the validator picks the entries of a round, and only when the registration of that seat is older than",
+        *(( "- At the first successful round open after this rule is switched on, every unheld waiting seat with a file",
+            "  definitively proven missing or not valid is dropped once, regardless of its zone or age. The cleanup is",
+            "  recorded even when it drops no seat and does not repeat when the rule is switched off and on again.",
+            "- Seats run in front, normal and back zones, each ordered by registration block and then UID. Carried and",
+            "  validator-fault front seats keep their existing precedence. Upload a valid file before your seat's turn.",
+            "- When your seat's turn comes and its file is definitively missing, not valid or refused by the current",
+            "  recipe or hotkey check, the seat is dropped permanently. You are not charged and it is not counted as a",
+            "  turn; that registration and hotkey never re-enter the queue. The next seat runs. There are no demotions.",
+            "- Unknown or transient evidence, an unreadable ledger, and infrastructure freeze failures pass over the",
+            "  seat exactly as before. Held, carried and same-hotkey seats are passed over, not dropped.",
+            "- A seat at the back with a valid file returns to its normal place at the round open.",)
+          if params.queue_drop_at_turn else (
+            "- If your file is missing or invalid when the validator picks the entries of a round, your seat is skipped. You are not charged, and you",
+            "  keep your place, with one exception: squat-trim.",)),
+        "- Squat-trim moves a seat to the back of the queue. It applies only when the validator picks the entries of a",
+        "  round, only to a seat whose file is missing at that check or stays not valid, and only when the registration",
+        "  of that seat is older than",
         f"  {show(params.squat_age_factor)} x {duration(params.squat_min_wait_s)} = {duration(params.squat_age_factor * params.squat_min_wait_s)}",
         "  (`squat_age_factor` x `squat_min_wait_s`). No seat is moved when no turn was charged in the last 24 hours.",
-        "  A seat with a valid file is never moved. The two values are parameters (section 11). The validator can",
-        "  change them. This text always shows the values that it uses.",
+        *(() if params.queue_drop_at_turn else (
+        "  A seat with a valid file is never moved. A file that was once judged valid under the same params is not",
+        "  trimmed for a later check that contradicts it, and a check that could not finish (a held fault) moves no",
+        "  seat. The two values are parameters (section 11). The validator can change them. This text always shows",
+        "  the values that it uses.",)),
         "- A seat at the back still gets its turn: a round takes it when it has room after the front seats and the",
-        "  normal seats that have a valid file. The seat stays at the back when a valid file arrives later.",
+        "  normal seats that have a valid file. At each round open, a seat at the back that has a valid file returns",
+        "  to its normal place, by registration block.",
         "- A seat that v1 had moved to the back of its queue starts at the back here.",
         "- The operator can send a waiting seat to the front, between rounds only. The action is for a seat that had",
         "  a turn outside v2 that was not charged. Such a seat is then no longer at the back. Nothing is charged or",
@@ -1242,6 +1653,8 @@ def _state_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         "  `demoted` = yes: the seat is at the back, unless `front` is also yes. `held` = yes: the seat takes no turn",
         "  until the operator releases it. `position` counts every seat ahead of you, also a seat with no valid file,",
         "  which a round skips.",
+        *(( "`dropped` lists the bounded public history of dropped seats. It gives the registration, round and reason,",
+            "not any new batch content or batch hash.",) if params.queue_drop_at_turn else ()),
     ]
 
 
@@ -1271,9 +1684,13 @@ def _file_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         "You have one private object for each hotkey. A hotkey whose queue entry is not evaluated yet keeps its queue",
         "position, and may replace its file as often as it likes until the entry is evaluated. There is no fixed",
         "window. The validator copies the latest file when a round takes the entry: that copy is",
-        "what is trained. The admission checks run again on each new file. The only rule that moves a waiting seat",
-        "back is squat-trim (section 4): it applies to a seat with no valid file stored, never to a seat with a valid",
-        "file. The file stays private unless it wins. Then the exact file is published (section 9).",
+        "what is trained. The admission checks run again on each new file.",
+        *(( "A definitively missing or invalid file drops the seat at its turn (section 4); waiting seats are no longer",
+            "moved back. The file stays private unless it wins. Then the exact file is published (section 9).",)
+          if params.queue_drop_at_turn else (
+            "The only rule that moves a waiting seat back is squat-trim (section 4): it applies to a seat whose file is",
+            "missing or stays not valid, never to a seat with a valid file. The file stays private unless it wins. Then",
+            "the exact file is published (section 9).",)),
         "",
         "```json",
         json.dumps(example, indent=1),
@@ -1328,16 +1745,16 @@ def _file_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         "  (the end-of-turn token). An output as long as the room or longer counts the room. A GRPO rollout with advantage",
         "  0 counts 0. Thus v1-v3 compare `max_train_token_steps` with `steps x tokens`, summed over the kept training",
         "  rows; v4 uses the formula above for each stage and sums those costs.",
-        *textwrap.wrap("- " + TRAIN_COST_EXAMPLE, width=118, subsequent_indent="  "),
+        *(textwrap.wrap("- " + train_cost_example(params), width=118, subsequent_indent="  ") if params.max_train_token_steps > 0 else []),
         *cost_cap,
-        f"- Two limits keep the training of a round short: the training time of the round ({show(params.train_time_budget_s / 60)} minutes for",
-        f"  all batches, section 3) and this cost cap for one file ({f'{show(params.max_train_token_steps)} token-steps' if params.max_train_token_steps > 0 else 'no cap now'}).",
+        *textwrap.wrap("- " + train_time_rule(params) + (f" The cost cap above ({show(params.max_train_token_steps)} token-steps) also"
+                       " applies to one file." if params.max_train_token_steps > 0 else ""), width=118, subsequent_indent="  "),
         "- The cost does not count `minibatches`; more minibatches mean more updates at the same token cost. The v4",
         "  formula includes GRPO's q_old rescoring pass. Each update also has a fixed cost",
         f"  of its own, about {show(UPDATE_COST_S)} s. That number is an estimate and not a measured value. So steps x minibatches",
         f"  updates add about {show(UPDATE_COST_S)} s x steps x minibatches to the training of your file, and no rule of the file check",
-        "  counts that time. A training that still runs at the end of the training time is stopped, and the batch is not",
-        "  judged in that round (section 3). Keep a margin of your own when you set `minibatches` high.",
+        "  counts that time. A training that still runs at the end of the training time is stopped, and the batch is",
+        f"  `{TIMED_OUT}` (section 3). Keep a margin of your own when you set `minibatches` high.",
         "- Nothing is repaired or clamped. The first rule that fails makes the whole file invalid.",
         "- Check a file before you upload it, with the same code as the validator:",
         "  `python v2/miner/affine_miner.py check --mining-json mining.json --hotkey <ss58> batch.json`. Add",
@@ -1464,10 +1881,10 @@ def _upload_lines(contract_block: Mapping[str, Any]) -> list[str]:
         f"  opens it. The links job runs every minute. Each link works for {show(upload['link_ttl_seconds'] / 3600)} hours.",
         f"  The live index {upload['index']} gives the authoritative `reissue_every_seconds`.",
         "- A new registration gets its sealed link within about 5 minutes of the registration showing on chain (after",
-        "  activation), also while a round is open. The validator checks the waiting files once per round, right after",
-        "  the previous round closes and registrations are synced (`queue.files_checked_at` in mining.json); a file must",
-        "  be uploaded before that check to be judged for the next round. A file uploaded after the check waits for the",
-        "  next round's check.",
+        "  activation), also while a round is open. The public queue is re-checked about every five minutes, including",
+        "  while a round is RUNNING (`queue.files_checked_at` in mining.json), so a mid-round registration with a valid",
+        "  file becomes visible then. The file that is trained is the file stored when a round takes your entry, at open.",
+        "  Upload before that open check to be judged for the next round.",
         "- You have a link while your hotkey is registered, has the activation, and its queue entry is not evaluated",
         "  yet. You may upload again as often as you like. Each upload replaces the file before. The file that is",
         "  stored when a round takes your entry is the file that is trained.",
@@ -1494,7 +1911,15 @@ def _onboarding_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
     base = (doc["contract"].get("public_url") or "https://affine.io").rstrip("/")
     mining = f"{base}/{layout.MINING_JSON.rsplit('/', 1)[-1]}"
     check = f"`python v2/miner/affine_miner.py check --mining-json {mining} --hotkey <ss58> batch.json`"
-    if params.crown_gate != "argmax_symmetric":
+    if params.sprt_mixture:
+        crown = ("evidence for better M+ over the rounds it plays that reaches the crown bound after at least "
+                 f"`sprt_min_rounds` = {params.sprt_min_rounds} round{'s' if params.sprt_min_rounds != 1 else ''} (this snapshot: crown bound = {params.sprt_config().crown_bound:.4f}; "
+                 "`sprt` in mining.json). It is dropped when its evidence for worse reaches the drop bound and otherwise carries to the next round")
+    elif params.sprt:
+        crown = ("a running score S over the rounds it plays that reaches the upper bound A after at least "
+                 f"`sprt_min_rounds` = {params.sprt_min_rounds} round{'s' if params.sprt_min_rounds != 1 else ''} (this snapshot: A = {params.sprt_config().upper:.4f}; "
+                 "`sprt` in mining.json). It is dropped at the lower bound B and otherwise carries to the next round")
+    elif params.crown_gate != "argmax_symmetric":
         crown = "the crown gate in the live params"
     elif params.z_crown is None:
         crown = (f"strict `z > z_bar` (currently live: `z_bar=0.5`, so `z > 0.5`; this snapshot: `z > {show(params.z_bar)}`; "
@@ -1502,7 +1927,12 @@ def _onboarding_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
     else:
         crown = (f"strict `z > z_crown` (this snapshot: `z_crown={show(params.z_crown)}`, so `z > {show(params.z_crown)}`; "
                  "always reread the live value rather than treating it as permanent; confirmation uses `z_bar`)")
-    if params.merge_after_confirm:
+    if params.sprt:
+        confirmation = ("There is no separate confirm round: the running score over the rounds an entry plays is the repeated "
+                        "test. The crown round's LoRA is applied and paid immediately; carried, dropped and restarted entries are "
+                        "not paid. The confirmation rule (`z_bar`, next-round test) applied only to crowns made before "
+                        f"{SPRT_GO_LIVE}.")
+    elif params.merge_after_confirm:
         confirmation = (f"The crown is not merged until next round's fresh paired confirmation passes with strict `z > {show(params.z_bar)}`. "
                         "Miners train on and are judged against the unchanged head until then; only a confirmed crown is merged and paid.")
     elif params.confirm_next_round:
@@ -1528,12 +1958,18 @@ def _onboarding_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         "   skips this diagnostic. A fetch failure or pool finding never changes `valid`, rejects a batch or changes validator admission.",
         "4. **PUT to your sealed link.** Open it with the section-5 command, keep the resulting URL secret, and upload the file bytes",
         "   with `Content-Type: application/octet-stream`. The official `upload` command performs the same check and PUT.",
-        "5. **Read file verdicts by phase.** Waiting-file checks occur at round open and while IDLE, not during a RUNNING round.",
-        "   A mid-round verdict belongs to the previous snapshot: `queue.files_checked_at` and each row's `checked_at` identify it.",
+        "5. **Read file verdicts by timestamp.** The public queue is re-checked about every five minutes, including during",
+        "   a RUNNING round, and again when a round takes its entries. `queue.files_checked_at` and each row's `checked_at`",
+        "   identify the snapshot. A mid-round check is for visibility; the open check is the one that picks the entries.",
         "6. **One entry per hotkey per round; no coldkey seat limit.** A charged hotkey needs a new hotkey/registration for another turn.",
-        f"7. **Crown gate.** The eligible highest-delta candidate needs the published tie tolerance and {crown}.",
-        f"8. **Confirm before payment.** {confirmation}",
-        "9. **Weights and public results.** Only confirmed, still-registered kings split weight equally; confirmation adds no backpay.",
+        *([f"7. **Crown gate.** An eligible entry needs {crown}. `python -m sn120_v2.sprt show` prints the live numbers.",
+           f"   **What to screen for:** {sprt_screen_target(params.sprt_config())}",
+           f"8. **Paid at the crown.** {confirmation}",
+           "9. **Weights and public results.** Crowned, still-registered kings split weight equally; a crown adds no backpay."]
+          if params.sprt else
+          [f"7. **Crown gate.** The eligible highest-delta candidate needs the published tie tolerance and {crown}.",
+           f"8. **Confirm before payment.** {confirmation}",
+           "9. **Weights and public results.** Only confirmed, still-registered kings split weight equally; confirmation adds no backpay."]),
         "   The sole writer follows the cadence in live params and preserves the last valid weights across chain/state failures.",
         f"   Canonical stats: `{base}/{layout.WINNER_STATS}`; byte-identical root alias: `{base}/{layout.WINNER_STATS_ALIAS}`.",
         "",
@@ -1758,6 +2194,17 @@ def _scoring_lines(params: Params) -> list[str]:
                     f"  retired. {'`z_bar` and `z_field_bar` are ignored.' if params.z_crown is None else '`z_field_bar` is ignored; `z_bar` still gates confirmation.'} Early drops are disabled, so every candidate is scored on the full",
                     "  draw or shared stop-limit prefix. The cap-hit (`cap_hit_floor`/`cap_hit_margin`), full-draw, cover and",
                 ] if params.crown_bar == 0 else [
+                    *([
+                    "  Merged evaluation is unchanged. Is-better test: each round adds the clipped paired delta to the entry's",
+                    "  evidence; it crowns at the crown bound after the minimum rounds (section 6). There is no z bar;",
+                    ] if params.sprt_mixture else [
+                    "  Merged evaluation is unchanged. SPRT running score: each round adds a step from the clipped paired z to the",
+                    "  entry's running score; it crowns at the upper bound after the minimum rounds (section 6). There is no z bar;",
+                    ]),
+                    "  `z_bar` and `z_field_bar` are ignored. Early drops are disabled, so every candidate is scored on the full draw or",
+                    "  shared stop-limit prefix. The cap-hit",
+                    "  (`cap_hit_floor`/`cap_hit_margin`), full-draw, cover and",
+                ] if params.sprt else [
                     "  Merged evaluation is unchanged. A LoRA crowns only with the highest delta among entries with delta above the tie",
                     f"  tolerance ({show(TIE_TOLERANCE)}) AND z strictly above {crown_name(params)} ({show(params.crown_bar)}). `z_field_bar` is ignored. Early",
                     "  drops are disabled, so every candidate is scored on the full draw or shared stop-limit prefix. The cap-hit",
@@ -1782,7 +2229,8 @@ def _scoring_lines(params: Params) -> list[str]:
         "- Win rule, in full. A LoRA is eligible when all of these are true. It has an outcome for every task of the",
         "  draw, or, when the stop time ended the scoring, for every task that null M has an outcome for; a LoRA that",
         "  was dropped at a look does not. n is at least `min_scored_tasks`.",
-        *(["  its delta above the king must be greater than the tie tolerance" + (f" ({show(TIE_TOLERANCE)}), and its se must be positive and z strictly above {crown_name(params)} ({show(params.crown_bar)})." if params.crown_bar > 0 else ".")] if params.crown_gate == "argmax_symmetric"
+        *(["  Its se must be positive; its running score then moves by the step of section 6." if params.sprt else
+           "  its delta above the king must be greater than the tie tolerance" + (f" ({show(TIE_TOLERANCE)}), and its se must be positive and z strictly above {crown_name(params)} ({show(params.crown_bar)})." if params.crown_bar > 0 else ".")] if params.crown_gate == "argmax_symmetric"
           else ["  z > `z_bar` AND `field_z` > `z_field_bar`."] if params.crown_gate == "field_median" else ["  z > `z_bar`."]),
         "  (its count of",
         *([
@@ -1877,18 +2325,22 @@ def _anchor_lines(params: Params) -> list[str]:
         "  not rejected by the pool quality guard, whose body resolves, and whose measured head record while active (passes /",
         f"  rollouts) has at least `anchor_min_rollouts` ({show(params.anchor_min_rollouts)}) rollouts and a pass rate of at least",
         f"  `anchor_min_p` ({show(params.anchor_min_p)}). The record is the measured one, not the IRT estimate. The pending crown's",
-        "  training prompts are excluded from the gate draw. Up to "
-        f"{high} anchors come from records of at least `anchor_hi_p` ({show(params.anchor_hi_p)}), a share of",
+        ("  training prompts are excluded from the gate draw (in SPRT mode there is no pending crown, so none are). Up to "
+         if params.sprt else "  training prompts are excluded from the gate draw. Up to ")
+        + f"{high} anchors come from records of at least `anchor_hi_p` ({show(params.anchor_hi_p)}), a share of",
         f"  `anchor_hi_share` ({show(params.anchor_hi_share)}); the rest from [`anchor_min_p`, `anchor_hi_p`); a short stratum is filled from the other.",
         "  Within a stratum the rank is sha256(\"<round_seed>|anchor|<task_id>\"), smallest first. The round seed is taken after",
         "  the round's batches are frozen. The `n_tasks` gate draw is unchanged; anchors are added at evenly spaced, seed-offset",
         "  positions, weight 1, and the round names them (`round.anchors`, `draw.anchor_ids`, rollout rows with `anchor: true`).",
-        "- Anchors never count toward delta, se, z, the cover/cap/full-draw checks, confirmation, the IRT update, rotation,",
+        ("- Anchors never count toward delta, se, z, the running score, the cover/cap/full-draw checks, the IRT update, rotation,"
+         if params.sprt else "- Anchors never count toward delta, se, z, the cover/cap/full-draw checks, confirmation, the IRT update, rotation,"),
         "  retirement or admission, and a retired anchor stays retired. The box scores the whole task list, so the KL sample",
         "  may include anchor rollouts (KL measures divergence from the head only). Per entry, the anchor delta, se and z use",
         "  the estimator above on the anchors scored by that entry (each weight 1). Veto (one-sided): an otherwise-eligible entry",
         f"  is not eligible when at least `anchor_min_scored` ({show(params.anchor_min_scored)}) anchors were scored, se > 0 and anchor z is",
-        f"  strictly below -`anchor_z_veto` (-{show(params.anchor_z_veto)}); the next-best eligible entry may win. With fewer anchors",
+        f"  strictly below -`anchor_z_veto` (-{show(params.anchor_z_veto)}); "
+        + ("in SPRT mode that is a gate failure: the entry is dropped, unpaid (section 6). With fewer anchors" if params.sprt else
+           "the next-best eligible entry may win. With fewer anchors"),
         "  scored the check is \"not evaluated\" and vetoes nothing.",
     ]
 
@@ -1935,12 +2387,18 @@ def _confirmation_record_lines(doc: Mapping[str, Any], params: Params) -> list[s
     return [
         "### Crown confirmation record",
         "",
-        "After-the-fact record: each applied crown, its original paired z and delta, and the fresh paired test in the next round",
-        "that decides payment. A crown is paid only if that test passes.",
+        *([f"History only: this record and its rule apply ONLY to crowns made before {SPRT_GO_LIVE} (SPRT go-live). Crowns since",
+           "then are paid immediately at the crown, with no next-round test (section 6 and `sprt` in mining.json). For those",
+           "earlier crowns: each applied crown, its original paired z and delta, and the fresh paired test in the next round",
+           "that decided payment; such a crown was paid only if that test passed."] if params.sprt else
+          ["After-the-fact record: each applied crown, its original paired z and delta, and the fresh paired test in the next round",
+           "that decides payment. A crown is paid only if that test passes."]),
         "Crowns before the confirmation rule are omitted. `pending` has no next-round test yet; `no_decision` means that test",
-        "could not run for an infrastructure reason, so it is unpaid and has null confirmation z/delta. Bands, cumulative rows",
-        "and the total rate include only completed paid/unpaid tests. A crown that is no longer in the current paid window still",
-        "has `paid=true`: this records the result of its test, not a separate or new payout rule.",
+        "could not run for an infrastructure reason and nothing was scored, so it is unpaid and has null confirmation z/delta.",
+        *([f"Such a crown can be re-armed for a later round, up to {REARM_MAX} times in total per crown; a re-armed crown shows as",
+           "`pending` again."] if params.merge_after_confirm else []),
+        "Bands, cumulative rows and the total rate include only completed paid/unpaid tests. A crown that is no longer in the",
+        "current paid window still has `paid=true`: this records the result of its test, not a separate or new payout rule.",
         "",
         *band_table(stats.get("bands") or []),
         "",
@@ -1951,7 +2409,9 @@ def _confirmation_record_lines(doc: Mapping[str, Any], params: Params) -> list[s
         f"Resolved tests: {total.get('n', 0)}; paid: {total.get('paid', 0)}; rate: {rate(total.get('rate'))}. "
         f"Pending: {total.get('pending', 0)}; no_decision: {total.get('no_decision', 0)}. "
         f"Lowest paid original z: {z(stats.get('lowest_paid_z'))}; highest unpaid original z: {z(stats.get('highest_unpaid_z'))}.",
-        *(["This record is descriptive, not a rule change. The crown bar is unchanged: strict "
+        *(["This record is descriptive, from the rule before the SPRT running score. The current rule is in section 6 and in "
+           "`sprt` of mining.json."] if params.sprt else
+          ["This record is descriptive, not a rule change. The crown bar is unchanged: strict "
            f"`z > {show(params.z_bar)}`."] if params.z_crown is None else
           [f"This record is descriptive, not a rule change. The crown bar is strict `z > {show(params.z_crown)}` (`z_crown`); "
            f"the confirmation bar is strict `z > {show(params.z_bar)}` (`z_bar`)."]),
@@ -1962,6 +2422,9 @@ def _confirmation_record_lines(doc: Mapping[str, Any], params: Params) -> list[s
                [(row["round_id"], row["uid"], z(row["z"]), delta(row["delta"]), row["status"], show(row["confirmed"]),
                  z(row["confirmation_z"]), delta(row["confirmation_delta"]), row["paid"]) for row in rows[:30]]),
         f"Machine-readable record: `{layout.CONFIRMATION_STATS}`; the same object is `confirmations` in mining.json.",
+        *(["In SPRT mode mining.json also has `confirmations_note` next to `confirmations`, saying that it is this history. The",
+           "machine-readable current rule is `contract.sprt`; `contract.crown_confirmation` is kept only as a retired marker",
+           f"(`enabled: false`, `retired: true`, `retired_at` {SPRT_GO_LIVE}, `replaced_by` `contract.sprt`)."] if params.sprt else []),
         "",
     ]
 
@@ -2022,12 +2485,13 @@ def _judging_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
             "- Estimator: d_t = LoRA pass rate - null M pass rate on task t. delta = sum(w_t * d_t) / sum(w_t), with the",
             "  published sampling weights w_t. se = sqrt(n / (n - 1) * sum((w_t * (d_t - delta))^2)) / sum(w_t). z = delta / se.",
         ]),
-        *_win_rule_lines(params),
+        *(mixture_rule_lines(params) if params.sprt_mixture else sprt_rule_lines(params) if params.sprt else _win_rule_lines(params)),
         *_anchor_lines(params),
+        *(["  With no crown, M stays and there is no new king."] if params.sprt else [
         "- The eligible LoRA with the highest delta wins. A tie goes to the miner that was earlier in the queue.",
         "  With no eligible LoRA, M stays and there is no king. There is no second confirmation round."
         if not params.confirm_next_round else
-        "  With no eligible LoRA, M stays and there is no new crown.",
+        "  With no eligible LoRA, M stays and there is no new crown."]),
         *([
             *([
                 "- Paired crown confirmation with merge after confirmation (`confirm_next_round`, `merge_after_confirm`): a winner of",
@@ -2050,8 +2514,13 @@ def _judging_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
                ". Exact ties and losses fail. SE and diagnostic z are published, but neither is a threshold."),
             "  Missing parent files or parent-scoring failures are unpaid",
             *([
-                "  no_decision, not confirmation and not a round failure. A failed or undecided crown is discarded and never touches the head;",
-                "  it is never re-tested. A confirmed crown's candidate becomes the head at its confirmation (head.json, mining.json head_chain).",
+                "  no_decision, not confirmation and not a round failure. A crown that fails its confirmation (a scored test that does not",
+                "  pass, or a `failed:` check) is discarded and never touches the head. When an infrastructure failure of the validator",
+                "  leaves the confirming round itself with no decision and no task scored, the crown is unpaid, re-armed and re-tested in",
+                f"  a following round, up to {REARM_MAX} times in total per crown. It is re-tested on the unchanged head only; if the head",
+                "  moved it is discarded. An undecided crown that is not re-armed, or is undecided after its last allowed retry, is",
+                "  discarded unpaid. The head never takes a crown until its confirmation passes; no_decision stays unpaid unless a later retry",
+                "  confirms. A confirmed crown's candidate becomes the head at its confirmation (head.json, mining.json head_chain).",
                 "  A crown that was folded into the head before this rule (a legacy pending crown) and then fails or has no decision is reverted:",
                 "  the head goes back to that crown's parent while the crown is still the head tip.",
                 "  The previous pending crown resolves first; then round r+1's own winner (z > z_crown against the unchanged head) becomes the",
@@ -2094,7 +2563,10 @@ def _judging_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         "",
         "## 7. Payout",
         "",
-        (f"- A king is a round winner that was applied. The window is the last {params.kings_window} distinct king UIDs. A UID that wins"
+        (f"- A king is a crowned entry (section 6), applied and paid in its crown round. The window is the last {params.kings_window}"
+         "  distinct king UIDs. Entries that carry, restart or are dropped are never paid."
+         if params.sprt else
+         f"- A king is a round winner that was applied. The window is the last {params.kings_window} distinct king UIDs. A UID that wins"
          "  again has one place in the window, with its newest win."
          if not params.confirm_next_round else
          f"- A king is a round winner that was applied and then confirmed in the next round. The window is the last {params.kings_window}"
@@ -2145,6 +2617,8 @@ def _judging_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         "  has `round_id`, `uid`, `hotkey`, `applied_at`, `z`, `delta`, `se`, `head`, `lora`, `batch_sha256`,",
         "  `batch_prompts`, `batch_rollouts`, `batch_format`, winner-only `train`, `batch_url`, and confirmation/paid",
         "  flags already in state. `batch_url` is the public `public/rounds/<round_id>/batch.json` object.",
+        *([f"  The confirmation flags come from the next-round confirmation rule, which applied only to crowns before {SPRT_GO_LIVE};",
+           "  a crown since then is paid at the crown (`contract.sprt`)."] if params.sprt else []),
         "  When readable and SHA-verified, optional best-effort fields are `group_count`, `boxed_frac` (exactly one final",
         "  balanced nonempty `\\boxed{}`), `output_chars_p50` (median Python character count, not tokens),",
         "  `prompt_sources` (per-prompt source-prefix counts including `unmapped`) and `prompt_band` (mapped prompt",
@@ -2227,14 +2701,26 @@ def _replicate_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         "  about 0.25 on 2000). Among N no-effect screens, expected best z is about 1.5, 2.0, 2.25, 2.4 and 2.5 for",
         "  N=10, 30, 50, 74 and 100. In mining.json `confirmations.rows`, 29 measured crowned candidates with initial",
         "  z>=1.5 had mean z about 1.9 and delta about +0.0205; next-round means were z about +0.23 and delta about",
+        *([
+        "  +0.0021 (crowns before the SPRT rule). These estimates move over time. Count every screen and re-screen",
+        "  finalists on fresh, screen-disjoint draws; judge them by the pooled delta and the summed running-score steps",
+        "  (`python -m sn120_v2.sprt step`), not by a z bar. For the draw recipe see " + REPLICATE_DRAW + ";",
+        "  for the estimator and shrinkage calculation see " + REPLICATE_Z + ".",
+        f"- **What to screen for.** {sprt_screen_target(params.sprt_config())}",
+        "- **Replicating a round that had a pending crown (before the SPRT rule) needs an extra draw step.** In SPRT mode",
+        "  no crown is pending, so `replicate` rebuilds the gate draw directly. For an older round: `replicate` rebuilds the",
+        "  exact gate draw only with no",
+        ] if params.sprt else [
         "  +0.0021. These estimates move over time. Count every screen, confirm finalists on fresh, screen-disjoint",
-        "  draws, and see REPLICATE.md sections 7-8 for the recipe, estimator and shrinkage calculation.",
+        "  draws. For the draw recipe see " + REPLICATE_DRAW + "; for the estimator and shrinkage calculation see",
+        "  " + REPLICATE_Z + ".",
         "- **A confirmation round needs an extra draw step.** `replicate` rebuilds the exact gate draw only with no",
+        ]),
         "  pending crown (`confirmation` absent or `excluded_training_prompts` 0). Otherwise the controller first",
         "  removes the pending crown's mapped training tasks from the sampling masses; replicate does not. Map the",
         "  public pending winner batch through every pool the draw can sample (the base math pool, every reserve pool and",
         "  archived reserve tasks), check the count against `confirmation.excluded_training_prompts`, remove those ids and",
-        "  call `irt.draw_from_masses`. REPLICATE.md section 7 has tested code: on r000221 it reproduces all 2000 gate tasks",
+        "  call `irt.draw_from_masses`. " + REPLICATE_DRAW + " has tested code: on r000221 it reproduces all 2000 gate tasks",
         "  in order with the same weights; without it, only 54 of the first 300 and 355 of 2000 tasks overlap (no",
         "  same-position matches in the first 300). Public `draw.task_ids` also interleaves `draw.anchor_ids`; filter those",
         "  ids out of gate comparisons. Confirmations resolved in r000225 and later exclude every mapped pool; earlier ones",
@@ -2245,14 +2731,23 @@ def _replicate_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         "  of sha256(\"<round_seed>|train\"), so the same batch trains to a different LoRA in another round. Tasks and",
         "  rollout seeds change too. Use weighted paired delta with `null_samples_per_task` null samples (sample 0",
         "  shares the LoRA seed), live params and `params_hash`, and `--round` for the mining.json head. Keep screens",
+        *([
+        "  disjoint from training prompts. Even a re-screened z=2 on 1200 tasks is noisy: the official running score adds",
+        f"  one clipped step per round on {params.n_tasks} fresh tasks and must reach {bound_name(params)} {after_rounds(params.sprt_min_rounds, True)}.",
+        ] if params.sprt else [
         "  disjoint from training prompts. Even confirmed z=2 on 1200 tasks is noisy: official z must exceed",
         f"  `z_crown` on {params.n_tasks} tasks and then pass next-round confirmation.",
+        ]),
         "- **The file check does NOT train and does NOT measure `kl_seq` or `kl_tok`; a passing file check is NOT a passing KL",
         "  gate.** Use `replicate run` above for the trained merged candidate and full live gate. The official floors",
         "  are `params.min_kl_seq` and `params.min_kl_tok`, not fixed numbers in the miner tool.",
-        "- **Training cost:** `max_train_token_steps = steps x tokens`, summed over kept training rows; minibatches do",
-        "  NOT multiply it. Worked example: cap 22,130,000 with steps=16 gives 1,383,125 tokens (integer floor). A bound's",
-        "  `decided` flag freezes the bound into `recipe_id`; you may still choose its value within the published range.",
+        *(["- **Training cost:** `max_train_token_steps = steps x tokens`, summed over kept training rows; minibatches do",
+           f"  NOT multiply it. Worked example: cap {params.max_train_token_steps:,} with steps={EXAMPLE_STEPS} gives"
+           f" {params.max_train_token_steps // EXAMPLE_STEPS:,} tokens (integer floor)."] if params.max_train_token_steps > 0 else
+          ["- **Training time:** there is no cost cap (`max_train_token_steps` is 0)."]),
+        *textwrap.wrap("  " + train_time_rule(params) + " A bound's `decided` flag freezes the bound into `recipe_id`; you may"
+                       " still choose its value within the published range.",
+                       width=118, subsequent_indent="  "),
         "- What differs from the box. The report of `run` names each difference under `differences`. Your install:",
         "  the list of the packages of the box, with their versions, is not published, so in practice your install has",
         "  another digest than the pinned one, and its versions of torch and vLLM can differ. The number of GPUs, when it is not",
@@ -2265,7 +2760,7 @@ def _replicate_lines(doc: Mapping[str, Any], params: Params) -> list[str]:
         "  and the trained values of the LoRA, and so `lora_hash`. These depend on the GPU type, on the package",
         "  versions and on the requests that a server computes together. Expect the same pass rate within the noise",
         "  of sampling, not the same text for the same seed. What a run repeats exactly: a no-pending-crown draw",
-        "  (with the exclusion in REPLICATE.md section 7 otherwise), each seed, the prompt and request settings, the",
+        "  (with the exclusion in " + REPLICATE_DRAW + " otherwise), each seed, the prompt and request settings, the",
         "  training rows with their advantages and tokens, the grade of a given text, and the decision for given",
         "  outcome strings.",
         "- What is verified. The box trains and scores its rounds on GPUs with the code that `run` calls. The tool",
@@ -2346,10 +2841,12 @@ def llms_text(doc: Mapping[str, Any]) -> str:
     """llms.txt from a mining.json document. Pure: the same document always gives the same text."""
     params, head = Params.from_dict(doc["params"]), HeadManifest.from_dict(doc["head"]).head
     loras = [(ref.lora_hash, ref.round_id, ref.miner_uid, ref.batch_sha256) for ref in head.loras]
-    numbers = [(f"`{f.name}`", getattr(params, f.name)) for f in dataclasses.fields(params)
-               if not f.name.startswith("_") and f.name != "recipe" and not (f.name in Params.LEFT_OUT_AT_DEFAULT and (f.name == "null_samples_per_task" or f.name == "min_kl_tok" or f.name.startswith("rotation_") or f.name == "confirm_next_round" or f.name == "merge_after_confirm" or f.name == "z_crown" or f.name in ("recite_max_share", "max_kl_tok")) and getattr(params, f.name) == f.default) and not (f.name.startswith("anchor_") and params.anchor_n == 0)]
+    numbers = [(f"`{name}`", value) for name, value in table_params(params)]
     url = doc["contract"]["public_url"]
-    if params.merge_after_confirm:
+    if params.sprt:
+        winner_action = (f"Each entry keeps a running score over the rounds it plays; it crowns at {bound_name(params)} after at least "
+                         f"{params.sprt_min_rounds} round{'s' if params.sprt_min_rounds != 1 else ''} and its LoRA is applied and paid at once. Others carry or are dropped.")
+    elif params.merge_after_confirm:
         winner_action = ("The winner becomes a pending crown and is not merged into the head until next round's fresh paired confirmation passes. "
                          "Only confirmed crowns are merged and paid.")
     elif params.confirm_next_round:
@@ -2373,6 +2870,10 @@ def llms_text(doc: Mapping[str, Any]) -> str:
         ] if params.null_samples_per_task is not None else [
             "round and a null copy of M are scored on the same public tasks with the same seeds. At most one LoRA wins,",
         ]),
+        f"and only if its evidence for better over the rounds it plays reaches the crown bound {params.sprt_config().crown_bound:.4f}."
+        if params.sprt_mixture else
+        f"and only if its running score over the rounds it plays reaches the upper bound A = {params.sprt_config().upper:.4f}."
+        if params.sprt else
         f"and only if it beats M by more than the tie tolerance" + (f" and has z strictly above {show(params.crown_bar)}." if params.crown_gate == "argmax_symmetric" and params.crown_bar > 0 else ".")
         if params.crown_gate == "argmax_symmetric" else
         f"and only if it beats M by more than {show(params.z_bar)} standard error.",
@@ -2417,6 +2918,9 @@ def llms_text(doc: Mapping[str, Any]) -> str:
         "Each value is pinned into a round when the round starts. The `train_seed_scope` formula is in section 2.",
         "The duplicate and null-update parameters are explained in `Duplicate and null batches` (section 5), and the",
         "machine-readable `contract.duplicate_policy` block repeats their thresholds and public evidence schema.",
+        *([f"The `sprt_*` rows are the {'is-better test' if params.sprt_mixture else 'SPRT running score'} (section 6). The ones at their default ({', '.join(f'`{name}`' for name in sprt_table_keys(params) if getattr(params, name) == Params.__dataclass_fields__[name].default)}) are left out of mining.json `params`, so that",
+           "`params_hash` stays the same; the `sprt` object of mining.json lists all of them. A row marked",
+           f"\"{NOT_USED_UNDER_SPRT}\" belongs to the rule before {SPRT_GO_LIVE} and does not decide a crown now."] if params.sprt else []),
         "",
         *table(("parameter", "value"), numbers),
         "",
@@ -2476,8 +2980,7 @@ def check_pair(mining: bytes, llms: bytes, live: Params | None = None, whole_tex
     if found is None or found.group(1) != doc["snapshot_digest"]:
         problems.append(f"llms.txt and mining.json are not a pair: llms.txt names snapshot {found and found.group(1)}, mining.json {doc['snapshot_digest']}")
     stated = stated_params(text)
-    values = {f.name: show(getattr(params, f.name)) for f in dataclasses.fields(params)
-              if not f.name.startswith("_") and f.name != "recipe" and not (f.name in Params.LEFT_OUT_AT_DEFAULT and (f.name == "null_samples_per_task" or f.name == "min_kl_tok" or f.name.startswith("rotation_") or f.name == "confirm_next_round" or f.name == "merge_after_confirm" or f.name == "z_crown" or f.name in ("recite_max_share", "max_kl_tok")) and getattr(params, f.name) == f.default) and not (f.name.startswith("anchor_") and params.anchor_n == 0)}
+    values = {name: show(value) for name, value in table_params(params, doc.get("sprt"))}
     for name in sorted(values.keys() | stated.keys()):
         if stated.get(name) != values.get(name):
             problems.append(f"`{name}`: llms.txt states {stated.get(name, 'no value')}, mining.json has {values.get(name, 'no such parameter')}")

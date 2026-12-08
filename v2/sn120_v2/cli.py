@@ -6,6 +6,9 @@
   run         the round loop
   status      read-only summary; with ``--stack`` also the count of queued files per verdict rule
   publish     read-only for the journal: write llms.txt and mining.json again
+  refresh-public-queue  read-only for the journal (never takes the lock): re-check waiting
+              files, including mid-round registrations still only on chain, and publish the
+              public queue; safe while a round is RUNNING
   checkpoint  read-only for the journal: with a stack that keeps the folded weight files on the box, upload the
               full files of the last folded head now and mark it as a checkpoint (``run`` can go on)
   round       print the summary of a closed round as a short text to paste
@@ -19,6 +22,9 @@
   release-seat  undo what a fault of the box did to seats: a held seat takes a turn again, and the count of
               failures of a seat is 0 again (stop ``run`` first: this command takes over the journal)
   front-seats  between rounds: send the waiting seats of the named hotkeys to the front and clear ``demoted``;
+              nothing is charged or counted. ``--dryrun`` shows the change and writes nothing (stop ``run`` first:
+              without ``--dryrun`` this command takes over the journal). Every reader of the journal needs this code
+  requeue-seats  between rounds: put named dropped seats back in registration order and clear their requeue ban;
               nothing is charged or counted. ``--dryrun`` shows the change and writes nothing (stop ``run`` first:
               without ``--dryrun`` this command takes over the journal). Every reader of the journal needs this code
   force-sync  for a chain sync that ``run`` refuses because more than a quarter of the seats would leave:
@@ -56,10 +62,10 @@ from .public import phase, public_text, round_text
 from .queue import BACK, FRONT, FrontMove, SyncPlan, plan_front, plan_sync, waiting, zone
 from .sim import SimWorld, sim_params
 from .dedup import dryrun
-from .state import SEATS_FRONTED, State, load, revert_refusal
+from .state import SEATS_FRONTED, SEATS_REQUEUED, State, load, revert_refusal
 from .stopafter import SAID, StopRequest, say, stamp
 from .store import publish_head, timed, verify_files
-from .types import ChainSnapshot, V1Import, Verdict
+from .types import ChainSnapshot, QueueEntry, Registration, V1Import, Verdict
 
 
 HEAD_LOST_EXIT = 75  # ``run`` stopped because the local head did not read back as folded. The run loop takes every code but 0, 2, 130 and 143 as a crash, and starts ``run`` again
@@ -342,6 +348,49 @@ def cmd_publish(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_refresh_public_queue(args: argparse.Namespace) -> int:
+    """Rebuild the public queue from a lock-free journal load and publish it.
+
+    Safe while ``run`` holds the journal. Mid-round chain registrations are
+    previewed in memory only; the journal is not synced here.
+    """
+    from .irt import IRTSampler
+    from .queue_refresh import cache_path, load_journal, refresh, run_verdicts_path
+
+    context, stack = open_stack(args, "refresh-public-queue")
+    if stack.publisher is None or stack.admission is None:
+        raise ConfigError("this stack has no publisher or admission")
+    params = context.params
+
+    def once() -> dict:
+        current = load_journal(context.state_dir)
+        current_params = current.params or params
+        current_chain = stack.chain() if stack.chain is not None else None
+        current_irt = stack.sampler.public_snapshot() if isinstance(getattr(stack, "sampler", None), IRTSampler) else None
+        report = refresh(
+            state=current, params=current_params, admission=stack.admission, now=now(),
+            chain=current_chain, head=stack.head, publisher=stack.publisher,
+            cache=cache_path(context.state_dir), irt_snapshot=current_irt, publish=True,
+            run_verdicts=run_verdicts_path(context.state_dir),
+        )
+        shown = {key: report[key] for key in (
+            "published", "phase", "round_id", "files_checked_at", "length", "valid_files", "preview_added"
+        )}
+        print(json.dumps(shown, indent=2), flush=True)
+        return shown
+
+    if getattr(args, "loop", False):
+        interval = float(args.interval)
+        while True:
+            try:
+                once()
+            except Exception as exc:  # a single failed pass must not stop the sidecar
+                print(f"refresh-public-queue: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+            time.sleep(interval)
+    once()
+    return 0
+
+
 def resolve_head(state: State, given: str) -> str:
     """A head version id from its full 64-hex form or a unique prefix of at least 12 hex characters."""
     given = given.strip().lower()
@@ -384,6 +433,43 @@ def cmd_revert_head(args: argparse.Namespace) -> int:
         manifest = controller.revert_head(target, args.reason, now())
         report["head_version_id"] = manifest.head.version_id
         report["store_pointer"] = (stack.store.exists(layout.CURRENT) and stack.store.get(layout.CURRENT) == manifest.to_json())
+    print(json.dumps(report, indent=2))
+    return 0
+
+
+def cmd_rearm_confirmation(args: argparse.Namespace) -> int:
+    """Operator: put back the deferred crown that a no_decision confirmation dropped. Idle only; nothing is paid here."""
+    from .state import rearm_batch_refusal, rearm_refusal
+
+    if not args.reason.strip():
+        raise V2Error("--reason must not be empty")
+    state, _, stack = read_state(args, "rearm-confirmation")  # the dry run and refusals never take over the journal
+    refusal = rearm_refusal(state, args.round)
+    record = next((record for record in reversed(state.rounds) if record.round_id == args.round), None)
+    pending = record.parent.pending if record is not None and record.parent is not None else None
+    batch = rearm_batch_refusal(stack.store, pending) if stack is not None and pending is not None else None
+    report: dict[str, Any] = {
+        "dry_run": bool(args.dry_run),
+        "confirmation_round_id": args.round,
+        "accepted": not refusal and not batch,
+        "refusal": refusal or batch or "",
+        "crown_round_id": pending.crown_round_id if pending is not None else None,
+        "new_version_id": pending.new_version_id[:12] if pending is not None else None,
+        "batch_sha256_check": None if batch is None else ("ok" if not batch else "failed"),
+        "head_version_id": state.head.version_id,
+    }
+    if args.dry_run:
+        print(json.dumps(report, indent=2))
+        return 0
+    if refusal:
+        raise V2Error(refusal)
+    controller, stack = open_controller(args, "rearm-confirmation")
+    rearmed = controller.rearm_confirmation(args.round, args.reason, now())
+    state = controller.state
+    report |= {"accepted": True, "refusal": "", "batch_sha256_check": "ok", "phase": phase(state),
+               "pending_king": {"crown_round_id": rearmed.crown_round_id, "new_version_id": rearmed.new_version_id[:12],
+                                "parent_version_id": rearmed.parent_version_id[:12]},
+               "head_version_id": state.head.version_id}
     print(json.dumps(report, indent=2))
     return 0
 
@@ -598,6 +684,86 @@ def _changes(plan: SyncPlan) -> tuple[list[tuple[int, int]], list[tuple[int, int
     return list(plan.removed), [reg.key for reg in plan.added], [(*reg.key, reg.hotkey) for reg in plan.rehotkeyed]
 
 
+
+def requeue_report(state: State, regs: list[Registration]) -> dict[str, Any]:
+    """What ``requeue-seats`` changes in this state. Refused when a round is open or a seat cannot come back."""
+    if state.round is not None:
+        raise V2Error(f"nothing was changed: round {state.round.round_id} is open (phase {phase(state)}). The command runs only between rounds, in phase IDLE")
+    if not regs:
+        raise V2Error("nothing was changed: --seats names no registrations")
+    seen: set[tuple[int, int]] = set()
+    seats = []
+    preview = dict(state.queue)
+    for reg in regs:
+        key = reg.key
+        if key in seen:
+            raise V2Error(f"nothing was changed: seat {key} is named twice")
+        seen.add(key)
+        if key not in state.served_regs:
+            raise V2Error(f"nothing was changed: seat {key} was not served (it is not a dropped seat that can come back)")
+        if key in state.queue:
+            raise V2Error(f"nothing was changed: seat {key} is already in the queue")
+        dropped = [row for row in state.queue_dropped if row.get("uid") == reg.uid and row.get("registration_block") == key[1]]
+        if not dropped:
+            raise V2Error(f"nothing was changed: seat {key} has no drop history")
+        if any(row.get("hotkey") != reg.hotkey for row in dropped):
+            raise V2Error(f"nothing was changed: seat {key} does not match its drop history")
+        preview[key] = QueueEntry(reg, front=False, demoted=False)
+        seats.append({
+            "uid": reg.uid,
+            "hotkey": reg.hotkey,
+            "registration_block": reg.registration_block,
+            "registered_at": reg.registered_at,
+            "position_after": None,
+        })
+    order = waiting(preview)
+    after = {seat.reg.key: place for place, seat in enumerate(order)}
+    for row in seats:
+        row["position_after"] = after[(row["uid"], row["registration_block"])]
+    return {
+        "seats": seats,
+        "seats_to_change": len(seats),
+        "queue_length_after": len(preview),
+        "order_after": [seat.reg.uid for seat in order],
+        "charged": 0,
+    }
+
+
+def cmd_requeue_seats(args: argparse.Namespace) -> int:
+    """Put dropped seats back in registration order and clear their requeue ban. All or nothing, and only between rounds."""
+    reason = args.reason.strip()
+    if not reason:
+        raise V2Error("nothing was changed: --reason is empty")
+    try:
+        payload = json.loads(Path(args.seats).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise V2Error(f"cannot read --seats file {args.seats}: {exc}") from exc
+    if not isinstance(payload, list) or not payload or not all(isinstance(row, dict) for row in payload):
+        raise V2Error("--seats must be a JSON array of registration objects")
+    regs = [Registration.from_dict(row) for row in payload]
+    state, _, _ = read_state(args, "requeue-seats")  # the journal copy in the store; this takes over nothing
+    report = {"dry_run": args.dry_run, "written": False, "reason": reason} | requeue_report(state, regs)
+    if args.dry_run:
+        print(json.dumps(report, indent=2))
+        print("dry run: nothing was written, to the journal or to the store. The same command without --dryrun writes exactly this.", file=sys.stderr)
+        print(
+            f"BEFORE the real run: every host that reads the journal must be on this commit. On AffineValidator the weights writer and the links job read it. "
+            f"A checkout that does not know the record kind {SEATS_REQUEUED!r} refuses the whole journal. AFTER the real run no host can go back to an older commit.",
+            file=sys.stderr,
+        )
+        return 0
+    controller, _ = open_controller(args, "requeue-seats")
+    again = requeue_report(controller.state, regs)
+    if again != {key: report[key] for key in again}:
+        raise V2Error("nothing was changed: the journal moved between the read and the takeover. Run the command again")
+    controller.requeue_seats(regs, reason, now())
+    replayed = load(Path(args.state_dir) / JOURNAL_FILE)
+    report |= {"written": True, "journal_record": controller.state.last_seq, "replay_matches": replayed.queue == controller.state.queue}
+    print(json.dumps(report, indent=2))
+    print(f"written: journal record {controller.state.last_seq} ({SEATS_REQUEUED}). No host can go back to a commit that does not know this record kind.", file=sys.stderr)
+    return 0 if report["replay_matches"] else 1
+
+
 def cmd_force_sync(args: argparse.Namespace) -> int:
     """Apply once a chain sync that ``run`` refuses. ``run`` itself never forces a sync.
 
@@ -699,6 +865,9 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--idle-sleep", type=float, default=30.0, help="seconds between polls when nothing is ready")
     command("status", cmd_status, stack=False)
     command("publish", cmd_publish, stack=True)
+    refresh = command("refresh-public-queue", cmd_refresh_public_queue, stack=True)
+    refresh.add_argument("--loop", action="store_true", help="keep running: check again every --interval seconds (build the stack once)")
+    refresh.add_argument("--interval", type=float, default=300, help="seconds between checks with --loop (default 300)")
     command("checkpoint", cmd_checkpoint, stack=True)
     one = command("round", cmd_round, stack=True)
     one.add_argument("--round", help="round id, such as r000001 (default: the last closed round)")
@@ -720,10 +889,18 @@ def main(argv: list[str] | None = None) -> int:
     front.add_argument("--hotkey", action="append", required=True, help="the hotkey (SS58 address) of a waiting seat; give the flag again for more hotkeys")
     front.add_argument("--reason", required=True, help="why these seats go to the front; the journal record keeps this text")
     front.add_argument("--dryrun", "--dry-run", dest="dry_run", action="store_true", help="print what would change; write nothing")
+    requeue = command("requeue-seats", cmd_requeue_seats, stack=True)
+    requeue.add_argument("--seats", required=True, help="JSON file: an array of registration objects (uid, hotkey, registration_block, registered_at)")
+    requeue.add_argument("--reason", required=True, help="why these seats come back; the journal record keeps this text")
+    requeue.add_argument("--dryrun", "--dry-run", dest="dry_run", action="store_true", help="print what would change; write nothing")
     back = command("revert-head", cmd_revert_head, stack=True)
     back.add_argument("--to", required=True, help="version id of a folded ancestor head (64 hex, or a unique prefix of at least 12)")
     back.add_argument("--reason", required=True, help="why the head goes back; the journal record and the head chain keep this text")
     back.add_argument("--dry-run", "--dryrun", dest="dry_run", action="store_true", help="print what would change; write nothing")
+    rearm = command("rearm-confirmation", cmd_rearm_confirmation, stack=True)
+    rearm.add_argument("--round", required=True, help="the closed round whose confirmation of a deferred crown was a no_decision")
+    rearm.add_argument("--reason", required=True, help="why the crown is re-armed; the journal record keeps this text")
+    rearm.add_argument("--dry-run", "--dryrun", dest="dry_run", action="store_true", help="print whether it would be accepted; write nothing")
     retag = command("retag-irt", cmd_retag_irt, stack=True)
     retag.add_argument("--to", required=True, help="known head version id (64 hex, or a unique prefix of at least 12)")
     retag.add_argument("--dry-run", "--dryrun", dest="dry_run", action="store_true", help="print current and target IRT tags and the would-be snapshot id; write nothing")

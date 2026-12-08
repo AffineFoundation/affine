@@ -2,9 +2,11 @@
 
 A seat is one paid registration. Turn order has three zones:
 
-  front   seats sent back, not charged: no_decision (our failure), not_trained or not_scored (the round's time ended)
+  front   seats sent back, not charged: no_decision (our failure), not_trained or not_scored (the round's time ended);
+          a timed_out seat is charged and does not come back
   normal  everyone else
-  back    seats moved back because they had no valid file for too long
+  back    seats moved back because their file stayed missing or not valid for too long;
+          at a round open, a seat at the back with a valid file returns to normal
 
 Inside each zone the order is registration block, then UID. So seats that
 return to the front keep their original order.
@@ -13,9 +15,10 @@ return to the front keep their original order.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import Callable, Iterable, Mapping
+from typing import Callable, Collection, Iterable, Mapping
 
 from .errors import InfraError, V2Error
+from .judged_valid import once_valid
 from .types import ChainSnapshot, Entry, FrozenBatch, QueueEntry, Registration, Verdict
 
 RegKey = tuple[int, int]
@@ -46,6 +49,7 @@ class Selection:
 
     entries: tuple[Entry, ...]  # admitted seats, in turn order
     skipped: tuple[RegKey, ...]  # seats passed over with no valid file: not charged, place kept
+    dropped: tuple[tuple[RegKey, str], ...] = ()  # definitive refusal, in walk order
 
 
 def select_round(
@@ -53,16 +57,29 @@ def select_round(
     verdicts: Mapping[str, Verdict],
     freeze: Callable[[Registration], FrozenBatch | None],
     cap: int,
+    *,
+    skip_hotkeys: Collection[str] = (),
+    first_pos: int = 0,
+    drop_at_turn: bool = False,
+    missing: Collection[str] = frozenset(),
+    final: Collection[str] = frozenset(),
+    judged_valid: Collection[tuple[str, str]] | None = None,
+    params_hash: str = "",
+    refused: Callable[[RegKey], bool] = lambda key: False,
 ) -> Selection:
     """Walk the queue and admit up to ``cap`` seats that have a valid frozen file.
 
     A seat with no valid file is skipped. A held seat is passed over. Each
     hotkey gets one entry per round: a second seat of the same hotkey waits
     for a later round.
+
+    SPRT: carried entries take the first seats. ``first_pos`` is the number of those seats (queue
+    positions start after them) and ``skip_hotkeys`` their hotkeys, which get no queue seat in the same round.
     """
     entries: list[Entry] = []
     skipped: list[RegKey] = []
-    hotkeys: set[str] = set()
+    dropped: list[tuple[RegKey, str]] = []
+    hotkeys: set[str] = set(skip_hotkeys)
     for seat in waiting(queue):
         if len(entries) >= cap:
             break
@@ -72,11 +89,52 @@ def select_round(
         verdict = verdicts.get(reg.hotkey)
         batch = freeze(reg) if verdict is not None and verdict.valid else None
         if batch is None:
-            skipped.append(reg.key)
+            reason = invalid_reason(reg.hotkey, verdict, missing=missing, final=final,
+                                    judged_valid=judged_valid, params_hash=params_hash) if drop_at_turn else None
+            if drop_at_turn and refused(reg.key):
+                reason = "batch refused at its turn"
+            if reason is None:
+                skipped.append(reg.key)
+            else:
+                dropped.append((reg.key, reason))
             continue
-        entries.append(Entry(queue_pos=len(entries), reg=reg, batch=batch))
+        entries.append(Entry(queue_pos=first_pos + len(entries), reg=reg, batch=batch))
         hotkeys.add(reg.hotkey)
-    return Selection(tuple(entries), tuple(skipped))
+    return Selection(tuple(entries), tuple(skipped), tuple(dropped))
+
+
+def invalid_reason(hotkey: str, verdict: Verdict | None, *, missing: Collection[str], final: Collection[str],
+                   judged_valid: Collection[tuple[str, str]] | None, params_hash: str, cleanup: bool = False) -> str | None:
+    """Only store-proven absence or a final not-valid verdict of a never-valid sha drops a seat.
+
+    A drop of a present file needs a final not-valid verdict from this check (the
+    caller supplies the current ``params_hash`` and the verdicts of that check).
+    A sha once judged valid under any parameters hash is kept: a later hash or a
+    flaking official grade must not turn that file into a drop. Unknown evidence
+    and an unreadable ledger keep the seat's place. ``params_hash`` is accepted so
+    call sites stay explicit about the current check; once-valid is not keyed by it.
+    """
+    del params_hash
+    if verdict is None:
+        if hotkey in missing:
+            return "cleanup at the switch: no batch file" if cleanup else "no batch file at its turn"
+    elif not verdict.valid and hotkey in final and judged_valid is not None and not once_valid(verdict.batch_sha256, judged_valid):
+        return "cleanup at the switch: batch not valid" if cleanup else "batch not valid at its turn"
+    return None
+
+
+def cleanup_drops(queue: Queue, verdicts: Mapping[str, Verdict], *, missing: Collection[str], final: Collection[str],
+                  judged_valid: Collection[tuple[str, str]] | None, params_hash: str) -> list[tuple[RegKey, str]]:
+    """The one switch cleanup: unheld waiting seats proven absent or not valid, in turn order, with no age cut."""
+    out = []
+    for seat in waiting(queue):
+        if seat.held:
+            continue
+        reason = invalid_reason(seat.reg.hotkey, verdicts.get(seat.reg.hotkey), missing=missing, final=final,
+                                judged_valid=judged_valid, params_hash=params_hash, cleanup=True)
+        if reason is not None:
+            out.append((seat.reg.key, reason))
+    return out
 
 
 def split_among_boxes(entries: tuple[Entry, ...], boxes: int) -> list[tuple[Entry, ...]]:
@@ -98,10 +156,24 @@ def squat_trim(
     turns_last_day: int,
     min_wait_s: int,
     age_factor: float,
+    *,
+    missing: Collection[str] = frozenset(),
+    final: Collection[str] = frozenset(),
+    judged_valid: Collection[tuple[str, str]] | None = None,
+    params_hash: str = "",
 ) -> list[RegKey]:
-    """Normal seats with no valid file and an age strictly over ``age_factor * min_wait_s``.
+    """Normal seats with an age strictly over ``age_factor * min_wait_s`` whose file is proven absent or stays not valid.
 
-    With no turns in the last day the wait is unknown, so no seat is moved.
+    An aged normal seat moves to the back only when:
+
+    * its hotkey is in ``missing``: the store said there is no object at this check, and the check gave no verdict; or
+    * its verdict is not valid, the verdict is final (its hotkey is in ``final``: not a held transient fault, not a
+      count short of the fault tries), and ``batch_sha256`` was never judged valid under any parameters hash.
+
+    ``judged_valid`` is the set of (sha, params_hash) pairs once judged valid; a sha present under any hash is
+    enough. None means the ledger could not be read, and then no not-valid verdict moves a seat. A seat with no
+    verdict that is not proven missing never moves. With no turns in the last day the wait is unknown, so no seat
+    is moved.
     """
     if turns_last_day <= 0:
         return []
@@ -109,12 +181,31 @@ def squat_trim(
     for seat in waiting(queue):
         if zone(seat) != NORMAL:
             continue
-        verdict = verdicts.get(seat.reg.hotkey)
-        has_file = verdict is not None and verdict.valid
         age = now - seat.reg.registered_at
-        if not has_file and seat.reg.registered_at > 0 and age > age_factor * min_wait_s:
+        if seat.reg.registered_at <= 0 or not age > age_factor * min_wait_s:
+            continue
+        hotkey = seat.reg.hotkey
+        verdict = verdicts.get(hotkey)
+        if verdict is None:
+            demote = hotkey in missing
+        elif verdict.valid:
+            demote = False
+        else:
+            demote = hotkey in final and judged_valid is not None and not once_valid(verdict.batch_sha256, judged_valid)
+        if demote:
             moved.append(seat.reg.key)
     return moved
+
+
+def restore_valid(queue: Queue, verdicts: Mapping[str, Verdict]) -> list[RegKey]:
+    """Waiting seats at the back (demoted, not at the front) whose file is valid at this check, in turn order.
+
+    They return to the normal zone, where the turn order puts them by registration block, then UID.
+    """
+    return [
+        seat.reg.key for seat in waiting(queue)
+        if seat.demoted and not seat.front and (verdict := verdicts.get(seat.reg.hotkey)) is not None and verdict.valid
+    ]
 
 
 @dataclass(frozen=True)

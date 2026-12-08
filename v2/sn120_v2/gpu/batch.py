@@ -10,7 +10,7 @@ from __future__ import annotations
 import math
 from typing import Any, Sequence
 
-from ..errors import BatchRejected
+from ..errors import BatchRejected, InfraError
 
 END_OF_TURN = "<|im_end|>"  # the token that ends an assistant turn
 CONTROL_TOKENS = ("<|im_start|>", END_OF_TURN, "<|endoftext|>")
@@ -125,3 +125,49 @@ def derail_keep(logps: Sequence[float], window: int, threshold: float, tail: int
         if total / window < threshold:
             return min(len(logps), last + tail + 1)
     return len(logps)
+
+
+def shaped_reward(reward: float, length: int, length_penalty: float, target_len: int) -> float:
+    """Length shaping of one GRPO reward, in training only: reward - length_penalty * max(0, L - target_len) / target_len."""
+    return reward - length_penalty * max(0, length - target_len) / target_len
+
+
+def shaped_advantages(prompts: Sequence[str], rewards: Sequence[float], lengths: Sequence[int], group_size: int, length_penalty: float, target_len: int) -> list[float]:
+    """Advantages of GRPO rollouts in file order, from length-shaped rewards.
+
+    The rollouts of one prompt are consecutive in file order (admission
+    rejects a repeated prompt), and ``advantages`` cuts them into groups by the
+    same ``group_size`` rule as ``training_rows``. ``lengths`` are the output
+    tokens of each rollout as tokenized for training, before any training cut.
+    """
+    out: list[float] = []
+    start = 0
+    while start < len(prompts):
+        end = start
+        while end < len(prompts) and prompts[end] == prompts[start]:
+            end += 1
+        shaped = [shaped_reward(rewards[i], lengths[i], length_penalty, target_len) for i in range(start, end)]
+        out.extend(advantages(shaped, group_size))
+        start = end
+    return out
+
+
+def shape(rows: Sequence[dict], outputs: Sequence[Sequence[int]], recipe) -> list[float]:
+    """Advantages of every job row, GRPO ones from length-shaped rewards; an SFT row keeps its own (0).
+
+    L is the count of output tokens as tokenized for training, before any
+    training cut, so a dropped or cut row still counts in its group. The
+    official advantages are rebuilt from the official rewards with the same
+    grouping first: a job whose rows do not follow that grouping stops here
+    instead of training on wrong groups.
+    """
+    grpo = [i for i, row in enumerate(rows) if row.get("kind", "grpo") == "grpo"]
+    prompts, rewards = [rows[i]["prompt"] for i in grpo], [rows[i]["reward"] for i in grpo]
+    official = shaped_advantages(prompts, rewards, [0] * len(grpo), recipe.group_size, 0.0, 1)
+    if official != [rows[i]["advantage"] for i in grpo]:
+        raise InfraError("the GRPO rows of the job do not follow their prompt groups: length shaping cannot regroup them")
+    shaped = shaped_advantages(prompts, rewards, [len(outputs[i]) for i in grpo], recipe.group_size, recipe.length_penalty, recipe.target_len)
+    out = [row["advantage"] for row in rows]
+    for i, value in zip(grpo, shaped):
+        out[i] = value
+    return out

@@ -15,9 +15,12 @@ Rules it keeps:
   LoRA seeds; additional king-only samples use their own seeds.
 * The round's time limit is hard. It cuts every look, the first one too:
   - Training has its own time, ``train_time_budget_s`` from the lease. At its
-    end no new training starts and every job that still runs is stopped. Such
-    a batch is ``not_trained``: not charged, first in the next round, and no
-    failure is counted for its seat. So the scoring always starts on time.
+    end no new training starts and every job that still runs is stopped, so
+    the scoring always starts on time. A batch that had the whole time in its
+    first try and was still training is ``timed_out``: charged, it cannot win
+    and is not paid. A batch that the box gave less time (a late start, or a
+    try after a failed one) is ``not_trained``: not charged, first in the next
+    round, and no failure is counted for its seat.
   - Past the limit the box starts no new chunk of tasks, and a chunk that
     still runs is not used. What is scored by then is the whole test.
   - A LoRA with fewer scored tasks than the first look at the limit is
@@ -42,9 +45,9 @@ from .types import (
     NOT_SCORED,
     NOT_TRAINED,
     NULL_MODEL,
-    OUT_OF_TIME,
     SCORED,
     SKIP,
+    TIMED_OUT,
     BoxResult,
     Entry,
     EntryResult,
@@ -186,13 +189,18 @@ class LocalRunner:
                 return EntryResult(entry.queue_pos, SKIP, reason=f"batch rejected at train time: {exc}", attempts=attempt)
             except InfraError as exc:
                 reason = str(exc)
-            if self.clock() >= train_end and whole_time and attempt == 1:
-                # Admission's cost cap says that a valid batch fits. This one had the whole time in one try and did not
-                # finish: a fault of ours, counted for the seat. After a try that failed, the box took part of the time
-                # from the batch: then it is not_trained, and nothing is counted.
-                reason = f"{OUT_OF_TIME} ({ticket.params.train_time_budget_s} s) and did not finish"
-                return EntryResult(entry.queue_pos, NO_DECISION, reason=reason, attempts=attempt)
-            if self.clock() >= train_end:
+            # The time the try ended. The trainer gives the same error for a job that the end of the training time
+            # stopped and for a job that died on its own. The box stops jobs only at or after ``train_end``, so a try
+            # that ended before it died on its own: an infrastructure failure, tried again. One that ended at or
+            # after it was still training when the time ended.
+            ended = self.clock()
+            if ended >= train_end and whole_time and attempt == 1:
+                # The batch had the whole training time in one try and was still training at its end: the miner's
+                # fault. Charged, cannot win, not paid. After a try that failed, the box took part of the time from
+                # the batch: then it is not_trained, and nothing is counted.
+                reason = f"the batch had the whole training time ({ticket.params.train_time_budget_s} s from the lease) and was still training at its end"
+                return EntryResult(entry.queue_pos, TIMED_OUT, reason=reason, attempts=attempt)
+            if ended >= train_end:
                 return EntryResult(entry.queue_pos, NOT_TRAINED, reason="the training time of the round ended while this batch trained", attempts=attempt)
         # A training job that failed is not counted for the seat (EntryResult.counted_for_seat): the cause can be the box.
         return EntryResult(entry.queue_pos, NO_DECISION, reason=f"training failed {self.attempts} times: {reason}", attempts=self.attempts)

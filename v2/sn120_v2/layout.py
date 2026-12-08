@@ -61,6 +61,11 @@ def frozen_batch(round_id: str, hotkey: str) -> str:
     return f"private/rounds/{_part(round_id)}/batches/{_part(hotkey)}.json"
 
 
+def carried_batch(first_round_id: str, hotkey: str) -> str:
+    """SPRT running score: the private pinned copy of a carried entry's frozen batch. Never under public/."""
+    return f"private/sprt/{_part(first_round_id)}/{_part(hotkey)}.json"
+
+
 def ticket(round_id: str, lease_id: str) -> str:
     return f"private/rounds/{_part(round_id)}/{_part(lease_id)}/ticket.json"
 
@@ -223,6 +228,10 @@ def reserve_shard(name: str, sha256: str) -> str:
 
 
 DEDUP_FIRST_SEEN = "private/dedup/first_seen.json"
+
+# Private, only appended: {params_hash: {batch_sha256: unix time of the first valid verdict}}. The squat rule never
+# moves a seat back for a not-valid verdict on a pair that was once judged valid.
+QUEUE_JUDGED_VALID = "private/queue/judged_valid.json"
 
 
 def dedup_rollout_hashes(batch_sha256: str) -> str:
