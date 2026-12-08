@@ -1,0 +1,127 @@
+"""Offline tests for the head-keyed liquid network king evidence lifecycle."""
+from __future__ import annotations
+
+import dataclasses
+
+import pytest
+
+from sn120_v2.canonical import digest
+from sn120_v2.errors import ConfigError
+from sn120_v2.liquid.netpool import HeadPoolPaths, NetworkKingPool, require_own_king
+from sn120_v2.liquid.pooled import PoolIdentity, PoolSample, PoolSnapshot
+
+HEAD = "a" * 64
+NEW_HEAD = "c" * 64
+IDENTITY = PoolIdentity(HEAD, digest({"sampling": "synthetic"}), "vllm-test", "image-test", "b" * 64)
+TASKS = ("synthetic-0", "synthetic-1")
+
+
+def row(task="synthetic-0", reward=0.5, *, pod="pod-a", runner="runner-a", source="local", identity=IDENTITY, **changes):
+    values = dict(task_id=task, sample_idx=0, reward=reward, token_count=12, capped=False,
+                  head_hash=identity.head_hash, sampling_params_digest=identity.sampling_params_digest,
+                  vllm_version=identity.vllm_version, image_digest=identity.image_digest,
+                  pod_id=pod, runner_id=runner, weights_sha256=identity.weights_sha256, source=source)
+    values.update(changes)
+    return PoolSample(**values)
+
+
+def rows_for(runner, pod, reward=0.5, *, identity=IDENTITY):
+    return [row(task, reward, runner=runner, pod=pod, identity=identity) for task in TASKS]
+
+
+def test_confirmed_head_change_drops_old_rows_and_requires_new_head_samples(tmp_path):
+    pool = NetworkKingPool(tmp_path, IDENTITY)
+    snapshot = pool.publish(rows_for("runner-a", "pod-a"), pod_id="pod-a", runner_id="runner-a")
+    assert snapshot.rows
+    assert pool.evidence(TASKS, ("runner-a",)).rows == snapshot.rows
+
+    new_identity = dataclasses.replace(IDENTITY, head_hash=NEW_HEAD)
+    replacement = pool.confirm_head(new_identity)
+    assert replacement.paths == HeadPoolPaths.under(tmp_path, NEW_HEAD)
+    assert replacement.paths != pool.paths
+    assert replacement.head_hash == NEW_HEAD
+    assert PoolSnapshot.from_json(replacement.paths.snapshot.read_bytes()).rows == ()
+    with pytest.raises(ConfigError, match="own-king"):
+        replacement.evidence(TASKS, ("runner-a",))
+
+    # Old measurements are not accepted as fresh-head evidence.
+    rejected = replacement.publish(rows_for("runner-a", "pod-a"), pod_id="pod-a", runner_id="runner-a")
+    assert rejected.rows == ()
+    assert rejected.metadata["rejected_by_reason"]["head_hash"] == len(TASKS)
+    fresh = replacement.publish(rows_for("runner-a", "pod-a", identity=new_identity),
+                                pod_id="pod-a", runner_id="runner-a")
+    assert len(fresh.rows) == len(TASKS)
+    assert all(item.head_hash == NEW_HEAD for item in fresh.rows)
+    assert pool.paths.snapshot.exists()  # The coordinator chooses old-head retention separately.
+
+
+def test_same_head_publication_preserves_existing_samples(tmp_path):
+    pool = NetworkKingPool(tmp_path, IDENTITY)
+    pool.publish([row(TASKS[0])], pod_id="pod-a", runner_id="runner-a")
+    snapshot = pool.publish([row(TASKS[1])], pod_id="pod-a", runner_id="runner-a")
+    assert {item.task_id for item in snapshot.rows} == set(TASKS)
+    evidence = pool.evidence(TASKS, ("runner-a",))
+    assert evidence.rows == snapshot.rows
+    with pytest.raises(ConfigError, match="different head"):
+        pool.confirm_head(IDENTITY)
+
+
+def test_fresh_head_reseed_requires_confirmation_and_applies_winner_curse_correction(tmp_path):
+    old = NetworkKingPool(tmp_path, IDENTITY)
+    old.publish(rows_for("runner-a", "pod-a"), pod_id="pod-a", runner_id="runner-a")
+    new_identity = dataclasses.replace(IDENTITY, head_hash=NEW_HEAD)
+    crown = [row(task, reward, source="crown", identity=new_identity)
+             for task, reward in zip(TASKS, (0.78, 0.92))]
+    confirmation = [row(task, reward, source="confirmation", identity=new_identity)
+                    for task, reward in zip(TASKS, (0.60, 0.70))]
+
+    held = old.confirm_head(new_identity, crown=crown)
+    assert held.store.directory != old.store.directory
+    held_snapshot, _ = held.load()
+    assert held_snapshot.rows == ()
+    assert held_snapshot.metadata["rejected"]["crown_held_until_confirmation"] == 2
+
+    seeded = old.confirm_head(new_identity, crown=crown, confirmation=confirmation)
+    admitted = seeded.load()[0].rows
+    corrected = tuple(item for item in admitted if item.source == "crown")
+    assert tuple(item for item in admitted if item.source == "confirmation") == tuple(confirmation)
+    assert len(corrected) == len(TASKS)
+    raw_snapshot, _ = seeded.load()
+    assert raw_snapshot.metadata["b"] == pytest.approx(0.20)
+    assert raw_snapshot.metadata["se_b"] == pytest.approx(0.02)
+    assert raw_snapshot.metadata["b_hat"] == pytest.approx(0.20 * 0.04 / 0.0404)
+    assert raw_snapshot.metadata["lambda"] == 0.5
+    assert all(item.weight == 0.5 and item.bias_correction == pytest.approx(raw_snapshot.metadata["b_hat"])
+               for item in corrected)
+
+
+def test_three_se_exclusion_applies_to_snapshot_and_evidence(tmp_path):
+    pool = NetworkKingPool(tmp_path, IDENTITY)
+    tasks = tuple(f"synthetic-{index}" for index in range(8))
+    for pod in ("good-a", "good-b"):
+        measurements = [row(task, 0.45 if index % 2 else 0.55, pod=pod, runner=pod)
+                        for index, task in enumerate(tasks)]
+        pool.publish(measurements, pod_id=pod, runner_id=pod)
+    bad = [row(task, 0.0 if index % 2 else 0.05, pod="bad", runner="bad")
+           for index, task in enumerate(tasks)]
+    snapshot = pool.publish(bad, pod_id="bad", runner_id="bad")
+    assert snapshot.excluded_pods == ("bad",)
+    assert snapshot.metadata["excluded_pod_details"]["bad"]["sigma"] == 3.0
+    assert {item.pod_id for item in snapshot.rows} == {"good-a", "good-b"}
+    evidence = pool.evidence(tasks, ("good-a", "good-b"))
+    assert evidence.excluded_pods == ("bad",)
+    assert all(item.pod_id != "bad" for item in evidence.rows)
+
+
+def test_own_king_requirement_is_per_runner_per_scored_task(tmp_path):
+    complete = [*rows_for("runner-a", "pod-a"), *rows_for("runner-b", "pod-b")]
+    assert len(require_own_king(complete, TASKS, ("runner-a", "runner-b"))) == 4
+    with pytest.raises(ConfigError, match="own-king"):
+        require_own_king(complete, TASKS, ("runner-a", "runner-b", "runner-c"))
+    with pytest.raises(ConfigError, match="own-king"):
+        require_own_king(complete[:1] + complete[2:], TASKS, ("runner-a", "runner-b"))
+
+    pool = NetworkKingPool(tmp_path, IDENTITY)
+    pool.publish(complete[:1], pod_id="pod-a", runner_id="runner-a")
+    with pytest.raises(ConfigError, match="own-king"):
+        pool.evidence(TASKS, ("runner-a",))

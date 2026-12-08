@@ -57,6 +57,10 @@ def miner_object(hotkey: str) -> str:
     return f"private/ff/v1/miners/{_part(hotkey)}/batch.json"
 
 
+def liquid_seat_batch(seat_id: str) -> str:
+    return f"private/seats/{_part(seat_id)}/batch.json"
+
+
 def frozen_batch(round_id: str, hotkey: str) -> str:
     return f"private/rounds/{_part(round_id)}/batches/{_part(hotkey)}.json"
 

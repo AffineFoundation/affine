@@ -55,6 +55,14 @@ HEAD_REVERTED = "head_reverted"  # operator: an earlier folded head is the head 
 SPRT_SETTLED = "sprt_settled"
 SPRT_DROPPED = "sprt_dropped"
 CROWN_REARMED = "crown_rearmed"  # operator: a deferred crown whose confirmation had no decision awaits the next round again
+SEAT_OPENED = "seat_opened"
+SEAT_LEASED = "seat_leased"
+SEAT_REQUEUED = "seat_requeued"
+SEAT_SETTLED = "seat_settled"
+CONFIRMATION_OPENED = "confirmation_opened"
+CONFIRMATION_REQUEUED = "confirmation_requeued"
+SALT_REVEALED = "salt_revealed"
+ACCOUNTING_ROUND_CLOSED = "accounting_round_closed"  # not accepted: liquid never creates judged-null rounds
 
 REARM_MAX = 2  # re-arms of one deferred crown, in total
 
@@ -170,6 +178,13 @@ class State:
     # from each settlement: the row's sum_w/sum_wd when it has them, otherwise backfilled from the entry's own round
     # (its paired delta and se in the round's decision, clipped exactly as its step was). Never written anywhere.
     sprt_evidence: dict[tuple[RegKey, str], tuple[float, float]] = field(default_factory=dict)
+    # Liquid seats are durable public metadata, never private batch bytes or an active salt.
+    liquid_seats: dict[str, dict[str, Any]] = field(default_factory=dict)
+    liquid_confirmation: dict[str, Any] | None = None
+    liquid_confirmations: list[dict[str, Any]] = field(default_factory=list)
+    liquid_salts: list[dict[str, Any]] = field(default_factory=list)
+    liquid_last_settlement_at: int = 0
+    liquid_pool_epochs: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def head(self) -> HeadVersion:
@@ -559,6 +574,45 @@ def _apply_deferred(state: State, data: dict, at: int) -> None:
 
 
 def _head_applied(state: State, data: dict, at: int) -> None:
+    if "liquid_seat_id" in data:
+        parent = state.head
+        seat_id = str(data["liquid_seat_id"])
+        seat = state.liquid_seats.get(seat_id)
+        _need(seat is not None and seat["status"] == "candidate", "a liquid head needs its candidate seat")
+        _need(state.liquid_confirmation is None and state.pending_king is None and state.round is None,
+              "a liquid head needs resolved confirmation and an idle production round")
+        head = _new_head(state, data)
+        _need(not head.folded, "a liquid candidate needs its stacked manifest before its fold")
+        _need(head.parent_version_id == parent.version_id, "a liquid candidate does not follow the current head")
+        head = _new_head(state, {"manifest": data["folded_manifest"]})
+        _need(head.parent_version_id == state.heads[-2].version_id and head.folded,
+              "a confirmed liquid head is a CPU-verified fold of the candidate")
+        king = King.from_dict(data["king"])
+        _need((king.uid, king.hotkey, king.head_version_id, king.round_id) ==
+              (seat["uid"], seat["hotkey"], head.version_id, seat_id),
+              "a liquid king does not match its confirmed seat")
+        _need(data["batch_sha256"] == seat["batch_sha256"] and data["lora_hash"] == seat["outcome"]["lora_hash"],
+              "a liquid head does not match its candidate artifacts")
+        _need(head.base_hash == seat["outcome"]["merged_weights_sha256"],
+              "a liquid head does not match the gate's verified merged weights")
+        seat.update(status="crowned", head_version_id=head.version_id,
+                    confirmation_king_samples=list(data.get("king_samples", [])))
+        state.liquid_pool_epochs.append({"old_head_version_id": parent.version_id, "head_version_id": head.version_id,
+                                         "reset_at": at, "winner_round_id": seat_id, "winner_z": king.z,
+                                         "round_seed": data["schedule_seed"], "reason": "confirmed_liquid_crown"})
+        key = (seat["uid"], seat["registration_block"])
+        state.queue.pop(key, None)
+        state.served_regs.add(key)
+        state.served_hotkeys.add(seat["hotkey"])
+        # A confirmation invalidates all old-head work; it creates no null round.
+        for other in state.liquid_seats.values():
+            if other["status"] in ("queued", "leased", "candidate", "confirming"):
+                other.update(status="queued", lease_id="", lease_seq=0, worker_id="", head_version_id=head.version_id)
+                other.pop("outcome", None)
+                other.pop("requeue_reason", None)
+        state.kings.append(king)
+        state.liquid_last_settlement_at = at
+        return
     record, parent = _open_round(state, data), state.head
     winner = record.decision.winner if record.decision else None
     _need(winner is not None and not record.applied, "a head was applied without a settled winner, or twice")
@@ -596,6 +650,30 @@ def _crown_deferred(state: State, data: dict, at: int) -> None:
 
 
 def _confirmation_resolved(state: State, data: dict, at: int) -> None:
+    if "liquid_confirmation_id" in data:
+        active = state.liquid_confirmation
+        _need(active is not None and active["confirmation_id"] == data["liquid_confirmation_id"],
+              "liquid confirmation does not match the active lease")
+        _need(data["passed"] is True or data["passed"] is False, "liquid confirmation needs a boolean resolution")
+        seat = state.liquid_seats.get(active["seat_id"])
+        _need(seat is not None and seat["status"] == "confirming", "liquid confirmation seat is not active")
+        resolved = dict(active, passed=data["passed"], z=float(data["z"]), n=int(data["n"]), resolved_at=at,
+                        reason=str(data.get("reason") or ""), king_samples=list(data.get("king_samples", [])))
+        _need(resolved["n"] >= 0 and (not resolved["passed"] or resolved["n"] == 2000 and resolved["z"] > 0.5),
+              "a passing liquid confirmation needs 2000 fresh tasks and z > 0.5")
+        if resolved["passed"]:
+            seat["status"] = "candidate"
+            seat["prepared_digest"] = active["prepared_digest"]
+        else:
+            seat.update(status="loss", settled_at=at, outcome={"outcome": "loss", "reason": resolved["reason"] or "confirmation", "n": resolved["n"], "z": resolved["z"]})
+            key = (seat["uid"], seat["registration_block"])
+            state.queue.pop(key, None)
+            state.served_regs.add(key)
+            state.served_hotkeys.add(seat["hotkey"])
+        state.liquid_last_settlement_at = at
+        state.liquid_confirmations.append(resolved)
+        state.liquid_confirmation = None
+        return
     record, pending = _open_round(state, data), state.pending_king
     confirmation = Confirmation.from_dict(data["confirmation"])
     _need(pending is not None and record.confirmation is None and
@@ -802,6 +880,135 @@ def _round_closed(state: State, data: dict, at: int) -> None:
     state.turn_times = [t for t in state.turn_times if t > at - 2 * DAY]
 
 
+def _seat_opened(state: State, data: dict, at: int) -> None:
+    for key in _keys(data.get("demoted", [])):
+        _edit(state, key, demoted=True)
+    for key in _keys(data.get("restored", [])):
+        _edit(state, key, demoted=False)
+        state.demote_on_arrival.discard(key)
+    for group, cleanup in (("cleanup_drops", True), ("turn_drops", False)):
+        rows = data.get(group, [])
+        keys = [key for key in _keys(row[0] for row in rows) if key in state.queue]
+        if keys:
+            by_key = {tuple(row[0]): row for row in rows}
+            present = [by_key[key] for key in keys]
+            _seats_dropped(state, {"keys": keys, "reasons": {f"{row[0][0]},{row[0][1]}": row[1] for row in present},
+                               "round_id": data["seat_id"], "cleanup": cleanup}, at)
+    if data.get("duplicate_reason"):
+        key = (int(data["uid"]), int(data["registration_block"]))
+        seat = state.queue.pop(key)
+        state.served_regs.add(key)
+        state.served_hotkeys.add(seat.reg.hotkey)
+        state.queue_dropped.append({"uid": seat.reg.uid, "hotkey": seat.reg.hotkey, "registration_block": key[1],
+                                    "round_id": data["seat_id"], "reason": data["duplicate_reason"], "cleanup": False, "at": at})
+        state.liquid_last_settlement_at = at
+        return
+    seat_id = str(data["seat_id"])
+    _need(seat_id and seat_id not in state.liquid_seats, "a liquid seat opened twice")
+    _need(data["head_version_id"] == state.head.version_id, "a liquid seat opened against another head")
+    key = (int(data["uid"]), int(data["registration_block"]))
+    _need(key in state.queue and not state.queue[key].leased, "a liquid seat is not waiting in registration order")
+    _need(data["batch_sha256"], "a liquid seat needs a frozen batch digest")
+    _edit(state, key, leased=True)
+    state.liquid_seats[seat_id] = {key: data[key] for key in (
+        "seat_id", "head_version_id", "uid", "hotkey", "registration_block", "batch_sha256",
+        "block_hash", "opened_at", "round_seed", "batch_uri", "train_seed")} | {"status": "queued", "lease_id": "", "infra_attempts": 0, "lease_seq": 0}
+
+
+def _seat_leased(state: State, data: dict, at: int) -> None:
+    seat = state.liquid_seats.get(str(data["seat_id"]))
+    _need(seat is not None and seat["status"] in ("queued", "leased"), "a liquid lease names no queued seat")
+    _need(seat["head_version_id"] == state.head.version_id, "a liquid lease uses an old head")
+    _need(seat["status"] != "leased" or seat["lease_id"] != data["lease_id"], "a liquid lease repeated")
+    seat.update(status="leased", lease_id=str(data["lease_id"]), worker_id=str(data["worker_id"]),
+                leased_at=at, expected_duration_s=float(data["expected_duration_s"]),
+                role=data.get("role", "gate"), lease_seq=seat["lease_seq"] + 1)
+
+
+def _seat_settled(state: State, data: dict, at: int) -> None:
+    seat = state.liquid_seats.get(str(data["seat_id"]))
+    _need(seat is not None and seat["status"] == "leased", "a liquid settlement names no leased seat")
+    outcome = data["outcome"]
+    _need(outcome in ("candidate", "loss", "invalid", "infrastructure"), "unknown liquid settlement")
+    if outcome == "candidate":
+        _need(seat["role"] == "gate" and int(data["n"]) == 2000 and float(data["z"]) > 1.5 and float(data["se"]) > 0,
+              "a liquid candidate needs a complete 2000-task gate and z > 1.5")
+        _need(bool(data["lora_hash"]) and bool(data["merged_weights_sha256"]), "a liquid candidate lacks artifact hashes")
+    elif outcome == "loss" and int(data["n"]) < 2000:
+        _need(int(data["n"]) >= 250 and int(data["n"]) % 250 == 0 and
+              data["reason"] in ("futility", "invalid", "kl", "cap", "anchor"),
+              "an early liquid loss needs a configured futility or production guard")
+    seat.update(status=outcome, settled_at=at, outcome=data)
+    if outcome != "infrastructure":
+        state.liquid_last_settlement_at = at
+    key = (seat["uid"], seat["registration_block"])
+    if outcome in ("loss", "invalid"):
+        state.queue.pop(key, None)
+        state.served_regs.add(key)
+        state.served_hotkeys.add(seat["hotkey"])
+    else:
+        _edit(state, key, leased=False, infra_attempts=state.queue[key].infra_attempts + 1)
+        if outcome == "candidate":
+            _edit(state, key, leased=True)
+    if outcome == "infrastructure" and key in state.queue and state.params is not None and state.queue[key].infra_attempts >= state.params.max_infra_attempts:
+        _edit(state, key, held=True)
+
+
+def _seat_requeued(state: State, data: dict, at: int) -> None:
+    seat = state.liquid_seats.get(str(data["seat_id"]))
+    _need(seat is not None and seat["status"] == "infrastructure" and data["reason"]
+          or seat is not None and seat["status"] == "queued" and data.get("reason") == "confirmed_new_head",
+          "an expired or old-head liquid seat cannot requeue")
+    _need(data["head_version_id"] == state.head.version_id, "an old-head liquid seat cannot requeue")
+    seat.update(status="queued", lease_id="", lease_seq=0, worker_id="", requeued_at=at, requeue_reason=data["reason"])
+    seat["round_seed"] = data["round_seed"]
+    seat["train_seed"] = data["train_seed"]
+
+
+def _confirmation_opened(state: State, data: dict, at: int) -> None:
+    _need(state.liquid_confirmation is None, "only one liquid confirmation can be active")
+    seat = state.liquid_seats.get(str(data["seat_id"]))
+    _need(seat is not None and seat["status"] == "candidate", "confirmation needs a candidate")
+    _need(state.queue.get((seat["uid"], seat["registration_block"])) is not None, "a confirming liquid seat left the production queue")
+    _need(seat["head_version_id"] == state.head.version_id, "confirmation opened on another head")
+    _need(data["worker_id"].split(":", 1)[0] != seat.get("worker_id", "").split(":", 1)[0] or not data.get("different_node_required", True),
+          "liquid confirmation did not prefer a different node")
+    active = {"confirmation_id": str(data["confirmation_id"]), "seat_id": seat["seat_id"],
+              "head_version_id": seat["head_version_id"], "worker_id": str(data["worker_id"]), "opened_at": at,
+              "expected_duration_s": float(data.get("expected_duration_s", 3600.0)),
+              "prepared_digest": str(data.get("prepared_digest", ""))}
+    state.liquid_confirmation = active
+    seat["status"] = "confirming"
+    seat["confirmation_started_at"] = at
+    seat["prepared_digest"] = active["prepared_digest"]
+
+
+def _confirmation_requeued(state: State, data: dict, at: int) -> None:
+    active = state.liquid_confirmation
+    _need(active is not None and active["confirmation_id"] == data["confirmation_id"],
+          "an expired liquid confirmation is not active")
+    seat = state.liquid_seats[active["seat_id"]]
+    _need(seat["status"] == "confirming" and data["reason"], "a liquid confirmation cannot requeue")
+    resolved = dict(active, passed=False, infrastructure=True, resolved_at=at, reason=data["reason"])
+    state.liquid_confirmations.append(resolved)
+    state.liquid_confirmation = None
+    seat["status"] = "candidate"
+    seat["confirmation_started_at"] = at
+
+
+def _salt_revealed(state: State, data: dict, at: int) -> None:
+    _need(len(str(data["salt"])) == 64 and all(c in "0123456789abcdef" for c in data["salt"]),
+          "a revealed liquid salt is not 32 bytes of lowercase hex")
+    _need(data["head_version_id"] != state.head.version_id, "the active liquid salt cannot be revealed")
+    _need(all(row["head_version_id"] != data["head_version_id"] for row in state.liquid_salts), "a liquid salt was revealed twice")
+    state.liquid_salts.append({"head_version_id": data["head_version_id"], "salt": data["salt"], "revealed_at": at,
+                               "new_head_version_id": state.head.version_id})
+
+
+def _accounting_round_closed(state: State, data: dict, at: int) -> None:
+    raise JournalCorrupt("liquid never creates accounting windows or synthetic null rounds")
+
+
 HANDLERS: dict[str, Callable[[State, dict, int], None]] = {
     GENESIS: _genesis,
     PARAMS_SET: _params_set,
@@ -826,6 +1033,15 @@ HANDLERS: dict[str, Callable[[State, dict, int], None]] = {
     CROWN_REARMED: _crown_rearmed,
     SPRT_SETTLED: _sprt_settled,
     SPRT_DROPPED: _sprt_dropped,
+    SEAT_OPENED: _seat_opened,
+    SEAT_LEASED: _seat_leased,
+    SEAT_REQUEUED: _seat_requeued,
+    SEAT_SETTLED: _seat_settled,
+    CONFIRMATION_OPENED: _confirmation_opened,
+    CONFIRMATION_REQUEUED: _confirmation_requeued,
+    CONFIRMATION_RESOLVED: _confirmation_resolved,
+    SALT_REVEALED: _salt_revealed,
+    ACCOUNTING_ROUND_CLOSED: _accounting_round_closed,
 }
 
 

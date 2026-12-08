@@ -31,7 +31,7 @@ from transformers import AutoTokenizer
 
 from . import judging, layout, sprt
 from .admission import Grader, HFTokens, Invalid, LazyPool, Tokens, check_batch, pool_grader
-from .canonical import file_sha256, manifest_digest, to_jsonable
+from .canonical import file_sha256, manifest_digest, sha256_hex, to_jsonable
 from .envs.math_grader import GradePool
 from .envs.math_pool import ENV_ID, POOL_SHA256, MathPool, load_pool, pool_for_draw
 from .errors import ConfigError, InfraError, V2Error, VerifyError
@@ -418,13 +418,32 @@ class Round:
     box_file: Mapping[str, Any] | None  # the public round file, when one was given
 
 
-def the_round(contract: Contract, *, round_id: str | None = None, round_file: str | None = None, round_seed: str | None = None, irt_snapshot: str | None = None, first_tasks: int | None = None) -> Round:
+def liquid_seed(head: HeadVersion, salt_hex: str) -> str:
+    """The reproduction seed for a revealed 32-byte liquid salt on this exact head."""
+    try:
+        salt = bytes.fromhex(salt_hex)
+    except (TypeError, ValueError):
+        raise ConfigError("--salt must be exactly 32 bytes of hexadecimal") from None
+    if len(salt) != 32 or len(salt_hex) != 64:
+        raise ConfigError("--salt must be exactly 32 bytes of hexadecimal")
+    return sha256_hex(f"liquid-sched|{head.version_id}|{salt_hex}".encode("ascii"))
+
+
+def the_round(contract: Contract, *, round_id: str | None = None, round_file: str | None = None, round_seed: str | None = None, irt_snapshot: str | None = None, first_tasks: int | None = None, salt: str | None = None) -> Round:
     """The seed and the draw of the run, from a round of mining.json, from a public round file, or from a seed of your choice."""
     box_file = read_json(round_file, "the round file") if round_file else None
-    if round_seed:
+    if salt is not None:
+        if any((round_id, round_file, round_seed, irt_snapshot)):
+            raise ConfigError("--salt uses the current head and its public IRT snapshot; do not combine it with round selection, --round-seed or --irt-snapshot")
+        view = contract.round(None)
+        if not view.get("irt_snapshot_id"):
+            raise ConfigError("the current head's round does not name an IRT snapshot")
+        round_seed = liquid_seed(contract.head, salt)
+        view = dict(view) | {"round_seed": round_seed}
+    elif round_seed:
         if not irt_snapshot:
             raise ConfigError("--round-seed needs --irt-snapshot")
-        view: Mapping[str, Any] = {"round_seed": round_seed}
+        view = {"round_seed": round_seed}
     else:
         view = box_file if box_file is not None else contract.round(round_id)
     if not view.get("round_seed") or not (irt_snapshot or view.get("irt_snapshot_id")):
@@ -613,7 +632,7 @@ def run(args: argparse.Namespace, contract: Contract) -> dict[str, Any]:
         # Fail before admission, training or any GPU process. The merged model
         # cannot be reconstructed from the bf16 base alone.
         resident.tree(layout.public_master_prefix(head.base_fp32_master_digest), head.base_fp32_master_digest)
-    the = the_round(contract, round_id=args.round, round_file=args.round_file, round_seed=args.round_seed, irt_snapshot=args.irt_snapshot, first_tasks=args.first_tasks)
+    the = the_round(contract, round_id=args.round, round_file=args.round_file, round_seed=args.round_seed, irt_snapshot=args.irt_snapshot, first_tasks=args.first_tasks, salt=args.salt)
     notes += round_notes(contract, the)
     pool = pool_for_draw(the.draw.task_ids, args.pool)
     if isinstance(the.view.get("pool"), Mapping):
@@ -689,6 +708,7 @@ def parser() -> argparse.ArgumentParser:
     runner.add_argument("--irt-snapshot", help="the IRT snapshot: a file or an address (default: the public object of the round's snapshot id)")
     runner.add_argument("--pool", choices=("auto", "current", "v2.0"), default="auto", help="task pool for the draw (default: archived v2.0 when a task left the current pool)")
     runner.add_argument("--first-tasks", type=int, help="score only the first N tasks of the draw")
+    runner.add_argument("--salt", help="revealed liquid salt: exactly 32 bytes of hexadecimal; reproduce its draw on the current head")
     runner.add_argument("--strict", action="store_true", help="refuse unless this machine has the pinned install, the pinned code and the GPU count of the box")
     runner.add_argument("--out", help="also write the report to this file")
     return top

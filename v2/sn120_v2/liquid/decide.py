@@ -17,6 +17,10 @@ from ..canonical import Record
 from ..errors import ConfigError
 
 PRESETS = ("prod", "sequential", "pooled")
+NETWORK_LOOK_TASKS = 250
+NETWORK_N_TOTAL = 2000
+NETWORK_Z_CROWN = 1.5
+NETWORK_FUTILITY_GAMMA = 0.01
 
 
 @dataclasses.dataclass(frozen=True)
@@ -142,6 +146,55 @@ def conditional_power(z: float, t: float, z_crown: float) -> float:
         return 0.0
     mean = z * math.sqrt(t)
     return NormalDist().cdf((mean - z_crown) / math.sqrt(1.0 - t))
+
+
+def network_futility(
+    score,
+    *,
+    n_total: int = NETWORK_N_TOTAL,
+    z_crown: float = NETWORK_Z_CROWN,
+    gamma: float = NETWORK_FUTILITY_GAMMA,
+) -> float | None:
+    """Final-test tail probability under the network's optimistic alternative.
+
+    For a prefix at 250, 500, ... tasks, let ``s_n = se_n * sqrt(n)`` be the
+    observed per-task standard deviation, ``delta_opt = delta_n + 2*se_n``,
+    ``m = delta_n*n + delta_opt*(N-n)``, and
+    ``v_projected = s_n**2*N/n``. Future tasks are independent of the prefix.
+    This returns ``Phi((m-z_crown*sqrt(v_projected))/sqrt(v_projected))``, the
+    probability of a final ``z > z_crown`` under that alternative. ``None``
+    means futility: either that probability is below gamma or, with zero SE,
+    even a zero-variance projection cannot crown. Zero-SE continue is ``1.0``.
+    """
+    n = score.n_tasks
+    if n % NETWORK_LOOK_TASKS or not NETWORK_LOOK_TASKS <= n < n_total:
+        return 1.0  # Final and off-schedule looks are never futility drops.
+    if not 0 < gamma < 1 or not z_crown > 0:
+        raise ValueError("network futility needs 0 < gamma < 1 and a positive crown bound")
+    if score.se == 0:
+        return 1.0 if score.delta * n_total > z_crown * math.sqrt(n_total) else None
+    if not score.se > 0:
+        raise ValueError("network futility needs a nonnegative standard error")
+    delta_opt = score.delta + 2.0 * score.se
+    m = score.delta * n + delta_opt * (n_total - n)
+    v_projected = score.se**2 * n_total
+    probability = NormalDist().cdf((m - z_crown * math.sqrt(v_projected)) / math.sqrt(v_projected))
+    return None if probability < gamma else probability
+
+
+def network_decision(score, *, n_total: int = NETWORK_N_TOTAL) -> PrefixDecision:
+    """Fixed network looks: no early crowns; only optimistic futility may drop."""
+    if score.n_tasks % NETWORK_LOOK_TASKS or not NETWORK_LOOK_TASKS <= score.n_tasks <= n_total or n_total != NETWORK_N_TOTAL:
+        raise ConfigError("network decisions require 250-task looks through exactly 2000 tasks")
+    common = dict(z=score.z, delta=score.delta, se=score.se, n=score.n_tasks, t=score.n_tasks / n_total)
+    if score.n_tasks == n_total:
+        if score.se > 0 and score.z > NETWORK_Z_CROWN:
+            return PrefixDecision("win", "final network crown: positive se and z > 1.5", **common, conditional_power=1.0)
+        return PrefixDecision("drop", "final network crown not reached", **common, conditional_power=0.0)
+    power = network_futility(score, n_total=n_total)
+    if power is None:
+        return PrefixDecision("drop", "network optimistic final-z probability below 0.01", **common, conditional_power=0.0)
+    return PrefixDecision("continue", "network early looks cannot crown", **common, conditional_power=power)
 
 
 def prefix_decision(

@@ -372,6 +372,26 @@ def test_the_draw_is_the_one_of_the_round(world):
         replicate.the_round(replicate.Contract.load(world.write(round=None)))
 
 
+def test_salt_reproduces_the_revealed_liquid_draw_on_the_exact_current_head(world, capsys):
+    contract = replicate.Contract.load(world.write())
+    salt = "01" * 32
+    seed = h(f"liquid-sched|{world.head.version_id}|{salt}")
+    expected = draw_from_snapshot(world.snapshot, seed, world.params.n_tasks)
+    the = replicate.the_round(contract, salt=salt)
+    assert the.draw == expected and the.shown["round_seed"] == seed
+    assert replicate.the_round(contract).draw == draw_from_snapshot(world.snapshot, "seed-7", 8)  # no-salt behavior is unchanged
+    for bad in ("00" * 31, "00" * 33, "g" * 64, "0" * 63, "0" * 65, "0x" + "0" * 62, ""):
+        with pytest.raises(ConfigError, match="32 bytes of hexadecimal"):
+            replicate.the_round(contract, salt=bad)
+    with pytest.raises(ConfigError, match="do not combine"):
+        replicate.the_round(contract, salt=salt, round_seed="another")
+    fetch(world, capsys)
+    code, report = run(world, capsys, "--salt", salt)
+    assert code == 0 and report["round"]["round_seed"] == seed
+    ((_, job),) = world.job.calls
+    assert job["seed"] == train_seed(seed, report["batch_sha256"])
+
+
 def test_a_draw_with_a_removed_task_uses_the_archived_pool(world, monkeypatch):
     old = load_pool(POOL_V2_0_FILE, POOL_V2_0_SHA256)
     removed = next(task_id for task_id in old.task_ids if task_id not in POOL.task_ids)
@@ -855,7 +875,9 @@ def test_the_document_names_every_command_option_and_difference(world):
     assert "no-master" not in text and "this tool never folds" not in text
     documented_check = "python v2/miner/affine_miner.py check --mining-json https://affine.io/mining.json --hotkey <ss58> --tokenizer /data/affine/cache --grade batch.json"
     assert documented_check in text
-    options = {option for name in ("compare", "fetch", "run") for option in long_options(name)}
+    assert "--salt" in long_options("run")
+    assert "--salt" not in long_options("compare") and "--salt" not in long_options("fetch")
+    options = {option for name in ("compare", "fetch", "run") for option in long_options(name) if option != "--salt"}
     assert len(options) == 16 and all(f"`{option}" in text for option in options)
     pinned = dataclasses.replace(world.params, recipe=dataclasses.replace(world.params.recipe, code_digest=h("the box's code")))
     local, notes = replicate.local_params(pinned, "another install", "another code", 1)
