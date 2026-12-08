@@ -72,7 +72,7 @@ def run(root: Path, worker_name: str, *, poll_s: float = 30.0, heartbeat_s: floa
         lease_id = lease["lease_id"]
         record, rows = process_one(job, work, transport, worker_name, lease_id,
                                    processor=processor, pool_timeout_s=pool_timeout_s, sleep=sleep)
-        loop.king_rows[lease_id] = rows
+        loop.king_rows[lease_id] = tuple(row.to_dict() if hasattr(row, "to_dict") else row for row in rows)
         return record
 
     loop.run(process, poll_s=poll_s, heartbeat_s=heartbeat_s, sleep=sleep, should_drain=should_drain)
@@ -96,6 +96,10 @@ def process_one(job: Job, work: Path, transport: LocalWorkerTransport, worker_na
     transport.heartbeat(worker_name, lease_id, progress={"phase": "fetch", **evidence})
     (lease_work / "job.json").write_bytes(job.to_json() + b"\n")
     record_path = lease_work / "record.json"
+    if job.decision.preset == "pooled":
+        king_dir = lease_work / "king_pool" / sha256_hex(job.round_seed.encode()) / job.runner_id
+        king_dir.mkdir(parents=True, exist_ok=True)
+        (king_dir / "samples.jsonl").write_text("", encoding="utf-8")
     sequence = 0
 
     def exchange(rows):
@@ -114,7 +118,7 @@ def process_one(job: Job, work: Path, transport: LocalWorkerTransport, worker_na
                 message = read_snapshot_envelope(snapshot_path, lease_id, current)
                 snapshot_path.unlink()
                 sequence += 1
-                return message
+                return message["snapshot"]
             sleep(0.1)
         raise ConfigError("timed out waiting for a coordinator king pool snapshot")
 
@@ -126,9 +130,10 @@ def process_one(job: Job, work: Path, transport: LocalWorkerTransport, worker_na
             if line.strip():
                 rows.append(PoolSample.from_json(line).to_dict())
     write_result(record, record_path)
+    king_rows = [PoolSample.from_dict(row) for row in rows]
     cleanup(lease_work, keep=record_path)
     unlink_shared_links(lease_work, shared_cache(job))
-    return record, tuple(rows)
+    return record, tuple(king_rows)
 
 
 def unlink_shared_links(work: Path, sources: tuple[Path | None, Path | None]) -> None:
@@ -160,7 +165,7 @@ def run_once(root: Path, worker_name: str, lease_id: str, *, pool_timeout_s: flo
     def process(job, lease):
         record, rows = process_one(job, work, transport, worker_name, lease_id,
                                    processor=processor, pool_timeout_s=pool_timeout_s, sleep=sleep)
-        loop.king_rows[lease_id] = rows
+        loop.king_rows[lease_id] = tuple(row.to_dict() if hasattr(row, "to_dict") else row for row in rows)
         return record
 
     loop._process(process, Job.from_dict(selected["job"]), selected["lease"], heartbeat_s=30.0,

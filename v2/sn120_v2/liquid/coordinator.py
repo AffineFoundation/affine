@@ -267,7 +267,7 @@ class Coordinator:
         self.clock = clock
         self.transport_config = transport_config
         self.pool = pool
-        self._pool_lock = threading.Lock()
+        self._pool_lock = threading.RLock()
         if pool is not None and getattr(self.transport, "ssh", None) is None:
             # LocalWorkerTransport shares a filesystem with this coordinator
             # only in CPU fakes; real remote transports must use SSH.
@@ -280,7 +280,7 @@ class Coordinator:
                 raise ConfigError("unrecognized liquid coordinator state")
             self.state = state
             for row in self.state["jobs"].values():
-                if row["status"] == "leased" and isinstance(row.get("pool_sequence"), int):
+                if isinstance(row.get("pool_sequence"), int):
                     self.transport.pool_sequences[row["lease_id"]] = row["pool_sequence"]
         else:
             self.state = {"schema": SCHEMA, "head": "", "jobs": {}, "leases": {}, "results": {}, "sequence": 0}
@@ -537,6 +537,16 @@ class Coordinator:
                 return False
             self.transport.pool_sequences[row["lease_id"]] = sequence
             row["pool_sequence"] = sequence
+            # Keep admitted measurements outside worker RAM. An expired lease
+            # must not erase evidence already included in peer king means.
+            row["pool_rows"] = row.get("pool_rows", []) + [sample.to_dict() for sample in rows]
+            lease_snapshot = self.pool.store.directory.parent / "lease-snapshots" / f"{row['lease_id']}-{sequence}.json"
+            lease_snapshot.parent.mkdir(parents=True, exist_ok=True)
+            temporary = lease_snapshot.with_suffix(".tmp")
+            temporary.write_bytes(raw)
+            os.replace(temporary, lease_snapshot)
+            row["pool_snapshot_path"] = str(lease_snapshot)
+            row["pool_snapshot_sha256"] = sha256_hex(raw)
             self.save()  # fence the sequence before publishing its response
             self.transport.snapshot(row["worker_id"], row["lease_id"], snapshot, sha256_hex(raw), sequence=sequence)
             return True
@@ -703,9 +713,10 @@ class CoordinatorPool:
             pod_id, runner_id = rows[0].pod_id, rows[0].runner_id
             if any(row.pod_id != pod_id or row.runner_id != runner_id for row in rows):
                 raise ConfigError("one pool exchange cannot mix pod or runner identities")
-            self.store.publish(rows, pod_id=pod_id, runner_id=runner_id)
-            # TrustedKingPool publishes its filtered snapshot after appending.
-        return (self.store.directory / "snapshot.json").read_bytes()
+            with self.store.lock:
+                self.store.publish(rows, pod_id=pod_id, runner_id=runner_id)
+        # Return exactly the filtered bytes that the trusted store hashed.
+        return self.snapshot_path.read_bytes()
 
     def seed(self, crown: list[PoolSample], confirmation: list[PoolSample]) -> None:
         # Confirmation adapter is intentionally injected; this class never

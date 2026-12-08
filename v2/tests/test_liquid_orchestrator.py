@@ -224,6 +224,72 @@ def test_pooled_winner_must_recompute_from_trusted_snapshot(tmp_path, build):
         control.collect(dataclasses.replace(record, z=99.0), expected)
 
 
+def test_small_runtime_leases_verifies_crown_and_persists_audit_records(tmp_path, build):
+    from sn120_v2.liquid.runtime import LiquidRuntime
+    control, _, _, jobs, _ = setup_control(tmp_path, build, n=1)
+    expected = dataclasses.replace(jobs[0], decision=dataclasses.replace(jobs[0].decision, preset="pooled"),
+                                   task_schedule=tuple(f"t{i:03d}" for i in range(8)), pod_id="pod-a",
+                                   vllm_version="vllm-test")
+    from sn120_v2.gpu.plan import install_digest
+    from sn120_v2.liquid.coordinator import CoordinatorPool, LocalWorkerTransport
+    from sn120_v2.liquid.pooled import PoolIdentity, PoolSample, pooled_score_tasks, read_snapshot, reorder_draw, sampling_params_digest
+    from sn120_v2.liquid.orchestrator import Limits
+    identity = PoolIdentity(contract_head(expected), sampling_params_digest(contract(build).params),
+                            "vllm-test", install_digest(), contract(build).manifest.head.base_hash)
+    pool = CoordinatorPool(tmp_path / "runtime-trusted", identity)
+    runtime = LiquidRuntime(tmp_path / "runtime", transport=LocalWorkerTransport(tmp_path / "remote"),
+                            pool=pool, signer=control.signer, clock=control.clock)
+    assert runtime.run_once(["pod-a:0"])["leases"] == 0
+    runtime.enqueue([expected])
+    assert runtime.run_once(["pod-a:0"])["leases"] == 1
+    row = runtime.coordinator.state["jobs"][seat_key(expected)]
+    lease = row["lease_id"]
+    sample = PoolSample("t000", 0, 0, 10, False, identity.head_hash, identity.sampling_params_digest,
+                        identity.vllm_version, identity.image_digest, "pod-a", expected.runner_id,
+                        identity.weights_sha256)
+    request = {"schema": "sn120-liquid-worker-message-v1", "kind": "king_pool",
+               "worker_id": "pod-a:0", "lease_id": lease}
+    assert runtime.coordinator.exchange_pool({**request, "sequence": 0, "rows": [sample.to_dict()]})
+    row = runtime.coordinator.state["jobs"][seat_key(expected)]
+    assert row["pool_snapshot_path"].endswith(f"{lease}-0.json")
+    assert Path(row["pool_snapshot_path"]).read_bytes() == pool.snapshot_path.read_bytes()
+    remaining = tuple(PoolSample(f"t{i:03d}", 0, float(i % 2), 10, False, identity.head_hash,
+                                 identity.sampling_params_digest, identity.vllm_version, identity.image_digest,
+                                 "pod-a", expected.runner_id, identity.weights_sha256) for i in range(1, 8))
+    assert runtime.coordinator.exchange_pool(
+        {**request, "sequence": 1, "rows": [sample.to_dict() for sample in remaining]})
+    assert row["pool_snapshot_path"].endswith(f"{lease}-1.json")
+    assert Path(row["pool_snapshot_path"]).read_bytes() == pool.snapshot_path.read_bytes()
+    draw = reorder_draw(draw_from_snapshot(snapshot(build), expected.round_seed, 8), expected.task_schedule)
+    from sn120_v2.judging import pass_rates
+    challenger = ("PPPPPPPP",)
+    score = pooled_score_tasks(draw.task_ids, pass_rates(challenger, 8), read_snapshot(pool.snapshot_path).rows,
+                               task_weights=draw.weights, z_crown=contract(build).params.crown_bar)
+    record = ResultRecord("sn120-liquid-result-v1", expected.runner_id, expected.batch_sha256, expected.hotkey,
+                          expected.uid, expected.registration_block, contract_head(expected), contract(build).params.params_hash,
+                          expected.round_seed, expected.block_hash, digest(draw.to_dict()), "win",
+                          z=score.z, delta=score.delta, se=score.cluster_se, n=score.n,
+                          king_pool_n_king=score.n_king, king_pool_estimator="cluster",
+                          king_pool_cluster_se=score.cluster_se, king_pool_cluster_z=score.cluster_z,
+                          king_pool_bernoulli_se=score.se, king_pool_bernoulli_z=score.delta / score.se,
+                          king_pool_identity=dataclasses.asdict(identity), king_pool_sha256=expected.king_pool_sha256,
+                          challenger_outcomes=challenger, install_digest=install_digest())
+    record = dataclasses.replace(record, king_pool_sha256=sha256_hex(pool.snapshot_path.read_bytes()))
+    runtime.coordinator.transport.result("pod-a:0", lease, record)
+    assert Path(row["pool_snapshot_path"]).read_bytes() == pool.snapshot_path.read_bytes()
+    assert runtime.poll() == {"messages": 1, "records": 1}
+    assert runtime.poll() == {"messages": 0, "records": 0}
+    proposals = json.loads((tmp_path / "runtime" / "proposals.json").read_text())
+    assert proposals["confirm_next"][0]["record_sha256"] == record.digest()
+    assert len((tmp_path / "runtime" / "liquid_results.jsonl").read_text().splitlines()) == 1
+    resumed = LiquidRuntime(tmp_path / "runtime", transport=runtime.transport,
+                            pool=pool, signer=control.signer, clock=control.clock)
+    assert resumed.coordinator.state["jobs"][seat_key(expected)]["pool_rows"] == [
+        sample.to_dict(), *(sample.to_dict() for sample in remaining)]
+    assert resumed.audit.state["jobs"][seat_key(expected)]["status"] == "winner"
+    # Deliberately no prod journal or assessment-writer state is created.
+
+
 def test_ssh_pooled_two_chunk_exchange_and_final_snapshot(tmp_path, build):
     from sn120_v2.gpu.plan import install_digest
     from sn120_v2.liquid.coordinator import CoordinatorPool

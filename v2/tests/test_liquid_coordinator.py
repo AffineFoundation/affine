@@ -203,6 +203,7 @@ def test_coordinator_exchanges_trusted_pool_snapshot_for_active_lease(tmp_path, 
                                 lease["lease_id"], 0)
     assert PoolSnapshot.from_json(raw).rows == (sample,)
     assert sha256_hex(raw) == (pool.store.directory / "snapshot.json.sha256").read_text().strip()
+    assert raw == pool.snapshot_path.read_bytes()
 
 
 def test_file_inbox_outbox_worker_drain_and_poll(tmp_path, build):

@@ -12,7 +12,6 @@ import json
 import os
 import re
 import shlex
-import shlex
 import subprocess
 import sys
 import time
@@ -285,11 +284,11 @@ class SmokeRun:
             f"> {shlex.quote(str(root / f'gpu-{gpu}' / f'{lease_id}.log'))} 2>&1")
         self.channel.remote(f"mkdir -p -- {shlex.quote(str(root / f'gpu-{gpu}'))}")
         pid_path = self.pid_path(gpu, lease_id)
-        # The remote shell is the foreground worker's exact supervisor. A
+        # One foreground SSH session owns the exact process group. A
         # replacement lease has a different file and cannot erase this cleanup.
         self.channel.remote(f"setsid sh -c 'printf \"%s\\n\" $$ > {shlex.quote(pid_path)}; exec {command}'")
         try:
-            self.channel.remote(command)
+            self.channel.remote(f"while kill -0 -- $(cat {shlex.quote(pid_path)}) 2>/dev/null; do sleep 1; done")
         finally:
             self.channel.remote(f"rm -f -- {shlex.quote(pid_path)}")
 
