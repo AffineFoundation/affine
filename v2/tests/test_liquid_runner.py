@@ -11,15 +11,221 @@ import pytest
 from sn120_v2.canonical import canonical_json, digest, sha256_hex
 from sn120_v2.irt import IRTSampler
 from sn120_v2.liquid.pooled import PoolIdentity, PoolSnapshot
-from sn120_v2.liquid.runner import (BankSoloWorker, LiquidRunner, LiquidSoloRunner, PodKingPool,
-                                    contract_for, draw_for_job, failure_record, king_bank)
+from sn120_v2.liquid.runner import (BankSoloWorker, LiquidRunner, LiquidSoloRunner, PooledSoloScheduler,
+                                    PodKingPool, contract_for, draw_for_job, failure_record, king_bank)
 from sn120_v2.liquid.pooled import reorder_draw
 from sn120_v2.liquid import runner as runner_module
 from sn120_v2.liquid.schema import DecisionSettings, Job, VGpuLayout
+
+runner_module.gpu_name = lambda device=None: "synthetic"
 from sn120_v2.replicate import Contract
-from sn120_v2.types import Entry, FrozenBatch, HeadManifest, Registration, RoundTicket
+from sn120_v2.types import Entry, FrozenBatch, HeadManifest, Registration, RoundTicket, NULL_MODEL
 
 
+def test_pooled_record_has_no_fabricated_null_or_cap_pass(build, tmp_path):
+    from sn120_v2.liquid.pooled import PoolSample, pooled_score_tasks
+    ticket = build.ticket(n_entries=1, n_tasks=8, params=build.params(
+        n_tasks=8, n_gpus=1, looks=(1.0,), eval_chunk_tasks=8, null_samples_per_task=2, anchor_n=0))
+    batch_path = tmp_path / "batch.json"
+    batch_path.write_bytes(b"synthetic")
+    job = dataclasses.replace(make_job(build, batch_path), decision=DecisionSettings(preset="pooled"),
+                              king_mode="pooled", pod_id="pod-a", vllm_version="v",
+                              task_schedule=ticket.draw.task_ids)
+    runner = LiquidRunner.__new__(LiquidRunner)
+    runner.job, runner.ticket, runner.contract = job, ticket, contract_for(job)
+    runner.params, runner.draw, runner.notes = ticket.params, ticket.draw, []
+    identity = PoolIdentity("a" * 64, "b" * 64, "v", "image", "c" * 64)
+    rows = [PoolSample(task, sample, 1.0, 10, False, identity.head_hash,
+                       identity.sampling_params_digest, identity.vllm_version, identity.image_digest,
+                       pod, f"{pod}-{sample}", identity.weights_sha256)
+            for task in ticket.draw.task_ids for pod in ("pod-b", "pod-c") for sample in range(4)]
+    score = pooled_score_tasks(ticket.draw.task_ids, (1.0,) * 8, rows, z_crown=1.5)
+    scheduler = SimpleNamespace(pool_score=score, pool_snapshot_sha256="d" * 64,
+                                pool_n_king=score.n_king, pool_excluded=(), pool_metadata={},
+                                pool_rerun=False, pool_store=SimpleNamespace(identity=identity,
+                                refresh=lambda: SimpleNamespace(), eligible=lambda snapshot: rows))
+    runner.built = SimpleNamespace(evaluator=SimpleNamespace(_solo_scheduler=scheduler))
+    original = PooledSoloScheduler
+    try:
+        runner_module.PooledSoloScheduler = SimpleNamespace
+        record = runner.record_from_box(build.result(ticket, ("P" * 8, "P" * 8), {0: "P" * 8}), "code", "image")
+    finally:
+        runner_module.PooledSoloScheduler = original
+    assert record.null_outcomes == ()
+    assert record.cap_hit["passed"] and record.cap_hit["null_rate"] == 0.0
+
+
+def test_pooled_final_waits_for_k_two_pod_coverage(build, tmp_path):
+    from sn120_v2.errors import InfraError
+    from sn120_v2.gpu.solo import SoloSettings
+    from sn120_v2.liquid.pooled import PoolSample
+    batch_path = tmp_path / "batch.json"
+    batch_path.write_bytes(b"synthetic")
+    job = dataclasses.replace(make_job(build, batch_path), decision=DecisionSettings(preset="pooled"),
+                              king_mode="pooled", task_schedule=tuple(f"t{i:03d}" for i in range(8)),
+                              pod_id="pod-a", vllm_version="v")
+    ticket = build.ticket(n_entries=1, n_tasks=8, params=build.params(
+        n_tasks=8, n_gpus=1, looks=(1.0,), eval_chunk_tasks=8, null_samples_per_task=2))
+    owner = SimpleNamespace(settings=SoloSettings(steal_block_tasks=8), evaluator=SimpleNamespace(http=None))
+    identity = PoolIdentity("a" * 64, "b" * 64, "v", "image", "c" * 64)
+    peers = [PoolSample(task, sample, 1.0, 10, False, identity.head_hash,
+                        identity.sampling_params_digest, identity.vllm_version, identity.image_digest,
+                        "pod-b", f"pod-b-{sample}", identity.weights_sha256)
+             for task in ticket.draw.task_ids for sample in range(8)]
+    pool = PodKingPool(job, tmp_path, identity, exchange=lambda rows: PoolSnapshot(identity.head_hash, tuple(peers)))
+    pool.gpu_name = "synthetic"
+    scheduler = PooledSoloScheduler(owner, ticket, 1000, job=job, pool_store=pool)
+    scheduler.alive.add(0)
+    scheduler.training_done = True
+    scheduler.add_lora(0, SimpleNamespace(lora_hash="candidate"), tested=SimpleNamespace(path=tmp_path))
+    scheduler.scored[0][:] = ["P" * 8]
+    scheduler.judge(0, 0)
+    assert (0, 8) not in scheduler.judged
+    assert scheduler.steal(0, NULL_MODEL, NULL_MODEL) == (NULL_MODEL, 0, 1)
+    scheduler.deadline_cut()
+    with pytest.raises(InfraError, match="pooled scoring reached the time limit"):
+        scheduler.finish()
+    scheduler.cut = False
+    peers.extend(dataclasses.replace(row, pod_id="pod-c", runner_id=f"pod-c-{row.sample_idx}") for row in list(peers))
+    scheduler.judge(0, 0)
+    assert (0, 8) in scheduler.judged
+    assert scheduler.pool_score.n == 8 and scheduler.pool_score.n_king == (16,) * 8
+
+
+def test_pooled_local_rows_survive_restart(build, tmp_path):
+    (tmp_path / "batch.json").write_bytes(b"synthetic")
+    job = dataclasses.replace(make_job(build, tmp_path / "batch.json"), decision=DecisionSettings(preset="pooled"),
+                              king_mode="pooled", task_schedule=("t000",), pod_id="pod-a", vllm_version="v")
+    identity = PoolIdentity("a" * 64, "b" * 64, "v", "image", "c" * 64)
+    work = tmp_path / "work"
+    pool = PodKingPool(job, work, identity, exchange=lambda rows: PoolSnapshot(identity.head_hash, ()))
+    pool.gpu_name = "synthetic"
+    pool.append([pool.row("t000", 0, "P", 12)])
+    restarted = PodKingPool(job, work, identity, exchange=lambda rows: PoolSnapshot(identity.head_hash, ()))
+    restarted.gpu_name = "synthetic"
+    from sn120_v2.liquid.pooled import merge_jsonl
+    recovered = merge_jsonl((work / "king_pool" / identity.head_hash).glob("*.jsonl"), identity)
+    restarted.append(recovered)
+    assert restarted.local_sample_count("t000") == 1
+    assert len(restarted.rows) == 1
+
+
+def test_pooled_claims_skip_covered_tasks_without_local_king_samples(build, tmp_path):
+    from sn120_v2.liquid.runner import PooledSoloScheduler
+    from sn120_v2.gpu.solo import SoloSettings
+    from sn120_v2.liquid.pooled import PoolSample
+    batch_path = tmp_path / "batch.json"
+    batch_path.write_bytes(b"synthetic")
+    job = dataclasses.replace(make_job(build, batch_path), decision=DecisionSettings(preset="pooled"),
+                              king_mode="pooled", task_schedule=tuple(f"t{i:03d}" for i in range(8)),
+                              pod_id="pod-a", vllm_version="v")
+    ticket = build.ticket(n_entries=1, n_tasks=8, params=build.params(
+        n_tasks=8, n_gpus=1, looks=(1.0,), eval_chunk_tasks=8, null_samples_per_task=2))
+    runner = SimpleNamespace(settings=SoloSettings(steal_block_tasks=8), evaluator=SimpleNamespace(http=None))
+    identity = PoolIdentity("a" * 64, "b" * 64, "v", "image", "c" * 64)
+    exchanges = []
+
+    def exchange(rows):
+        exchanges.append(rows)
+        return PoolSnapshot(identity.head_hash, tuple(pool.rows.values()))
+    pool = PodKingPool(job, tmp_path, identity, exchange=exchange)
+    pool.gpu_name = "synthetic"
+    pool.stripe = 0
+    scheduler = PooledSoloScheduler(runner, ticket, 1000, job=job, pool_store=pool)
+    scheduler.confirmation_needed = True
+    scheduler.training_done = True
+    assert scheduler.steal(0, NULL_MODEL, NULL_MODEL) == (NULL_MODEL, 0, 1)
+    scheduler.seen_results[NULL_MODEL, 0, 0] = "P"
+    scheduler.seen_results[NULL_MODEL, 1, 0] = "P"
+    scheduler.remaining[NULL_MODEL] = 1
+    # Mark another seat's sampled task covered without sampling it locally.
+    task = ticket.draw.task_ids[1]
+    rows = [PoolSample(task, sample, 1.0, 10, False, identity.head_hash, identity.sampling_params_digest,
+                       identity.vllm_version, identity.image_digest, f"pod-{pod}", f"runner-{pod}-{sample}",
+                       identity.weights_sha256, "merged")
+            for pod in ("b", "c") for sample in range(4)]
+    pool.rows.update({(item.task_id, item.sample_idx, item.pod_id): item for item in rows})
+    claim = scheduler.steal(0, NULL_MODEL, NULL_MODEL)
+    assert claim == (NULL_MODEL, 2, 3)
+    assert scheduler.steal(0, NULL_MODEL, NULL_MODEL)[1] == 3
+    assert pool.local_sample_count(task) == 0
+    assert not pool.rows.keys() & {(task, 0, "local"), (task, 1, "local")}
+
+
+def test_candidate_slot_helps_uncovered_king_after_challenger_finishes(build, tmp_path):
+    from sn120_v2.liquid.runner import PooledSoloScheduler
+    from sn120_v2.gpu.solo import SoloSettings
+    batch_path = tmp_path / "batch.json"
+    batch_path.write_bytes(b"synthetic")
+    job = dataclasses.replace(make_job(build, batch_path), decision=DecisionSettings(preset="pooled"),
+                              king_mode="pooled", task_schedule=tuple(f"t{i:03d}" for i in range(8)),
+                              pod_id="pod-a", vllm_version="v")
+    ticket = build.ticket(n_entries=1, n_tasks=8, params=build.params(
+        n_tasks=8, n_gpus=1, looks=(1.0,), eval_chunk_tasks=8, null_samples_per_task=2, eval_merged=True))
+    artifact = SimpleNamespace(lora_hash="4" * 64)
+    runner = SimpleNamespace(settings=SoloSettings(steal_block_tasks=8), evaluator=SimpleNamespace(http=None))
+    identity = PoolIdentity("a" * 64, "b" * 64, "v", "image", "c" * 64)
+    pool = PodKingPool(job, tmp_path, identity, exchange=lambda rows: PoolSnapshot(identity.head_hash, ()))
+    pool.gpu_name = "synthetic"
+    pool.stripe = 0
+    scheduler = PooledSoloScheduler(runner, ticket, 1000, job=job, pool_store=pool)
+    scheduler.alive.add(0)
+    scheduler.add_lora(0, artifact, tested=SimpleNamespace(path=tmp_path))
+    scheduler.training_finished()
+    owner = artifact.lora_hash
+    assert scheduler.steal(0, owner, owner) == (owner, 0, 8)
+    scheduler.remaining[owner] = 8
+    scheduler.scored[0][:] = ["P" * 7]
+    # The candidate-bound worker parks a king claim until its own work is done.
+    assert scheduler.steal(0, owner, owner) is None
+    scheduler.scored[0][:] = ["P" * 8]
+    assert scheduler.steal(0, owner, owner) == (NULL_MODEL, 0, 1)
+    scheduler.remaining[NULL_MODEL] = 1
+    assert scheduler.steal(0, owner, owner) == (NULL_MODEL, 1, 2)
+
+
+def test_pooled_pair_score_uses_peers_when_this_seat_has_no_king(build, tmp_path):
+    from sn120_v2.liquid.runner import PooledSoloScheduler
+    from sn120_v2.gpu.solo import SoloSettings
+    from sn120_v2.liquid.pooled import PoolSample
+    batch_path = tmp_path / "batch.json"
+    batch_path.write_bytes(b"synthetic")
+    job = dataclasses.replace(make_job(build, batch_path), decision=DecisionSettings(preset="pooled"),
+                              king_mode="pooled", task_schedule=tuple(f"t{i:03d}" for i in range(8)),
+                              pod_id="pod-a", vllm_version="v")
+    ticket = build.ticket(n_entries=1, n_tasks=8, params=build.params(
+        n_tasks=8, n_gpus=1, looks=(1.0,), eval_chunk_tasks=8, null_samples_per_task=2, anchor_n=0))
+    runner = SimpleNamespace(settings=SoloSettings(), evaluator=SimpleNamespace(http=None))
+    identity = PoolIdentity("a" * 64, "b" * 64, "v", "image", "c" * 64)
+    peer_rows = tuple(PoolSample(task, sample, float(index % 2), 10, False, identity.head_hash,
+                                 identity.sampling_params_digest, identity.vllm_version, identity.image_digest,
+                                 pod, f"{pod}-{sample}", identity.weights_sha256)
+                      for index, task in enumerate(ticket.draw.task_ids)
+                      for pod in ("pod-b", "pod-c") for sample in range(4))
+    pool = PodKingPool(job, tmp_path, identity, exchange=lambda rows: PoolSnapshot(identity.head_hash, peer_rows))
+    pool.gpu_name = "synthetic"
+    pool.stripe = 0
+    scheduler = PooledSoloScheduler(runner, ticket, 1000, job=job, pool_store=pool)
+    scheduler.alive.add(0)
+    scheduler.training_done = True
+    scheduler.add_lora(0, ticket.entries[0].lora if hasattr(ticket.entries[0], "lora") else SimpleNamespace(lora_hash="candidate"), tested=SimpleNamespace(path=tmp_path))
+    scheduler.scored[0][:] = ["P" * 8]
+    scheduler.judge(0, 0)
+    assert scheduler.pool_score is not None
+    assert scheduler.pool_score.n == len(ticket.draw.task_ids)
+    assert scheduler.pool_score.n_king == (8,) * 8
+    assert not pool.rows
+
+
+def test_pooled_runner_does_not_prewarm_king(monkeypatch):
+    from sn120_v2.gpu.solo import SoloRunner, SoloSettings
+    runner = LiquidSoloRunner.__new__(LiquidSoloRunner)
+    runner._liquid_job = SimpleNamespace(king_mode="pooled")
+    runner.settings = SoloSettings()
+    calls = []
+    monkeypatch.setattr(SoloRunner, "run", lambda self, ticket: (self.settings.prewarm, calls.append(ticket)))
+    assert runner.run("ticket")[0] is False
+    assert calls == ["ticket"]
 def make_job(build, batch: Path, *, mode="own", bank="", vgpu=None):
     ticket = build.ticket(n_entries=1, n_tasks=8, params=build.params(n_tasks=8, n_gpus=2, looks=(1.0,), eval_chunk_tasks=4))
     manifest = build.parent(ticket.head).manifest
@@ -109,6 +315,75 @@ def lifecycle(build, tmp_path, *, mode="own", slots=2, serve_mode="merged"):
         runner._liquid_bank = read_king_bank(bank, real_job, ticket.draw, ticket.params.null_samples_per_task)
     result = runner.run(ticket)
     return result, events
+
+
+def test_pooled_lifecycle_finishes_without_own_king_and_paired_scores(build, tmp_path):
+    ticket = build.ticket(n_entries=1, n_tasks=8, params=build.params(
+        n_tasks=8, n_gpus=1, looks=(1.0,), eval_chunk_tasks=8, null_samples_per_task=2, anchor_n=0))
+    artifact = build.artifact(ticket.head, ticket.entries[0], ticket.params)
+    job = SimpleNamespace(king_mode="pooled", decision=SimpleNamespace(preset="pooled"),
+                          vgpu=VGpuLayout(slots=1, king_slot=0, shares=(0.45,)),
+                          king_bank_path="", serve_mode="merged", king_pool_estimator="cluster",
+                          confirmation_z_bar=0.0, king_pool_target=8, king_pool_min_pods=2,
+                          pod_id="pod-a", runner_id="seat-a", task_schedule=ticket.draw.task_ids)
+    from sn120_v2.liquid.runner import PooledSoloScheduler
+    from sn120_v2.liquid.pooled import PoolSample
+    identity = PoolIdentity("a" * 64, "b" * 64, "v", "image", "c" * 64)
+    peers = tuple(PoolSample(task, sample, 1.0, 10, False, identity.head_hash,
+                             identity.sampling_params_digest, identity.vllm_version, identity.image_digest,
+                             pod, f"{pod}-{sample}", identity.weights_sha256)
+                  for task in ticket.draw.task_ids for pod in ("pod-b", "pod-c") for sample in range(4))
+
+    class Pool:
+        sha256 = "synthetic-snapshot"
+        def covered(self):
+            return set(job.task_schedule)
+        def refresh(self):
+            return PoolSnapshot(identity.head_hash, peers)
+        def eligible(self, snapshot):
+            return peers
+        def note_rollout(self, job, tokens):
+            pass
+        def weights_for(self, model):
+            return "d" * 64
+
+    class Evaluator:
+        http = None
+        _solo_servers = {0: SimpleNamespace(alive=lambda: True)}
+        def _serve_one(self, head, params, table, gpu, model=NULL_MODEL, base_dir=None):
+            assert model != NULL_MODEL
+            return "candidate"
+        def solo_worker(self, ticket, trained, deadline, gpu):
+            class Worker:
+                def run(self, **callbacks):
+                    for index in range(len(ticket.draw.task_ids)):
+                        callbacks["result"](artifact.lora_hash, 0, index, "P")
+                    while (claim := callbacks["steal"](gpu, "candidate", "candidate")) is not None:
+                        model, start, stop = claim
+                        assert model == artifact.lora_hash
+                        for index in range(start, stop):
+                            callbacks["result"](model, 0, index, "P")
+            return Worker()
+        def clients_for(self, params):
+            return 1
+        def close(self):
+            pass
+        def build_merged(self, *args):
+            return SimpleNamespace(path=tmp_path, base_hash="d" * 64, kernel="")
+    class Trainer:
+        def train(self, request):
+            return artifact
+        def close(self):
+            pass
+    runner = LiquidSoloRunner(Trainer(), Evaluator(), lambda: 1000, build.image)
+    runner._liquid_job, runner._liquid_bank, runner._liquid_pool = job, None, Pool()
+    result = runner.run(ticket)
+    scheduler = runner.evaluator._solo_scheduler
+    assert isinstance(scheduler, PooledSoloScheduler)
+    assert scheduler.null == ["", ""]
+    assert scheduler.pool_score.n == 8
+    assert scheduler.pool_score.n_king == (8,) * 8
+    assert result.entries[0].outcomes == ["P" * 8]
 
 
 def test_bank_king_never_starts_or_samples_a_king_server(build, tmp_path):

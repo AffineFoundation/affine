@@ -10,7 +10,7 @@ from ..canonical import Record, is_sha256
 from ..errors import ConfigError
 from .decide import DecisionSettings
 
-KING_MODES = ("own", "own1", "bank")
+KING_MODES = ("own", "own1", "pooled", "bank")
 SERVE_MODES = ("merged", "lora")
 
 
@@ -68,6 +68,9 @@ class Job(Record):
     pod_id: str = ""
     vllm_version: str = ""
     king_pool_estimator: str = "cluster"
+    # Execution-only: merged eligible rows required before a seat skips a task.
+    king_pool_target: int = 8
+    king_pool_min_pods: int = 2
     # Public smoke retries reuse a batch and need distinct coordinator seats.
     job_index: int = 0
     # Empty except for the explicitly opt-in public-batch smoke command.
@@ -99,6 +102,8 @@ class Job(Record):
         if (self.king_mode == "bank") != bool(self.king_bank_path):
             raise ConfigError("bank king mode needs a bank file; other modes must not have one")
         if self.decision.preset == "pooled":
+            if self.king_pool_target < 1 or self.king_pool_min_pods < 2:
+                raise ConfigError("pooled king coverage needs positive rows and at least two pods")
             if not self.task_schedule or self.schedule_salt_mode not in ("none", "secret"):
                 raise ConfigError("pooled jobs need a common schedule and salt mode")
             if self.king_mode == "bank" or self.king_pool_estimator not in ("bernoulli", "cluster"):

@@ -32,7 +32,7 @@ from .decide import DecisionSettings
 from .netpool import HeadPoolPaths
 from .netpool import NetworkKingPool
 from .orchestrator import CliProvider, _signer_from_env
-from .pooled import PoolIdentity, PoolSample, eligible_rows, pooled_score_tasks, read_snapshot, sampling_params_digest
+from .pooled import PoolIdentity, PoolSample, PoolSnapshot, eligible_rows, pooled_score_tasks, read_snapshot, sampling_params_digest
 from .schema import Job, ResultRecord, VGpuLayout
 from .smoke import SshChannel
 from ..anchors import gate_draw, gate_outcomes
@@ -63,13 +63,15 @@ def liquid_contract(state: Any, params: Params, manifest: HeadManifest | None = 
 
 def liquid_job(seat: Mapping[str, Any], contract: Mapping[str, Any], snapshot: Mapping[str, Any],
                schedule: Sequence[str], *, vllm_version: str, pod_id: str = "",
-               batch_path: str = "batch.json", task_start: int = 0, task_stop: int = 0) -> Job:
+               batch_path: str = "batch.json", task_start: int = 0, task_stop: int = 0,
+               king_pool_target: int = 8) -> Job:
     return Job(dict(contract), seat["seat_id"], seat["hotkey"], seat["uid"], seat["registration_block"],
                seat["batch_sha256"], batch_path, seat["round_seed"], seat["block_hash"],
                irt_snapshot=None, irt_snapshot_path="irt-snapshot.json",
-               decision=DecisionSettings(preset="pooled"), king_mode="own", serve_mode="merged",
+               decision=DecisionSettings(preset="pooled"), king_mode="pooled", serve_mode="merged",
                task_schedule=tuple(schedule), task_start=task_start, task_stop=task_stop,
-               schedule_salt_mode="secret", vllm_version=vllm_version, pod_id=pod_id)
+               schedule_salt_mode="secret", vllm_version=vllm_version, pod_id=pod_id,
+               king_pool_target=king_pool_target)
 
 
 def parse_ssh_target(text: str) -> tuple[str, str]:
@@ -248,17 +250,17 @@ class JournalWorkers:
 
     def _seed_published_pools(self) -> None:
         """Bind each active lease to its last delivered immutable snapshot."""
-        for lease_id in self.pool_sequences:
+        for lease_id, sequence_count in self.pool_sequences.items():
             directory = self.network.directory / "lease-pools" / lease_id
-            sequence = self.pool_sequences[lease_id] - 1
+            sequence = sequence_count - 1
             if sequence < 0:
                 continue
             path = directory / f"{sequence}.json"
             if not path.is_file():
                 raise ConfigError("liquid delivered pool sequence has a missing snapshot")
-            record = json.loads(path.read_bytes())
-            from .pooled import PoolSnapshot
-            snapshot = PoolSnapshot.from_dict(record)
+            snapshot = PoolSnapshot.from_dict(json.loads(path.read_bytes()))
+            if snapshot.head_hash != self.network.state.head.version_id:
+                continue
             paths = HeadPoolPaths.under(self.network.pool_root, snapshot.head_hash)
             raw = canonical_json(snapshot.to_dict())
             temporary = paths.snapshot.with_suffix(".tmp")
@@ -292,7 +294,8 @@ class JournalWorkers:
         task_ids = draw.task_ids[int(lease["task_start"]):int(lease["task_stop"])]
         return liquid_job(seat, self.contract, self.snapshot,
                           self.network.schedule(task_ids), vllm_version=self.vllm_version,
-                          pod_id=pod_id, task_start=lease["task_start"], task_stop=lease["task_stop"])
+                          pod_id=pod_id, task_start=lease["task_start"], task_stop=lease["task_stop"],
+                          king_pool_target=self.network.king_pool_target)
 
     @property
     def contract(self) -> dict[str, Any]:
@@ -472,8 +475,12 @@ class JournalWorkers:
         snapshot = read_snapshot(Path(job.king_pool_path), record.king_pool_sha256)
         identity = PoolIdentity(**record.king_pool_identity)
         rows = eligible_rows(snapshot.rows, identity)
+        # Carry only this lease's own pod/runner measurements. A skipped king
+        # has none: rows received from peers must not be attributed to it.
+        # Own-run publication shards on AV persist across coordinator restart.
         return tuple(dataclasses.replace(row, source=source) for row in rows
-                     if row.runner_id == job.runner_id and row.pod_id == job.pod_id and row.source == "local")
+                     if row.source == "local" and row.pod_id == job.pod_id
+                     and row.runner_id == job.runner_id)
 
     def _audit_job(self, job: Job, lease_id: str) -> Job:
         """Distinguish auxiliary attempts without changing canonical seat identity."""

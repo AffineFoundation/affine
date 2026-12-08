@@ -148,6 +148,17 @@ def eligible_rows(rows: Iterable[PoolSample], identity: PoolIdentity) -> tuple[P
     return tuple(row for row in rows if not eligibility_reason(row, identity))
 
 
+def covered_tasks(rows: Iterable[PoolSample], *, target: int = 8, min_pods: int = 2) -> set[str]:
+    """Tasks with enough eligible measurements from enough independent pods."""
+    if target < 1 or min_pods < 1:
+        raise ConfigError("pooled king coverage needs positive row and pod targets")
+    grouped: dict[str, set[tuple[str, ...]]] = {}
+    for row in rows:
+        grouped.setdefault(row.task_id, set()).add(row_key(row))
+    return {task for task, values in grouped.items()
+            if len(values) >= target and len({key[0] for key in values}) >= min_pods}
+
+
 def row_key(row: PoolSample) -> tuple[str, ...]:
     return row.pod_id, row.runner_id, row.task_id, str(row.sample_idx), row.source
 

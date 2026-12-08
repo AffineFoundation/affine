@@ -40,7 +40,7 @@ from .schema import Job, ResultRecord, write_result
 def contract_head(job: Job) -> str:
     return contract_for(job).head.version_id
 from .vgpu import VGpuEvaluator, gpu_name, physical_env, physical_gpu
-from .pooled import (PoolIdentity, PoolSample, PoolSnapshot, append_rows, eligible_rows,
+from .pooled import (PoolIdentity, PoolSample, PoolSnapshot, append_rows, covered_tasks, eligible_rows,
                      pooled_score_tasks, read_snapshot, reorder_draw, row_key, sampling_params_digest)
 
 RECORD = "record.json"
@@ -211,6 +211,65 @@ class PooledSoloScheduler(LiquidSoloScheduler):
         self.pool_excluded: tuple[str, ...] = ()
         self.pool_rerun = False
 
+    def steal(self, gpu: int, owner: str, bound: str = ""):
+        if self.pool_store is None or self.job.king_mode != "pooled":
+            return super().steal(gpu, owner, bound)
+        # One king task per claim keeps peer coverage useful immediately.
+        # Candidate claims always retain production's own-first priority.
+        with self.changed:
+            own_pos = next((pos for pos in self.alive if self.trained[pos].lora_hash == owner), None)
+            own_incomplete = own_pos is not None and any(len(text) < self.n for text in self.scored[own_pos])
+            if bound != NULL_MODEL and self.params.eval_merged:
+                if owner != NULL_MODEL and self.training_done and own_incomplete:
+                    claim = super().steal(gpu, owner, bound)
+                    if claim is None or claim[0] != NULL_MODEL:
+                        return claim
+                    # Never make a candidate-bound server switch to null before
+                    # its own challenger rollouts have all returned.
+                    self.remaining[NULL_MODEL] = claim[1]
+                    self.changed.wait(self.runner.settings.poll_s)
+                    return None
+                if owner == NULL_MODEL:
+                    self.changed.wait(self.runner.settings.poll_s)
+                    return None
+            effective_bound = NULL_MODEL if bound != NULL_MODEL and not own_incomplete else bound
+            while True:
+                claim = super().steal(gpu, owner, effective_bound)
+                if claim is None or claim[0] != NULL_MODEL:
+                    return claim
+                _, start, stop = claim
+                covered = self.pool_store.covered()
+                # Skip covered tasks without publishing synthetic outcomes;
+                # unsampled positions stay absent from local KL/cap evidence.
+                next_start = next((index for index in range(start, stop)
+                                   if self.draw.task_ids[index] not in covered
+                                   and self.pool_store.local_sample_count(self.draw.task_ids[index]) < self.null_samples), None)
+                if next_start is None:
+                    self.remaining[NULL_MODEL] = stop
+                    if self.training_done:
+                        return None
+                    self.changed.wait(self.runner.settings.poll_s)
+                    continue
+                self.remaining[NULL_MODEL] = next_start + 1
+                return NULL_MODEL, next_start, next_start + 1
+
+    def finish(self):
+        with self.lock:
+            if self.job.king_mode == "pooled":
+                if self.failure is not None:
+                    raise self.failure
+                if self.cut:
+                    raise InfraError("pooled scoring reached the time limit before complete king coverage")
+                for values in self.scored.values():
+                    if any(len(text) != self.n for text in values):
+                        raise InfraError("pooled challenger did not complete the full draw")
+                # Local nulls were not necessarily sampled. Pooled rows below
+                # replace this reference; do not invent KL/cap measurements.
+                null = tuple("" for _ in range(self.null_samples))
+                scored = {pos: [text[:self.n] for text in values] for pos, values in self.scored.items()}
+                return null, scored, self.dropped, False
+        return super().finish()
+
     def judge(self, pos: int, look: int) -> None:
         if self.pool_store is None:
             return
@@ -218,7 +277,9 @@ class PooledSoloScheduler(LiquidSoloScheduler):
         with self.changed:
             if pos not in self.alive or (pos, stop) in self.judged:
                 return
-            if any(len(text) < stop for text in self.null) or any(len(text) < stop for text in self.scored[pos]):
+            if any(len(text) < stop for text in self.scored[pos]):
+                return
+            if self.job.king_mode != "pooled" and any(len(text) < stop for text in self.null):
                 return
             self.judged.add((pos, stop))
         snapshot = self.pool_store.refresh()
@@ -241,9 +302,22 @@ class PooledSoloScheduler(LiquidSoloScheduler):
         self.pool_metadata = dict(snapshot.metadata)
         self.pool_n_king = self.pool_score.n_king
         self.pool_excluded = snapshot.excluded_pods
+        if stop == self.n:
+            # A final decision needs K independent rows on every gated task.
+            # Missing rows remain claimable until the existing round deadline.
+            if not self.pool_rerun:
+                covered = covered_tasks(king, target=self.job.king_pool_target,
+                                        min_pods=self.job.king_pool_min_pods)
+                if any(task not in covered for task in prefix.task_ids):
+                    with self.changed:
+                        self.judged.discard((pos, stop))
+                        self.remaining[NULL_MODEL] = 0
+                        self.next_result[NULL_MODEL, 0] = 0
+                        self.changed.notify_all()
+            return
         # A pooled drop needs a complete king for every gated task in this
         # prefix. Missing samples wait for another chunk, not a zero-task look.
-        if stop < self.n and self.pool_score.n == len(prefix.task_ids) and all(task in king_by_task for task in prefix.task_ids):
+        if self.pool_score.n == len(prefix.task_ids) and all(task in king_by_task for task in prefix.task_ids):
             score = type("PooledPrefix", (), {"n_tasks": stop, "z": self.pool_score.z,
                                               "delta": self.pool_score.delta, "se": self.pool_score.se})()
             decision = prefix_decision(score, self.params, self.n, self.job.decision)
@@ -282,6 +356,8 @@ class PooledSoloWorker(SoloWorker):
                 store.append([store.row(self.ticket.draw.task_ids[index], sample, code,
                                         store.tokens.get((model, sample, index), 0), model=model,
                                         weights_sha256=store.weights_for(model))])
+                if model == NULL_MODEL and self.job.king_mode == "pooled":
+                    store.covered()
             original_result(model, sample, index, code)
         callbacks["result"] = result
         try:
@@ -309,6 +385,7 @@ class PodKingPool:
     """Pod-local append store plus optional interactive trusted-host exchange."""
     def __init__(self, job: Job, work: Path, identity: PoolIdentity, *, exchange=None):
         self.job, self.work, self.identity, self.exchange = job, work, identity, exchange
+        self.stripe = int.from_bytes(sha256_hex(job.runner_id.encode()).encode()[:8], "big") if job.king_mode == "pooled" else None
         self.gpu_name = gpu_name()
         self.rows: dict[tuple, PoolSample] = {}
         self.tokens: dict[tuple, int] = {}
@@ -345,7 +422,8 @@ class PodKingPool:
                 continue
             self.rows[key] = row
             fresh.append(row)
-            self.pending.add(key)
+            if row.source == "local":
+                self.pending.add(key)
         if fresh:
             append_rows(self.work, self.identity.head_hash, self.job.runner_id, fresh)
 
@@ -363,8 +441,19 @@ class PodKingPool:
             self.pending.difference_update((row.task_id, row.sample_idx, row.source) for row in pending)
         return self.snapshot
 
+    def covered(self) -> set[str]:
+        rows = self.eligible(self.refresh())
+        covered = covered_tasks(rows, target=self.job.king_pool_target, min_pods=self.job.king_pool_min_pods)
+        if self.stripe is None:
+            return covered
+        return {task for index, task in enumerate(self.job.task_schedule)
+                if task in covered and index % 8 != self.stripe % 8}
+
+    def local_sample_count(self, task_id: str) -> int:
+        return sum(row.task_id == task_id and row.source == "local" and row.runner_id == self.job.runner_id
+                   for row in self.rows.values())
+
     def eligible(self, snapshot: PoolSnapshot):
-        # Local rows are present in a successful exchange response too: dedupe
         # by claim key instead of counting them twice. Crown rows remain local.
         combined = {row_key(row): row for row in self.rows.values()}
         combined.update({row_key(row): row for row in snapshot.rows})
@@ -395,6 +484,8 @@ class LiquidSoloRunner(SoloRunner):
 
     def run(self, ticket):
         self.ticket, self.job = ticket, self._liquid_job
+        if self.job.king_mode == "pooled":
+            self.settings = dataclasses.replace(self.settings, prewarm=False)
         return super().run(ticket)
 
     def _solo_run_round(self, ticket):
@@ -522,6 +613,16 @@ class LiquidRunner:
     def run(self):
         started = time.monotonic()
         image, code = self.prepare()
+        if self.pool is not None and self.job.king_mode == "pooled":
+            # Recover append-only local measurements before scheduling. A
+            # restarted seat must not repeat rows already delivered to AV.
+            from .pooled import merge_jsonl
+            recovered = merge_jsonl((self.work / "king_pool" / self.pool.identity.head_hash).glob("*.jsonl"),
+                                    self.pool.identity)
+            if any(row.runner_id != self.job.runner_id or row.pod_id != (self.job.pod_id or "local-pod")
+                   or row.source != "local" for row in recovered):
+                raise ConfigError("local pooled king recovery contains a foreign runner")
+            self.pool.append(recovered)
         runner = LiquidSoloRunner(self.built.trainer, self.built.evaluator, self.clock, image)
         runner._liquid_job = self.job
         runner._liquid_bank = read_king_bank(self.job.king_bank_path, self.job, self.draw, self.local.null_samples_per_task) if self.job.king_mode == "bank" else None
@@ -592,6 +693,10 @@ class LiquidRunner:
         row, mine = decision.entries[0], result.entries[0]
         score = row.score
         scheduler = getattr(self.built.evaluator, "_solo_scheduler", None)
+        if self.job.king_mode == "pooled":
+            # Production's null KL/cap evidence was not necessarily sampled.
+            # Pooled rows replace its reference; never manufacture null outcomes.
+            result = dataclasses.replace(result, null_outcomes=())
         pooled = isinstance(scheduler, PooledSoloScheduler) and scheduler.pool_score is not None
         if pooled and mine.status == "scored":
             score = scheduler.pool_score
@@ -610,11 +715,23 @@ class LiquidRunner:
                      if (value := getattr(mine, name, None)) is not None})
         cap = {}
         if row.score:
-            cap = {"passed": judging.cap_hit_ok(judging.code_count(mine.outcomes, CAP, row.score.n_tasks),
-                                               judging.code_count(result.null_outcomes, CAP, row.score.n_tasks),
-                                               row.score.n_tasks * len(mine.outcomes), self.ticket.params,
-                                               row.score.n_tasks * len(result.null_outcomes)),
-                   "rate": row.score.cap_rate, "null_rate": row.score.null_cap_rate}
+            if pooled:
+                # Pool rows are the measured reference when local nulls were
+                # skipped; use their cap indicator rather than a zero-null rate.
+                snapshot = scheduler.pool_store.refresh()
+                eligible = scheduler.pool_store.eligible(snapshot)
+                king_caps = sum(row.capped for row in eligible)
+                cap = {"passed": judging.cap_hit_ok(
+                           judging.code_count(mine.outcomes, CAP, row.score.n_tasks), king_caps,
+                           row.score.n_tasks * len(mine.outcomes), self.ticket.params, len(eligible)),
+                       "rate": row.score.cap_rate,
+                       "null_rate": king_caps / len(eligible) if eligible else 0.0}
+            else:
+                cap = {"passed": judging.cap_hit_ok(judging.code_count(mine.outcomes, CAP, row.score.n_tasks),
+                                                   judging.code_count(result.null_outcomes, CAP, row.score.n_tasks),
+                                                   row.score.n_tasks * len(mine.outcomes), self.ticket.params,
+                                                   row.score.n_tasks * len(result.null_outcomes)),
+                       "rate": row.score.cap_rate, "null_rate": row.score.null_cap_rate}
         if pooled and not cap.get("passed", True):
             status, reason = "no_decision", "prod cap gate rejected pooled crown"
         return ResultRecord("sn120-liquid-result-v1", self.job.runner_id, self.job.batch_sha256, self.job.hotkey, self.job.uid,

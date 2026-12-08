@@ -130,8 +130,11 @@ class NetworkCoordinator:
     def __init__(self, journal: Journal, *, random_bytes: Callable[[int], bytes] = secrets.token_bytes,
                  clock: Callable[[], float] = time.time, artifacts: CandidatePublisher | None = None,
                  pool_identity: Callable[[State], Any] | None = None, pool_root: Path | None = None,
-                 audit: Orchestrator | None = None):
+                 audit: Orchestrator | None = None, king_pool_target: int = 8):
         self.journal = journal
+        if king_pool_target < 1:
+            raise ConfigError("liquid king pool target must be positive")
+        self.king_pool_target = king_pool_target
         self.audit = audit
         self.random_bytes = random_bytes
         self.clock = clock
@@ -172,7 +175,7 @@ class NetworkCoordinator:
     def king_evidence(self, task_ids: Sequence[str], runner_ids: Sequence[str]):
         if self.pool is None:
             raise ConfigError("liquid king evidence needs an exact head pool identity")
-        return self.pool.evidence(task_ids, runner_ids)
+        return self.pool.evidence(task_ids, runner_ids, target=self.king_pool_target)
 
     def pool_seed_records(self, seat_id: str):
         if self.pool is None:
@@ -718,6 +721,7 @@ def parser() -> argparse.ArgumentParser:
             command.add_argument("--freeze", required=True, help="operator-supplied exact production dependency freeze")
             command.add_argument("--reserve", required=True, help="prepared production reserve catalog directory")
             command.add_argument("--vllm-version", required=True)
+            command.add_argument("--king-pool-target", type=int, default=8)
             command.add_argument("--lease-ttl-s", type=int, default=3600)
             command.add_argument("--fleet-ttl-s", type=int, default=28800)
             command.add_argument("--execute-fleet", action="store_true", help="permit exact-ID Lium rentals/releases")
@@ -752,8 +756,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     from .netruntime import JournalWorkers, NetworkRuntime, NodeBootstrap, load_dry_nodes
     from .pooled import PoolIdentity, sampling_params_digest
     from .smoke import SshChannel
-    if args.poll_s <= 0 or args.max_nodes < 1 or args.max_nodes > 16:
-        raise ConfigError("liquid run needs a positive poll interval and 1..16 max nodes")
+    if args.poll_s <= 0 or args.max_nodes < 1 or args.max_nodes > 16 or args.king_pool_target < 1:
+        raise ConfigError("liquid run needs a positive poll interval, 1..16 max nodes and a positive king pool target")
     if args.dry_fleet and not args.node_list:
         raise ConfigError("--dry-fleet requires --node-list")
     if not args.dry_fleet and args.node_list:
@@ -793,7 +797,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return PoolIdentity(state.head.version_id, sampling_params_digest(state.params),
                                 args.vllm_version, install_digest(), state.head.base_hash)
         network = NetworkCoordinator(journal, artifacts=artifacts, pool_identity=pool_identity,
-                                     pool_root=directory, audit=audit)
+                                     pool_root=directory, audit=audit, king_pool_target=args.king_pool_target)
         workers_adapter = JournalWorkers(network, stack, workers=workers, channels=channels,
                                          remote_root="/var/lib/sn120/liquid", lease_ttl_s=args.lease_ttl_s,
                                          vllm_version=args.vllm_version)

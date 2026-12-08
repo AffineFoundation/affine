@@ -21,6 +21,7 @@ from .pooled import (
     PoolSample,
     PoolSnapshot,
     TrustedKingPool,
+    covered_tasks,
     eligibility_reason,
 )
 
@@ -44,7 +45,7 @@ class HeadPoolPaths:
 
 @dataclasses.dataclass(frozen=True)
 class KingEvidence:
-    """An authenticated, head-current and runner-complete scoring view."""
+    """An authenticated, head-current and sufficiently covered scoring view."""
 
     head_hash: str
     task_ids: tuple[str, ...]
@@ -58,25 +59,26 @@ def require_own_king(
     rows: Iterable[PoolSample],
     task_ids: Sequence[str],
     runner_ids: Sequence[str],
+    *,
+    target: int = 8,
+    min_pods: int = 2,
 ) -> tuple[PoolSample, ...]:
-    """Require one local own-king row per runner and scored task.
+    """Require merged row/pod coverage; no per-runner sampling floor by default.
 
-    Peers cannot satisfy another runner's obligation. Once coverage is proved,
-    all supplied rows on scored tasks remain available for pooled king means.
-    The caller separately authenticates their complete head/environment identity.
+    Legacy callers can pass target=1,min_pods=1 explicitly. Network callers use
+    K=8 from two pods. Once coverage is proved, all supplied rows on scored
+    tasks remain available for pooled king means. Identity is checked separately.
     """
     tasks, runners = tuple(task_ids), tuple(runner_ids)
     if not tasks or len(set(tasks)) != len(tasks) or any(not task for task in tasks):
         raise ConfigError("king evidence needs unique, nonempty scored task ids")
     if not runners or len(set(runners)) != len(runners) or any(not runner for runner in runners):
         raise ConfigError("king evidence needs unique, nonempty runner ids")
-    task_set, runner_set = set(tasks), set(runners)
+    task_set = set(tasks)
     selected = tuple(row for row in rows if row.task_id in task_set)
-    covered = {(row.runner_id, row.task_id) for row in selected
-               if row.runner_id in runner_set and row.source == "local"}
-    missing = [(runner, task) for runner in runners for task in tasks if (runner, task) not in covered]
+    missing = [task for task in tasks if task not in covered_tasks(selected, target=target, min_pods=min_pods)]
     if missing:
-        raise ConfigError(f"king evidence is missing {len(missing)} own-king runner/task samples")
+        raise ConfigError(f"king evidence is missing {len(missing)} pooled king task samples")
     return selected
 
 
@@ -186,9 +188,9 @@ class NetworkKingPool:
             raise ConfigError("liquid king snapshot contains ineligible or excluded evidence")
         return snapshot, sha256_hex(raw)
 
-    def evidence(self, task_ids: Sequence[str], runner_ids: Sequence[str]) -> KingEvidence:
+    def evidence(self, task_ids: Sequence[str], runner_ids: Sequence[str], *, target: int = 8) -> KingEvidence:
         """Build a scoring view, refusing stale, incomplete or excluded evidence."""
         snapshot, snapshot_sha256 = self.load()
-        selected = require_own_king(snapshot.rows, task_ids, runner_ids)
+        selected = require_own_king(snapshot.rows, task_ids, runner_ids, target=target, min_pods=2)
         return KingEvidence(self.head_hash, tuple(task_ids), selected, snapshot, snapshot_sha256,
                             tuple(snapshot.excluded_pods))

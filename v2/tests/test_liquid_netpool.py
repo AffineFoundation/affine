@@ -29,10 +29,32 @@ def rows_for(runner, pod, reward=0.5, *, identity=IDENTITY):
     return [row(task, reward, runner=runner, pod=pod, identity=identity) for task in TASKS]
 
 
+def pooled_rows(tasks=TASKS, *, identity=IDENTITY):
+    return [row(task, reward, sample_idx=sample, runner=runner, pod=pod, identity=identity)
+            for task, reward in zip(tasks, (0.5,) * len(tasks))
+            for pod in ("pod-a", "pod-b")
+            for sample in range(4) for runner in (f"{pod}-{sample}",)]
+
+
+def complete_pool(pool, tasks=TASKS, *, identity=IDENTITY):
+    for pod in ("pod-a", "pod-b"):
+        for runner in (f"{pod}-a", f"{pod}-b"):
+            for sample in range(2):
+                name = f"{runner}-{sample}"
+                measurements = [row(task, sample_idx=sample, runner=name, pod=pod, identity=identity)
+                                for task in tasks]
+                pool.publish(measurements, pod_id=pod, runner_id=name)
+
+
 def test_confirmed_head_change_drops_old_rows_and_requires_new_head_samples(tmp_path):
     pool = NetworkKingPool(tmp_path, IDENTITY)
     snapshot = pool.publish(rows_for("runner-a", "pod-a"), pod_id="pod-a", runner_id="runner-a")
     assert snapshot.rows
+    with pytest.raises(ConfigError, match="pooled king"):
+        pool.evidence(TASKS, ("runner-a",))
+    complete_pool(pool)
+    snapshot, _ = pool.load()
+    assert pool.evidence(TASKS, ("runner-a",)).rows == snapshot.rows
     assert pool.evidence(TASKS, ("runner-a",)).rows == snapshot.rows
 
     new_identity = dataclasses.replace(IDENTITY, head_hash=NEW_HEAD)
@@ -41,7 +63,7 @@ def test_confirmed_head_change_drops_old_rows_and_requires_new_head_samples(tmp_
     assert replacement.paths != pool.paths
     assert replacement.head_hash == NEW_HEAD
     assert PoolSnapshot.from_json(replacement.paths.snapshot.read_bytes()).rows == ()
-    with pytest.raises(ConfigError, match="own-king"):
+    with pytest.raises(ConfigError, match="pooled king"):
         replacement.evidence(TASKS, ("runner-a",))
 
     # Old measurements are not accepted as fresh-head evidence.
@@ -60,6 +82,8 @@ def test_same_head_publication_preserves_existing_samples(tmp_path):
     pool.publish([row(TASKS[0])], pod_id="pod-a", runner_id="runner-a")
     snapshot = pool.publish([row(TASKS[1])], pod_id="pod-a", runner_id="runner-a")
     assert {item.task_id for item in snapshot.rows} == set(TASKS)
+    complete_pool(pool)
+    snapshot, _ = pool.load()
     evidence = pool.evidence(TASKS, ("runner-a",))
     assert evidence.rows == snapshot.rows
     with pytest.raises(ConfigError, match="different head"):
@@ -108,20 +132,36 @@ def test_three_se_exclusion_applies_to_snapshot_and_evidence(tmp_path):
     assert snapshot.excluded_pods == ("bad",)
     assert snapshot.metadata["excluded_pod_details"]["bad"]["sigma"] == 3.0
     assert {item.pod_id for item in snapshot.rows} == {"good-a", "good-b"}
+    for pod in ("good-a", "good-b"):
+        for sample in range(1, 4):
+            measurements = [row(task, 0.45 if index % 2 else 0.55, sample_idx=sample,
+                                pod=pod, runner=f"{pod}-{sample}")
+                            for index, task in enumerate(tasks)]
+            pool.publish(measurements, pod_id=pod, runner_id=f"{pod}-{sample}")
+    snapshot, _ = pool.load()
     evidence = pool.evidence(tasks, ("good-a", "good-b"))
     assert evidence.excluded_pods == ("bad",)
     assert all(item.pod_id != "bad" for item in evidence.rows)
 
 
-def test_own_king_requirement_is_per_runner_per_scored_task(tmp_path):
-    complete = [*rows_for("runner-a", "pod-a"), *rows_for("runner-b", "pod-b")]
-    assert len(require_own_king(complete, TASKS, ("runner-a", "runner-b"))) == 4
-    with pytest.raises(ConfigError, match="own-king"):
-        require_own_king(complete, TASKS, ("runner-a", "runner-b", "runner-c"))
-    with pytest.raises(ConfigError, match="own-king"):
-        require_own_king(complete[:1] + complete[2:], TASKS, ("runner-a", "runner-b"))
+def test_pooled_king_requires_eight_rows_two_pods_but_not_own_runner(tmp_path):
+    complete = pooled_rows()
+    assert len(require_own_king(complete, TASKS, ("runner-never-sampled",))) == 16
+    missing_one = [item for item in complete if not (item.task_id == TASKS[0] and item.sample_idx == 0 and item.pod_id == "pod-a" and item.runner_id == "pod-a-0")]
+    with pytest.raises(ConfigError, match="pooled king"):
+        require_own_king(missing_one, TASKS, ("runner-never-sampled",))
+    one_pod = [item for item in complete if item.pod_id == "pod-a"]
+    assert len(one_pod) == 8
+    with pytest.raises(ConfigError, match="pooled king"):
+        require_own_king(one_pod, TASKS, ("runner-never-sampled",))
+    missing_one = [item for item in complete if not (item.task_id == TASKS[0] and item.sample_idx == 0 and item.pod_id == "pod-a")]
+    duplicated = missing_one + [next(item for item in missing_one if item.task_id == TASKS[0] and item.pod_id == "pod-a" and item.sample_idx == 1)]
+    with pytest.raises(ConfigError, match="pooled king"):
+        require_own_king(duplicated, TASKS, ("runner-never-sampled",))
 
     pool = NetworkKingPool(tmp_path, IDENTITY)
-    pool.publish(complete[:1], pod_id="pod-a", runner_id="runner-a")
-    with pytest.raises(ConfigError, match="own-king"):
-        pool.evidence(TASKS, ("runner-a",))
+    for sample in range(4):
+        runner = f"pod-a-{sample}"
+        pool.publish([item for item in one_pod if item.runner_id == runner], pod_id="pod-a", runner_id=runner)
+    with pytest.raises(ConfigError, match="pooled king"):
+        pool.evidence(TASKS, ("runner-never-sampled",))

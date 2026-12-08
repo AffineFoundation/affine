@@ -30,9 +30,19 @@ records or logs. On replacement it is revealed in public head/seat metadata and
 
 One challenger occupies one GPU and uses the production LoRA recipe and merged
 serving. King samples contain measurements only and enter the existing exact
-head/environment/weights-bound pool. Each runner samples its own king at least
-once per scored task; only tasks with an eligible king sample count. Three-SE
-pod exclusion, identity checks and merged-weights admission remain mandatory.
+head/environment/weights-bound pool. `net run` uses shared king work: it stops
+claiming a task after the merged eligible pool has `K=8` distinct rows from at
+least two pods. Uncovered prefixes start striped across the eight running
+seats; pool exchange lets those seats steal remaining uncovered tasks from
+each other. There is no per-runner king floor by default, and king-skipping
+seats still score paired-by-task through `pooled_score_tasks`. Only tasks with
+eligible king samples count. Final decisions require K/two-pod coverage on every
+scored task; insufficient coverage fails at the existing deadline as an
+infrastructure retry, never a partial-evidence crown or loss. Skipped local nulls
+remain empty in result/KL bookkeeping. Cap-hit comparisons use the eligible pool's
+actual capped indicators. Local king shards are restored on restart, and only the
+winner's own published rows seed its crown/confirmation evidence. Three-SE pod
+exclusion, identity checks and merged-weights admission remain mandatory.
 
 For scored tasks, `d_t = challenger_mean_t - pooled_king_mean_t`; production's
 design-based paired estimator in `pooled.py` supplies `delta_n`, `se_n` and

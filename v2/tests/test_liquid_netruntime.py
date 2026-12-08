@@ -495,6 +495,36 @@ def _result_fixture_confirmation(network, workers, build, active, node):
                         challenger_outcomes=("".join("F" if i % 2 == 0 else "P" for i in range(2000)),), install_digest=install_digest())
 
 
+def test_only_own_published_king_rows_seed_a_future_head(tmp_path, build):
+    from sn120_v2.liquid.pooled import PoolSample, PoolSnapshot, read_snapshot
+    network, seat_id = control(tmp_path / "state", build, n_tasks=4000)
+    workers = JournalWorkers(network, Stack(tmp_path, build), workers=["node-a:0", "node-b:0"],
+                             channels={"node-a": MemoryChannel(tmp_path / "remote"),
+                                       "node-b": MemoryChannel(tmp_path / "remote")}, vllm_version="test")
+    fixture = _result_fixture(network, workers, Stack(tmp_path, build), build)
+    job, record = fixture["expected"], fixture["record"]
+    rows = list(read_snapshot(Path(job.king_pool_path), record.king_pool_sha256).rows)
+    # A king-skipping seat may have received a peer's evidence but cannot seed
+    # it under its own name. Its own published local rows survive a restart.
+    path = Path(job.king_pool_path)
+    peer_only = canonical_json(PoolSnapshot(record.king_pool_identity["head_hash"],
+                                           tuple(dataclasses.replace(row, pod_id="node-b", runner_id="other-seat")
+                                                 for row in rows)).to_dict()) + b"\n"
+    path.write_bytes(peer_only)
+    skipped = dataclasses.replace(record, king_pool_sha256=sha256_hex(peer_only))
+    assert workers._verified_pool_rows(job, skipped, source="crown") == ()
+    own = dataclasses.replace(rows[0], pod_id="node-a", runner_id=job.runner_id)
+    peer = dataclasses.replace(rows[1], pod_id="node-b", runner_id="other-seat")
+    raw = canonical_json(PoolSnapshot(record.king_pool_identity["head_hash"], (own, peer)).to_dict()) + b"\n"
+    path.write_bytes(raw)
+    record = dataclasses.replace(record, king_pool_sha256=sha256_hex(raw))
+    seeded = workers._verified_pool_rows(job, record, source="crown")
+    assert len(seeded) == 1 and seeded[0].runner_id == job.runner_id and seeded[0].source == "crown"
+    restarted = JournalWorkers(network, Stack(tmp_path, build), workers=["node-a:0"],
+                               channels={"node-a": MemoryChannel(tmp_path / "remote")}, vllm_version="test")
+    assert restarted._verified_pool_rows(job, record, source="crown") == seeded
+
+
 def test_poll_syncs_admits_and_publishes_liquid_phase(tmp_path, build):
     from sn120_v2.chain import FakeChain
     from sn120_v2.controller import HeadPublish
