@@ -166,6 +166,8 @@ def test_prepare_disables_round_clock_but_preserves_prod_training_budget(build, 
     runner = LiquidRunner.__new__(LiquidRunner)
     runner.job, runner.work = job, tmp_path
     runner.contract, runner.params = contract_for(job), contract_for(job).params
+    runner.params = dataclasses.replace(runner.params, recipe=dataclasses.replace(
+        runner.params.recipe, image_digests=("pinned-image",), code_digest="pinned-code"))
     runner.gpu_name = "NVIDIA B300"
     runner.clock = lambda: 1000
     runner.draw = draw_for_job(job, runner.params)
@@ -175,9 +177,16 @@ def test_prepare_disables_round_clock_but_preserves_prod_training_budget(build, 
     graders = []
     monkeypatch.setattr(runner_module, "LazyPool", lambda factory: admission)
     monkeypatch.setattr(runner_module, "pool_grader", lambda pool, grades, *, chunk: graders.append((pool, grades, chunk)) or "grader")
-    monkeypatch.setattr(runner_module, "check_batch", lambda raw, hotkey, params, tokens, grader: SimpleNamespace(
-        sha256=job.batch_sha256, format="affine-batch-v4", n_prompts=1, n_rollouts=1,
-        train={}, stage_recipes=lambda recipe: ()))
+    monkeypatch.setattr(runner_module, "install_digest", lambda: "pod-image")
+    monkeypatch.setattr(runner_module, "code_digest", lambda: "pod-code")
+    recipes = []
+    def batch(raw, hotkey, params, tokens, grader):
+        def stages(recipe):
+            recipes.append(recipe)
+            return ({"image_digests": recipe.image_digests, "code_digest": recipe.code_digest},)
+        return SimpleNamespace(sha256=job.batch_sha256, format="affine-batch-v4", n_prompts=1,
+                               n_rollouts=1, train={}, stage_recipes=stages)
+    monkeypatch.setattr(runner_module, "check_batch", batch)
     monkeypatch.setattr(runner_module, "pool_for_draw", lambda tasks: None)
     image, code = runner.prepare()
     assert runner.local.round_time_limit_s == 10**9
@@ -187,6 +196,12 @@ def test_prepare_disables_round_clock_but_preserves_prod_training_budget(build, 
     assert any(note["what"] == "liquid-round-clock" for note in runner.notes)
     assert runner.ticket.params == runner.local
     assert runner.local.null_samples_per_task == 1
+    assert runner.local.recipe.image_digests == ("pod-image",)
+    assert runner.local.recipe.code_digest == "pod-code"
+    assert runner.ticket.entries[0].batch.stages[0]["image_digests"] == ("pod-image",)
+    assert runner.ticket.entries[0].batch.stages[0]["code_digest"] == "pod-code"
+    assert recipes == [runner.local.recipe]
+    assert recipes[0] != runner.params.recipe
     assert graders == [("evaluator-pool", admission, runner_module.GRADE_WORKERS)]
 
 

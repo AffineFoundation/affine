@@ -508,7 +508,7 @@ class LiquidRunner:
         key = layout.frozen_batch("liquid", self.job.hotkey)
         self.built.store.put(key, self.raw)
         frozen = FrozenBatch(self.job.hotkey, self.batch.sha256, key, self.batch.format, self.batch.n_prompts,
-                             self.batch.n_rollouts, dict(self.batch.train), self.batch.stage_recipes(self.params.recipe))
+                             self.batch.n_rollouts, dict(self.batch.train), self.batch.stage_recipes(self.local.recipe))
         seat = Entry(0, Registration(self.job.uid, self.job.hotkey, self.job.registration_block), frozen)
         if "train_steps" in getattr(self, "smoke_overrides", {}):
             # Smoke-only trainer recipe override, still executed by prod Trainer.
