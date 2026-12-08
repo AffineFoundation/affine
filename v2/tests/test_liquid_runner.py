@@ -10,7 +10,7 @@ from sn120_v2.canonical import canonical_json, digest, sha256_hex
 from sn120_v2.irt import IRTSampler
 from sn120_v2.liquid.pooled import PoolIdentity, PoolSnapshot
 from sn120_v2.liquid.runner import (BankSoloWorker, LiquidRunner, LiquidSoloRunner, PodKingPool,
-                                    contract_for, failure_record, king_bank)
+                                    contract_for, draw_for_job, failure_record, king_bank)
 from sn120_v2.liquid.pooled import reorder_draw
 from sn120_v2.liquid import runner as runner_module
 from sn120_v2.liquid.schema import DecisionSettings, Job, VGpuLayout
@@ -152,6 +152,36 @@ def test_pooled_failure_record_uses_reordered_draw_digest(build, tmp_path):
     from sn120_v2.irt import draw_from_snapshot
     draw = reorder_draw(draw_from_snapshot(job.snapshot, job.round_seed, contract_for(job).params.n_tasks), schedule)
     assert record.draw_digest == digest(draw.to_dict())
+
+
+def test_prepare_disables_round_clock_but_preserves_prod_training_budget(build, tmp_path, monkeypatch):
+    import sn120_v2.replicate as replicate
+    from sn120_v2.liquid import runner as runner_module
+    monkeypatch.setattr(replicate, "NO_ROUND_LIMIT_S", 10**9)
+    monkeypatch.setattr(runner_module, "NO_ROUND_LIMIT_S", 10**9)
+    (tmp_path / "batch.json").write_bytes(b"synthetic")
+    job = make_job(build, tmp_path / "batch.json")
+    runner = LiquidRunner.__new__(LiquidRunner)
+    runner.job, runner.work = job, tmp_path
+    runner.contract, runner.params = contract_for(job), contract_for(job).params
+    runner.gpu_name = "NVIDIA B300"
+    runner.clock = lambda: 1000
+    runner.draw = draw_for_job(job, runner.params)
+    runner.built = SimpleNamespace(store=SimpleNamespace(put=lambda key, raw: None),
+                                   trainer=SimpleNamespace(), evaluator=SimpleNamespace())
+    monkeypatch.setattr(runner_module, "LazyPool", lambda factory: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(runner_module, "pool_grader", lambda admission, grade_pool: None)
+    monkeypatch.setattr(runner_module, "check_batch", lambda raw, hotkey, params, tokens, grader: SimpleNamespace(
+        sha256=job.batch_sha256, format="affine-batch-v4", n_prompts=1, n_rollouts=1,
+        train={}, stage_recipes=lambda recipe: ()))
+    monkeypatch.setattr(runner_module, "pool_for_draw", lambda tasks: None)
+    image, code = runner.prepare()
+    assert runner.local.round_time_limit_s == 10**9
+    assert runner.local.lease_timeout_s == 10**9
+    assert runner.local.promote_reserve_s == 0
+    assert runner.local.train_time_budget_s == runner.params.train_time_budget_s
+    assert any(note["what"] == "liquid-round-clock" for note in runner.notes)
+    assert runner.ticket.params == runner.local
 
 
 def test_one_slot_lora_uses_ordinary_prod_worker(build, tmp_path):

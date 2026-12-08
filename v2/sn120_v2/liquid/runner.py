@@ -28,7 +28,7 @@ from ..gpu.procs import Child
 from ..gpu.solo import SoloRunner, SoloScheduler, SoloWorker
 from ..irt import draw_from_snapshot
 from ..params import GENESIS_BASE_HASH, GENESIS_MODEL_REPO, GENESIS_MODEL_REVISION, GenesisSpec, Params
-from ..replicate import GRADE_TIMEOUT_S, GRADE_WORKERS, BaseOnly, Contract, fetch, head_tokens, local_params, parts
+from ..replicate import GRADE_TIMEOUT_S, GRADE_WORKERS, NO_ROUND_LIMIT_S, BaseOnly, Contract, fetch, head_tokens, local_params, parts
 from ..store import LocalStore
 from ..types import CAP, FAIL, NULL_MODEL, OUTCOME_CODES, Entry, FrozenBatch, HeadManifest, Registration, RoundTicket
 from ..anchors import gate_draw, gate_outcomes
@@ -430,7 +430,10 @@ class LiquidRunner:
         image, code = install_digest(), code_digest()
         # The ticket describes two logical serving slots, not two physical
         # training cards. All training jobs run on slot 0; slot 1 serves king.
-        self.local, self.notes = local_params(self.params, image, code, self.job.vgpu.slots, round_clock=True)
+        self.local, self.notes = local_params(self.params, image, code, self.job.vgpu.slots, round_clock=False)
+        self.local = dataclasses.replace(self.local, train_time_budget_s=self.params.train_time_budget_s)
+        self.notes.append({"what": "liquid-round-clock",
+                           "text": "Evaluation has no round limit on one B300; the prod training budget is unchanged."})
         if self.job.king_mode == "own1":
             self.local = dataclasses.replace(self.local, null_samples=1)
         if self.job.serve_mode == "lora":
@@ -452,7 +455,8 @@ class LiquidRunner:
         tokens = head_tokens(base) if isinstance(base, Path) else None
         admission = LazyPool(lambda: GradePool(workers=GRADE_WORKERS, timeout_s=GRADE_TIMEOUT_S))
         try:
-            self.batch = check_batch(self.raw, self.job.hotkey, self.params, tokens=tokens, grader=pool_grader(admission))
+            self.batch = check_batch(self.raw, self.job.hotkey, self.params, tokens=tokens,
+                                     grader=pool_grader(admission, admission))
         finally:
             admission.close()
         key = layout.frozen_batch("liquid", self.job.hotkey)
@@ -565,6 +569,7 @@ class LiquidRunner:
                             stopped_at_look=row.eliminated_at_look, stop_reason=reason if status == "no_decision" else "",
                             kl_gate=gate, cap_hit=cap, lora_hash=row.lora_hash,
                             train_report=mine.lora.report.to_dict() if mine.lora else {}, code_digest=code, install_digest=image,
+                            local_param_notes=self.notes,
                             king_mode=self.job.king_mode, serve_mode=self.job.serve_mode,
                             king_bank_digest=sha256_hex(Path(self.job.king_bank_path).read_bytes()) if self.job.king_bank_path else "",
                             null_outcomes=result.null_outcomes if self.job.king_mode != "bank" else (),

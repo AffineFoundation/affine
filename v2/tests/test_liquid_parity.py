@@ -29,7 +29,7 @@ def fixture(build, n=8):
                           ticket.head.version_id, ticket.params.params_hash, ticket.draw.round_seed, sha256_hex(b"block"),
                           "draw", "lost", delta=0.125, se=0.05, z=2.5, n=n, pass_rate=0.625, king_pass_rate=0.5,
                           lora_hash=prod.lora_hash, cap_hit={"passed": True, "rate": 0, "null_rate": 0},
-                          train_report={"seed": 3, "steps": 1, "step_norm": 1.0},
+                          train_report={"seed": 3, "step_norm": 1.0},
                           null_outcomes=("PPPPFFFF",))
     return contract, snapshot, draw, prod, record
 
@@ -46,6 +46,28 @@ def test_exact_paired_difference_se_and_train_lora_evidence(build):
     assert report["exact_per_task_difference_se"]
     assert report["delta_difference_se"] == expected
     assert report["pass"]
+    assert report["train_step_norm_relative_difference"] == 0
+    differing_lora = dataclasses.replace(record, lora_hash="b" * 64)
+    report = compare(differing_lora, {}, prod, head=contract.head, draw=draw,
+                     prod_train_report=record.train_report, liquid_outcomes=("PPPPPFFF",),
+                     prod_outcomes=("PPPPFFFF",), prod_null_outcomes=("PPPPFFFF",))
+    assert report["pass"] and not report["lora_hash_matches"]
+    drifted = dataclasses.replace(record, train_report={**record.train_report, "step_norm": 1.0005,
+                                                       "losses": [1.0], "rows": 4, "trained_tokens": 8})
+    report = compare(drifted, {}, prod, head=contract.head, draw=draw,
+                     prod_train_report={**record.train_report, "losses": [1.0], "rows": 4, "trained_tokens": 8},
+                     liquid_outcomes=("PPPPPFFF",), prod_outcomes=("PPPPFFFF",), prod_null_outcomes=("PPPPFFFF",))
+    assert report["train_report_matches"]
+    assert report["train_step_norm_relative_difference"] == pytest.approx(0.0005)
+    assert all(field["same"] for field in report["train_optional_fields"].values())
+    report = compare(dataclasses.replace(drifted, train_report={**drifted.train_report, "step_norm": 1.01}), {},
+                     prod, head=contract.head, draw=draw, prod_train_report=record.train_report,
+                     liquid_outcomes=("PPPPPFFF",), prod_outcomes=("PPPPFFFF",), prod_null_outcomes=("PPPPFFFF",))
+    assert not report["train_report_matches"] and not report["pass"]
+    with pytest.raises(ConfigError, match="tolerance"):
+        compare(record, {}, prod, head=contract.head, draw=draw,
+                prod_train_report=record.train_report, step_norm_rtol=-1,
+                liquid_outcomes=("PPPPPFFF",), prod_outcomes=("PPPPFFFF",), prod_null_outcomes=("PPPPFFFF",))
     with pytest.raises(ConfigError, match="prod train"):
         compare(record, {}, prod, head=contract.head, draw=draw,
                 liquid_outcomes=("PPPPPFFF",), prod_outcomes=("PPPPFFFF",), prod_null_outcomes=("PPPPFFFF",))

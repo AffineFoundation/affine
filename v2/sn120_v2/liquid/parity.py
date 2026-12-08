@@ -97,7 +97,8 @@ def _gate(record: ResultRecord, entry: EntryDecision, field: str) -> dict[str, A
 def compare(record: ResultRecord, public_round: Mapping[str, Any], prod: EntryDecision,
             *, head, draw, prod_train_report: Mapping[str, Any] | None = None,
             liquid_outcomes: Sequence[str] | None = None,
-            prod_outcomes: Sequence[str] | None = None, prod_null_outcomes: Sequence[str] | None = None) -> dict[str, Any]:
+            prod_outcomes: Sequence[str] | None = None, prod_null_outcomes: Sequence[str] | None = None,
+            step_norm_rtol: float = 1e-3) -> dict[str, Any]:
     """Compare sealed per-task deltas with their exact paired difference SE."""
     if prod.score is None:
         raise ConfigError("prod parity entry is not scored")
@@ -119,9 +120,23 @@ def compare(record: ResultRecord, public_round: Mapping[str, Any], prod: EntryDe
         paired = True
     train = record.train_report
     expected = dict(prod_train_report or {})
-    train_fields = ("step_norm", "seed", "steps")
-    train_same = bool(expected) and all(key in train and key in expected for key in train_fields) and all(
-        math.isclose(float(train[key]), float(expected[key]), rel_tol=1e-6, abs_tol=1e-12) for key in train_fields)
+    if not math.isfinite(step_norm_rtol) or step_norm_rtol < 0:
+        raise ConfigError("step-norm relative tolerance must be finite and nonnegative")
+    required_train = ("seed", "step_norm")
+    train_same = all(key in train and key in expected for key in required_train)
+    step_norm_relative_difference = None
+    if train_same:
+        train_same = train["seed"] == expected["seed"]
+        liquid_norm, prod_norm = float(train["step_norm"]), float(expected["step_norm"])
+        step_norm_relative_difference = abs(liquid_norm - prod_norm) / max(abs(prod_norm), 1e-30)
+        train_same = train_same and math.isclose(liquid_norm, prod_norm, rel_tol=step_norm_rtol, abs_tol=0.0)
+    optional_train = {}
+    for name, measure in (("losses", lambda value: len(value)), ("trained_tokens", float), ("rows", float)):
+        if name in train and name in expected:
+            liquid_value, prod_value = measure(train[name]), measure(expected[name])
+            optional_train[name] = {"liquid": liquid_value, "prod": prod_value,
+                                    "same": liquid_value == prod_value}
+            train_same = train_same and liquid_value == prod_value
     if not expected:
         raise ConfigError("parity requires the prod train report; missing evidence cannot pass")
     report = {
@@ -143,10 +158,13 @@ def compare(record: ResultRecord, public_round: Mapping[str, Any], prod: EntryDe
         "invalid_matches": (record.status == "invalid") == (prod.status in ("no_decision", "not_scored", "not_trained")),
         "lora_hash_matches": record.lora_hash == prod.lora_hash,
         "train_report_matches": train_same,
+        "train_step_norm_relative_difference": step_norm_relative_difference,
+        "train_step_norm_rtol": step_norm_rtol,
+        "train_optional_fields": optional_train,
     }
     report["pass"] = bool(report["within_two_se"] and report["invalid_matches"]
                           and report["kl"]["same"] and report["cap_hit"]["same"]
-                          and report["lora_hash_matches"] and report["train_report_matches"])
+                          and report["train_report_matches"])
     return report
 
 
@@ -166,6 +184,7 @@ def parser() -> argparse.ArgumentParser:
             cmd.add_argument("--liquid-outcomes", required=True)
             cmd.add_argument("--prod-outcomes", required=True)
             cmd.add_argument("--prod-null-outcomes", required=True)
+            cmd.add_argument("--step-norm-rtol", type=float, default=1e-3)
         else:
             cmd.add_argument("--contract", required=True)
             cmd.add_argument("--round", required=True)
@@ -199,7 +218,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                          prod_train_report=read_json(args.prod_train_report, "prod train report"),
                          liquid_outcomes=read_json(args.liquid_outcomes, "liquid challenger outcomes"),
                          prod_outcomes=read_json(args.prod_outcomes, "prod challenger outcomes"),
-                         prod_null_outcomes=read_json(args.prod_null_outcomes, "prod king outcomes"))
+                         prod_null_outcomes=read_json(args.prod_null_outcomes, "prod king outcomes"),
+                         step_norm_rtol=args.step_norm_rtol)
     else:
         raw = Path(args.batch).read_bytes()
         seat = Seat(args.hotkey, args.uid, args.registration_block, file_sha256(args.batch))

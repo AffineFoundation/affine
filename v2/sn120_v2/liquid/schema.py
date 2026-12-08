@@ -133,6 +133,7 @@ class ResultRecord(Record):
     install_digest: str = ""
     # Recorded hardware identity only; never a pool-eligibility input.
     gpu_name: str = ""
+    local_param_notes: tuple[dict[str, str], ...] = ()
     king_mode: str = "own"
     serve_mode: str = "merged"
     king_bank_digest: str = ""
