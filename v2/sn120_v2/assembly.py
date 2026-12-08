@@ -226,9 +226,12 @@ def stack(context: StackContext) -> Stack:
     if mode() == CHAIN:
         writer = ChainWriter(store)
         head = HeadPublish(promote=promote_fold, chain=writer)
-        if context.command in BOX_COMMANDS:
+        if context.command in (*BOX_COMMANDS, "liquid-run"):
             box, settings = BoxConfig.from_env(), FoldSettings.from_env()
-            if folder is not None:
+            if context.command == "liquid-run":
+                folder = ChainFolder(store, box, settings, fold_input=FoldInputs(box.work_dir, state.genesis))
+                head = dataclasses.replace(head, proven=folder.proven)
+            elif folder is not None:
                 folder = ChainFolder(store, box, settings, fold_input=fold_input)
                 head = dataclasses.replace(head, proven=folder.proven)
             keeper = HeadKeeper(store, box.work_dir, writer, checkpoint_every(), settings, proven=head.proven)

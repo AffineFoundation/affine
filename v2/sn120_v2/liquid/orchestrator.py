@@ -221,10 +221,14 @@ def lium_ls_argv(binary: str = "lium", *, tier: str = "spot") -> list[str]:
     return [binary, "ls", "--tier", tier, "--format", "json"]
 
 
-def lium_up_argv(node: Node, *, gpus: int, name: str, ttl_s: int, binary: str = "lium") -> list[str]:
+def lium_up_argv(node: Node, *, gpus: int, name: str, ttl_s: int, binary: str = "lium",
+                 template: str = "bb50bd64-e363-4adc-8111-1d44c8e36807") -> list[str]:
     if gpus < 1 or gpus > node.free_gpus:
         raise ConfigError("Lium rent GPU count is outside the node's free capacity")
-    return [binary, "up", node.node, "-c", str(gpus), "-y", "--json", "--name", name, "--ttl", str(ttl_s)]
+    if not template or any(character.isspace() for character in template):
+        raise ConfigError("Lium rental needs one exact template ID")
+    return [binary, "up", node.node, "-c", str(gpus), "-y", "--json", "--name", name, "--ttl", str(ttl_s),
+            "--template", template]
 
 
 def lium_rm_argv(pod_id: str, binary: str = "lium") -> list[str]:
@@ -355,6 +359,7 @@ class CliProvider:
     """Lium command adapter. It executes only through an injected command runner."""
     def __init__(self, command: Callable = subprocess.run, binary: str = "lium"):
         self.command, self.binary = command, binary
+        self.last_rentals: dict[str, Mapping[str, Any]] = {}
 
     def _json(self, argv):
         result = self.command(argv, capture_output=True, text=True, timeout=120)
@@ -376,6 +381,7 @@ class CliProvider:
         rows = data if isinstance(data, list) else [data]
         if len(rows) != 1 or not isinstance(rows[0], Mapping):
             raise InfraError("Lium rent response did not identify exactly one pod")
+        self.last_rentals[_pod_id(rows[0])] = dict(rows[0])
         return rows[0]
 
     def release(self, pod_id: str) -> None:
@@ -565,7 +571,7 @@ class Orchestrator:
             return "no_decision"
         return {"win": "winner", "lost": "lost", "invalid": "invalid"}.get(record.status, "infra")
 
-    def collect(self, record: ResultRecord, expected: Job) -> dict[str, Any]:
+    def collect(self, record: ResultRecord, expected: Job, *, attempt_key: str | None = None) -> dict[str, Any]:
         fields = ("runner_id", "batch_sha256", "hotkey", "uid", "registration_block", "round_seed", "block_hash")
         for name in fields:
             if getattr(record, name) != getattr(expected, name):
@@ -576,7 +582,8 @@ class Orchestrator:
                                    HeadManifest.from_dict(expected.contract["head"])).params
         if record.params_hash != expected_params.params_hash:
             raise InfraError("liquid record params differ from the dispatched job")
-        expected_draw = draw_from_snapshot(expected.snapshot, expected.round_seed, expected_params.n_tasks)
+        from .runner import draw_for_job
+        expected_draw = draw_for_job(expected, expected_params)
         if expected.decision.preset == "pooled":
             from .pooled import reorder_draw
             expected_draw = reorder_draw(expected_draw, expected.task_schedule)
@@ -585,9 +592,11 @@ class Orchestrator:
         if expected.decision.preset == "pooled":
             from .pooled import PoolIdentity, eligible_rows, pooled_score_tasks, read_snapshot, row_key, sampling_params_digest
             identity = PoolIdentity(**record.king_pool_identity)
-            expected_identity = PoolIdentity(contract_head(expected), sampling_params_digest(expected_params),
+            evidence_head = HeadManifest.from_dict(expected.evidence_contract["head"]).head if expected.evidence_contract else Contract(
+                expected.contract, expected_params, HeadManifest.from_dict(expected.contract["head"])).head
+            expected_identity = PoolIdentity(evidence_head.version_id, sampling_params_digest(expected_params),
                                               expected.vllm_version, record.install_digest,
-                                              expected.contract["head"]["head"]["base_hash"])
+                                              evidence_head.base_hash)
             if identity != expected_identity or not record.king_pool_sha256:
                 raise InfraError("pooled record has unverified pool identity")
             if record.king_pool_rerun:
@@ -609,7 +618,8 @@ class Orchestrator:
             if not rates or len(gated_outcomes) != len(record.challenger_outcomes) or any(len(text) != len(gated.task_ids) for text in gated_outcomes):
                 raise InfraError("pooled record lacks complete gated challenger outcomes")
             score = pooled_score_tasks(gated.task_ids, rates, tuple(rows.values()),
-                                       z_crown=expected_params.crown_bar, estimator=expected.king_pool_estimator,
+                                       z_crown=expected.confirmation_z_bar or expected_params.crown_bar,
+                                       estimator=expected.king_pool_estimator,
                                        challenger_samples=len(gated_outcomes), task_weights=gated.weights)
             reported_se = score.se if expected.king_pool_estimator == "bernoulli" else score.cluster_se
             if (abs(score.z - record.z) > 1e-9 or abs(score.delta - record.delta) > 1e-9
@@ -624,7 +634,7 @@ class Orchestrator:
                     or abs(record.king_pool_bernoulli_z - (score.delta / score.se if score.se > 0 else 0.0)) > 1e-9):
                 raise InfraError("pooled cluster SE or diagnostics cannot be reproduced")
         with self.lock:
-            key = seat_key(expected)
+            key = attempt_key or seat_key(expected)
             job = self.state["jobs"][key]
             if job.get("runner_id") != record.runner_id:
                 raise InfraError("record is not for this seat's currently dispatched attempt")

@@ -13,6 +13,7 @@ import hmac
 import json
 import os
 import secrets
+import shlex
 import socket
 import sys
 import time
@@ -27,9 +28,10 @@ from ..journal import JOURNAL_FILE, Journal, Mirror
 from ..params import Params
 from ..state import (CONFIRMATION_OPENED, CONFIRMATION_REQUEUED,
                      CONFIRMATION_RESOLVED, HEAD_APPLIED, SALT_REVEALED,
-                     SEAT_LEASED, SEAT_OPENED, SEAT_REQUEUED, SEAT_SETTLED, State, replay)
+                     SEAT_HEARTBEAT, SEAT_LEASED, SEAT_OPENED, SEAT_REQUEUED, SEAT_SETTLED, State, replay)
 from ..types import HeadManifest, King
 from ..weights_writer import read_view
+from .orchestrator import Orchestrator, _signer_from_env
 
 
 def liquid_round_id(state: State) -> str:
@@ -127,8 +129,10 @@ class NetworkCoordinator:
 
     def __init__(self, journal: Journal, *, random_bytes: Callable[[int], bytes] = secrets.token_bytes,
                  clock: Callable[[], float] = time.time, artifacts: CandidatePublisher | None = None,
-                 pool_identity: Callable[[State], Any] | None = None, pool_root: Path | None = None):
+                 pool_identity: Callable[[State], Any] | None = None, pool_root: Path | None = None,
+                 audit: Orchestrator | None = None):
         self.journal = journal
+        self.audit = audit
         self.random_bytes = random_bytes
         self.clock = clock
         self.artifacts = artifacts
@@ -297,6 +301,21 @@ class NetworkCoordinator:
         random.Random(int(draw.round_seed, 16)).shuffle(order)
         return tuple(order)
 
+    def prepare_batch(self, seat_id: str) -> None:
+        """Persist the admitted private batch before dispatch or AV folding."""
+        seat = self.state.liquid_seats.get(seat_id)
+        if seat is None:
+            raise ConfigError("liquid batch staging needs an admitted seat")
+        if self.artifacts is None:
+            return
+        raw = self.artifacts.store.get(seat["batch_uri"])
+        if sha256_hex(raw) != seat["batch_sha256"]:
+            raise InfraError("admitted liquid frozen batch does not match its journal digest")
+        private = layout.liquid_seat_batch(seat_id)
+        self.artifacts.store.put(private, raw)
+        if sha256_hex(self.artifacts.store.get(private)) != seat["batch_sha256"]:
+            raise InfraError("private liquid batch did not read back with its admitted digest")
+
     def open_seat(self, queue_entry, *, block_hash: str, expected_duration_s: float = 3600.0,
                   changes=None, duplicate_reason: str = "") -> str:
         reg, batch = queue_entry.reg, queue_entry.batch
@@ -311,6 +330,7 @@ class NetworkCoordinator:
         self._append(SEAT_OPENED, {"seat_id": seat_id, "head_version_id": self.state.head.version_id,
             "uid": reg.uid, "hotkey": reg.hotkey, "registration_block": reg.registration_block,
             "batch_sha256": batch.batch_sha256, "block_hash": block_hash, "opened_at": self.at, "round_seed": round_seed,
+            "batch_format": batch.format, "n_prompts": batch.n_prompts, "n_rollouts": batch.n_rollouts,
             "batch_uri": layout.liquid_seat_batch(seat_id),
             "train_seed": train_seed(self.state.head.version_id, self.salt(), batch.batch_sha256),
             "demoted": pairs(getattr(changes, "demoted", ())),
@@ -345,7 +365,7 @@ class NetworkCoordinator:
             self._append(CONFIRMATION_OPENED, {"confirmation_id": confirmation_id, "seat_id": seat["seat_id"],
                 "worker_id": worker_id, "different_node_required": True,
                 "expected_duration_s": expected_duration_s, "prepared_digest": prepared.digest()})
-            return dict(self.state.liquid_confirmation, role="confirmation", task_start=2001, task_stop=4000,
+            return dict(self.state.liquid_confirmation, role="confirmation", task_start=2000, task_stop=4000,
                     merged_weights_sha256=seat["outcome"]["merged_weights_sha256"])
         waiting = [row for row in self.state.liquid_seats.values() if row["status"] == "queued"]
         waiting.sort(key=lambda row: (row["registration_block"], row["uid"], row["seat_id"]))
@@ -355,17 +375,52 @@ class NetworkCoordinator:
         lease_id = f"l-{seat['seat_id']}-{int(seat.get('lease_seq', 0)) + 1}"
         self._append(SEAT_LEASED, {"seat_id": seat["seat_id"], "lease_id": lease_id, "worker_id": worker_id,
                                    "expected_duration_s": expected_duration_s, "role": "gate"})
-        return dict(self.state.liquid_seats[seat["seat_id"]], role="gate", task_start=1, task_stop=2000)
+        return dict(self.state.liquid_seats[seat["seat_id"]], role="gate", task_start=0, task_stop=2000)
+
+    def heartbeat(self, worker_id: str, lease_id: str) -> bool:
+        """Extend only the named active lease, using a journal record as authority."""
+        confirmation = self.state.liquid_confirmation
+        if (confirmation is not None and confirmation["worker_id"] == worker_id
+                and confirmation["confirmation_id"] == lease_id):
+            self._append(SEAT_HEARTBEAT, {"lease_id": lease_id, "worker_id": worker_id, "role": "confirmation"})
+            return True
+        seat = next((row for row in self.state.liquid_seats.values()
+                     if row["status"] == "leased" and row.get("worker_id") == worker_id
+                     and row.get("lease_id") == lease_id), None)
+        if seat is None:
+            return False
+        self._append(SEAT_HEARTBEAT, {"lease_id": lease_id, "worker_id": worker_id, "role": "gate",
+                                      "seat_id": seat["seat_id"]})
+        return True
+
+    def fail_seat(self, seat_id: str, *, lease_id: str, reason: str) -> bool:
+        """Infrastructure failure touches one seat, never every active lease."""
+        seat = self.state.liquid_seats.get(seat_id)
+        if seat is None or seat["status"] != "leased" or seat.get("lease_id") != lease_id:
+            return False
+        self.settle_gate(seat_id, lease_id=lease_id, outcome="infrastructure", n=0, reason=reason)
+        if seat["infra_attempts"] + 1 < self.state.params.max_infra_attempts:
+            self._append(SEAT_REQUEUED, {"seat_id": seat_id, "reason": reason,
+                                         "head_version_id": self.state.head.version_id,
+                                         "round_seed": seat["round_seed"], "train_seed": seat["train_seed"]})
+        return True
 
     def settle_gate(self, seat_id: str, *, lease_id: str, outcome: str, n: int, z: float = 0.0,
-                    se: float = 0.0, reason: str = "", lora_hash: str = "", merged_weights_sha256: str = ""):
+                    se: float = 0.0, reason: str = "", lora_hash: str = "", merged_weights_sha256: str = "",
+                    prepared: PreparedCandidate | None = None, king_samples=()):
         seat = self.state.liquid_seats.get(seat_id)
         if seat is None or seat.get("lease_id") != lease_id or seat["status"] != "leased":
             return False
+        if outcome == "candidate" and self.artifacts is not None:
+            prepared = prepared or self.artifacts.load(seat_id)
+            if prepared is None:
+                raise ContractError("a liquid candidate must be folded on AV before its seat settles")
+            self._validate_prepared(dict(seat, outcome={"lora_hash": lora_hash, "merged_weights_sha256": merged_weights_sha256}), prepared)
         if outcome == "candidate" and self.state.liquid_confirmation is not None:
             raise ContractError("a second liquid confirmation cannot open; settle the candidate later")
         self._append(SEAT_SETTLED, {"seat_id": seat_id, "outcome": outcome, "n": n, "z": z, "se": se,
-            "reason": reason, "lora_hash": lora_hash, "merged_weights_sha256": merged_weights_sha256})
+            "reason": reason, "lora_hash": lora_hash, "merged_weights_sha256": merged_weights_sha256,
+            "king_samples": [row.to_dict() for row in king_samples]})
         return True
 
     def resolve_confirmation(self, confirmation_id: str, *, passed: bool, z: float, n: int,
@@ -594,11 +649,11 @@ class NetworkCoordinator:
         # publication/head commit before considering any lease expiry.
         self._recover_publication()
         active = self.state.liquid_confirmation
-        if active is not None and now > active["opened_at"] + active["expected_duration_s"]:
+        if active is not None and now > active.get("heartbeat_at", active["opened_at"]) + active["expected_duration_s"]:
             self._append(CONFIRMATION_REQUEUED, {"confirmation_id": active["confirmation_id"], "reason": "lease_expired"})
             requeued.append(active["seat_id"])
         for seat in list(self.state.liquid_seats.values()):
-            if seat["status"] == "leased" and now > seat["leased_at"] + seat["expected_duration_s"]:
+            if seat["status"] == "leased" and now > seat.get("heartbeat_at", seat["leased_at"]) + seat["expected_duration_s"]:
                 lease_id = seat["lease_id"]
                 self.settle_gate(seat["seat_id"], lease_id=lease_id, outcome="infrastructure", n=0,
                                  reason="lease_expired")
@@ -653,7 +708,19 @@ def parser() -> argparse.ArgumentParser:
         command.add_argument("--state-dir", required=True)
         if name == "run":
             command.add_argument("--stack", required=True)
-            command.add_argument("--once", action="store_true")
+            command.add_argument("--once", action="store_true", help="one full offline-capable poll, then exit")
+            command.add_argument("--poll-s", type=float, default=30.0)
+            command.add_argument("--max-nodes", type=int, default=1)
+            command.add_argument("--dry-fleet", action="store_true")
+            command.add_argument("--node-list", help="pod_id<TAB>ssh target file; required with --dry-fleet")
+            command.add_argument("--known-hosts", default=os.environ.get("SN120_LIQUID_KNOWN_HOSTS", ""))
+            command.add_argument("--source", required=True, help="v2 source directory pushed to registered nodes")
+            command.add_argument("--freeze", required=True, help="operator-supplied exact production dependency freeze")
+            command.add_argument("--reserve", required=True, help="prepared production reserve catalog directory")
+            command.add_argument("--vllm-version", required=True)
+            command.add_argument("--lease-ttl-s", type=int, default=3600)
+            command.add_argument("--fleet-ttl-s", type=int, default=28800)
+            command.add_argument("--execute-fleet", action="store_true", help="permit exact-ID Lium rentals/releases")
         if name == "weights-dry-run":
             command.add_argument("--network", help="chain node for the read-only production writer report")
             command.add_argument("--wallet", help="optional NAME/HOTKEY for read-only setter preflight")
@@ -680,14 +747,66 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(weights_dry_run(directory, **kwargs), sort_keys=True))
         return 0
     from ..controller import StackContext
+    from ..gpu.plan import install_digest
+    from .netops import FleetConfig, FleetManager
+    from .netruntime import JournalWorkers, NetworkRuntime, NodeBootstrap, load_dry_nodes
+    from .pooled import PoolIdentity, sampling_params_digest
+    from .smoke import SshChannel
+    if args.poll_s <= 0 or args.max_nodes < 1 or args.max_nodes > 16:
+        raise ConfigError("liquid run needs a positive poll interval and 1..16 max nodes")
+    if args.dry_fleet and not args.node_list:
+        raise ConfigError("--dry-fleet requires --node-list")
+    if not args.dry_fleet and args.node_list:
+        raise ConfigError("--node-list is only accepted with --dry-fleet")
+    if not args.dry_fleet and not args.execute_fleet:
+        raise ConfigError("rental mode requires --execute-fleet; use --dry-fleet --node-list for existing nodes")
+    if not args.known_hosts:
+        raise ConfigError("--known-hosts or SN120_LIQUID_KNOWN_HOSTS is required")
     context = StackContext(directory, Params(), "liquid-run")
     stack = load_stack(args.stack, context)
+    if stack.folder is None or stack.publisher is None or stack.entropy is None:
+        raise ConfigError("liquid production stack needs fold, publisher and block-hash adapters")
     with CoordinatorLock(directory):
         journal = Journal(path, f"liquid:{socket.gethostname()}:{os.getpid()}", int(time.time()),
                           Mirror(stack.store) if stack.mirror else None)
-        NetworkCoordinator(journal)
-        # The loop's fleet/worker adapters are injected by the production stack;
-        # --once is an initialization/lease-resume smoke, never a rental by itself.
+        channels = {}
+        workers = []
+        known_hosts = Path(args.known_hosts)
+        if args.dry_fleet:
+            for row in load_dry_nodes(args.node_list):
+                channels[row["pod_id"]] = SshChannel(shlex.split(row["ssh"]), known_hosts)
+                workers.extend(f"{row['pod_id']}:{gpu}" for gpu in range(8))
+        provider = None if args.dry_fleet else CliProvider()
+        fleet = None if args.dry_fleet else FleetManager(
+            directory, config=FleetConfig(enabled=True, max_nodes=args.max_nodes, lease_ttl_s=args.fleet_ttl_s),
+            provider=provider)
+        # The channel is bound before CandidatePublisher so gate result
+        # artifact pulls use the same authenticated SSH path as leases.
+        holder = {"workers": None}
+        def pull(seat_id: str, name: str) -> bytes:
+            if holder["workers"] is None:
+                raise ConfigError("liquid artifact pull is not bound to a registered worker")
+            return holder["workers"].pull_candidate(seat_id, name)
+        artifacts = CandidatePublisher(stack.store, stack.folder, pull, head=stack.head)
+        audit = Orchestrator(directory / "liquid-audit.json", signer=_signer_from_env())
+        def pool_identity(state):
+            return PoolIdentity(state.head.version_id, sampling_params_digest(state.params),
+                                args.vllm_version, install_digest(), state.head.base_hash)
+        network = NetworkCoordinator(journal, artifacts=artifacts, pool_identity=pool_identity,
+                                     pool_root=directory, audit=audit)
+        workers_adapter = JournalWorkers(network, stack, workers=workers, channels=channels,
+                                         remote_root="/var/lib/sn120/liquid", lease_ttl_s=args.lease_ttl_s,
+                                         vllm_version=args.vllm_version)
+        holder["workers"] = workers_adapter
+        runtime = NetworkRuntime(stack, network, fleet=fleet, workers=workers_adapter, poll_s=args.poll_s)
+        # Only channels created from an explicit dry list or the exact rental
+        # response are registered. Pod discovery is deliberately absent.
+        from .netruntime import rental_ssh
+        def prepare(pod_id, channel, bootstrap=True):
+            NodeBootstrap(channel, pod_id=pod_id, source=Path(args.source), freeze=Path(args.freeze),
+                          reserve=Path(args.reserve)).ensure(bootstrap=bootstrap)
+        runtime.bootstrap = {"known_hosts": known_hosts, "bootstrap": prepare}
+        runtime.run(once=args.once, fleet_execute=args.execute_fleet)
     return 0
 
 

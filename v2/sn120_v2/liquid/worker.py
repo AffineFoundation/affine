@@ -131,7 +131,7 @@ def process_one(job: Job, work: Path, transport: LocalWorkerTransport, worker_na
                 rows.append(PoolSample.from_json(line).to_dict())
     write_result(record, record_path)
     king_rows = [PoolSample.from_dict(row) for row in rows]
-    cleanup(lease_work, keep=record_path)
+    cleanup(lease_work, keep=record_path, retain_lora=bool(record.lora_artifact))
     unlink_shared_links(lease_work, shared_cache(job))
     return record, tuple(king_rows)
 

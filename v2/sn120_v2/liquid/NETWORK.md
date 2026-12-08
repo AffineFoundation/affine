@@ -16,7 +16,7 @@ sha256("liquid-sched|" + H + "|" + salt_H_hex)
 ```
 
 The IRT snapshot and this seed define one permutation. Gate seats consume
-`1..2000`; fresh confirmation consumes `2001..4000`. The seed is also the
+zero-based range `0:2000`; fresh confirmation consumes `2000:4000`. The seed is also the
 `sn120_v2.replicate --salt` reproduction seed after revelation. A seat's
 coordinator-derived train seed is
 
@@ -64,11 +64,11 @@ finite Monte Carlo result proves zero false futility.
 
 A candidate immediately obtains one confirmation lease on a different node
 than its trainer. One confirmation is in flight per head; later candidates
-wait by z. The
-coordinator pulls the candidate LoRA, deterministically remerges on CPU as
-`fp32 master + LoRA -> round_bf16`, and requires the runner-reported served
-hash. Only the verified merged bytes go to the confirming runner. Fresh tasks
-`2001..4000` require `z>0.5`; the same futility rule may end a loss.
+wait by z. The coordinator pulls the candidate LoRA, verifies every byte,
+deterministically remerges on AV's CPU as `fp32 master + LoRA -> round_bf16`,
+and requires the runner-reported served hash. Only the verified merged bytes go
+to the confirming runner. Fresh tasks `2000:4000` require `z>0.5`; the same
+futility rule may end a loss.
 
 A pass uses production fold/publication and appends direct `head_applied` with
 king `(uid, hotkey, batch, LoRA hash)` metadata, without `pending_king`. Its
@@ -109,34 +109,66 @@ valid assessment are preserved. No new null rounds reach the writer.
 
 `python -m sn120_v2.liquid.net run --state-dir DIR --stack ...` takes a
 lifetime nonblocking coordinator lock, checks leader liveness, and opens the
-production journal. Competing leaders are refused. Reducer events are
-`seat_opened`, `seat_leased`, `seat_settled`, `confirmation_opened`,
-`confirmation_resolved`, `salt_revealed`; existing `head_applied`,
-registrations and params retain their behavior. `accounting_round_closed` is
-rejected as corrupt if encountered, never emitted. The current `run` command is
-an initializer/lock smoke: its SSH worker, admission, pool and fleet loops are
-not complete, so it must not yet replace the production learner.
+production journal. Competing leaders are refused. Each persistent poll replays
+canonical state, requeues expired work, runs production registration/admission
+and queue changes, and publishes `mining.json`/the public queue. The published
+phase is `LIQUID NETWORK RUNNING`, with no synthetic `RUNNING rNNNNNN` round.
+It then dispatches through SSH `FileTransport`, consumes heartbeats, pool
+snapshots and results, and runs the exact-ID fleet controller. New nodes receive
+`shared/mining.json` **after** publication, before code/dependency bootstrap and
+shared-head prefetch. Worker leases last at least 600 seconds; the default is
+3600 seconds. `poll_s` defaults to 30 seconds.
+
+Reducer events are `seat_opened`, `seat_leased`, `seat_heartbeat`,
+`seat_settled`, `seat_requeued`, `confirmation_opened`, `confirmation_requeued`,
+`confirmation_resolved`, `salt_revealed`; existing `head_applied`, registrations
+and params retain their behavior. `accounting_round_closed` is rejected as
+corrupt if encountered, never emitted. Production verification recomputes the
+result's exact zero-based draw, pool identity/snapshot and statistics on AV.
+Each lease has an immutable dispatched job and immutable delivered pool; the
+result must name that pool, not a newer mutable pool. Identical accepted
+results are acknowledged idempotently; stale/conflicting results cannot settle.
+Gate losses/futility settle without a crown. Invalid results remain unsettled;
+infrastructure outcomes requeue within production retry limits. Confirmation
+infrastructure outcomes wait for ordinary expiry/requeue, never a fabricated
+loss or crown. The trainer is retained through candidate/confirmation work.
 
 Whole 8x B300 nodes for every gate and confirmation runner are leased spot
 first, with secure only as an availability fallback. Both tiers are untrusted;
 tier never relaxes different-node confirmation, AV-built merged weights,
-three-SE pod drift exclusion, dedup or copy guards. The fleet manager is a
-separate process on the box where the Lium CLI is authenticated, not on AV; it
-communicates with AV over the production SSH `FileTransport`. The box-side
-process and its coordinator transport adapter remain under implementation.
-Existing provider code constructs `lium ls --format json --tier spot`,
-`lium up <node> --gpus 8 --name <name> --ttl <seconds>`, `lium ps --format
-json`, and `lium rm <pod_id>` without a shell; provider effects still require
-both explicit enable and execute gates. Existing command construction is
-`lium ls --tier spot --format json`, `lium up <node> -c 8 -y --json --name
-<name> --ttl <seconds>`, `lium ps --format json`, and `lium rm <pod_id>`. The
-target is
-`clamp(ceil(queue_depth/8*margin), min_nodes, 16)` with a USD 520/hour cap.
-Finished/dead/expired GPUs immediately receive queued seats; capped
-infrastructure retries end as infrastructure losses. Rental and DevOps JSONL
-records default to `/workspace/sn120-pooled-rollout/rentals.jsonl` and
-`/var/tmp/sn120rt/runner/devops_events.jsonl`; AV's local records are synced
-externally by box sync.
+three-SE pod drift exclusion, dedup or copy guards. AV owns the fleet through
+the already-authenticated Lium CLI; no separate box-side fleet service or
+inbound coordinator service is used. Commands are constructed without a shell:
+`lium ls --tier spot --format json` (and secure fallback), `lium up <exact-node>
+-c 8 -y --json --name <name> --ttl <seconds> --template
+bb50bd64-e363-4adc-8111-1d44c8e36807`, `lium ps --format json`, and `lium rm
+<exact-pod-id>`. Provider effects require the service's explicit
+`--execute-fleet`; `--dry-fleet --node-list FILE` never rents and registers only
+explicit `pod_id<TAB>ssh ...` rows. Foreign/discovered pod IDs are never
+released. The exact rental response, including its SSH endpoint, is persisted
+before rental notices, so a restart cannot lose a billable pod. Released pods
+are pruned from worker registration before subsequent dispatches.
+
+The node target is `clamp(ceil(queue_depth/8*margin), min_nodes, max_nodes)`;
+`--max-nodes` defaults to one and is capped at 16, with a USD 520/hour budget
+cap. AV pushes an operator-supplied source tarball and exact dependency freeze,
+installs a uv Python 3.12 venv plus cu130 PyTorch, copies the reserve catalog,
+prefetches the published shared head, and starts eight PID-guarded foreground
+workers with `setsid`. Pods have no signer, R2/chain credentials, journal access
+or inbound service. V1 explicitly permits the reserve catalog on untrusted
+pods. Rental and DevOps JSONL records default to
+`/home/const/sn120-liquid/rentals.jsonl` and
+`/home/const/sn120-liquid/devops_events.jsonl`.
+
+This is build/cutover preparation, not live qualification. The persistent
+runtime is covered by offline synthetic stores, journals and in-memory SSH;
+real Lium response variations, actual pod setup/GPU execution, real R2
+publication/mirroring and systemd operation still require operator-controlled
+qualification. The alert monitor remains available but is not yet called by the
+persistent loop. Increment 3 (AV-only grading, completion tails, bounded AV
+grading/backpressure, and AV reserve-live/ingest ownership) is intentionally not
+implemented here. The hourly writer is not started by this service and remains
+the sole chain-weight writer.
 
 Atomic current alerts, breach history and per-loop heartbeat live under
 `/home/const/sn120-liquid/alerts`. Alerts cover no runner for ten minutes,

@@ -159,6 +159,10 @@ def test_with_the_chain_setting_the_box_commands_get_the_parts_that_keep_the_fol
     assert isinstance(run.head.chain, headchain.ChainWriter) and None not in (run.head.prepare, run.head.after_round, run.head.checkpoint)
     keeper = run.head.checkpoint.__self__
     assert isinstance(keeper, HeadKeeper) and keeper.every == headchain.DEFAULT_EVERY and keeper.settings == FoldSettings.from_env({})
+    liquid = stack("liquid-run")
+    assert liquid.runner is None and liquid.pins is None and isinstance(liquid.folder, ChainFolder)
+    assert liquid.folder.settings == FoldSettings.from_env()
+    assert liquid.head.prepare is not None and liquid.head.checkpoint is not None
     assert run.folder.settings.implementation == headfold.REFERENCE and run.folder.settings.twice, "the defaults of the box"
     assert stack("checkpoint").head.checkpoint is not None and stack("checkpoint").folder is None
     assert publish.folder is None and isinstance(publish.head.chain, headchain.ChainWriter) and publish.head.promote is headchain.promote_fold

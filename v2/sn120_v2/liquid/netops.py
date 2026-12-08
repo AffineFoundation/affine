@@ -21,8 +21,8 @@ from ..errors import ConfigError
 from .autoscaler import Autoscaler, Config as AutoscalerConfig
 from .orchestrator import utc_now
 
-DEFAULT_RENTAL_PATH = Path("/workspace/sn120-pooled-rollout/rentals.jsonl")
-DEFAULT_DEVOPS_PATH = Path("/var/tmp/sn120rt/runner/devops_events.jsonl")
+DEFAULT_RENTAL_PATH = Path("/home/const/sn120-liquid/rentals.jsonl")
+DEFAULT_DEVOPS_PATH = Path("/home/const/sn120-liquid/devops_events.jsonl")
 DEFAULT_ALERT_DIR = Path("/home/const/sn120-liquid/alerts")
 NOTICE_FIELDS = ("ts_utc", "event", "pod_id", "huid", "node", "tier", "usd_per_hour", "purpose")
 # Capacity, not trust: every gate and confirmation uses this same policy.

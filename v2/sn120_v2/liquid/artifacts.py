@@ -170,6 +170,8 @@ class CandidatePublisher:
         prefix = layout.pending_lora_prefix(seat_id, "confirmation", 0)
         key = f"{prefix}/liquid-prepared.json"
         try:
+            if not self.store.exists(key):
+                return None
             candidate = PreparedCandidate.from_json(self.store.get(key))
         except KeyError:
             return None

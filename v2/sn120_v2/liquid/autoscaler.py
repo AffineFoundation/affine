@@ -284,6 +284,8 @@ class Autoscaler:
                     pod = {"status": "idle", "node": offer.node.node, "gpus": offer.gpus,
                            "usd_per_hour": offer.usd_per_hour, "rented_at": utc_now(self.clock),
                            "lease_expires_at": None, "tier": offer.node.tier}
+                    if isinstance(rental, Mapping):
+                        pod["rental"] = dict(rental)
                     self.state["pods"][pod_id] = pod
                     # Durable exact ID precedes logging, notification or dispatch.
                     self.save()

@@ -53,7 +53,15 @@ class Job(Record):
     vgpu: VGpuLayout = dataclasses.field(default_factory=VGpuLayout)
     serve_mode: str = "merged"
     head_links_path: str = ""
+    # Confirmation challenges a private stacked head but samples the confirmed
+    # king. An explicit head manifest keeps those identities separate.
+    evidence_contract: dict[str, Any] = dataclasses.field(default_factory=dict)
+    # Zero means the gate crown bar. Confirmation uses its independent fresh-
+    # task bar while retaining the confirmed king's evidence identity.
+    confirmation_z_bar: float = 0.0
     task_schedule: tuple[str, ...] = ()
+    task_start: int = 0
+    task_stop: int = 0  # 0 means the production full draw; 2000..4000 confirms
     schedule_salt_mode: str = "none"
     king_pool_path: str = ""
     king_pool_sha256: str = ""
@@ -78,6 +86,8 @@ class Job(Record):
                 raise ConfigError("smoke overrides are confined to pooled merged serving")
         if self.job_index < 0:
             raise ConfigError("liquid job index must be nonnegative")
+        if self.task_start < 0 or self.task_stop < 0 or (self.task_stop == 0 and self.task_start != 0) or (self.task_stop and self.task_start >= self.task_stop):
+            raise ConfigError("liquid job task range is invalid")
         if not self.runner_id or not self.hotkey or not self.round_seed or not self.batch_path:
             raise ConfigError("liquid job needs runner_id, hotkey, round_seed and batch_path")
         if self.uid < 0 or self.registration_block < 0 or not is_sha256(self.batch_sha256) or not is_sha256(self.block_hash):
@@ -103,6 +113,17 @@ class Job(Record):
             raise ConfigError("lora serve mode uses one server and one liquid slot")
         if not isinstance(self.contract, dict) or not isinstance(self.contract.get("params"), dict) or not isinstance(self.contract.get("head"), dict):
             raise ConfigError("liquid job contract is not a mining.json document")
+        if self.evidence_contract:
+            if (not isinstance(self.evidence_contract, dict)
+                    or not isinstance(self.evidence_contract.get("params"), dict)
+                    or not isinstance(self.evidence_contract.get("head"), dict)):
+                raise ConfigError("liquid evidence contract is not a mining.json document")
+            if (self.evidence_contract["params"] != self.contract["params"]
+                    or self.evidence_contract == self.contract or not self.head_links_path
+                    or not self.confirmation_z_bar > 0):
+                raise ConfigError("liquid evidence head must be explicit and differ from the staged candidate")
+        elif self.head_links_path or self.confirmation_z_bar:
+            raise ConfigError("a staged candidate head needs its confirmed evidence head and confirmation bar")
 
     @property
     def snapshot(self) -> Mapping[str, Any]:
@@ -142,6 +163,9 @@ class ResultRecord(Record):
     kl_gate: dict[str, Any] = dataclasses.field(default_factory=dict)
     cap_hit: dict[str, Any] = dataclasses.field(default_factory=dict)
     lora_hash: str = ""
+    # Metadata only: file names, hashes, sizes and production train report.
+    # Candidate bytes still travel through authenticated coordinator SSH.
+    lora_artifact: dict[str, Any] = dataclasses.field(default_factory=dict)
     train_report: dict[str, Any] = dataclasses.field(default_factory=dict)
     wall_s: float = 0.0
     gpu_hours: float = 0.0

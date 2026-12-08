@@ -47,8 +47,10 @@ RECORD = "record.json"
 
 
 def shared_cache(job: Job) -> tuple[Path, Path] | tuple[None, None]:
-    """Content-addressed shared head/master locations; workers never write them."""
+    """Content-addressed shared or explicitly staged head locations."""
     shared = os.environ.get("SN120_LIQUID_SHARED", "")
+    if job.head_links_path:
+        return (Path(job.head_links_path) / "base", Path(job.head_links_path) / "master")
     if not shared:
         return None, None
     contract = contract_for(job)
@@ -91,7 +93,11 @@ def contract_for(job: Job) -> Contract:
 
 
 def draw_for_job(job: Job, params: Params):
-    return draw_from_snapshot(job.snapshot, job.round_seed, params.n_tasks)
+    draw = draw_from_snapshot(job.snapshot, job.round_seed, job.task_stop or params.n_tasks)
+    if job.task_stop:
+        draw = dataclasses.replace(draw, task_ids=draw.task_ids[job.task_start:job.task_stop],
+                                   weights=draw.weights[job.task_start:job.task_stop])
+    return draw
 
 
 def read_king_bank(path: str, job: Job, draw, null_samples: int | None = None) -> tuple[str, ...]:
@@ -228,7 +234,8 @@ class PooledSoloScheduler(LiquidSoloScheduler):
         rates = judging.pass_rates(scored, stop)
         king_by_task = {row.task_id for row in king}
         self.pool_score = pooled_score_tasks(prefix.task_ids, rates, king,
-                                             z_crown=self.params.crown_bar, estimator=self.job.king_pool_estimator,
+                                             z_crown=self.job.confirmation_z_bar or self.params.crown_bar,
+                                             estimator=self.job.king_pool_estimator,
                                              challenger_samples=len(scored), task_weights=prefix.weights)
         self.pool_snapshot_sha256 = self.pool_store.sha256
         self.pool_metadata = dict(snapshot.metadata)
@@ -440,8 +447,10 @@ class LiquidRunner:
         if self.job.decision.preset == "pooled":
             self.draw = reorder_draw(self.draw, self.job.task_schedule)
             image = install_digest()
-            identity = PoolIdentity(self.contract.head.version_id, sampling_params_digest(self.params),
-                                    self.job.vllm_version, image, self.contract.head.base_hash)
+            evidence = Contract(self.job.evidence_contract, self.params, HeadManifest.from_dict(
+                self.job.evidence_contract["head"])) if self.job.evidence_contract else self.contract
+            identity = PoolIdentity(evidence.head.version_id, sampling_params_digest(self.params),
+                                    self.job.vllm_version, image, evidence.head.base_hash)
             self.pool = PodKingPool(job, self.work, identity, exchange=pool_exchange)
             self.built = built
         else:
@@ -485,6 +494,9 @@ class LiquidRunner:
             self.built = liquid_parts(self.work, vgpu=self.job.vgpu, pool=pool_for_draw(self.draw.task_ids), fold_input=fold)
         else:
             base = self.contract.head.base_hash  # injected fake parts need no tokenizer
+        self.params = dataclasses.replace(self.params, n_tasks=len(self.draw.task_ids),
+                                          eval_chunk_tasks=min(self.params.eval_chunk_tasks, len(self.draw.task_ids)),
+                                          min_scored_tasks=min(self.params.min_scored_tasks, len(self.draw.task_ids)))
         tokens = head_tokens(base) if isinstance(base, Path) else None
         admission = LazyPool(lambda: GradePool(workers=GRADE_WORKERS, timeout_s=GRADE_TIMEOUT_S))
         try:
@@ -611,6 +623,7 @@ class LiquidRunner:
                             score.pass_rate if not pooled and score else 0, score.null_pass_rate if not pooled and score else 0,
                             stopped_at_look=row.eliminated_at_look, stop_reason=reason if status == "no_decision" else "",
                             kl_gate=gate, cap_hit=cap, lora_hash=row.lora_hash,
+                            lora_artifact=mine.lora.to_dict() if mine.lora else {},
                             train_report=mine.lora.report.to_dict() if mine.lora else {}, code_digest=code, install_digest=image,
                             local_param_notes=self.notes,
                             king_mode=self.job.king_mode, serve_mode=self.job.serve_mode,
@@ -639,9 +652,12 @@ def phase_timings(work: Path) -> dict[str, float]:
     return result
 
 
-def cleanup(work: Path, *, keep: Path | None = None) -> None:
-    """Delete job, batch, frozen batch, weights, rollouts, logs and all caches."""
+def cleanup(work: Path, *, keep: Path | None = None, retain_lora: bool = False) -> None:
+    """Retain only candidate LoRA bytes for AV's verified SSH fetch."""
+    lora = next((path for path in (work / "store" / "pending").glob("rounds/*/*/loras/*") if path.is_dir()), None) if retain_lora else None
     for path in sorted(work.rglob("*"), key=lambda p: len(p.parts), reverse=True):
+        if lora is not None and path.is_relative_to(lora):
+            continue
         if keep is not None and (path == keep or path == keep.with_suffix(".sha256")):
             continue
         if path.is_symlink() or path.is_file():

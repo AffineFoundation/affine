@@ -57,6 +57,7 @@ SPRT_DROPPED = "sprt_dropped"
 CROWN_REARMED = "crown_rearmed"  # operator: a deferred crown whose confirmation had no decision awaits the next round again
 SEAT_OPENED = "seat_opened"
 SEAT_LEASED = "seat_leased"
+SEAT_HEARTBEAT = "seat_heartbeat"
 SEAT_REQUEUED = "seat_requeued"
 SEAT_SETTLED = "seat_settled"
 CONFIRMATION_OPENED = "confirmation_opened"
@@ -915,7 +916,9 @@ def _seat_opened(state: State, data: dict, at: int) -> None:
     _edit(state, key, leased=True)
     state.liquid_seats[seat_id] = {key: data[key] for key in (
         "seat_id", "head_version_id", "uid", "hotkey", "registration_block", "batch_sha256",
-        "block_hash", "opened_at", "round_seed", "batch_uri", "train_seed")} | {"status": "queued", "lease_id": "", "infra_attempts": 0, "lease_seq": 0}
+        "block_hash", "opened_at", "round_seed", "batch_uri", "train_seed")} | {"status": "queued", "lease_id": "", "infra_attempts": 0, "lease_seq": 0,
+        "batch_format": data.get("batch_format", "affine-batch-v1"), "n_prompts": int(data.get("n_prompts", 0)),
+        "n_rollouts": int(data.get("n_rollouts", 0))}
 
 
 def _seat_leased(state: State, data: dict, at: int) -> None:
@@ -924,8 +927,28 @@ def _seat_leased(state: State, data: dict, at: int) -> None:
     _need(seat["head_version_id"] == state.head.version_id, "a liquid lease uses an old head")
     _need(seat["status"] != "leased" or seat["lease_id"] != data["lease_id"], "a liquid lease repeated")
     seat.update(status="leased", lease_id=str(data["lease_id"]), worker_id=str(data["worker_id"]),
-                leased_at=at, expected_duration_s=float(data["expected_duration_s"]),
+                leased_at=at, heartbeat_at=at, expected_duration_s=float(data["expected_duration_s"]),
                 role=data.get("role", "gate"), lease_seq=seat["lease_seq"] + 1)
+
+
+def _seat_heartbeat(state: State, data: dict, at: int) -> None:
+    lease_id, worker = str(data["lease_id"]), str(data["worker_id"])
+    if data.get("role") == "confirmation":
+        active = state.liquid_confirmation
+        _need(active is not None and active["confirmation_id"] == lease_id and active["worker_id"] == worker,
+              "a liquid confirmation heartbeat names no active lease")
+        _need(at >= active["opened_at"], "a liquid confirmation heartbeat predates its lease")
+        active["heartbeat_at"] = at
+        seat = state.liquid_seats.get(active["seat_id"])
+        if seat is not None and seat["status"] == "confirming":
+            seat["confirmation_heartbeat_at"] = at
+        return
+    _need(data.get("role") == "gate", "unknown liquid heartbeat role")
+    seat = state.liquid_seats.get(str(data.get("seat_id", "")))
+    _need(seat is not None and seat["status"] == "leased" and seat.get("lease_id") == lease_id
+          and seat.get("worker_id") == worker, "a liquid heartbeat names no active lease")
+    _need(at >= seat["leased_at"], "a liquid heartbeat predates its lease")
+    seat["heartbeat_at"] = at
 
 
 def _seat_settled(state: State, data: dict, at: int) -> None:
@@ -1039,6 +1062,7 @@ HANDLERS: dict[str, Callable[[State, dict, int], None]] = {
     SPRT_DROPPED: _sprt_dropped,
     SEAT_OPENED: _seat_opened,
     SEAT_LEASED: _seat_leased,
+    SEAT_HEARTBEAT: _seat_heartbeat,
     SEAT_REQUEUED: _seat_requeued,
     SEAT_SETTLED: _seat_settled,
     CONFIRMATION_OPENED: _confirmation_opened,

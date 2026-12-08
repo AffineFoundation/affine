@@ -126,7 +126,7 @@ def test_gate_crown_confirmation_head_requeue_pool_salt_and_restart(tmp_path, bu
     artifact = build.artifact(control.state.head, entries[0], control.state.params)
     artifact, entry, merged, prepared = prepare(seat_id, artifact)
     lease = control.lease_next("pod-a:0")
-    assert lease["task_start"] == 1 and lease["task_stop"] == 2000
+    assert lease["task_start"] == 0 and lease["task_stop"] == 2000
     assert control.settle_gate(seat_id, lease_id=lease["lease_id"], outcome="candidate", n=2000,
                                z=1.6, se=0.1, lora_hash=artifact.lora_hash, merged_weights_sha256=merged)
     # Candidate leases take priority and confirmation must use another node.
@@ -142,7 +142,7 @@ def test_gate_crown_confirmation_head_requeue_pool_salt_and_restart(tmp_path, bu
     with pytest.raises(JournalCorrupt, match="different node"):
         replay([*control.journal.records, JournalRecord(record.seq + 1, record.fence, 300, CONFIRMATION_OPENED, same_node, record.checksum)])
     confirmation = control.lease_next("pod-b:0")
-    assert confirmation["role"] == "confirmation" and confirmation["task_start"] == 2001
+    assert confirmation["role"] == "confirmation" and confirmation["task_start"] == 2000
     assert control.state.liquid_confirmation is not None
     # A second confirmation is never opened.
     assert control.lease_next("pod-c:0")["role"] == "gate"

@@ -82,8 +82,8 @@ def test_node_target_rounding_margin_minimum_and_hard_maximum():
 
 
 def test_documented_defaults_and_disabled_execute_gates(tmp_path):
-    assert DEFAULT_RENTAL_PATH.as_posix() == "/workspace/sn120-pooled-rollout/rentals.jsonl"
-    assert DEFAULT_DEVOPS_PATH.as_posix() == "/var/tmp/sn120rt/runner/devops_events.jsonl"
+    assert DEFAULT_RENTAL_PATH.as_posix() == "/home/const/sn120-liquid/rentals.jsonl"
+    assert DEFAULT_DEVOPS_PATH.as_posix() == "/home/const/sn120-liquid/devops_events.jsonl"
     assert DEFAULT_ALERT_DIR.as_posix() == "/home/const/sn120-liquid/alerts"
     config = FleetConfig()
     assert (config.max_nodes, config.max_usd_per_hour) == (16, 520.0)
