@@ -25,10 +25,12 @@ def physical_gpu(environ: Mapping[str, str] | None = None) -> int:
     return int(value)
 
 
-def physical_env(env: Mapping[str, str] | None = None, *, environ: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Prod helpers set logical device zero; restore the host-visible index last."""
+def physical_env(env: Mapping[str, str] | None = None, *, environ: Mapping[str, str] | None = None,
+                 devices: Sequence[int] | None = None) -> dict[str, str]:
+    """Prod helpers set logical device zero; restore the host-visible indices last."""
     result = dict(os.environ if env is None else env)
-    result["CUDA_VISIBLE_DEVICES"] = str(physical_gpu(environ))
+    selected = (physical_gpu(environ),) if devices is None else devices
+    result["CUDA_VISIBLE_DEVICES"] = ",".join(map(str, selected))
     return result
 
 
@@ -117,6 +119,7 @@ class VGpuEvaluator(prod_evaluator.VllmEvaluator):
         self.physical = physical_gpu()
         self.settings = serve_settings(self.settings, self.physical)
         self.memory_reader = memory_reader
+        self.visible_gpus = [self.physical]
         if vgpu.slots == 1:
             # Ordinary replicate behavior: prod's all-free wait, not a slot check.
             self.gpus_free = functools.partial(prod_evaluator.wait_gpus_free, report=functools.partial(self._gpu_report, 1))
@@ -149,7 +152,7 @@ class VGpuEvaluator(prod_evaluator.VllmEvaluator):
     def build_merged(self, round_id, head, lora, params, gpu):
         # candidate_in_child spawns a new interpreter and inherits this mapping.
         previous = os.environ.get("CUDA_VISIBLE_DEVICES")
-        os.environ["CUDA_VISIBLE_DEVICES"] = str(self.physical)
+        os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(map(str, getattr(self, "visible_gpus", [self.physical])))
         try:
             return super().build_merged(round_id, head, lora, params, 0)
         finally:

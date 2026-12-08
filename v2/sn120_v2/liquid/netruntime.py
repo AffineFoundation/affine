@@ -31,6 +31,7 @@ from .coordinator import FileTransport, MESSAGE_SCHEMA
 from .decide import DecisionSettings
 from .netpool import HeadPoolPaths
 from .netpool import NetworkKingPool
+from .net import TRAIN_CAPACITY_REASON
 from .orchestrator import CliProvider, _signer_from_env
 from .pooled import PoolIdentity, PoolSample, PoolSnapshot, eligible_rows, pooled_score_tasks, read_snapshot, sampling_params_digest
 from .schema import Job, ResultRecord, VGpuLayout
@@ -64,14 +65,14 @@ def liquid_contract(state: Any, params: Params, manifest: HeadManifest | None = 
 def liquid_job(seat: Mapping[str, Any], contract: Mapping[str, Any], snapshot: Mapping[str, Any],
                schedule: Sequence[str], *, vllm_version: str, pod_id: str = "",
                batch_path: str = "batch.json", task_start: int = 0, task_stop: int = 0,
-               king_pool_target: int = 8) -> Job:
+               king_pool_target: int = 8, training_gpus: int = 1) -> Job:
     return Job(dict(contract), seat["seat_id"], seat["hotkey"], seat["uid"], seat["registration_block"],
                seat["batch_sha256"], batch_path, seat["round_seed"], seat["block_hash"],
                irt_snapshot=None, irt_snapshot_path="irt-snapshot.json",
                decision=DecisionSettings(preset="pooled"), king_mode="pooled", serve_mode="merged",
                task_schedule=tuple(schedule), task_start=task_start, task_stop=task_stop,
                schedule_salt_mode="secret", vllm_version=vllm_version, pod_id=pod_id,
-               king_pool_target=king_pool_target)
+               king_pool_target=king_pool_target, training_gpus=training_gpus)
 
 
 def parse_ssh_target(text: str) -> tuple[str, str]:
@@ -212,6 +213,35 @@ class NodeBootstrap:
         self.channel.remote(command)
         return str(pid)
 
+    def capacity_worker(self, gpu: int = 0, peer: int = 1) -> str:
+        """Launch a quiescent whole-node retry; no ordinary seat shares its cards."""
+        if gpu == peer or not 0 <= gpu < self.gpus or not 0 <= peer < self.gpus:
+            raise ConfigError("multi-GPU retry needs two distinct physical GPUs")
+        root, code = PurePosixPath(self.root), PurePosixPath(self.code)
+        worker = f"{self.pod_id}:{gpu}"
+        work = root / "capacity" / str(gpu)
+        pid, log = work / "worker.pid", work / "worker.log"
+        # Only these exact ordinary worker PIDs are stopped. The coordinator
+        # has already established that no active seat belongs to this node.
+        stop = "; ".join(
+            f"if test -s {shlex.quote(str(root / f'{self.pod_id}:{index}' / 'worker.pid'))}; then "
+            f"kill -TERM -- $(cat {shlex.quote(str(root / f'{self.pod_id}:{index}' / 'worker.pid'))}) 2>/dev/null || :; fi"
+            for index in range(self.gpus))
+        guard = f"if test -s {shlex.quote(str(pid))} && kill -0 $(cat {shlex.quote(str(pid))}) 2>/dev/null; then exit 0; fi; "
+        clear = (f"pids=$(nvidia-smi --id={gpu},{peer} --query-compute-apps=pid --format=csv,noheader); "
+                 "for process in $pids; do case \"$process\" in (*[!0-9]*|'') ;; (*) kill -TERM -- \"$process\" ;; esac; done; sleep 2; "
+                 "for process in $pids; do case \"$process\" in (*[!0-9]*|'') ;; (*) kill -KILL -- \"$process\" 2>/dev/null || : ;; esac; done; ")
+        command = (
+            f"mkdir -p -- {shlex.quote(str(work))}; cd {shlex.quote(str(code))}; " + guard + stop + "; " + clear +
+            f"SN120_RESERVE_DIR={shlex.quote(str(root / 'reserve'))} SN120_LIQUID_SHARED={shlex.quote(str(root / 'shared'))} "
+            f"SN120_LIQUID_WORKER={shlex.quote(worker)} SN120_LIQUID_PHYSICAL_GPU={gpu} "
+            f"SN120_LIQUID_TRAINING_GPUS={gpu},{peer} CUDA_VISIBLE_DEVICES={gpu},{peer} "
+            f"PYTHONPATH=. setsid sh -c 'printf \"%s\\n\" $$ > {shlex.quote(str(pid))}; "
+            f"exec {shlex.quote(str(code / 'venv/bin/python'))} -m sn120_v2.liquid.worker --root {shlex.quote(str(root))} "
+            f"--worker {shlex.quote(worker)} --poll-s 30 --heartbeat-s 30' </dev/null >>{shlex.quote(str(log))} 2>&1 &")
+        self.channel.remote(command)
+        return str(pid)
+
 
 class JournalWorkers:
     """SSH file transport bound directly to canonical journal seat state."""
@@ -227,6 +257,7 @@ class JournalWorkers:
         self.lease_ttl_s, self.vllm_version = lease_ttl_s, vllm_version
         self.delivered: dict[str, str] = {}
         self.pool_sequences: dict[str, int] = {}
+        self.capacity_workers: set[str] = set()
         self.audit_keys = self._load_audit_keys()
         self._load_dispatch_cache()
         self._seed_published_pools()
@@ -295,7 +326,8 @@ class JournalWorkers:
         return liquid_job(seat, self.contract, self.snapshot,
                           self.network.schedule(task_ids), vllm_version=self.vllm_version,
                           pod_id=pod_id, task_start=lease["task_start"], task_stop=lease["task_stop"],
-                          king_pool_target=self.network.king_pool_target)
+                          king_pool_target=self.network.king_pool_target,
+                          training_gpus=int(seat.get("training_gpus", 1)))
 
     @property
     def contract(self) -> dict[str, Any]:
@@ -314,8 +346,27 @@ class JournalWorkers:
     def _lease_record(self, worker: str, lease: Mapping[str, Any], job: Job) -> dict[str, Any]:
         return {"schema": MESSAGE_SCHEMA, "kind": "lease", "lease": dict(lease), "job": job.to_dict(), "cancelled": False}
 
+    def prepare_capacity(self, worker: str) -> bool:
+        """Quiesce an idle node and launch its explicit two-GPU worker."""
+        if not hasattr(self, "bootstrap") or worker.rsplit(":", 1)[1] != "0":
+            return False
+        pod_id = worker.rsplit(":", 1)[0]
+        if any(row.get("worker_id", "").rsplit(":", 1)[0] == pod_id
+               for row in self.network.state.liquid_seats.values() if row["status"] in ("leased", "candidate", "confirming")):
+            return False
+        self.bootstrap(pod_id, self.channels[pod_id]).capacity_worker()
+        self.capacity_workers.add(pod_id)
+        return True
+
     def dispatch(self, worker: str) -> bool:
         state = self.network.state
+        capacity = next((row for row in state.liquid_seats.values()
+                         if row["status"] == "queued" and row.get("training_gpus", 1) > 1), None)
+        if capacity is not None:
+            # Starting a process is not dispatching a lease. Only the worker
+            # launched with the second physical card may lease this seat.
+            if worker.rsplit(":", 1)[0] not in self.capacity_workers and not self.prepare_capacity(worker):
+                return False
         candidate = state.liquid_confirmation is None and any(row["status"] == "candidate" for row in state.liquid_seats.values())
         if any(row["status"] in ("leased", "confirming") and row.get("worker_id") == worker
                for row in state.liquid_seats.values()):
@@ -459,6 +510,8 @@ class JournalWorkers:
         return True
 
     def _expected(self, seat: Mapping[str, Any], job: Job, record: ResultRecord, lease_id: str) -> Job:
+        if record.status == "infra" and record.reason == TRAIN_CAPACITY_REASON and not record.king_pool_sha256:
+            return job
         pool_path = self.network.directory / "lease-pools" / lease_id / f"{self.pool_sequences.get(lease_id, 1) - 1}.json"
         if not pool_path.is_file() or sha256_hex(pool_path.read_bytes()) != record.king_pool_sha256:
             raise InfraError("liquid result does not name its own delivered pool snapshot")

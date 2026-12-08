@@ -49,6 +49,9 @@ from .artifacts import CandidatePublisher, PreparedCandidate
 from .pooled import schedule_seed
 
 
+TRAIN_CAPACITY_REASON = "training_capacity: one-GPU training exhausted the production budget"
+
+
 def train_seed(head_hash: str, salt: str, batch_sha256: str) -> str:
     if not is_sha256(head_hash) or not is_sha256(batch_sha256) or len(salt) != 64:
         raise ConfigError("liquid train seed needs a head, batch and 32-byte salt")
@@ -405,7 +408,8 @@ class NetworkCoordinator:
         if seat["infra_attempts"] + 1 < self.state.params.max_infra_attempts:
             self._append(SEAT_REQUEUED, {"seat_id": seat_id, "reason": reason,
                                          "head_version_id": self.state.head.version_id,
-                                         "round_seed": seat["round_seed"], "train_seed": seat["train_seed"]})
+                                         "round_seed": seat["round_seed"], "train_seed": seat["train_seed"],
+                                         "training_gpus": 2 if reason == TRAIN_CAPACITY_REASON else 1})
         return True
 
     def settle_gate(self, seat_id: str, *, lease_id: str, outcome: str, n: int, z: float = 0.0,
@@ -810,6 +814,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             NodeBootstrap(channel, pod_id=pod_id, source=Path(args.source), freeze=Path(args.freeze),
                           reserve=Path(args.reserve)).ensure(bootstrap=bootstrap)
         runtime.bootstrap = {"known_hosts": known_hosts, "bootstrap": prepare}
+        workers_adapter.bootstrap = prepare
         runtime.run(once=args.once, fleet_execute=args.execute_fleet)
     return 0
 

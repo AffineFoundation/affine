@@ -77,8 +77,13 @@ class Job(Record):
     smoke_overrides: dict[str, Any] = dataclasses.field(default_factory=dict)
     # Optional single-worker affinity for the eight-seat public smoke.
     worker_affinity: str = ""
+    # Journal-derived execution capability. A timed-out one-GPU attempt must
+    # never be charged or retried in the same one-GPU process.
+    training_gpus: int = 1
 
     def __post_init__(self) -> None:
+        if self.training_gpus not in (1, 2):
+            raise ConfigError("liquid training capacity is one GPU or the two-GPU whole-node retry")
         if self.smoke_overrides:
             if set(self.smoke_overrides) - {"n_tasks", "train_time_budget_s", "train_steps"}:
                 raise ConfigError("unknown liquid smoke override")

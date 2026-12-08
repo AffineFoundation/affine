@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import dataclasses
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -125,6 +126,44 @@ def contract_for_build(build, ticket):
     from sn120_v2.replicate import Contract
     manifest = build.parent(ticket.head).manifest
     return Contract({"params": ticket.params.to_dict(), "head": manifest.to_dict()}, ticket.params, manifest)
+
+
+def test_capacity_child_receives_explicit_devices_and_cleans_once(tmp_path, build, monkeypatch):
+    from sn120_v2.liquid import worker
+    from sn120_v2.liquid.runner import failure_record
+    from test_liquid_runner import make_job
+    batch = tmp_path / "batch.json"
+    batch.write_bytes(b"synthetic")
+    job = dataclasses.replace(make_job(build, batch), training_gpus=2)
+    root = tmp_path / "root"
+    transport = worker.LocalWorkerTransport(root)
+    inbox = root / "local-pod:0/inbox"
+    inbox.mkdir(parents=True)
+    localized = dataclasses.replace(job, batch_path=str(inbox / "lease-2-batch.json"))
+    (inbox / "lease-2-batch.json").write_bytes(batch.read_bytes())
+    transport._write("local-pod:0", "inbox", "lease-2.json",
+                     {"schema": "sn120-liquid-worker-message-v1", "kind": "lease",
+                      "lease": {"lease_id": "lease-2", "worker_id": "local-pod:0"},
+                      "job": localized.to_dict()})
+    record = failure_record(job, "synthetic", "no_decision")
+    seen, cleaned = [], []
+    def process(received, directory, **kwargs):
+        seen.append(received)
+        assert os.environ["SN120_LIQUID_TRAINING_GPUS"] == "0,1"
+        assert os.environ["SN120_LIQUID_PHYSICAL_GPU"] == "0"
+        return record
+    monkeypatch.setattr(worker, "process_job", process)
+    monkeypatch.setattr(worker, "reap_gpu", lambda devices: None)
+    monkeypatch.setattr(worker, "reap_after_exit", lambda *args, **kwargs: cleaned.append((args, kwargs)))
+    monkeypatch.setattr(worker, "cleanup", lambda *args, **kwargs: None)
+    monkeypatch.setattr(worker, "unlink_shared_links", lambda *args: None)
+    monkeypatch.setenv("SN120_LIQUID_PHYSICAL_GPU", "0")
+    monkeypatch.setenv("SN120_LIQUID_CAPACITY_CHILD", "1")
+    monkeypatch.setenv("SN120_LIQUID_TRAINING_GPUS", "0,1")
+    worker.run_once(root, "local-pod:0", "lease-2")
+    assert seen[0].training_gpus == 2
+    assert os.environ["SN120_LIQUID_TRAINING_GPUS"] == "0,1"
+    assert len(cleaned) == 1
 
 
 def test_run_once_reuses_runner_and_cleanup(tmp_path, build, monkeypatch):

@@ -16,7 +16,7 @@ import sys
 import time
 import traceback
 from pathlib import Path
-from typing import Callable, Mapping
+from typing import Callable, Mapping, Sequence
 
 from .. import judging, layout
 from ..admission import Invalid, LazyPool, check_batch, pool_grader
@@ -32,7 +32,7 @@ from ..irt import draw_from_snapshot
 from ..params import GENESIS_BASE_HASH, GENESIS_MODEL_REPO, GENESIS_MODEL_REVISION, GenesisSpec, Params
 from ..replicate import GRADE_TIMEOUT_S, GRADE_WORKERS, NO_ROUND_LIMIT_S, BaseOnly, Contract, fetch, head_tokens, local_params, parts
 from ..store import LocalStore
-from ..types import CAP, FAIL, NULL_MODEL, OUTCOME_CODES, Entry, FrozenBatch, HeadManifest, Registration, RoundTicket
+from ..types import CAP, FAIL, NULL_MODEL, OUTCOME_CODES, TIMED_OUT, Entry, FrozenBatch, HeadManifest, Registration, RoundTicket
 from ..anchors import gate_draw, gate_outcomes
 from .decide import PrefixDecision, look_fractions, prefix_decision
 from .schema import Job, ResultRecord, write_result
@@ -46,6 +46,7 @@ from .pooled import (PoolIdentity, PoolSample, PoolSnapshot, append_rows, covere
 
 RECORD = "record.json"
 TRACE = "runner-traceback.log"
+TRAIN_CAPACITY_REASON = "training_capacity: one-GPU training exhausted the production budget"
 
 
 def preserve_traceback(work: Path) -> Path:
@@ -129,10 +130,27 @@ def king_bank(job: Job, draw, outcomes) -> dict:
             "draw_digest": digest(draw.to_dict()), "null_outcomes": list(outcomes)}
 
 
-def liquid_parts(work: Path, *, vgpu, pool, fold_input=None, grades=None, train_spawn=Child, serve=None):
+def training_gpus(job: Job) -> tuple[int, ...]:
+    """The immutable job, not ambient visibility, grants retry capacity."""
+    if job.training_gpus == 1:
+        # A capacity worker may retain visibility of its second card for this
+        # child; an ordinary one-GPU lease still uses only its assigned card.
+        return (physical_gpu(),)
+    raw = os.environ.get("SN120_LIQUID_TRAINING_GPUS", "")
+    try:
+        devices = tuple(int(value) for value in raw.split(","))
+    except ValueError:
+        devices = ()
+    if len(devices) != job.training_gpus or len(set(devices)) != len(devices) or any(device < 0 for device in devices):
+        raise ConfigError("a multi-GPU retry needs its explicitly launched physical training devices")
+    return devices
+
+
+def liquid_parts(work: Path, *, vgpu, pool, fold_input=None, grades=None, train_spawn=Child, serve=None,
+                 train_devices: Sequence[int] | None = None):
     """Prod parts with liquid-only physical-device and port isolation."""
     def spawn(argv, env, log):
-        return train_spawn(argv, physical_env(env), log)
+        return train_spawn(argv, physical_env(env, devices=train_devices), log)
     built = parts(work, gpus=vgpu.slots, pool=pool, fold_input=fold_input, grades=grades,
                   train_spawn=spawn, serve=serve)
     old = built.evaluator
@@ -577,7 +595,7 @@ class LiquidRunner:
         image, code = install_digest(), code_digest()
         # The ticket describes two logical serving slots, not two physical
         # training cards. All training jobs run on slot 0; slot 1 serves king.
-        self.local, self.notes = local_params(self.params, image, code, self.job.vgpu.slots, round_clock=False)
+        self.local, self.notes = local_params(self.params, image, code, self.job.training_gpus, round_clock=False)
         self.local = dataclasses.replace(self.local, train_time_budget_s=self.params.train_time_budget_s)
         if getattr(self, "smoke_overrides", None):
             self.local = dataclasses.replace(
@@ -603,7 +621,9 @@ class LiquidRunner:
                 genesis = GenesisSpec(GENESIS_MODEL_REPO, GENESIS_MODEL_REVISION, GENESIS_BASE_HASH,
                                       self.contract.head.base_fp32_master_digest, "liquid-replication")
                 fold = FoldInputs(self.work, genesis)
-            self.built = liquid_parts(self.work, vgpu=self.job.vgpu, pool=pool_for_draw(self.draw.task_ids), fold_input=fold)
+            self.built = liquid_parts(self.work, vgpu=self.job.vgpu, pool=pool_for_draw(self.draw.task_ids), fold_input=fold,
+                                      train_devices=training_gpus(self.job))
+            self.built.evaluator.visible_gpus = list(training_gpus(self.job))
         else:
             base = self.contract.head.base_hash  # injected fake parts need no tokenizer
         self.params = dataclasses.replace(self.params, n_tasks=len(self.draw.task_ids),
@@ -653,6 +673,11 @@ class LiquidRunner:
         # A subclass-local factory hook is installed in LiquidSoloRunner.
         try:
             result = runner.run(self.ticket)
+            if any(entry.status == TIMED_OUT for entry in result.entries):
+                # A solo liquid attempt has fewer training devices than the eight-
+                # GPU production round. This is capacity infrastructure, not the
+                # miner's charged production TIMED_OUT outcome.
+                raise InfraError(TRAIN_CAPACITY_REASON)
         except InfraError:
             scheduler = getattr(self.built.evaluator, "_solo_scheduler", None)
             if not isinstance(scheduler, LiquidSoloScheduler) or scheduler.stop_decision is None:
@@ -855,7 +880,8 @@ def main(argv: list[str] | None = None) -> int:
         if job is None:
             print(json.dumps({"error": "infra", "reason": type(exc).__name__}))
             return code
-        record = failure_record(job, f"infrastructure: {type(exc).__name__}", "infra")
+        record = failure_record(job, str(exc) if isinstance(exc, InfraError) and str(exc) == TRAIN_CAPACITY_REASON
+                                else f"infrastructure: {type(exc).__name__}", "infra")
         preserve_traceback(work)
     elapsed = time.monotonic() - started
     record = dataclasses.replace(record, wall_s=elapsed, gpu_hours=elapsed / 3600, gpu_name=gpu_name())

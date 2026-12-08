@@ -50,7 +50,13 @@ client slots as individual rollouts finish rather than waiting for a whole
 enters that prefix's statistic. The round deadline and cap-hit checks are the
 production paths. At the training deadline production stops all training jobs;
 a first full-budget batch is `TIMED_OUT`, while a later/interrupted batch is
-`NOT_TRAINED`. Liquid does not extend either deadline.
+`NOT_TRAINED`. Liquid does not extend either deadline. If a one-GPU liquid
+attempt reaches the production training timeout, the liquid adapter returns
+infrastructure rather than judging the miner. Its journal retry carries a
+two-GPU capability and a new lease ID. Only an idle node's explicitly launched
+capacity worker can receive it: ordinary workers are quiesced before dispatch,
+and the trainer receives both physical devices. Ambient visibility alone never
+grants this capability. Production's charged `TIMED_OUT` behavior is unchanged.
 
 For scored tasks, `d_t = challenger_mean_t - pooled_king_mean_t`; production's
 design-based paired estimator in `pooled.py` supplies `delta_n`, `se_n` and

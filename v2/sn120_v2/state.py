@@ -918,7 +918,7 @@ def _seat_opened(state: State, data: dict, at: int) -> None:
         "seat_id", "head_version_id", "uid", "hotkey", "registration_block", "batch_sha256",
         "block_hash", "opened_at", "round_seed", "batch_uri", "train_seed")} | {"status": "queued", "lease_id": "", "infra_attempts": 0, "lease_seq": 0,
         "batch_format": data.get("batch_format", "affine-batch-v1"), "n_prompts": int(data.get("n_prompts", 0)),
-        "n_rollouts": int(data.get("n_rollouts", 0))}
+        "n_rollouts": int(data.get("n_rollouts", 0)), "training_gpus": 1}
 
 
 def _seat_leased(state: State, data: dict, at: int) -> None:
@@ -986,7 +986,10 @@ def _seat_requeued(state: State, data: dict, at: int) -> None:
           or seat is not None and seat["status"] == "queued" and data.get("reason") == "confirmed_new_head",
           "an expired or old-head liquid seat cannot requeue")
     _need(data["head_version_id"] == state.head.version_id, "an old-head liquid seat cannot requeue")
-    seat.update(status="queued", lease_id="", lease_seq=0, worker_id="", requeued_at=at, requeue_reason=data["reason"])
+    # Keep the retry sequence monotonic: re-dispatch of an old delivered lease
+    # must never occur under a new worker's capacity capability.
+    seat.update(status="queued", lease_id="", worker_id="", requeued_at=at, requeue_reason=data["reason"],
+                training_gpus=max(int(seat.get("training_gpus", 1)), int(data.get("training_gpus", 1))))
     seat["round_seed"] = data["round_seed"]
     seat["train_seed"] = data["train_seed"]
 

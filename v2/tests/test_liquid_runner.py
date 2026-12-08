@@ -663,6 +663,54 @@ def test_run_passes_local_null_sample_count_to_king_bank(build, tmp_path, monkey
     assert banks == [("bank", "draw", 1)]
 
 
+def test_one_gpu_training_timeout_is_capacity_infrastructure(build, tmp_path, monkeypatch):
+    from sn120_v2.errors import InfraError
+    from sn120_v2.types import EntryResult, TIMED_OUT
+    from sn120_v2.liquid.runner import TRAIN_CAPACITY_REASON
+
+    batch_path = tmp_path / "batch.json"
+    batch_path.write_bytes(b"synthetic")
+    job = make_job(build, batch_path)
+    runner = LiquidRunner.__new__(LiquidRunner)
+    runner.job, runner.work, runner.pool = job, tmp_path, None
+    runner.ticket = runner.draw = None
+    runner.local = SimpleNamespace(null_samples_per_task=2)
+    runner.smoke_overrides = {}
+    runner.gpu_name = "NVIDIA B300"
+    runner.clock = lambda: 1000
+    runner.built = SimpleNamespace(trainer=SimpleNamespace(), evaluator=SimpleNamespace())
+    runner.prepare = lambda: ("image", "code")
+
+    class Solo:
+        def __init__(self, *args):
+            pass
+
+        def run(self, ticket):
+            return SimpleNamespace(entries=(EntryResult(0, TIMED_OUT, reason="whole one-GPU budget"),))
+
+    monkeypatch.setattr(runner_module, "LiquidSoloRunner", Solo)
+    with pytest.raises(InfraError, match=TRAIN_CAPACITY_REASON):
+        runner.run()
+    assert failure_record(job, TRAIN_CAPACITY_REASON, "infra").status == "infra"
+
+
+def test_retry_trainer_exposes_both_physical_gpus(build, tmp_path, monkeypatch):
+    from sn120_v2.liquid.runner import training_gpus
+    from sn120_v2.liquid.vgpu import physical_env
+
+    batch_path = tmp_path / "batch.json"
+    batch_path.write_bytes(b"synthetic")
+    one = make_job(build, batch_path)
+    monkeypatch.setenv("SN120_LIQUID_TRAINING_GPUS", "0,1")
+    assert training_gpus(one) == (0,)  # an inherited capability cannot upgrade a normal lease
+    retry = dataclasses.replace(one, training_gpus=2)
+    assert training_gpus(retry) == (0, 1)
+    assert physical_env({}, devices=training_gpus(retry))["CUDA_VISIBLE_DEVICES"] == "0,1"
+    monkeypatch.delenv("SN120_LIQUID_TRAINING_GPUS")
+    with pytest.raises(Exception, match="explicitly launched"):
+        training_gpus(retry)
+
+
 def test_smoke_shortens_draw_before_prepare(build, tmp_path, monkeypatch):
     (tmp_path / "batch.json").write_bytes(b"synthetic")
     job = make_job(build, tmp_path / "batch.json")

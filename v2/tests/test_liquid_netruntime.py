@@ -150,6 +150,42 @@ def test_infrastructure_failure_only_requeues_its_lease(tmp_path, build):
     assert not network.fail_seat(first["seat_id"], lease_id=first["lease_id"], reason="stale")
 
 
+def test_capacity_timeout_requeues_only_to_an_idle_multigpu_node(tmp_path, build):
+    from sn120_v2.liquid.net import TRAIN_CAPACITY_REASON
+
+    network, seat_id = control(tmp_path / "state", build)
+    channel = MemoryChannel(tmp_path / "remote")
+    stack = Stack(tmp_path, build)
+    workers = JournalWorkers(network, stack, workers=["node-a:0", "node-b:0"],
+                             channels={"node-a": channel, "node-b": channel}, vllm_version="test")
+    fixture = _result_fixture(network, workers, stack, build)
+    record = dataclasses.replace(fixture["record"],
+                                 status="infra", reason=TRAIN_CAPACITY_REASON, king_pool_sha256="")
+    assert workers.receive("node-a:0", {"lease_id": fixture["seat"]["lease_id"], "record": record.to_dict()})
+    seat = network.state.liquid_seats[seat_id]
+    assert seat["status"] == "queued" and seat["training_gpus"] == 2
+    assert not workers.dispatch("node-a:1")  # the old ordinary worker cannot retry
+    bootstrap = NodeBootstrap(channel, pod_id="node-b", source=tmp_path, freeze=tmp_path / "freeze", reserve=tmp_path)
+    workers.bootstrap = lambda pod_id, channel: bootstrap
+    assert workers.prepare_capacity("node-b:0")
+    assert workers.dispatch("node-b:0")
+    retry = network.state.liquid_seats[seat_id]
+    job = workers._job(retry["lease_id"])
+    assert job.training_gpus == 2
+    assert "CUDA_VISIBLE_DEVICES=0,1" in channel.commands[-1]
+    assert "SN120_LIQUID_TRAINING_GPUS=0,1" in channel.commands[-1]
+
+
+def test_capacity_requeue_survives_journal_restart(tmp_path, build):
+    from sn120_v2.liquid.net import TRAIN_CAPACITY_REASON
+
+    network, seat_id = control(tmp_path, build)
+    lease = network.lease_next("node-a:0")
+    assert network.fail_seat(seat_id, lease_id=lease["lease_id"], reason=TRAIN_CAPACITY_REASON)
+    resumed = NetworkCoordinator(Journal(network.journal.path, "restart", 200), random_bytes=lambda n: b"x" * n)
+    assert resumed.state.liquid_seats[seat_id]["training_gpus"] == 2
+
+
 def test_dry_nodes_and_ttl_reject_ambiguous_or_short_configuration(tmp_path, build):
     path = tmp_path / "nodes"
     path.write_text("node-a\tssh root@127.0.0.1 -p 2222\n")
