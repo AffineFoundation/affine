@@ -12,13 +12,13 @@ def test_pure_plan_has_one_work_log_and_visible_device_per_gpu(tmp_path):
     assert len(plan) == 3
     assert [item.gpu for item in plan] == [0, 1, 2]
     assert [item.cuda_visible_devices for item in plan] == ["0", "1", "2"]
-    assert [item.work for item in plan] == [tmp_path / "work" / f"gpu-{i}" for i in range(3)]
+    assert [item.work for item in plan] == [tmp_path / "work"] * 3
     assert [item.log for item in plan] == [tmp_path / "logs" / f"gpu-{i}.log" for i in range(3)]
-    assert all(item.argv == (str(tmp_path / "lease-loop"), str(item.work), str(item.log)) for item in plan)
+    assert all(item.argv == (str(tmp_path / "lease-loop"), str(item.work / f"gpu-{item.gpu}"), str(item.log)) for item in plan)
     assert not (tmp_path / "work").exists()
     default = runner_plan(1, tmp_path / "work", tmp_path / "logs", python="python-test")[0]
     assert default.argv == ("python-test", "-m", "sn120_v2.liquid.worker", "--root",
-                            str(tmp_path / "work" / "gpu-0"), "--poll-s", "30")
+                            str(tmp_path / "work"), "--poll-s", "30")
     assert "bootstrap.sh" not in default.argv
 
 

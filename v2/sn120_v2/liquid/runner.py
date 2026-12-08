@@ -30,18 +30,44 @@ from ..irt import draw_from_snapshot
 from ..params import GENESIS_BASE_HASH, GENESIS_MODEL_REPO, GENESIS_MODEL_REVISION, GenesisSpec, Params
 from ..replicate import GRADE_TIMEOUT_S, GRADE_WORKERS, BaseOnly, Contract, fetch, head_tokens, local_params, parts
 from ..store import LocalStore
-from ..types import CAP, NULL_MODEL, OUTCOME_CODES, Entry, FrozenBatch, HeadManifest, Registration, RoundTicket
+from ..types import CAP, FAIL, NULL_MODEL, OUTCOME_CODES, Entry, FrozenBatch, HeadManifest, Registration, RoundTicket
+from ..anchors import gate_draw, gate_outcomes
 from .decide import PrefixDecision, look_fractions, prefix_decision
 from .schema import Job, ResultRecord, write_result
 
 
 def contract_head(job: Job) -> str:
     return contract_for(job).head.version_id
-from .vgpu import VGpuEvaluator
+from .vgpu import VGpuEvaluator, gpu_name
 from .pooled import (PoolIdentity, PoolSample, PoolSnapshot, append_rows, eligible_rows,
                      pooled_score_tasks, read_snapshot, reorder_draw, row_key, sampling_params_digest)
 
 RECORD = "record.json"
+
+
+def file_pool_exchange(work: Path, timeout_s: float = 300.0):
+    """Poll coordinator-written snapshots while the foreground pod runs."""
+    sequence = 0
+
+    def exchange(rows):
+        nonlocal sequence
+        request = work / f"pool-request-{sequence}.json"
+        request.write_bytes(json.dumps([row.to_dict() for row in rows], sort_keys=True,
+                                        allow_nan=False).encode() + b"\n")
+        deadline = time.monotonic() + timeout_s
+        response = work / f"king-pool-response-{sequence}.json"
+        digest_path = response.with_suffix(response.suffix + ".sha256")
+        while time.monotonic() < deadline:
+            if response.is_file() and digest_path.is_file():
+                raw = response.read_bytes()
+                if sha256_hex(raw) != digest_path.read_text().strip():
+                    raise InfraError("coordinator king pool response digest mismatch")
+                sequence += 1
+                return raw
+            time.sleep(0.1)
+        raise InfraError("timed out waiting for the coordinator king pool")
+
+    return exchange
 
 
 def contract_for(job: Job) -> Contract:
@@ -177,16 +203,23 @@ class PooledSoloScheduler(LiquidSoloScheduler):
         if self.job.pod_id in snapshot.excluded_pods:
             self.pool_rerun = True
             king = local
-        rates = [sum(text[index] == "P" for text in self.scored[pos]) / len(self.scored[pos]) for index in range(stop)]
-        self.pool_score = pooled_score_tasks(self.draw.task_ids[:stop], rates, king,
+        gated = gate_draw(self.draw)
+        prefix = dataclasses.replace(gated, task_ids=gated.task_ids[:stop], weights=gated.weights[:stop])
+        scored = gate_outcomes(self.draw, tuple(text[:stop] for text in self.scored[pos]))
+        scored = tuple(text.replace(CAP, FAIL) for text in scored)
+        rates = judging.pass_rates(scored, stop)
+        king_by_task = {row.task_id for row in king}
+        self.pool_score = pooled_score_tasks(prefix.task_ids, rates, king,
                                              z_crown=self.params.crown_bar, estimator=self.job.king_pool_estimator,
-                                             challenger_samples=len(self.scored[pos]))
+                                             challenger_samples=len(scored), task_weights=prefix.weights)
         self.pool_snapshot_sha256 = self.pool_store.sha256
         self.pool_metadata = dict(snapshot.metadata)
         self.pool_n_king = self.pool_score.n_king
         self.pool_excluded = snapshot.excluded_pods
-        if stop < self.n:
-            score = type("PooledPrefix", (), {"n_tasks": self.pool_score.n, "z": self.pool_score.z,
+        # A pooled drop needs a complete king for every gated task in this
+        # prefix. Missing samples wait for another chunk, not a zero-task look.
+        if stop < self.n and self.pool_score.n == len(prefix.task_ids) and all(task in king_by_task for task in prefix.task_ids):
+            score = type("PooledPrefix", (), {"n_tasks": stop, "z": self.pool_score.z,
                                               "delta": self.pool_score.delta, "se": self.pool_score.se})()
             decision = prefix_decision(score, self.params, self.n, self.job.decision)
             if decision.status == "drop":
@@ -218,6 +251,9 @@ class PooledSoloWorker(SoloWorker):
         self.evaluator._rollout = rollout
         def result(model, sample, index, code):
             if code in ("P", "F", "C"):
+                if model != NULL_MODEL and self.job.serve_mode != "merged":
+                    original_result(model, sample, index, code)
+                    return  # LoRA evidence cannot be admitted to a merged-head pool
                 store.append([store.row(self.ticket.draw.task_ids[index], sample, code,
                                         store.tokens.get((model, sample, index), 0), model=model,
                                         weights_sha256=store.weights_for(model))])
@@ -248,6 +284,7 @@ class PodKingPool:
     """Pod-local append store plus optional interactive trusted-host exchange."""
     def __init__(self, job: Job, work: Path, identity: PoolIdentity, *, exchange=None):
         self.job, self.work, self.identity, self.exchange = job, work, identity, exchange
+        self.gpu_name = gpu_name(job.vgpu.device)
         self.rows: dict[tuple, PoolSample] = {}
         self.tokens: dict[tuple, int] = {}
         self.merged_hashes: dict[str, str] = {}
@@ -268,7 +305,7 @@ class PodKingPool:
                           self.identity.vllm_version, self.identity.image_digest,
                           self.job.pod_id or "local-pod", self.job.runner_id,
                           weights_sha256 or self.identity.weights_sha256, self.job.serve_mode,
-                          "local" if model == NULL_MODEL else "crown")
+                          "local" if model == NULL_MODEL else "crown", gpu_name=self.gpu_name)
 
     def weights_for(self, model: str) -> str:
         return self.identity.weights_sha256 if model == NULL_MODEL else self.merged_hashes.get(model, "")
@@ -370,6 +407,7 @@ class LiquidSoloRunner(SoloRunner):
 class LiquidRunner:
     def __init__(self, job: Job, work: Path, *, built=None, clock: Callable[[], float] = time.time, pool_exchange=None, pod_id: str = ""):
         self.job, self.work, self.clock = job, work.resolve(), clock
+        self.gpu_name = gpu_name(job.vgpu.device)
         self.contract = contract_for(job)
         self.params = self.contract.params
         self.draw = draw_for_job(job, self.params)
@@ -499,7 +537,10 @@ class LiquidRunner:
             score = scheduler.pool_score
         status = "win" if row.status == "winner" else "lost" if row.status in ("lost", "null_update") else "no_decision"
         reason = row.reason or decision.reason
-        if pooled and status != "no_decision":
+        if (pooled and mine.status == "scored" and row.status in ("winner", "lost")
+                and row.score is not None and status != "no_decision"):
+            if score.n != len(gate_draw(self.draw).task_ids):
+                raise InfraError("pooled final crown requires king evidence on every gated task")
             status = "win" if score.crowned else "lost"
             reason = "pooled full-draw z crown" if score.crowned else "pooled full-draw z did not crown"
             if scheduler.pool_rerun:
@@ -533,7 +574,7 @@ class LiquidRunner:
 def cleanup(work: Path, *, keep: Path | None = None) -> None:
     """Delete job, batch, frozen batch, weights, rollouts, logs and all caches."""
     for path in sorted(work.rglob("*"), key=lambda p: len(p.parts), reverse=True):
-        if path == keep or path == keep.with_suffix(".sha256"):
+        if keep is not None and (path == keep or path == keep.with_suffix(".sha256")):
             continue
         if path.is_symlink() or path.is_file():
             path.unlink(missing_ok=True)
@@ -551,7 +592,10 @@ def failure_record(job: Job, reason: str, status: str) -> ResultRecord:
     head = str((job.contract.get("head") or {}).get("head", {}).get("version_id") or "")
     params = Params.from_public_dict(job.contract.get("params") or {})
     try:
-        draw = digest(draw_for_job(job, params).to_dict())
+        draw = draw_for_job(job, params)
+        if job.decision.preset == "pooled":
+            draw = reorder_draw(draw, job.task_schedule)
+        draw = digest(draw.to_dict())
     except Exception:
         draw = ""
     return ResultRecord("sn120-liquid-result-v1", job.runner_id, job.batch_sha256, job.hotkey, job.uid, job.registration_block,
@@ -575,7 +619,7 @@ def main(argv: list[str] | None = None) -> int:
         if not Path(job.batch_path).resolve().is_relative_to(work):
             raise ConfigError("batch_path must be inside work")
         fetch(contract_for(job), work)
-        record = LiquidRunner(job, work).run()
+        record = LiquidRunner(job, work, pool_exchange=file_pool_exchange(work) if job.decision.preset == "pooled" else None).run()
         code = 0
     except Invalid as exc:
         code = 2
@@ -590,7 +634,7 @@ def main(argv: list[str] | None = None) -> int:
             return code
         record = failure_record(job, f"infrastructure: {type(exc).__name__}", "infra")
     elapsed = time.monotonic() - started
-    record = dataclasses.replace(record, wall_s=elapsed, gpu_hours=elapsed / 3600)
+    record = dataclasses.replace(record, wall_s=elapsed, gpu_hours=elapsed / 3600, gpu_name=gpu_name(job.vgpu.device))
     destination = work / RECORD
     write_result(record, destination)
     cleanup(work, keep=destination)

@@ -10,7 +10,7 @@ from sn120_v2.errors import ConfigError
 from sn120_v2.gpu.evaluator import VllmEvaluator
 from sn120_v2.liquid.runner import LiquidSoloRunner, cleanup
 from sn120_v2.liquid.schema import VGpuLayout
-from sn120_v2.liquid.vgpu import VGpuEvaluator, check_slot_memory, with_memory_share
+from sn120_v2.liquid.vgpu import VGpuEvaluator, check_slot_memory, gpu_name, with_memory_share
 
 
 def test_vgpu_argv_injection_replaces_only_memory_share():
@@ -18,6 +18,15 @@ def test_vgpu_argv_injection_replaces_only_memory_share():
     changed = with_memory_share(original, 0.45)
     assert changed[changed.index("--gpu-memory-utilization") + 1] == "0.45"
     assert with_memory_share(original[:3], 0.45)[-2:] == ["--gpu-memory-utilization", "0.45"]
+
+
+def test_gpu_name_is_read_only_audit_metadata():
+    calls = []
+    def command(argv, **kwargs):
+        calls.append(argv)
+        return SimpleNamespace(stdout="NVIDIA B300\n")
+    assert gpu_name(run=command) == "NVIDIA B300"
+    assert calls == [["nvidia-smi", "--id=0", "--query-gpu=name", "--format=csv,noheader"]]
 
 
 def test_slot_memory_budget_uses_injected_driver():

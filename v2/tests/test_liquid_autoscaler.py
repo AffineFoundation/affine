@@ -43,11 +43,11 @@ class Notifier:
 
 
 def one(name="one", price=1.0):
-    return Node(name, price, 1)
+    return Node(name, price, 1, gpu_type="NVIDIA B300")
 
 
 def eight(name="eight", price=8.0):
-    return Node(name, price / 8, 8, splittable=False, whole_node_usd_hour=price)
+    return Node(name, price / 8, 8, splittable=False, whole_node_usd_hour=price, gpu_type="NVIDIA B300")
 
 
 def test_disabled_and_execute_are_independent_required_gates(tmp_path):
@@ -66,8 +66,10 @@ def test_queue_formula_and_worker_cap():
 
 
 def test_secure_1x_8x_cheapest_gpu_hour_and_tie_prefers_1x():
-    foreign = Node("foreign", 0.01, 1, secure=False)
+    foreign = Node("foreign", 0.01, 1, secure=False, gpu_type="NVIDIA B300")
     assert offers([eight(price=8), one(price=1), foreign]) == offers([one(), eight(price=8)])
+    with pytest.raises(ConfigError, match="B300"):
+        Node("h200", 0.01, 1, gpu_type="NVIDIA H200")
     selected = choose_offers([eight(price=8), one(price=2)], 4,
                              active_workers=0, active_usd_hour=0, config=Config(max_workers=8))
     assert [(offer.gpus, offer.node.node) for offer in selected] == [(8, "eight")]

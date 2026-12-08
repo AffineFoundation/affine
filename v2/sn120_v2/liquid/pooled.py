@@ -84,6 +84,7 @@ class PoolSample(Record):
     weights_sha256: str
     serve_mode: str = "merged"
     source: str = "local"
+    gpu_name: str = ""
     weight: float = 1.0
     bias_correction: float = 0.0
     schema: str = POOL_SCHEMA
@@ -272,16 +273,22 @@ def pooled_score(challenger: Sequence[float], king: Sequence[PoolSample], *, z_c
 
 
 def pooled_score_tasks(task_ids: Sequence[str], challenger: Sequence[float], king: Sequence[PoolSample], *,
-                       z_crown: float = 1.5, estimator: str = "cluster", challenger_samples: int = 1) -> PoolScore:
+                       z_crown: float = 1.5, estimator: str = "cluster", challenger_samples: int = 1,
+                       task_weights: Sequence[float] | None = None) -> PoolScore:
     if (not task_ids or len(task_ids) != len(challenger) or len(set(task_ids)) != len(task_ids)
             or any(not 0 <= x <= 1 for x in challenger) or challenger_samples < 1):
         raise ConfigError("pooled scoring needs one bounded challenger mean per unique scheduled task")
     if estimator not in ("bernoulli", "cluster"):
         raise ConfigError("unknown pooled king estimator")
+    if task_weights is not None and (len(task_weights) != len(task_ids)
+                                     or any(not math.isfinite(w) or w < 0 for w in task_weights)
+                                     or not math.fsum(task_weights) > 0):
+        raise ConfigError("pooled task weights must match the schedule and have positive mass")
+    weights = tuple(task_weights or (1.0,) * len(task_ids))
     by_task: dict[str, list[PoolSample]] = {}
     for row in king:
         by_task.setdefault(row.task_id, []).append(row)
-    differences, variances, counts, effective = [], [], [], []
+    differences, variances, counts, effective, sampled_weights = [], [], [], [], []
     for index, task in enumerate(task_ids):
         rows = by_task.get(task, [])
         if not rows:
@@ -298,12 +305,15 @@ def pooled_score_tasks(task_ids: Sequence[str], challenger: Sequence[float], kin
         variances.append(p_c * (1 - p_c) / challenger_samples + var_k)
         counts.append(len(rows))
         effective.append(total * total / math.fsum(row.weight * row.weight for row in rows))
+        sampled_weights.append(weights[index])
     n = len(differences)
     if not n:
         return PoolScore(0, 0, 0, 0, (), (), 0, 0, False, False)
-    delta = math.fsum(differences) / n
-    se = math.sqrt(math.fsum(variances) / (n * n))
-    cluster_se = math.sqrt(math.fsum((value - delta) ** 2 for value in differences) / (n * (n - 1))) if n > 1 else 0.0
+    delta, cluster_se = judging.estimate(sampled_weights, differences)
+    total_weight = math.fsum(sampled_weights)
+    # This model-based diagnostic is not prod's weighted design estimator;
+    # rescale per-task variance so equal weights recover the unweighted form.
+    se = math.sqrt(math.fsum(w * w * var for w, var in zip(sampled_weights, variances)) / (total_weight * total_weight))
     selected = cluster_se if estimator == "cluster" else se
     z = delta / selected if selected > 0 else 0.0
     cluster_z = delta / cluster_se if cluster_se > 0 else 0.0
@@ -439,6 +449,8 @@ class TrustedKingPool:
                        for pod in sorted({row.pod_id for row in all_rows})}
             hypotheses = []
             for pod, own in per_pod.items():
+                if len(per_pod) < 3:
+                    continue  # one peer cannot distinguish an honest pod from its accuser
                 own_tasks = {row.task_id for row in own}
                 own_mean = _task_rates(own)
                 differences = [own_mean[task][0] - _task_rates([row for row in peers if row.task_id == task])[task][0]
@@ -454,7 +466,7 @@ class TrustedKingPool:
             if hypotheses:
                 _, pod, difference, se, overlap = max(hypotheses)
                 self.excluded = {pod: {"difference": difference, "se": se,
-                                       "n_overlap_tasks": len({row.task_id for row in own}), "sigma": self.outlier_sigma}}
+                                       "n_overlap_tasks": overlap, "sigma": self.outlier_sigma}}
             else:
                 self.excluded = {}
             candidates = merge_jsonl(self.directory.glob("*.jsonl"), self.identity, excluded_pods=self.excluded)

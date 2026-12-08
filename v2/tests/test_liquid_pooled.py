@@ -11,6 +11,7 @@ import pytest
 
 from sn120_v2.canonical import digest, sha256_hex
 from sn120_v2.errors import ConfigError
+from sn120_v2 import judging
 from sn120_v2.liquid.pooled import (
     PoolIdentity,
     PoolSample,
@@ -129,6 +130,13 @@ def test_outlier_pods_flags_consistent_bad_pod_and_honors_exclusion(tmp_path):
     assert {item.pod_id for item in merge_jsonl([path], IDENTITY, excluded_pods={"bad"})} == {"good-a", "good-b"}
 
 
+def test_two_pods_cannot_arbitrarily_exclude_each_other(tmp_path):
+    pool = TrustedKingPool(tmp_path, IDENTITY)
+    pool.publish([row("t0", reward=0.0)], pod_id="pod-a", runner_id="runner-a")
+    snapshot, _ = pool.publish([row("t0", reward=1.0, pod="pod-b", runner="runner-b")], pod_id="pod-b", runner_id="runner-b")
+    assert snapshot.excluded_pods == ()
+
+
 def test_trusted_pool_publish_excludes_outlier_and_snapshot_records_it(tmp_path):
     tasks = [f"t{i}" for i in range(8)]
     pool = TrustedKingPool(tmp_path, IDENTITY, outlier_sigma=3)
@@ -138,7 +146,7 @@ def test_trusted_pool_publish_excludes_outlier_and_snapshot_records_it(tmp_path)
         snapshot, _ = pool.publish(rows, pod_id=pod, runner_id=pod)
     assert snapshot.excluded_pods == ("bad",)
     assert {item.pod_id for item in snapshot.rows} == {"good-a", "good-b"}
-    assert snapshot.metadata["excluded_pod_details"]["bad"]["n_overlap_tasks"] == 8
+    assert snapshot.metadata["excluded_pod_details"]["bad"]["n_overlap_tasks"] == 16
 
 
 def test_crown_is_held_without_confirmation_and_mismatched_rows_never_mix():
@@ -232,6 +240,15 @@ def test_snapshot_sha256_round_trip_and_dispatch_authentication(tmp_path):
     path.with_suffix(path.suffix + ".sha256").write_text("0" * 64 + "\n", encoding="ascii")
     with pytest.raises(ConfigError, match="sidecar differs"):
         read_snapshot(path, dispatched)
+
+
+def test_weighted_pool_score_uses_prod_paired_estimator():
+    score = pooled_score_tasks(("t0", "t1"), (0.8, 0.6),
+                               (row("t0", reward=0.5), row("t1", reward=0.25)),
+                               task_weights=(1.0, 3.0))
+    expected, se = judging.estimate((1.0, 3.0), (0.3, 0.35))
+    assert score.delta == expected
+    assert score.cluster_se == pytest.approx(se)
 
 
 def test_null_false_crown_rate_is_normal_tail_within_monte_carlo_error():

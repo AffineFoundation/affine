@@ -62,10 +62,10 @@ def worker_target(queue_depth: int, t_batch_h: float, target_drain_h: float, max
 
 
 def offers(nodes: Sequence[Node]) -> list[Offer]:
-    """Only available secure 1x/8x shapes; cheapest GPU-hour, then 1x."""
+    """Only available secure B300 1x/8x shapes; cheapest GPU-hour, then 1x."""
     result = []
     for node in nodes:
-        if not node.secure:
+        if not node.secure or not node.gpu_type or "B300" not in node.gpu_type.upper():
             continue
         if node.free_gpus == 1:
             result.append(Offer(node, 1, node.usd_per_gpu_hour))

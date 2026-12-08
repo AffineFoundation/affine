@@ -53,8 +53,9 @@ outcome codes, gates, merged hash, code/install hashes and UTC timings.
 
 `autoscaler.py` turns a whole node into N ordinary per-GPU workers. Its config
 defaults to `enabled=false`; `run` requires both that setting and `--execute`.
-It selects secure one- or eight-GPU offers by cheapest USD/GPU-hour, preferring
-one GPU at a tie. Exact IDs in its own durable ledger are the only pods it can
+It selects secure **B300-only** one- or eight-GPU offers by cheapest
+USD/GPU-hour, preferring one GPU at a tie. GPU names in records are audit
+metadata only and do not affect pooling or scheduling. Exact IDs in its own durable ledger are the only pods it can
 remove. Release verifies absence. Rentals and notifications are JSONL outbox
 events for an operator/agent to relay; this module never posts them itself.
 Every rent/release event is addressed to
@@ -104,9 +105,11 @@ coordinator, never enters a job/pod row/log/snapshot, and is revealed in the
 head-change audit ledger. Secret mode is OFF.
 
 For each actually scored task, `d_t = challenger_mean - weighted_king_mean`.
-The default estimator is prod's design-based paired task-cluster estimator:
-`SE=sqrt(sum((d-delta)**2)/(n*(n-1)))`. It includes both shared task difficulty
-and rollout noise. The default pooled preset uses prod's alpha-spending
+The default estimator is prod's design-based weighted paired task-cluster
+estimator: `delta=sum(w*d)/sum(w)` and
+`SE=sqrt(n/(n-1)*sum((w*(d-delta))**2))/sum(w)`; it reduces to
+`sqrt(sum((d-delta)**2)/(n*(n-1)))` for equal weights. It includes both shared
+task difficulty and rollout noise. The default pooled preset uses prod's alpha-spending
 early-drop rule (`drop_alpha=.05`, early-drop `z_bar=1.0`) and crowns only at
 full n with `z>z_crown`; it never crowns at an intermediate look. The separate
 `sequential` preset retains its explicitly experimental calibrated efficacy
@@ -134,6 +137,21 @@ the normal final-test tail `.066807`.
 At +.02, few runs are futile, so mean tasks-to-decision is near 2000. Pooling's
 benefit is a smaller task budget for equal power, not a shorter fixed-budget
 run. Each arm's seed is `1200671 + arm_index`.
+
+For an independent 20,000-trial budget sweep, local 1x2 at 2000 tasks crowned
+`.77290` at +.02. Linear interpolation of the bracketing estimates below gives
+the approximate task budget matching that power. These are not precise power
+curves: each budget has a binomial MC SE around .0025-.0035, and interpolation
+adds model error. Ratios use the 2000-task reference.
+
+| King arm | Bracketing power estimates (tasks) | Approx. equal-power tasks | Reference budget / estimate |
+|---|---|---:|---:|
+| local 1x1 | .75965 (3000), .81280 (3500) | 3061 | 0.65x |
+| pool 10x1 | .70250 (1000), .76845 (1200), .81800 (1400) | 1208 | 1.66x |
+| pool 10x2 | .73905 (1000), .79760 (1200) | 1116 | 1.79x |
+
+These are task counts per evaluation, not aggregate GPU sampling costs across
+all ten king contributors. They do not measure end-to-end rental or GPU cost.
 
 The coordinator compares each pod's overlapping-task king mean against peer
 means. A configurable three-SE discrepancy excludes it, records the reason,

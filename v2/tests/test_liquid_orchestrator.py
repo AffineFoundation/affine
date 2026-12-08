@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import shutil
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -14,6 +16,7 @@ from sn120_v2.irt import IRTSampler, draw_from_snapshot
 from sn120_v2.liquid.orchestrator import (Limits, Node, Orchestrator, Seat, check_budget, draw_seed,
                                          lium_rm_argv, main, make_job, ordering_state, run_cli, seat_key, contract_head)
 from sn120_v2.liquid.schema import Job, ResultRecord
+from sn120_v2.liquid import runner as runner_module
 from sn120_v2.replicate import Contract
 from sn120_v2.types import HeadManifest
 
@@ -77,11 +80,11 @@ def test_cap_and_exact_id_release(tmp_path, build):
     assert lium_rm_argv("exact-pod-id") == ["lium", "rm", "exact-pod-id"]
     control, provider, seats, jobs, _ = setup_control(tmp_path, build, limits=Limits(usd_per_hour_cap=10), n=1)
     with pytest.raises(ConfigError):
-        control.dispatch_next(node=Node("node", 11, 1), expected=jobs[0], known_hosts=tmp_path / "hosts",
+        control.dispatch_next(node=Node("node", 11, 1, gpu_type="NVIDIA B300"), expected=jobs[0], known_hosts=tmp_path / "hosts",
                               key_path=tmp_path / "key", execute=True)
     assert not provider.rented
     control.limits = dataclasses.replace(control.limits, usd_per_hour_cap=20)
-    control.dispatch_next(node=Node("node", 11, 1), expected=jobs[0], known_hosts=tmp_path / "hosts",
+    control.dispatch_next(node=Node("node", 11, 1, gpu_type="NVIDIA B300"), expected=jobs[0], known_hosts=tmp_path / "hosts",
                           key_path=tmp_path / "key", execute=True)
     assert provider.released == ["pod-1"]
     assert not provider.live
@@ -91,7 +94,7 @@ def test_cap_and_exact_id_release(tmp_path, build):
 def test_whole_node_runs_two_independent_jobs(tmp_path, build):
     control, provider, seats, jobs, dispatches = setup_control(tmp_path, build)
     # A direct whole-node rent uses the same persistent state as the CLI.
-    node = Node("node", 5, 2, splittable=False, whole_node_usd_hour=10)
+    node = Node("node", 5, 2, splittable=False, whole_node_usd_hour=10, gpu_type="NVIDIA B300")
     pod = provider.rent(node, gpus=2, name="synthetic", ttl_s=100)
     control.state["pods"][pod["id"]] = {"status": "rented", "usd_per_hour": 10, "gpus": 2, "node": "node"}
     assignments = []
@@ -111,12 +114,12 @@ def test_whole_node_runs_two_independent_jobs(tmp_path, build):
 def test_infra_retry_uses_a_fresh_pod_and_head_change_requeues(tmp_path, build):
     control, provider, seats, jobs, dispatches = setup_control(tmp_path, build, fail_first=True, n=1)
     with pytest.raises(InfraError):
-        control.dispatch_next(node=Node("node", 5, 1), expected=jobs[0], known_hosts=tmp_path / "hosts",
+        control.dispatch_next(node=Node("node", 5, 1, gpu_type="NVIDIA B300"), expected=jobs[0], known_hosts=tmp_path / "hosts",
                               key_path=tmp_path / "key", execute=True)
     key = seat_key(seats[0])
     assert control.state["jobs"][key]["status"] == "queued"
     assert control.state["jobs"][key]["infra_attempts"] == 1
-    control.dispatch_next(node=Node("node", 5, 1), expected=jobs[0], known_hosts=tmp_path / "hosts",
+    control.dispatch_next(node=Node("node", 5, 1, gpu_type="NVIDIA B300"), expected=jobs[0], known_hosts=tmp_path / "hosts",
                           key_path=tmp_path / "key", execute=True)
     assert provider.released == ["pod-1", "pod-2"]
     assert len(set(host for _, host in dispatches)) == 1
@@ -151,6 +154,127 @@ def test_multiple_winners_are_z_ranked_and_old_heads_requeue(build):
     assert ordering.requeue == (seat_key(rows[2]),)
 
 
+def test_pooled_winner_must_recompute_from_trusted_snapshot(tmp_path, build):
+    control, _, seats, jobs, _ = setup_control(tmp_path, build, n=1)
+    from sn120_v2.gpu.plan import install_digest
+    from sn120_v2.liquid.coordinator import CoordinatorPool
+    from sn120_v2.liquid.pooled import PoolIdentity, PoolSample, pooled_score_tasks, read_snapshot, sampling_params_digest
+    expected = dataclasses.replace(jobs[0], decision=dataclasses.replace(jobs[0].decision, preset="pooled"),
+                                   task_schedule=tuple(f"t{i:03d}" for i in range(8)), pod_id="pod-a",
+                                   vllm_version="vllm-test")
+    identity = PoolIdentity(contract_head(expected), sampling_params_digest(contract(build).params),
+                            "vllm-test", install_digest(), contract(build).manifest.head.base_hash)
+    pool = CoordinatorPool(tmp_path / "trusted", identity)
+    pool.exchange(tuple(PoolSample(f"t{i:03d}", 0, float(i % 2), 10, False, identity.head_hash,
+                                  identity.sampling_params_digest, identity.vllm_version, identity.image_digest,
+                                  "pod-a", expected.runner_id, identity.weights_sha256, "merged") for i in range(8)))
+    expected = dataclasses.replace(expected, king_pool_path=str(pool.snapshot_path),
+                                   king_pool_sha256=sha256_hex(pool.snapshot_path.read_bytes()))
+    from sn120_v2.liquid.pooled import reorder_draw
+    draw = reorder_draw(draw_from_snapshot(snapshot(build), expected.round_seed, 8), expected.task_schedule)
+    from sn120_v2.judging import pass_rates
+    challenger = ("PPPPPPPP",)
+    rates = pass_rates(tuple(text.replace("C", "F") for text in challenger), 8)
+    score = pooled_score_tasks(draw.task_ids, rates, read_snapshot(pool.snapshot_path).rows,
+                               task_weights=draw.weights, challenger_samples=len(challenger),
+                               z_crown=contract(build).params.crown_bar)
+    record = ResultRecord("sn120-liquid-result-v1", expected.runner_id, expected.batch_sha256, expected.hotkey,
+                          expected.uid, expected.registration_block, contract_head(expected), contract(build).params.params_hash,
+                          expected.round_seed, expected.block_hash, digest(draw.to_dict()), "win",
+                          z=score.z, delta=score.delta, se=score.cluster_se, n=score.n,
+                          king_pool_n_king=score.n_king, king_pool_estimator="cluster",
+                          king_pool_cluster_se=score.cluster_se, king_pool_cluster_z=score.cluster_z,
+                          king_pool_bernoulli_se=score.se, king_pool_bernoulli_z=score.delta / score.se,
+                          king_pool_identity=dataclasses.asdict(identity), king_pool_sha256=expected.king_pool_sha256,
+                          challenger_outcomes=challenger, install_digest=install_digest())
+    key = seat_key(seats[0])
+    control.state["jobs"][key]["runner_id"] = expected.runner_id
+    accepted = control.collect(record, expected)
+    assert accepted["record"]["status"] == "win"
+    control.state["jobs"][key]["record_sha256"] = None
+    with pytest.raises(InfraError, match="rerun"):
+        control.collect(dataclasses.replace(record, king_pool_rerun=True), expected)
+    control.state["jobs"][key]["record_sha256"] = None
+    with pytest.raises(InfraError, match="cluster SE"):
+        control.collect(dataclasses.replace(record, king_pool_cluster_se=1.0), expected)
+    control.state["jobs"][key]["record_sha256"] = None
+    with pytest.raises(InfraError, match="cannot be reproduced"):
+        control.collect(dataclasses.replace(record, z=99.0), expected)
+
+
+def test_ssh_pooled_two_chunk_exchange_and_final_snapshot(tmp_path, build):
+    from sn120_v2.gpu.plan import install_digest
+    from sn120_v2.liquid.coordinator import CoordinatorPool
+    from sn120_v2.liquid.orchestrator import SshDispatcher
+    from sn120_v2.liquid.pooled import PoolIdentity, PoolSample, read_snapshot, sampling_params_digest
+    from sn120_v2.liquid.runner import PodKingPool, file_pool_exchange
+    original = setup_control(tmp_path, build, n=1)[3][0]
+    job = dataclasses.replace(original,
+                              decision=dataclasses.replace(original.decision, preset="pooled"),
+                              task_schedule=tuple(f"t{i:03d}" for i in range(8)), pod_id="pod-a", vllm_version="vllm-test")
+    identity = PoolIdentity(contract_head(job), sampling_params_digest(contract(build).params),
+                            "vllm-test", install_digest(), contract(build).manifest.head.base_hash)
+    pool = CoordinatorPool(tmp_path / "trusted", identity)
+    remote = tmp_path / "remote"
+    remote.mkdir()
+
+    def runner():
+        original_gpu_name = runner_module.gpu_name
+        runner_module.gpu_name = lambda device: "NVIDIA B300"
+        store = PodKingPool(job, remote, identity, exchange=file_pool_exchange(remote, timeout_s=5))
+        runner_module.gpu_name = original_gpu_name
+        for chunk in range(2):
+            store.append([PoolSample(f"t{index:03d}", 0, float(index % 2), 10, False,
+                                     identity.head_hash, identity.sampling_params_digest, identity.vllm_version,
+                                     identity.image_digest, "pod-a", job.runner_id, identity.weights_sha256)
+                          for index in range(chunk * 4, chunk * 4 + 4)])
+            snapshot = store.refresh()
+            assert snapshot.metadata["admitted_rows"] == (chunk + 1) * 4
+        (remote / "record.json").write_bytes(b'{"result":"synthetic"}\n')
+
+    errors = []
+    def guarded_runner():
+        try:
+            runner()
+        except BaseException as exc:
+            errors.append(exc)
+    thread = threading.Thread(target=guarded_runner)
+
+    def command(argv, **kwargs):
+        if argv[0] == "scp":
+            source, destination = argv[-2:]
+            if destination.startswith("root@pod:"):
+                shutil.copyfile(source, destination.split(":", 1)[1])
+            else:
+                shutil.copyfile(source.split(":", 1)[1], destination)
+        elif "ls " in argv[-1]:
+            paths = sorted(remote.glob("pool-request-*.json"))
+            return SimpleNamespace(returncode=0, stdout="".join(f"{path}\n" for path in paths))
+        elif argv[-1].startswith("rm -- "):
+            Path(argv[-1].removeprefix("rm -- ")).unlink(missing_ok=True)
+        return SimpleNamespace(returncode=0, stdout="")
+
+    class Process:
+        returncode = None
+        def poll(self):
+            return None if thread.is_alive() else 0
+        def kill(self):
+            raise AssertionError("runner should finish cleanly")
+        def wait(self):
+            thread.join()
+    thread.start()
+    dispatcher = SshDispatcher(command, pool=pool, poll_s=0.01,
+                               process_factory=lambda *args, **kwargs: Process())
+    dispatcher._run_pooled(["ssh", "pod", "cd /work && python -m sn120_v2.liquid.runner"], str(remote))
+    thread.join()
+    assert not errors
+    assert len(read_snapshot(pool.snapshot_path).rows) == 8
+    assert not tuple(remote.glob("pool-request-*.json"))
+    assert tuple(sorted(path.name for path in remote.glob("king-pool-response-*"))) == (
+        "king-pool-response-0.json", "king-pool-response-0.json.sha256",
+        "king-pool-response-1.json", "king-pool-response-1.json.sha256")
+
+
 def test_run_cli_split_failure_uses_whole_node_and_refuses_dry_run(tmp_path, build):
     control, provider, seats, jobs, dispatches = setup_control(tmp_path, build, n=2)
     signer = control.signer
@@ -162,7 +286,7 @@ def test_run_cli_split_failure_uses_whole_node_and_refuses_dry_run(tmp_path, bui
             raise InfraError("synthetic split unsupported")
         return original_rent(node, gpus=gpus, name=name, ttl_s=ttl_s)
     provider.rent = rent
-    provider.nodes = lambda secure=True: [Node("node", 5, 2, splittable=None, whole_node_usd_hour=10)]
+    provider.nodes = lambda secure=True: [Node("node", 5, 2, splittable=None, whole_node_usd_hour=10, gpu_type="NVIDIA B300")]
     mining = tmp_path / "mining.json"
     mining.write_text(json.dumps(jobs[0].contract))
     head = tmp_path / "head.json"
@@ -187,7 +311,7 @@ def test_run_cli_split_failure_uses_whole_node_and_refuses_dry_run(tmp_path, bui
     saved = json.loads((tmp_path / "cli" / "orchestrator-state.json").read_text())
     assert all(job["status"] == "winner" for job in saved["jobs"].values())
     with pytest.raises(ConfigError, match="execute"):
-        control.dispatch_next(node=Node("node", 5, 1), expected=jobs[0], known_hosts=tmp_path / "hosts",
+        control.dispatch_next(node=Node("node", 5, 1, gpu_type="NVIDIA B300"), expected=jobs[0], known_hosts=tmp_path / "hosts",
                               key_path=tmp_path / "key")
     with pytest.raises(ConfigError, match="execute"):
         control.release_all()

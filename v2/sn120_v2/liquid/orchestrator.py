@@ -19,7 +19,7 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from ..canonical import Record, canonical_json, digest, file_sha256, sha256_hex
@@ -88,10 +88,11 @@ class Node(Record):
     secure: bool = True
     splittable: bool | None = None
     whole_node_usd_hour: float | None = None
+    gpu_type: str = ""
 
     def __post_init__(self):
-        if not self.node or self.usd_per_gpu_hour <= 0 or self.free_gpus < 1:
-            raise ConfigError("invalid Lium node")
+        if not self.node or self.usd_per_gpu_hour <= 0 or self.free_gpus < 1 or "B300" not in self.gpu_type.upper():
+            raise ConfigError("invalid Lium node; liquid currently supports secure B300 offers only")
         if self.whole_node_usd_hour is not None and self.whole_node_usd_hour <= 0:
             raise ConfigError("whole-node price must be positive")
 
@@ -157,7 +158,7 @@ def draw_seed(head_version: str, batch_sha256: str, block_hash: str) -> str:
 def make_job(seat: Seat, contract: Contract, snapshot: Mapping[str, Any], *, block_hash: str, batch_path: str,
              decision: DecisionSettings = DecisionSettings(), king_mode: str = "own", bank_path: str = "",
              task_schedule: tuple[str, ...] = (), schedule_salt_mode: str = "none", king_pool_estimator: str = "cluster",
-             vllm_version: str = "") -> Job:
+             vllm_version: str = "", pod_id: str = "") -> Job:
     head = contract.head.version_id
     seed = draw_seed(head, seat.batch_sha256, block_hash)
     runner_id = sha256_hex(canonical_json({"hotkey": seat.hotkey, "registration_block": seat.registration_block,
@@ -166,7 +167,7 @@ def make_job(seat: Seat, contract: Contract, snapshot: Mapping[str, Any], *, blo
                batch_path, seed, block_hash, irt_snapshot=dict(snapshot), decision=decision,
                king_mode=king_mode, king_bank_path=bank_path, task_schedule=task_schedule,
                schedule_salt_mode=schedule_salt_mode, king_pool_estimator=king_pool_estimator,
-               vllm_version=vllm_version)
+               vllm_version=vllm_version, pod_id=pod_id)
 
 
 def seat_key(seat: Seat | Mapping[str, Any] | ResultRecord | Job) -> str:
@@ -195,7 +196,8 @@ def parse_nodes(raw: Any, *, secure_only: bool = True) -> list[Node]:
                         float(_pick(row, ("usd_per_gpu_hour", "price_per_gpu_hour", "gpu_price", "price_per_hour"), 0)),
                         int(_pick(row, ("free_gpus", "available_gpus", "gpus_free", "available_gpu_count"), 0)), secure,
                         _pick(row, ("splittable", "can_split", "is_splittable")),
-                        float(_pick(row, ("whole_node_usd_hour", "total_price_per_hour"), 0)) or None)
+                        float(_pick(row, ("whole_node_usd_hour", "total_price_per_hour"), 0)) or None,
+                        str(_pick(row, ("gpu_type", "gpu_name", "gpu_model", "gpu"), "")))
         except (ValueError, TypeError):
             continue
         nodes.append(node)
@@ -203,7 +205,7 @@ def parse_nodes(raw: Any, *, secure_only: bool = True) -> list[Node]:
 
 
 def lium_ls_argv(binary: str = "lium") -> list[str]:
-    return [binary, "ls", "--format", "json"]
+    return [binary, "ls", "--tier", "secure", "--format", "json"]
 
 
 def lium_up_argv(node: Node, *, gpus: int, name: str, ttl_s: int, binary: str = "lium") -> list[str]:
@@ -224,8 +226,54 @@ def lium_ps_argv(binary: str = "lium") -> list[str]:
 
 class SshDispatcher:
     """One foreground ssh/scp job. No shell, no agent or credential forwarding."""
-    def __init__(self, command: Callable = subprocess.run, *, user: str = "root", batch_path: Path | None = None):
+    def __init__(self, command: Callable = subprocess.run, *, user: str = "root", batch_path: Path | None = None,
+                 pool=None, poll_s: float = 1.0, process_factory=subprocess.Popen):
         self.command, self.user, self.batch_path = command, user, Path(batch_path) if batch_path else None
+        self.pool, self.poll_s, self.process_factory = pool, poll_s, process_factory
+
+    def _run_pooled(self, command, remote_work: str):
+        """Exchange only opaque, numbered pool files over the existing SSH."""
+        process = self.process_factory(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        base, target = command[:-2], command[-2]
+        scp = ["scp", *base[1:]]
+        try:
+            while process.poll() is None:
+                from .pooled import PoolSample, PoolSnapshot
+                listing = self.command([*base, target, f"ls {shlex.quote(remote_work)}/pool-request-*.json"],
+                                       capture_output=True, text=True, timeout=60)
+                if listing.returncode == 0:
+                    for name in listing.stdout.splitlines():
+                        filename = PurePosixPath(name).name
+                        if not re.fullmatch(r"pool-request-\d+\.json", filename):
+                            continue
+                        sequence = int(filename.removeprefix("pool-request-").removesuffix(".json"))
+                        with tempfile.TemporaryDirectory(prefix="liquid-pool-") as directory:
+                            local = Path(directory)
+                            request = local / "request.json"
+                            result = self.command([*scp, f"{self.user}@{target}:{name}", str(request)],
+                                                  capture_output=True, timeout=60)
+                            if result.returncode:
+                                continue
+                            rows = tuple(PoolSample.from_dict(row) for row in json.loads(request.read_bytes()))
+                            snapshot = PoolSnapshot.from_json(self.pool.exchange(rows))
+                            raw = canonical_json(snapshot.to_dict()) + b"\n"
+                            response = local / "response.json"
+                            response.write_bytes(raw)
+                            response.with_suffix(response.suffix + ".sha256").write_text(sha256_hex(raw) + "\n")
+                            for suffix in ("", ".sha256"):
+                                result = self.command([*scp, str(response) + suffix,
+                                                       f"{self.user}@{target}:{remote_work}/king-pool-response-{sequence}.json{suffix}"],
+                                                      capture_output=True, timeout=60)
+                                if result.returncode:
+                                    raise InfraError("king pool response delivery failed")
+                            self.command([*base, target, f"rm -- {shlex.quote(name)}"], capture_output=True, timeout=60)
+                time.sleep(self.poll_s)
+            if process.returncode:
+                raise InfraError("pooled pod dispatch command failed")
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
 
     def __call__(self, *, host: str, job_dir: Path, remote_work: str, known_hosts: Path, key_path: Path) -> bytes:
         if not re.fullmatch(r"/[A-Za-z0-9_./-]+", remote_work) or ".." in remote_work.split("/"):
@@ -247,10 +295,16 @@ class SshDispatcher:
             commands.insert(-1, ["scp", *argv["scp"][1:-1], job.king_pool_path,
                                  f"{self.user}@{host}:{remote_work}/king-pool.json"])
         commands.append(argv["ssh"])
-        for command in commands:
+        for command in commands[:-1]:
             result = self.command(command, capture_output=True, timeout=None)
             if result.returncode:
                 raise InfraError("pod dispatch command failed")
+        if self.pool is None:
+            result = self.command(commands[-1], capture_output=True, timeout=None)
+            if result.returncode:
+                raise InfraError("pod dispatch command failed")
+        else:
+            self._run_pooled(commands[-1], remote_work)
         with tempfile.TemporaryDirectory(prefix="liquid-record-") as temp:
             destination = Path(temp) / "record.json"
             command = [*argv["collect"][:-1], str(destination)]
@@ -258,7 +312,7 @@ class SshDispatcher:
             if result.returncode:
                 raise InfraError("pod record collection failed")
             raw = destination.read_bytes()
-        if file_sha256(destination) != ResultRecord.from_json(raw).digest():
+        if sha256_hex(raw.rstrip(b"\n")) != ResultRecord.from_json(raw).digest():
             raise InfraError("collected record has an invalid canonical digest")
         return raw
 
@@ -465,6 +519,8 @@ class Orchestrator:
         with self.lock:
             job = self.state["jobs"][key]
             job.update(status="queued", runner_id=None, pod_id=None, requeue_reason=reason)
+            job.pop("record_sha256", None)
+            job.pop("job", None)
             self.save()
 
     def reconcile_head(self, head: str):
@@ -499,8 +555,53 @@ class Orchestrator:
                                    HeadManifest.from_dict(expected.contract["head"])).params
         if record.params_hash != expected_params.params_hash:
             raise InfraError("liquid record params differ from the dispatched job")
-        if record.draw_digest != digest(draw_from_snapshot(expected.snapshot, expected.round_seed, expected_params.n_tasks).to_dict()):
+        expected_draw = draw_from_snapshot(expected.snapshot, expected.round_seed, expected_params.n_tasks)
+        if expected.decision.preset == "pooled":
+            from .pooled import reorder_draw
+            expected_draw = reorder_draw(expected_draw, expected.task_schedule)
+        if record.draw_digest != digest(expected_draw.to_dict()):
             raise InfraError("liquid record draw differs from the dispatched job")
+        if expected.decision.preset == "pooled":
+            from .pooled import PoolIdentity, eligible_rows, pooled_score_tasks, read_snapshot, row_key, sampling_params_digest
+            identity = PoolIdentity(**record.king_pool_identity)
+            expected_identity = PoolIdentity(contract_head(expected), sampling_params_digest(expected_params),
+                                              expected.vllm_version, record.install_digest,
+                                              expected.contract["head"]["head"]["base_hash"])
+            if identity != expected_identity or not record.king_pool_sha256:
+                raise InfraError("pooled record has unverified pool identity")
+            if record.king_pool_rerun:
+                raise InfraError("pooled outlier result requires a fresh rerun")
+            snapshot = read_snapshot(Path(expected.king_pool_path), record.king_pool_sha256)
+            rows = {row_key(row): row for row in eligible_rows(snapshot.rows, identity)}
+            if snapshot.excluded_pods != record.king_pool_excluded_pods:
+                raise InfraError("pooled record exclusions differ from the trusted snapshot")
+            if expected.pod_id in snapshot.excluded_pods:
+                rows = {key: row for key, row in rows.items() if row.pod_id == expected.pod_id and row.source == "local"}
+            from ..anchors import gate_draw, gate_outcomes
+            from ..judging import pass_rates
+            gated = gate_draw(expected_draw)
+            # King-only records carry no private batch text or gold answers.
+            # Validate the coordinator's published evidence and recompute the
+            # paired statistic instead of trusting the pod's reported z/status.
+            gated_outcomes = tuple(text.replace("C", "F") for text in gate_outcomes(expected_draw, record.challenger_outcomes))
+            rates = pass_rates(gated_outcomes, len(gated.task_ids))
+            if not rates or len(gated_outcomes) != len(record.challenger_outcomes) or any(len(text) != len(gated.task_ids) for text in gated_outcomes):
+                raise InfraError("pooled record lacks complete gated challenger outcomes")
+            score = pooled_score_tasks(gated.task_ids, rates, tuple(rows.values()),
+                                       z_crown=expected_params.crown_bar, estimator=expected.king_pool_estimator,
+                                       challenger_samples=len(gated_outcomes), task_weights=gated.weights)
+            reported_se = score.se if expected.king_pool_estimator == "bernoulli" else score.cluster_se
+            if (abs(score.z - record.z) > 1e-9 or abs(score.delta - record.delta) > 1e-9
+                    or abs(reported_se - record.se) > 1e-9 or score.n != record.n
+                    or record.king_pool_n_king != score.n_king or record.king_pool_estimator != expected.king_pool_estimator):
+                raise InfraError("pooled record statistics cannot be reproduced")
+            if record.status == "win" and not score.crowned:
+                raise InfraError("pooled win is not supported by the trusted snapshot")
+            if (abs(record.king_pool_cluster_se - score.cluster_se) > 1e-9
+                    or abs(record.king_pool_bernoulli_se - score.se) > 1e-9
+                    or abs(record.king_pool_cluster_z - score.cluster_z) > 1e-9
+                    or abs(record.king_pool_bernoulli_z - (score.delta / score.se if score.se > 0 else 0.0)) > 1e-9):
+                raise InfraError("pooled cluster SE or diagnostics cannot be reproduced")
         with self.lock:
             key = seat_key(expected)
             job = self.state["jobs"][key]
@@ -625,7 +726,8 @@ class Orchestrator:
             self.state["pods"][pod_id] = {"status": "rented", "usd_per_hour": node.hourly_cost,
                                           "node": node.node, "gpus": node.slots, "jobs": []}
             job.update(status="rented", pod_id=pod_id, runner_id=expected.runner_id,
-                       head=contract_head(expected), job=expected.to_dict())
+                       head=contract_head(expected), job=dataclasses.replace(
+                           expected, pod_id=pod_id).to_dict() if expected.decision.preset == "pooled" else expected.to_dict())
             self.state["pods"][pod_id]["jobs"] = [key]
             self.rental_log("rented", pod_id, node.hourly_cost)
             self.save()
@@ -789,15 +891,16 @@ def run_cli(args, seats: Sequence[Seat], *, batch_reader: Callable[[Seat], bytes
             if slots >= limits.max_parallel:
                 break
         if not waves:
-            # Failed jobs leave their exact pods released. Fresh capacity may
-            # be rented again for a retry; live billable pods still stop it.
-            if control.active_slots() >= limits.max_parallel:
+            # Do not bypass budget or slot limits merely because a node cannot
+            # be split. A partial unsplittable node can be used only if its
+            # whole rental fits the already-computed room and budget.
+            for node in nodes:
+                room = min(node.slots, limits.max_parallel - slots, len(pending))
+                if room >= 1 and check_budget(cost, node.hourly_cost, limits.usd_per_hour_cap).allowed:
+                    waves = [(dataclasses.replace(node, splittable=False), pending[:room])]
+                    break
+            if not waves:
                 break
-            nodes = sorted((dataclasses.replace(node, splittable=False) if node.node in split_unsupported else node
-                            for node in control.provider.nodes(secure=limits.secure_tier)), key=lambda n: (n.hourly_cost / n.slots, n.node))
-            if not nodes:
-                break
-            waves = [(nodes[0], pending[:min(nodes[0].slots, len(pending))])]
 
         def wave(node: Node, keys: Sequence[str]):
             jobs = []
@@ -853,8 +956,9 @@ def run_cli(args, seats: Sequence[Seat], *, batch_reader: Callable[[Seat], bytes
                     control.save()
                 with control.lock:
                     for key, expected, batch in jobs:
+                        assigned = dataclasses.replace(expected, pod_id=pod_id) if expected.decision.preset == "pooled" else expected
                         control.state["jobs"][key].update(status="rented", pod_id=pod_id, runner_id=expected.runner_id,
-                                                          head=contract_head(expected), job=expected.to_dict())
+                                                          head=contract_head(expected), job=assigned.to_dict())
                     control.save()
                 futures = []
                 for key, expected, batch in jobs:
@@ -915,7 +1019,8 @@ def build_dispatched_job(args, seat, contract, snapshot, raw) -> Job:
     job = make_job(seat, contract, snapshot, block_hash=args.block_hash, batch_path=str(work / "batch.json"),
                    decision=DecisionSettings(preset="pooled" if pooling else args.decision_preset),
                    king_mode=args.king, bank_path=args.king_bank or "", task_schedule=schedule,
-                   schedule_salt_mode=salt_mode, vllm_version=getattr(args, "vllm_version", "unspecified"))
+                   schedule_salt_mode=salt_mode, vllm_version=getattr(args, "vllm_version", "unspecified"),
+                   pod_id="coordinator-assigned" if pooling else "")
     if pooling:
         from .coordinator import CoordinatorPool
         from .pooled import PoolIdentity, sampling_params_digest

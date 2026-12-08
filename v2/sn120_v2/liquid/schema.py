@@ -131,6 +131,8 @@ class ResultRecord(Record):
     gpu_hours: float = 0.0
     code_digest: str = ""
     install_digest: str = ""
+    # Recorded hardware identity only; never a pool-eligibility input.
+    gpu_name: str = ""
     king_mode: str = "own"
     serve_mode: str = "merged"
     king_bank_digest: str = ""

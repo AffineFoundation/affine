@@ -30,6 +30,19 @@ def with_memory_share(argv: Sequence[str], share: float) -> list[str]:
     return args
 
 
+def gpu_name(device: int = 0, *, run=subprocess.run) -> str:
+    """Read the visible GPU's name for records, never for admission or pooling."""
+    try:
+        result = run(["nvidia-smi", f"--id={device}", "--query-gpu=name", "--format=csv,noheader"],
+                     capture_output=True, text=True, timeout=30, check=True)
+    except Exception as exc:
+        raise InfraError("cannot read liquid GPU name") from exc
+    names = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    if len(names) != 1:
+        raise InfraError("liquid GPU name query must identify exactly one visible GPU")
+    return names[0]
+
+
 def driver_memory(device: int, *, run=subprocess.run) -> tuple[int, int]:
     try:
         result = run(["nvidia-smi", f"--id={device}", "--query-gpu=memory.used,memory.total",

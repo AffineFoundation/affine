@@ -1,7 +1,10 @@
 """CPU-only liquid lease and file transport tests; all remote I/O is fake."""
 from __future__ import annotations
 
+import dataclasses
 import json
+import time
+from pathlib import Path
 
 import pytest
 
@@ -30,6 +33,10 @@ class FakeSsh:
     def put_json(self, pod_id, path, document):
         assert pod_id and path.startswith("/")
         self.files[path] = json.loads(json.dumps(document))
+
+    def put_bytes(self, pod_id, path, raw):
+        assert pod_id and path.startswith("/")
+        self.files[path] = raw
 
     def read_json(self, pod_id, path):
         assert path.startswith(f"/liquid/{pod_id}:")
@@ -64,8 +71,12 @@ def setup(tmp_path, build, *, attempts=3):
     control = Coordinator(tmp_path / "state.json", transport=transport, limits=Limits(max_infra_attempts=attempts),
                           lease_ttl_s=60, clock=clock)
     job = make_job(tmp_path, build)
+    raw = b"private-test-bytes"
+    Path(job.batch_path).write_bytes(raw)
+    job = dataclasses.replace(job, batch_sha256=sha256_hex(raw))
     control.enqueue(job)
     return control, clock, ssh, job
+
 
 
 def test_heartbeat_extends_then_expiry_requeues_and_fences_old_result(tmp_path, build):
@@ -104,7 +115,7 @@ def test_result_is_idempotent_and_restart_does_not_issue_duplicate_lease(tmp_pat
     lease = control.lease(pod_id="pod-a", gpu_idx=2)
     resumed = Coordinator(control.path, transport=control.transport, clock=control.clock, lease_ttl_s=60)
     assert resumed.lease(pod_id="pod-a", gpu_idx=2) is None
-    assert len([path for path in ssh.files if path.endswith(".json")]) == 1
+    assert len([path for path in ssh.files if path.endswith(".json")]) == 2
     message = {"schema": "sn120-liquid-worker-message-v1", "kind": "record", "worker_id": "pod-a:2",
                "lease_id": lease["lease_id"], "record": result_for(job).to_dict()}
     assert resumed.receive(message)
@@ -121,6 +132,7 @@ def test_head_change_requeues_without_charging_infra_and_old_head_cannot_settle(
     lease = control.lease(pod_id="pod-a", gpu_idx=0)
     key = seat_key(job)
     assert control.reconcile_head("new-head") == [key]
+    assert control.lease(pod_id="pod-c", gpu_idx=0) is None
     assert control.state["jobs"][key]["infra_attempts"] == 0
     message = {"schema": "sn120-liquid-worker-message-v1", "kind": "record", "worker_id": "pod-a:0",
                "lease_id": lease["lease_id"], "record": result_for(job).to_dict()}
@@ -143,10 +155,13 @@ def test_cancelled_or_completed_lease_is_not_repeated(tmp_path, build):
     assert worker.run_once(lambda job, lease: count.append(lease["lease_id"]) or result_for(job)) == 0
     assert len(count) == 1
     assert control.poll("pod-a:0") == 2
-    control.enqueue(make_job(tmp_path, build, 1))
+    second_job = make_job(tmp_path, build, 1)
+    Path(second_job.batch_path).write_bytes(b"second-test-input")
+    control.enqueue(second_job)
     lease2 = control.lease(pod_id="pod-b", gpu_idx=0)
     assert lease2 is not None
     control.reconcile_head("f" * 64)
+    Path(job.batch_path).write_bytes(b"private-test-bytes")
     control.enqueue(job, head="f" * 64)
     stale_worker = WorkerLoop(control.transport, pod_id="pod-b", gpu_idx=0)
     assert stale_worker.run_once(lambda job, lease: result_for(job)) == 0
@@ -160,18 +175,32 @@ def test_coordinator_exchanges_trusted_pool_snapshot_for_active_lease(tmp_path, 
     transport = LocalWorkerTransport(tmp_path / "remote")
     pool = CoordinatorPool(tmp_path / "trusted", identity)
     control = Coordinator(tmp_path / "coordinator.json", transport=transport, pool=pool)
-    control.enqueue(job)
+    Path(job.batch_path).write_bytes(b"pool-test-input")
+    control.enqueue(dataclasses.replace(job, decision=dataclasses.replace(job.decision, preset="pooled"),
+                    pod_id="pod-a", vllm_version="vllm-test", task_schedule=("task",)))
     lease = control.lease(pod_id="pod-a", gpu_idx=0)
+    assert lease is not None, control.last_delivery_error
     sample = PoolSample("task", 0, 1, 12, False, head, identity.sampling_params_digest,
                         identity.vllm_version, identity.image_digest, "pod-a", job.runner_id,
                         identity.weights_sha256, "merged")
-    transport._write("pod-a:0", "outbox", f"{lease['lease_id']}-pool-request.json",
+    transport._write("pod-a:0", "outbox", f"{lease['lease_id']}-pool-request-0.json",
                      {"schema": "sn120-liquid-worker-message-v1", "kind": "king_pool",
-                      "worker_id": "pod-a:0", "lease_id": lease["lease_id"], "rows": [sample.to_dict()]})
+                      "worker_id": "pod-a:0", "lease_id": lease["lease_id"], "sequence": 0, "rows": [sample.to_dict()]})
     assert control.poll() == 1
+    resumed = Coordinator(control.path, transport=transport, pool=pool)
+    assert resumed.poll() == 0
+    request = {"schema": "sn120-liquid-worker-message-v1", "kind": "king_pool",
+               "worker_id": "pod-a:0", "lease_id": lease["lease_id"], "sequence": 2, "rows": []}
+    assert not resumed.exchange_pool(request)
+    transport._write("pod-a:0", "outbox", f"{lease['lease_id']}-pool-request-1.json",
+                     {**request, "sequence": 1, "rows": [dataclasses.replace(sample, pod_id="pod-b").to_dict()]})
+    assert resumed.poll() == 0
+    transport._write("pod-a:0", "outbox", f"{lease['lease_id']}-pool-request-2.json",
+                     {**request, "sequence": 1, "rows": [dataclasses.replace(sample, source="confirmation").to_dict()]})
+    assert resumed.poll() == 0
     from sn120_v2.liquid.worker import read_snapshot_envelope
-    raw = read_snapshot_envelope(tmp_path / "remote" / "pod-a:0" / "inbox" / f"{lease['lease_id']}-pool.json",
-                                lease["lease_id"])
+    raw = read_snapshot_envelope(tmp_path / "remote" / "pod-a:0" / "inbox" / f"{lease['lease_id']}-pool-0.json",
+                                lease["lease_id"], 0)
     assert PoolSnapshot.from_json(raw).rows == (sample,)
     assert sha256_hex(raw) == (pool.store.directory / "snapshot.json.sha256").read_text().strip()
 
@@ -211,7 +240,9 @@ def test_failed_delivery_is_requeued_and_http_pull_fails_closed(tmp_path, build)
     clock = Clock()
     control = Coordinator(tmp_path / "state.json", transport=FileTransport(FailedSsh()),
                           limits=Limits(max_infra_attempts=2), clock=clock, lease_ttl_s=60)
-    control.enqueue(make_job(tmp_path, build))
+    failed_job = make_job(tmp_path, build)
+    Path(failed_job.batch_path).write_bytes(b"delivery-test")
+    control.enqueue(failed_job)
     control.lease(pod_id="pod-a", gpu_idx=0)
     assert next(iter(control.state["jobs"].values()))["infra_attempts"] == 1
     assert next(iter(control.state["jobs"].values()))["status"] == "queued"
@@ -223,3 +254,41 @@ def test_failed_delivery_is_requeued_and_http_pull_fails_closed(tmp_path, build)
     assert worker_id("pod", 0) == "pod:0"
     with pytest.raises(ConfigError):
         worker_id("../pod", 0)
+
+
+def test_background_heartbeat_and_exception_release_active_lease(tmp_path, build):
+    control, _, ssh, job = setup(tmp_path, build)
+    control.lease(pod_id="pod-a", gpu_idx=0)
+    worker = WorkerLoop(control.transport, pod_id="pod-a", gpu_idx=0)
+    worker.run_once(lambda received, lease: time.sleep(0.06) or result_for(received), heartbeat_s=0.01)
+    assert any(message.get("progress") == {"running": True}
+               for _, _, message in control.transport.sent)
+    control.lease(pod_id="pod-b", gpu_idx=0)
+    second = make_job(tmp_path, build, 2)
+    Path(second.batch_path).write_bytes(b"failure-test-input")
+    control.enqueue(second)
+    assert control.lease(pod_id="pod-b", gpu_idx=0) is not None
+    failing = WorkerLoop(control.transport, pod_id="pod-b", gpu_idx=0)
+    with pytest.raises(RuntimeError):
+        failing.run_once(lambda received, lease: (_ for _ in ()).throw(RuntimeError("synthetic")))
+    assert failing._active_lease == ""
+    with pytest.raises(ConfigError, match="poll and heartbeat"):
+        failing.run(lambda job, lease: None, heartbeat_s=0)
+
+
+def test_local_worker_rewrites_delivered_input_path(tmp_path, build):
+    control, _, _, original = setup(tmp_path, build)
+    root = tmp_path / "remote"
+    transport = LocalWorkerTransport(root)
+    local = Coordinator(tmp_path / "local.json", transport=transport)
+    local.enqueue(original)
+    lease = local.lease(pod_id="pod-a", gpu_idx=0)
+    inputs = root / "inputs"
+    inputs.mkdir(parents=True)
+    (inputs / "batch.json").write_bytes(Path(original.batch_path).read_bytes())
+    from sn120_v2.liquid.worker import localized_job
+    job = localized_job(original, root, lease["lease_id"])
+    assert Path(job.batch_path) == root / "inputs" / "batch.json"
+    assert Path(job.batch_path).read_bytes() == Path(original.batch_path).read_bytes()
+    with pytest.raises(ConfigError, match="digest"):
+        localized_job(dataclasses.replace(original, batch_sha256=h("other")), root, lease["lease_id"])

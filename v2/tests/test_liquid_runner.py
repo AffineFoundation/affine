@@ -9,7 +9,10 @@ from types import SimpleNamespace
 from sn120_v2.canonical import canonical_json, digest, sha256_hex
 from sn120_v2.irt import IRTSampler
 from sn120_v2.liquid.pooled import PoolIdentity, PoolSnapshot
-from sn120_v2.liquid.runner import BankSoloWorker, LiquidRunner, LiquidSoloRunner, PodKingPool, contract_for, king_bank
+from sn120_v2.liquid.runner import (BankSoloWorker, LiquidRunner, LiquidSoloRunner, PodKingPool,
+                                    contract_for, failure_record, king_bank)
+from sn120_v2.liquid.pooled import reorder_draw
+from sn120_v2.liquid import runner as runner_module
 from sn120_v2.liquid.schema import DecisionSettings, Job, VGpuLayout
 from sn120_v2.replicate import Contract
 from sn120_v2.types import Entry, FrozenBatch, HeadManifest, Registration, RoundTicket
@@ -122,6 +125,8 @@ def test_pool_exchange_records_sha_and_deduplicates_local_rows(build, tmp_path):
                               task_schedule=tuple(f"t{i:03d}" for i in range(8)))
     identity = PoolIdentity("a" * 64, "b" * 64, "vllm", "image", "c" * 64)
     exchanges = []
+    original_gpu_name = runner_module.gpu_name
+    runner_module.gpu_name = lambda device: "NVIDIA B300"
     def exchange(rows):
         exchanges.append(rows)
         return canonical_json(PoolSnapshot(identity.head_hash, tuple(rows), {"test": True}).to_dict()) + b"\n"
@@ -131,8 +136,22 @@ def test_pool_exchange_records_sha_and_deduplicates_local_rows(build, tmp_path):
     snapshot = pool.refresh()
     assert pool.sha256 == sha256_hex(canonical_json(snapshot.to_dict()) + b"\n")
     assert len(pool.eligible(snapshot)) == 1
+    assert snapshot.rows[0].gpu_name == "NVIDIA B300"
     pool.refresh()
     assert len(exchanges[-1]) == 0
+    runner_module.gpu_name = original_gpu_name
+
+
+def test_pooled_failure_record_uses_reordered_draw_digest(build, tmp_path):
+    (tmp_path / "batch.json").write_bytes(b"synthetic")
+    job = make_job(build, tmp_path / "batch.json")
+    schedule = tuple(reversed([f"t{i:03d}" for i in range(8)]))
+    job = dataclasses.replace(job, decision=DecisionSettings(preset="pooled"), pod_id="pod-a",
+                              vllm_version="vllm-test", task_schedule=schedule)
+    record = failure_record(job, "synthetic failure", "infra")
+    from sn120_v2.irt import draw_from_snapshot
+    draw = reorder_draw(draw_from_snapshot(job.snapshot, job.round_seed, contract_for(job).params.n_tasks), schedule)
+    assert record.draw_digest == digest(draw.to_dict())
 
 
 def test_one_slot_lora_uses_ordinary_prod_worker(build, tmp_path):

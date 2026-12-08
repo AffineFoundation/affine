@@ -13,6 +13,7 @@ import os
 import re
 import tempfile
 import time
+import threading
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Mapping, Protocol
 
@@ -33,6 +34,8 @@ class SshChannel(Protocol):
     """A coordinator-side SSH adapter; tests normally supply an in-memory fake."""
 
     def put_json(self, pod_id: str, path: str, document: Mapping[str, Any]) -> None: ...
+
+    def put_bytes(self, pod_id: str, path: str, raw: bytes) -> None: ...
 
     def read_json(self, pod_id: str, path: str) -> Any: ...
 
@@ -95,6 +98,7 @@ class FileTransport:
     def __init__(self, ssh: SshChannel | None, *, remote_root: str = "/var/lib/sn120/liquid", observe_only: bool = False):
         self.ssh = ssh
         self.observe_only = observe_only
+        self.pool_sequences: dict[str, int] = {}
         root = PurePosixPath(remote_root)
         if not root.is_absolute() or ".." in root.parts:
             raise ConfigError("liquid remote root must be an absolute safe path")
@@ -109,11 +113,41 @@ class FileTransport:
         payload = dict(document)
         # A fake channel can inspect calls even when no real SSH is supplied.
         self.sent.append((pod_id, path, payload))
+        # A channel-free transport is a CPU fake; real workers always supply SSH.
         if self.ssh is not None:
             self.ssh.put_json(pod_id, path, payload)
         return path
 
+    def send_input(self, lease: Mapping[str, Any], name: str, raw: bytes) -> None:
+        if self.observe_only:
+            raise ConfigError("a worker transport cannot write coordinator input")
+        pod_id, _ = _split_worker(str(lease["worker_id"]))
+        path = _safe_path(self.root, str(lease["worker_id"]), "inbox", f"{lease['lease_id']}-{name}")
+        if self.ssh is None:
+            raise ConfigError("coordinator input delivery needs an SSH channel")
+        put = getattr(self.ssh, "put_bytes", None)
+        if put is None:
+            raise ConfigError("coordinator SSH channel cannot deliver private input bytes")
+        put(pod_id, path, raw)
+
+    def deliver_inputs(self, lease: Mapping[str, Any], job: Job) -> None:
+        if self.observe_only:
+            return  # local CPU bridge supplies the coordinator's input files
+
+        for attribute, name in (("batch_path", "batch.json"),
+                                ("irt_snapshot_path", "irt-snapshot.json"),
+                                ("king_bank_path", "king-bank.json"),
+                                ("king_pool_path", "king-pool.json")):
+            value = getattr(job, attribute)
+            if value:
+                path = Path(value)
+                if not path.is_file():
+                    raise ConfigError(f"coordinator input is missing: {name}")
+                self.send_input(lease, name, path.read_bytes())
+
     def send_lease(self, lease: Mapping[str, Any], job: Job, *, cancelled: bool = False) -> None:
+        if not cancelled:
+            self.deliver_inputs(lease, job)
         document = {"schema": MESSAGE_SCHEMA, "kind": "lease", "lease": dict(lease), "job": job.to_dict(),
                     "cancelled": cancelled}
         self._write(str(lease["worker_id"]), "inbox", f"{lease['lease_id']}.json", document)
@@ -155,6 +189,11 @@ class FileTransport:
                     {"schema": MESSAGE_SCHEMA, "kind": "heartbeat", "worker_id": worker,
                      "lease_id": lease_id, "progress": dict(progress or {})})
 
+    def snapshot(self, worker: str, lease_id: str, snapshot: PoolSnapshot, sha256: str, *, sequence: int = 0) -> None:
+        self._write(worker, "inbox", f"{lease_id}-pool-{sequence}.json",
+                    {"schema": MESSAGE_SCHEMA, "kind": "king_pool_snapshot", "lease_id": lease_id,
+                     "worker_id": worker, "sequence": sequence, "snapshot": snapshot.to_dict(), "sha256": sha256})
+
     def result(self, worker: str, lease_id: str, record: ResultRecord, *, king_rows=()) -> None:
         rows = list(king_rows)
         document = {"schema": MESSAGE_SCHEMA, "kind": "record", "worker_id": worker,
@@ -183,6 +222,13 @@ class _LocalSshBridge:
         except FileNotFoundError:
             return None
 
+    def put_bytes(self, pod_id, path, raw):
+        target = self.root / PurePosixPath(path).relative_to(self.root.as_posix())
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary = target.with_suffix(".tmp")
+        temporary.write_bytes(raw)
+        os.replace(temporary, target)
+
     def list_files(self, pod_id, path):
         target = self.root / PurePosixPath(path).relative_to(self.root.as_posix())
         return [item.name for item in target.glob("*.json")] if target.is_dir() else []
@@ -204,6 +250,7 @@ class Coordinator:
         self.clock = clock
         self.transport_config = transport_config
         self.pool = pool
+        self._pool_lock = threading.Lock()
         if pool is not None and getattr(self.transport, "ssh", None) is None:
             # LocalWorkerTransport shares a filesystem with this coordinator
             # only in CPU fakes; real remote transports must use SSH.
@@ -215,6 +262,9 @@ class Coordinator:
             if state.get("schema") != SCHEMA or not isinstance(state.get("jobs"), dict) or not isinstance(state.get("leases"), dict):
                 raise ConfigError("unrecognized liquid coordinator state")
             self.state = state
+            for row in self.state["jobs"].values():
+                if row["status"] == "leased" and isinstance(row.get("pool_sequence"), int):
+                    self.transport.pool_sequences[row["lease_id"]] = row["pool_sequence"]
         else:
             self.state = {"schema": SCHEMA, "head": "", "jobs": {}, "leases": {}, "results": {}, "sequence": 0}
         # Expiry is a state transition, not merely a filter at lease time.
@@ -286,6 +336,9 @@ class Coordinator:
         if infra:
             row["infra_attempts"] += 1
         row["status"] = "queued" if row["infra_attempts"] < self.limits.max_infra_attempts else "infra_exhausted"
+        old_lease = row["lease_id"]
+        self.transport.pool_sequences.pop(old_lease, None)
+        row.pop("pool_sequence", None)
         row["lease_id"] = ""
         row["worker_id"] = ""
         row["progress"] = {}
@@ -296,6 +349,12 @@ class Coordinator:
         for key, row in self.state["jobs"].items():
             if row["status"] == "leased" and self._expired(row):
                 self._retire(row, infra=True)
+                changed.append(key)
+            elif row["status"] == "leased" and self.state["head"] and row["head"] != self.state["head"]:
+                self._cancel(row, status="stale")
+                row["status"] = "stale"
+                row["lease_id"] = row["worker_id"] = ""
+                row.pop("expires_at", None)
                 changed.append(key)
         if changed:
             self.save()
@@ -308,12 +367,16 @@ class Coordinator:
         self.state["head"] = head
         for key, row in self.state["jobs"].items():
             if row["status"] == "terminal" and row["head"] != head:
-                row["status"] = "queued"
+                row["status"] = "stale"
                 row["lease_id"] = row["worker_id"] = ""
                 changed.append(key)
             elif row["status"] == "leased" and row["head"] != head:
-                # A head fence is not an infrastructure failure.
-                self._retire(row, infra=False)
+                # A head fence is not an infrastructure failure. Keep it stale
+                # until the caller installs the rebuilt immutable head/seed.
+                self._cancel(row, status="stale")
+                row["status"] = "stale"
+                row["lease_id"] = row["worker_id"] = ""
+                row.pop("expires_at", None)
                 changed.append(key)
             elif row["status"] == "queued" and row["head"] != head:
                 # Old jobs must be rebuilt with their new immutable head/seed.
@@ -332,7 +395,8 @@ class Coordinator:
         self.reconcile()
         if any(row["status"] == "leased" and row["worker_id"] == worker for row in self.state["jobs"].values()):
             return None
-        candidates = [row for row in self.state["jobs"].values() if row["status"] == "queued"]
+        candidates = [row for row in self.state["jobs"].values()
+                      if row["status"] == "queued" and row["head"] == self.state["head"]]
         if not candidates:
             return None
         row = min(candidates, key=lambda value: (value["order"], value["seat"]))
@@ -352,7 +416,8 @@ class Coordinator:
         self.save()
         try:
             self.transport.send_lease(lease, Job.from_dict(row["job"]))
-        except OSError:
+        except (OSError, ConfigError) as exc:
+            self.last_delivery_error = str(exc)
             # Delivery failure is infrastructure, and the lease is immediately
             # fenced so a delayed worker cannot settle it.
             self._retire(row, infra=True)
@@ -428,19 +493,32 @@ class Coordinator:
                 or message.get("kind") != "king_pool"):
             return False
         row = self._active(message)
-        if row is None or not isinstance(message.get("rows"), (list, tuple)):
+        sequence = message.get("sequence")
+        if (row is None or not isinstance(message.get("rows"), (list, tuple))
+                or isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 0):
             return False
-        try:
-            rows = tuple(PoolSample.from_json(canonical_json(item)) for item in message["rows"])
-            job = Job.from_dict(row["job"])
-            if any(row.runner_id != job.runner_id or row.head_hash != self.pool.head for row in rows):
+        with self._pool_lock:
+            last = self.transport.pool_sequences.get(row["lease_id"], -1)
+            if sequence != last + 1:
                 return False
-            raw = self.pool.exchange(rows)
-            snapshot = PoolSnapshot.from_json(raw)
-        except (ConfigError, ContractError, TypeError, ValueError):
-            return False
-        self.transport.snapshot(row["worker_id"], row["lease_id"], snapshot, sha256_hex(raw))
-        return True
+            pod_id, _ = _split_worker(row["worker_id"])
+            try:
+                rows = tuple(PoolSample.from_json(canonical_json(item)) for item in message["rows"])
+                job = Job.from_dict(row["job"])
+                if job.decision.preset != "pooled" or any(
+                        row.runner_id != job.runner_id or row.head_hash != self.pool.head
+                        or row.pod_id != pod_id or row.source != "local" or row.serve_mode != "merged"
+                        for row in rows):
+                    return False
+                raw = self.pool.exchange(rows)
+                snapshot = PoolSnapshot.from_json(raw)
+            except (ConfigError, ContractError, TypeError, ValueError):
+                return False
+            self.transport.pool_sequences[row["lease_id"]] = sequence
+            row["pool_sequence"] = sequence
+            self.save()  # fence the sequence before publishing its response
+            self.transport.snapshot(row["worker_id"], row["lease_id"], snapshot, sha256_hex(raw), sequence=sequence)
+            return True
 
     def poll(self, worker: str | None = None) -> int:
         self.reconcile()
@@ -464,9 +542,37 @@ class WorkerLoop:
         self._cancelled: set[str] = set()
         self.king_rows: dict[str, tuple[dict[str, Any], ...]] = {}
         self._completed: set[str] = set()
+        self._failed: set[str] = set()
         self._active_lease = ""
 
-    def drain(self, *, process: Callable[[Job, Mapping[str, Any]], ResultRecord | Mapping[str, Any] | None] | None = None) -> int:
+    def _heartbeat_loop(self, lease_id: str, stop, interval: float) -> None:
+        while not stop.wait(interval):
+            if self._active_lease != lease_id or lease_id in self._cancelled:
+                return
+            self.transport.heartbeat(self.worker, lease_id, progress={"running": True})
+
+    def _process(self, process, job: Job, lease: Mapping[str, Any], *, heartbeat_s: float) -> None:
+        lease_id = str(lease["lease_id"])
+        self._active_lease = lease_id
+        stop = threading.Event()
+        heartbeat = threading.Thread(target=self._heartbeat_loop, args=(lease_id, stop, heartbeat_s), daemon=True)
+        heartbeat.start()
+        try:
+            result = process(job, lease)
+            if result is not None:
+                record = result if isinstance(result, ResultRecord) else ResultRecord.from_dict(result)
+                self.transport.result(self.worker, lease_id, record, king_rows=self.king_rows.pop(lease_id, ()))
+                self._completed.add(lease_id)
+        except BaseException:
+            self._failed.add(lease_id)
+            raise
+        finally:
+            stop.set()
+            heartbeat.join()
+            self._active_lease = ""
+
+    def drain(self, *, process: Callable[[Job, Mapping[str, Any]], ResultRecord | Mapping[str, Any] | None] | None = None,
+              heartbeat_s: float = 30.0) -> int:
         """Read inbox messages and emit a heartbeat/result for each active lease.
 
         An injected processor represents the runner. If omitted, the caller's
@@ -491,7 +597,8 @@ class WorkerLoop:
             if not isinstance(lease, Mapping) or lease.get("worker_id") != self.worker:
                 continue
             lease_id = lease.get("lease_id")
-            if not isinstance(lease_id, str) or not lease_id or lease_id in self._cancelled or lease_id in self._completed:
+            if (not isinstance(lease_id, str) or not lease_id or lease_id in self._cancelled
+                    or lease_id in self._completed or lease_id in self._failed):
                 continue
             job = Job.from_dict(raw_job)
             heartbeats = self._heartbeats.get(lease_id, 0)
@@ -499,26 +606,21 @@ class WorkerLoop:
             self._heartbeats[lease_id] = heartbeats + 1
             leased += 1
             if process is not None:
-                self._active_lease = lease_id
-                result = process(job, lease)
-                if result is not None:
-                    record = result if isinstance(result, ResultRecord) else ResultRecord.from_dict(result)
-                    self.transport.result(self.worker, lease_id, record, king_rows=self.king_rows.pop(lease_id, ()))
-                    self._completed.add(lease_id)
-                    self._active_lease = ""
+                self._process(process, job, lease, heartbeat_s=heartbeat_s)
         return leased
 
-    def run_once(self, process: Callable[[Job, Mapping[str, Any]], ResultRecord | Mapping[str, Any] | None] | None = None) -> int:
-        return self.drain(process=process)
+    def run_once(self, process: Callable[[Job, Mapping[str, Any]], ResultRecord | Mapping[str, Any] | None] | None = None,
+                 *, heartbeat_s: float = 30.0) -> int:
+        return self.drain(process=process, heartbeat_s=heartbeat_s)
 
     def run(self, process: Callable[[Job, Mapping[str, Any]], ResultRecord | Mapping[str, Any] | None], *,
-            poll_s: float = 30.0, sleep: Callable[[float], None] = time.sleep,
+            poll_s: float = 30.0, sleep: Callable[[float], None] = time.sleep, heartbeat_s: float = 30.0,
             should_drain: Callable[[], bool] = lambda: False) -> None:
         """Block on local inbox files; coordinator SSH supplies all remote I/O."""
-        if poll_s <= 0:
-            raise ConfigError("liquid worker poll interval must be positive")
+        if poll_s <= 0 or heartbeat_s <= 0:
+            raise ConfigError("liquid worker poll and heartbeat intervals must be positive")
         while not should_drain():
-            self.run_once(process)
+            self.run_once(process, heartbeat_s=heartbeat_s)
             sleep(poll_s)
 
 
@@ -548,10 +650,10 @@ class LocalWorkerTransport(FileTransport):
                 documents.append(raw)
         return documents
 
-    def snapshot(self, worker: str, lease_id: str, snapshot: PoolSnapshot, sha256: str) -> None:
-        self._write(worker, "inbox", f"{lease_id}-pool.json",
+    def snapshot(self, worker: str, lease_id: str, snapshot: PoolSnapshot, sha256: str, *, sequence: int = 0) -> None:
+        self._write(worker, "inbox", f"{lease_id}-pool-{sequence}.json",
                     {"schema": MESSAGE_SCHEMA, "kind": "king_pool_snapshot", "lease_id": lease_id,
-                     "worker_id": worker, "snapshot": snapshot.to_dict(), "sha256": sha256})
+                     "worker_id": worker, "sequence": sequence, "snapshot": snapshot.to_dict(), "sha256": sha256})
 
     def publish(self, worker: str, lease_id: str, rows: tuple[PoolSample, ...],
                 exchange: Callable[[tuple[PoolSample, ...]], PoolSnapshot | bytes]) -> bytes:

@@ -40,11 +40,10 @@ def runner_plan(gpu_count: int, work_root: str | Path, log_root: str | Path, *,
     work_root, log_root = Path(work_root), Path(log_root)
     plan = []
     for gpu in range(gpu_count):
-        work, log = work_root / f"gpu-{gpu}", log_root / f"gpu-{gpu}.log"
-        # Launch the Python worker directly by default. bootstrap.sh is only
-        # an operator entry point to this module; re-launching it here would
-        # recursively spawn another full set of GPU workers.
-        argv = ((str(lease_loop), str(work), str(log)) if lease_loop is not None else
+        work, log = work_root, log_root / f"gpu-{gpu}.log"
+        # All workers share the coordinator inbox/outbox root; worker_id selects
+        # the GPU-specific directory. Their work directories remain isolated.
+        argv = ((str(lease_loop), str(work / f"gpu-{gpu}"), str(log)) if lease_loop is not None else
                 (python, "-m", "sn120_v2.liquid.worker", "--root", str(work), "--poll-s", "30"))
         plan.append(RunnerProcess(gpu, argv, work, log, str(gpu)))
     return plan
@@ -65,6 +64,7 @@ def bootstrap(work_root: str | Path, log_root: str | Path, *, command: Callable 
                        python=python, lease_loop=lease_loop)
     for item in plan:
         item.work.mkdir(parents=True, exist_ok=True)
+        (item.work / f"gpu-{item.gpu}").mkdir(parents=True, exist_ok=True)
         item.log.parent.mkdir(parents=True, exist_ok=True)
         env = dict(os.environ)
         env["CUDA_VISIBLE_DEVICES"] = item.cuda_visible_devices
