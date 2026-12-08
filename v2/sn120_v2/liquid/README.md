@@ -83,6 +83,20 @@ python -m sn120_v2.liquid.autoscaler plan --config config.json --state-dir state
 python -m sn120_v2.liquid.autoscaler run --config config.json --state-dir state --queue-depth 100 --execute
 ```
 
+## Small runtime, fleet and alerts
+
+`LiquidRuntime` composes the persistent lease coordinator and existing trusted
+crown verifier. It durably retains admitted pool rows and each lease's exact
+immutable snapshot, then verifies and countersigns terminal results into
+`liquid_results.jsonl` and `proposals.json`. `FleetManager` reuses the
+autoscaler rather than adding another rental controller. Provider observations
+requeue a vanished owned pod's leases before recording its disappearance;
+preemption records never assert that billing stopped. Failure and rental alerts
+are metadata-only JSONL outbox records with an injected notifier. These are
+explicit one-pass APIs, not daemons. They create no journal lock, production
+weight writer, R2/chain client, or pod credentials. The existing hourly
+current-assessment writer remains the sole production weight path.
+
 ## Pooled king (public rule experiment; default OFF)
 
 The original orchestrator's `--king-pool` enables the `pooled` preset; parity

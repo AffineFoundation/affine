@@ -445,6 +445,20 @@ class Coordinator:
             return None
         return dict(lease)
 
+    def pod_disappeared(self, pod_id: str) -> list[str]:
+        """Fence an observed vanished pod's leases; billing remains unknown."""
+        if not pod_id or "/" in pod_id:
+            raise ConfigError("invalid liquid pod id")
+        requeued = []
+        for key, row in self.state["jobs"].items():
+            if row["status"] != "leased" or row["worker_id"].split(":", 1)[0] != pod_id:
+                continue
+            self._retire(row, infra=True)
+            requeued.append(key)
+        if requeued:
+            self.save()
+        return requeued
+
     def _active(self, message: Mapping[str, Any]) -> dict[str, Any] | None:
         lease_id = message.get("lease_id")
         lease = self.state["leases"].get(lease_id) if isinstance(lease_id, str) else None
