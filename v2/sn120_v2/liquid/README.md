@@ -1,0 +1,175 @@
+# Liquid evaluation (not deployed)
+
+Liquid evaluates one frozen batch per GPU worker on untrusted rented pods. It is
+**not a production writer**: it neither acquires the SN120 journal lock nor starts
+another validator loop. It reads public heads and a lock-free journal copy. Its
+records and proposals require review before any integration. No prod behavior,
+recipe, seed, or scoring rule is changed by the `prod` preset.
+
+## Pod and coordinator
+
+`bootstrap.sh` is the same launcher for one- and eight-GPU pods. The Python
+helper runs `nvidia-smi -L` and starts one worker per GPU with
+`CUDA_VISIBLE_DEVICES=i`; inside that process the card is device 0, so the
+existing two logical vLLM slots remain train slot 0 / king slot 1 (normally
+`0.45` memory each). Each GPU has its own work directory and log.
+
+```sh
+python -m sn120_v2.liquid.bootstrap run --work /var/lib/sn120/liquid --log /var/log/sn120-liquid
+```
+
+`Coordinator` owns the queue and persistent JSON lease table. Each lease records
+its `lease_id`, `worker_id=pod_id:gpu_idx`, batch, pinned head, and UTC expiry.
+Heartbeat files extend the lease. Expiry requeues the batch and increments its
+infrastructure attempts. A result for an expired or reissued lease is ignored
+by lease ID. Head changes requeue work; results are ranked by z and only the
+highest winner is proposed for confirmation.
+
+The default transport is coordinator-driven SSH, with no agent forwarding and
+per-pod known-hosts. The coordinator writes each job to a per-GPU inbox; the
+worker writes heartbeat/progress/record and measurement-only king rows to its
+outbox. The coordinator polls these files. No pod receives R2, chain, signing,
+or rental credentials. No inbound pod port is needed on AffineValidator.
+
+Optional HTTP pull is represented in configuration but **disabled and not
+implemented**. It would require Jacob's approval, per-pod short-lived scoped
+tokens, and a DevOps ingress change to AffineValidator.
+
+For the original single-job CLI:
+
+```sh
+python -m sn120_v2.liquid.runner run --job job.json --work DIR
+```
+
+Exit codes are 0 for decided, 2 for an invalid batch, and 3 for infrastructure.
+The runner uses prod fetch/admission/train/merge/serve/grade/judge code. Full-n
+`prod` decisions use `judging.decide`. Efficacy never skips that full-n rule;
+futility returns `no_decision`, not a loss. Cleanup removes the job, private
+batch, LoRA/merged weights, rollouts, caches and downloaded heads. Only the
+canonical result and digest survive. The result carries identities, scores,
+outcome codes, gates, merged hash, code/install hashes and UTC timings.
+
+## Autoscaling (ships disabled)
+
+`autoscaler.py` turns a whole node into N ordinary per-GPU workers. Its config
+defaults to `enabled=false`; `run` requires both that setting and `--execute`.
+It selects secure one- or eight-GPU offers by cheapest USD/GPU-hour, preferring
+one GPU at a tie. Exact IDs in its own durable ledger are the only pods it can
+remove. Release verifies absence. Rentals and notifications are JSONL outbox
+events for an operator/agent to relay; this module never posts them itself.
+Every rent/release event is addressed to
+`devops:452a1cfd-9bb2-42a8-b0ed-96af482b202b`.
+
+The two dials are `max_usd_per_hour` (default 300) and `max_workers`; whichever
+binds first wins, including in-flight rentals. Scale-down selects only idle or
+expired workers, never a live lease. The target is
+
+```
+W_target = clamp(ceil(Q * T_batch / target_drain_h), 0, dials)
+W_ss = (lambda_reg - prod_rate) * T_batch
+drain_h = Q / (W/T_batch + prod_rate - lambda_reg)
+```
+
+`plan` reports these quantities, with defaults `lambda_reg=1.07/h` and
+`prod_rate=2/h`. At those rates liquid is useful for an existing backlog, not
+a new steady-state inflow. A nonpositive net drain rate has no finite estimate.
+
+```sh
+python -m sn120_v2.liquid.autoscaler plan --config config.json --state-dir state --queue-depth 100
+python -m sn120_v2.liquid.autoscaler run --config config.json --state-dir state --queue-depth 100 --execute
+```
+
+## Pooled king (public rule experiment; default OFF)
+
+The original orchestrator's `--king-pool` enables the `pooled` preset; parity
+and `prod` remain local-king/prod-exact. Each pod appends only reward, token
+count, capped flag, task/sample identity, head hash, sampling digest, vLLM and
+image identity, pod/runner IDs, merged weights hash and source. It never logs
+task text or answers. The coordinator pulls rows through the same outbox,
+merges only exact head/environment/**deployed merged weights** matches, and
+returns a canonical snapshot plus SHA-256. A missing snapshot is valid
+local-only operation. LoRA-served rows cannot seed a future merged head.
+
+All runners follow the same chunked schedule. By default it is publicly
+reproducible:
+
+```
+schedule_salt_mode = "none"
+seed = sha256("liquid-sched|" + head_hash)
+```
+
+**Miners can compute this order from the public head hash.** Optional `secret`
+mode instead hashes `liquid-sched|head_hash|salt`. The salt stays on the
+coordinator, never enters a job/pod row/log/snapshot, and is revealed in the
+head-change audit ledger. Secret mode is OFF.
+
+For each actually scored task, `d_t = challenger_mean - weighted_king_mean`.
+The default estimator is prod's design-based paired task-cluster estimator:
+`SE=sqrt(sum((d-delta)**2)/(n*(n-1)))`. It includes both shared task difficulty
+and rollout noise. The default pooled preset uses prod's alpha-spending
+early-drop rule (`drop_alpha=.05`, early-drop `z_bar=1.0`) and crowns only at
+full n with `z>z_crown`; it never crowns at an intermediate look. The separate
+`sequential` preset retains its explicitly experimental calibrated efficacy
+bound. An opt-in `bernoulli` diagnostic uses Jeffreys shrinkage
+`p=(successes+.5)/(n+1)` on both sides, with
+`var_c=p_c(1-p_c)/n_c` and `var_k=p_k(1-p_k)*sum(weights**2)/sum(weights)**2`.
+Then `z=sum(d)/sqrt(sum(var_c+var_k))`. Only tasks with eligible king samples
+enter the prefix. Crown bar remains `params.z_crown` (normally 1.5).
+
+The fixed-seed, 20,000-trial-per-arm `simulate_realistic_pool` comparison uses
+`p_t~Beta(1.206,0.594)` (mean .67, concentration 1.8), two challenger samples
+per task, and 500/1000/2000-task looks. The first two looks use only prod's
+`drop_alpha=.05`, `z_bar=1.0` drop rule; crowning is final-only. These are
+synthetic results, not production measurements. `MC SE` is the binomial Monte
+Carlo standard error; all four null rates are within .21 percentage points of
+the normal final-test tail `.066807`.
+
+| King arm | Null crown (MC SE) | +.02 crown (MC SE) | +.02 mean tasks |
+|---|---:|---:|---:|
+| local 1x2 | .06805 (.00178) | .76760 (.00299) | 1994.425 |
+| local 1x1 | .06790 (.00178) | .62620 (.00342) | 1989.425 |
+| pool 10x1 | .06740 (.00177) | .91990 (.00192) | 1998.175 |
+| pool 10x2 | .06880 (.00179) | .93580 (.00173) | 1998.825 |
+
+At +.02, few runs are futile, so mean tasks-to-decision is near 2000. Pooling's
+benefit is a smaller task budget for equal power, not a shorter fixed-budget
+run. Each arm's seed is `1200671 + arm_index`.
+
+The coordinator compares each pod's overlapping-task king mean against peer
+means. A configurable three-SE discrepancy excludes it, records the reason,
+uses local king only for its own challenger and marks that result for rerun.
+Pools never mix heads or weights. Old head pools are retained read-only for
+audit. Every result records the snapshot SHA-256, per-task king counts,
+excluded pods and reproducibility metadata.
+
+After H -> H', possible seeds are the winner's merged crown samples and
+confirmation samples produced by weights exactly equal to H'. Confirmation
+samples have weight 1. Crown samples are **held** until confirmation exists.
+On common tasks `b=mean(crown-confirmation)` and its paired SE yield
+`b_hat=max(0,b*b**2/(b**2+se_b**2))`; it is subtracted from crown rewards.
+Crown weight is `min(1,n_confirm_tasks/n_crown_tasks,cap)`, default cap 0.5.
+Effective sample counts use these weights. Snapshot metadata includes sources,
+b, SE, correction, lambda and admission/rejection counts.
+
+**Open integration:** the read-only prod confirmation-row adapter still needs
+to be bound to the actual sealed confirmation evidence path. It is injected
+and faked in tests; no production journal read/write has been added here.
+
+## One-pod parity
+
+`parity.py job` builds a replay with the original public seed, IRT snapshot,
+head and params. `parity.py run` evaluates an already-local batch; it does not
+rent. `compare` requires sealed per-task outcomes from both runs, the prod
+training report, matching LoRA/invalid/KL/cap evidence, and passes only when
+`|delta_liquid-delta_prod| < 2*paired_SE(difference)`. The original orchestrator
+also supports `plan`, `run --execute`, `status`, and `release-all --execute`.
+
+## Environment and safety
+
+SSH key and known-host paths, the read-only R2 environment file, and the
+liquid-only Ed25519 signing-seed path are read by the original orchestrator
+from `SN120_LIQUID_SSH_KEY`, `SN120_LIQUID_KNOWN_HOSTS`,
+`SN120_LIQUID_R2_ENV`, and `SN120_LIQUID_SIGNING_KEY`. Secrets are never
+printed or copied to pods. No signing key belongs on a pod. All timestamps are
+UTC. GPU execution, Lium/R2/chain calls, deployment, and prod confirmation
+adapter integration remain unperformed and untested here.

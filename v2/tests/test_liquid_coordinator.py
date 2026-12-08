@@ -1,0 +1,225 @@
+"""CPU-only liquid lease and file transport tests; all remote I/O is fake."""
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from sn120_v2.canonical import sha256_hex
+from sn120_v2.errors import ConfigError
+from sn120_v2.liquid.coordinator import (Coordinator, FileTransport, HttpPullConfig, TransportConfig,
+                                         WorkerLoop, worker_id)
+from sn120_v2.liquid.orchestrator import Limits, contract_head, seat_key
+from sn120_v2.liquid.pooled import PoolIdentity, PoolSample, PoolSnapshot
+from sn120_v2.liquid.coordinator import CoordinatorPool, LocalWorkerTransport
+from sn120_v2.liquid.schema import Job, ResultRecord
+
+
+class Clock:
+    def __init__(self):
+        self.now = 1800000000.0
+
+    def __call__(self):
+        return self.now
+
+
+class FakeSsh:
+    def __init__(self):
+        self.files = {}
+
+    def put_json(self, pod_id, path, document):
+        assert pod_id and path.startswith("/")
+        self.files[path] = json.loads(json.dumps(document))
+
+    def read_json(self, pod_id, path):
+        assert path.startswith(f"/liquid/{pod_id}:")
+        return self.files.get(path)
+
+    def list_files(self, pod_id, path):
+        prefix = path + "/"
+        return [key.removeprefix(prefix) for key in self.files if key.startswith(prefix)]
+
+
+def h(value):
+    return sha256_hex(value.encode())
+
+
+def make_job(tmp_path, build, index=0):
+    ticket = build.ticket(params=build.params(n_gpus=2))
+    manifest = build.parent(ticket.head).manifest
+    return Job({"params": ticket.params.to_dict(), "head": manifest.to_dict()}, f"runner-{index}", f"hotkey-{index}",
+               index, 100 + index, h(f"batch-{index}"), str(tmp_path / f"batch-{index}.json"), f"seed-{index}",
+               h("block"), {"snapshot_id": "synthetic"})
+
+
+def result_for(job):
+    return ResultRecord("sn120-liquid-result-v1", job.runner_id, job.batch_sha256, job.hotkey, job.uid,
+                        job.registration_block, contract_head(job), "params", job.round_seed, job.block_hash,
+                        h("draw"), "win", z=2.5)
+
+
+def setup(tmp_path, build, *, attempts=3):
+    clock, ssh = Clock(), FakeSsh()
+    transport = FileTransport(ssh, remote_root="/liquid")
+    control = Coordinator(tmp_path / "state.json", transport=transport, limits=Limits(max_infra_attempts=attempts),
+                          lease_ttl_s=60, clock=clock)
+    job = make_job(tmp_path, build)
+    control.enqueue(job)
+    return control, clock, ssh, job
+
+
+def test_heartbeat_extends_then_expiry_requeues_and_fences_old_result(tmp_path, build):
+    control, clock, _, job = setup(tmp_path, build, attempts=2)
+    first = control.lease(pod_id="pod-a", gpu_idx=0)
+    key = seat_key(job)
+    assert first["worker_id"] == "pod-a:0" and first["batch_sha256"] == job.batch_sha256
+    assert first["head"] == contract_head(job)
+    old_expiry = first["expires_at"]
+    clock.now += 30
+    assert control.heartbeat({"schema": "sn120-liquid-worker-message-v1", "kind": "heartbeat",
+                              "worker_id": "pod-a:0", "lease_id": first["lease_id"], "progress": {"step": 1}})
+    assert control.state["jobs"][key]["expires_at"] > old_expiry
+    clock.now += 31
+    assert control.reconcile() == []
+    clock.now += 30
+    assert control.reconcile() == [key]
+    assert control.state["jobs"][key]["status"] == "queued"
+    assert control.state["jobs"][key]["infra_attempts"] == 1
+    second = control.lease(pod_id="pod-b", gpu_idx=1)
+    assert second["lease_id"] != first["lease_id"]
+    stale = {"schema": "sn120-liquid-worker-message-v1", "kind": "record", "worker_id": "pod-a:0",
+             "lease_id": first["lease_id"], "record": result_for(job).to_dict()}
+    assert not control.receive(stale)
+    assert not control.heartbeat({**stale, "kind": "heartbeat"})
+    assert control.state["jobs"][key]["lease_id"] == second["lease_id"]
+    assert control.state["results"] == {}
+    clock.now += 60
+    control.reconcile()
+    assert control.state["jobs"][key]["status"] == "infra_exhausted"
+    assert control.lease(pod_id="pod-c", gpu_idx=0) is None
+
+
+def test_result_is_idempotent_and_restart_does_not_issue_duplicate_lease(tmp_path, build):
+    control, _, ssh, job = setup(tmp_path, build)
+    lease = control.lease(pod_id="pod-a", gpu_idx=2)
+    resumed = Coordinator(control.path, transport=control.transport, clock=control.clock, lease_ttl_s=60)
+    assert resumed.lease(pod_id="pod-a", gpu_idx=2) is None
+    assert len([path for path in ssh.files if path.endswith(".json")]) == 1
+    message = {"schema": "sn120-liquid-worker-message-v1", "kind": "record", "worker_id": "pod-a:2",
+               "lease_id": lease["lease_id"], "record": result_for(job).to_dict()}
+    assert resumed.receive(message)
+    snapshot = (control.path.read_bytes(), dict(resumed.state))
+    assert not resumed.receive(message)
+    assert control.path.read_bytes() == snapshot[0]
+    again = Coordinator(control.path, transport=control.transport, clock=control.clock, lease_ttl_s=60)
+    assert again.state == snapshot[1]
+    assert again.state["results"][seat_key(job)]["king_rows"] == []
+
+
+def test_head_change_requeues_without_charging_infra_and_old_head_cannot_settle(tmp_path, build):
+    control, _, _, job = setup(tmp_path, build)
+    lease = control.lease(pod_id="pod-a", gpu_idx=0)
+    key = seat_key(job)
+    assert control.reconcile_head("new-head") == [key]
+    assert control.state["jobs"][key]["infra_attempts"] == 0
+    message = {"schema": "sn120-liquid-worker-message-v1", "kind": "record", "worker_id": "pod-a:0",
+               "lease_id": lease["lease_id"], "record": result_for(job).to_dict()}
+    assert not control.receive(message)
+    control.enqueue(job, head="new-head")
+    replacement = control.lease(pod_id="pod-b", gpu_idx=0)
+    assert replacement["head"] == "new-head"
+    # A valid old-head result cannot settle the reissued lease either.
+    message["lease_id"] = replacement["lease_id"]
+    message["worker_id"] = "pod-b:0"
+    assert not control.receive(message)
+
+
+def test_cancelled_or_completed_lease_is_not_repeated(tmp_path, build):
+    control, _, _, job = setup(tmp_path, build)
+    lease = control.lease(pod_id="pod-a", gpu_idx=0)
+    worker = WorkerLoop(control.transport, pod_id="pod-a", gpu_idx=0)
+    count = []
+    assert worker.run_once(lambda job, lease: count.append(lease["lease_id"]) or result_for(job)) == 1
+    assert worker.run_once(lambda job, lease: count.append(lease["lease_id"]) or result_for(job)) == 0
+    assert len(count) == 1
+    assert control.poll("pod-a:0") == 2
+    control.enqueue(make_job(tmp_path, build, 1))
+    lease2 = control.lease(pod_id="pod-b", gpu_idx=0)
+    assert lease2 is not None
+    control.reconcile_head("f" * 64)
+    control.enqueue(job, head="f" * 64)
+    stale_worker = WorkerLoop(control.transport, pod_id="pod-b", gpu_idx=0)
+    assert stale_worker.run_once(lambda job, lease: result_for(job)) == 0
+    assert worker.run_once(lambda job, lease: result_for(job)) == 0
+
+
+def test_coordinator_exchanges_trusted_pool_snapshot_for_active_lease(tmp_path, build):
+    job = make_job(tmp_path, build)
+    head = contract_head(job)
+    identity = PoolIdentity(head, h("sampling"), "vllm-test", h("image"), h("weights"))
+    transport = LocalWorkerTransport(tmp_path / "remote")
+    pool = CoordinatorPool(tmp_path / "trusted", identity)
+    control = Coordinator(tmp_path / "coordinator.json", transport=transport, pool=pool)
+    control.enqueue(job)
+    lease = control.lease(pod_id="pod-a", gpu_idx=0)
+    sample = PoolSample("task", 0, 1, 12, False, head, identity.sampling_params_digest,
+                        identity.vllm_version, identity.image_digest, "pod-a", job.runner_id,
+                        identity.weights_sha256, "merged")
+    transport._write("pod-a:0", "outbox", f"{lease['lease_id']}-pool-request.json",
+                     {"schema": "sn120-liquid-worker-message-v1", "kind": "king_pool",
+                      "worker_id": "pod-a:0", "lease_id": lease["lease_id"], "rows": [sample.to_dict()]})
+    assert control.poll() == 1
+    from sn120_v2.liquid.worker import read_snapshot_envelope
+    raw = read_snapshot_envelope(tmp_path / "remote" / "pod-a:0" / "inbox" / f"{lease['lease_id']}-pool.json",
+                                lease["lease_id"])
+    assert PoolSnapshot.from_json(raw).rows == (sample,)
+    assert sha256_hex(raw) == (pool.store.directory / "snapshot.json.sha256").read_text().strip()
+
+
+def test_file_inbox_outbox_worker_drain_and_poll(tmp_path, build):
+    control, _, ssh, job = setup(tmp_path, build)
+    lease = control.lease(pod_id="pod-a", gpu_idx=3)
+    worker = WorkerLoop(control.transport, pod_id="pod-a", gpu_idx=3)
+    processed = []
+
+    def process(received, pinned):
+        processed.append((received, pinned))
+        return result_for(received)
+
+    assert worker.run_once(process) == 1
+    assert processed[0][0] == job and processed[0][1]["lease_id"] == lease["lease_id"]
+    assert control.poll() == 2
+    assert control.state["jobs"][seat_key(job)]["status"] == "terminal"
+    before = control.path.read_bytes()
+    assert control.poll() == 0
+    assert control.path.read_bytes() == before
+    assert any("/inbox/" in path for path in ssh.files)
+    assert any(path.endswith("-heartbeat.json") for path in ssh.files)
+    assert any(path.endswith("-record.json") for path in ssh.files)
+    # A settled inbox lease is marked cancelled and will not run again.
+    assert worker.run_once(process) == 0
+    before = control.path.read_bytes()
+    assert control.poll() == 0
+    assert control.path.read_bytes() == before
+
+
+def test_failed_delivery_is_requeued_and_http_pull_fails_closed(tmp_path, build):
+    class FailedSsh(FakeSsh):
+        def put_json(self, pod_id, path, document):
+            raise OSError("offline")
+
+    clock = Clock()
+    control = Coordinator(tmp_path / "state.json", transport=FileTransport(FailedSsh()),
+                          limits=Limits(max_infra_attempts=2), clock=clock, lease_ttl_s=60)
+    control.enqueue(make_job(tmp_path, build))
+    control.lease(pod_id="pod-a", gpu_idx=0)
+    assert next(iter(control.state["jobs"].values()))["infra_attempts"] == 1
+    assert next(iter(control.state["jobs"].values()))["status"] == "queued"
+    with pytest.raises(ConfigError, match="approval"):
+        TransportConfig(HttpPullConfig(enabled=True, approved=False, scoped_tokens=("scoped",)))
+    with pytest.raises(ConfigError, match="scoped"):
+        HttpPullConfig(enabled=True, approved=True)
+    assert not HttpPullConfig().enabled
+    assert worker_id("pod", 0) == "pod:0"
+    with pytest.raises(ConfigError):
+        worker_id("../pod", 0)

@@ -1,0 +1,174 @@
+"""Strict job and digest-only result records shared by pod and control host."""
+from __future__ import annotations
+
+import dataclasses
+import math
+from pathlib import Path
+from typing import Any, Mapping
+
+from ..canonical import Record, is_sha256
+from ..errors import ConfigError
+from .decide import DecisionSettings
+
+KING_MODES = ("own", "own1", "bank")
+SERVE_MODES = ("merged", "lora")
+
+
+@dataclasses.dataclass(frozen=True)
+class VGpuLayout(Record):
+    slots: int = 2
+    train_slot: int = 0
+    king_slot: int = 1
+    shares: tuple[float, ...] = (0.45, 0.45)
+    device: int = 0
+    free_timeout_s: float = 120.0
+
+    def __post_init__(self) -> None:
+        if self.slots not in (1, 2) or len(self.shares) != self.slots:
+            raise ConfigError("liquid vGPU needs one or two slots and one memory share per slot")
+        if self.slots == 2 and (self.train_slot, self.king_slot) != (0, 1):
+            raise ConfigError("two liquid slots must be train_slot=0 and king_slot=1")
+        if self.slots == 1 and (self.train_slot, self.king_slot) != (0, 0):
+            raise ConfigError("one liquid slot must be train_slot=king_slot=0")
+        if self.device != 0 or any(not 0 < share <= 1 for share in self.shares):
+            raise ConfigError("liquid vGPU uses physical device 0 and memory shares in (0,1]")
+
+
+@dataclasses.dataclass(frozen=True)
+class Job(Record):
+    contract: dict[str, Any]
+    runner_id: str
+    hotkey: str
+    uid: int
+    registration_block: int
+    batch_sha256: str
+    batch_path: str
+    round_seed: str
+    block_hash: str
+    irt_snapshot: dict[str, Any] | None = None
+    irt_snapshot_path: str = ""
+    decision: DecisionSettings = dataclasses.field(default_factory=DecisionSettings)
+    king_mode: str = "own"
+    king_bank_path: str = ""
+    vgpu: VGpuLayout = dataclasses.field(default_factory=VGpuLayout)
+    serve_mode: str = "merged"
+    head_links_path: str = ""
+    task_schedule: tuple[str, ...] = ()
+    schedule_salt_mode: str = "none"
+    king_pool_path: str = ""
+    king_pool_sha256: str = ""
+    pod_id: str = ""
+    vllm_version: str = ""
+    king_pool_estimator: str = "cluster"
+
+    def __post_init__(self) -> None:
+        if not self.runner_id or not self.hotkey or not self.round_seed or not self.batch_path:
+            raise ConfigError("liquid job needs runner_id, hotkey, round_seed and batch_path")
+        if self.uid < 0 or self.registration_block < 0 or not is_sha256(self.batch_sha256) or not is_sha256(self.block_hash):
+            raise ConfigError("liquid job identity, registration or sha256 is invalid")
+        if (self.irt_snapshot is not None) == bool(self.irt_snapshot_path):
+            raise ConfigError("liquid job needs exactly one inline IRT snapshot or snapshot path")
+        if self.king_mode not in KING_MODES or self.serve_mode not in SERVE_MODES:
+            raise ConfigError("unknown liquid king or serve mode")
+        if (self.king_mode == "bank") != bool(self.king_bank_path):
+            raise ConfigError("bank king mode needs a bank file; other modes must not have one")
+        if self.decision.preset == "pooled":
+            if not self.task_schedule or self.schedule_salt_mode not in ("none", "secret"):
+                raise ConfigError("pooled jobs need a common schedule and salt mode")
+            if self.king_mode == "bank" or self.king_pool_estimator not in ("bernoulli", "cluster"):
+                raise ConfigError("pooled jobs sample their own king and use a supported estimator")
+            if not self.pod_id or not self.vllm_version or self.vllm_version == "unspecified":
+                raise ConfigError("pooled jobs need explicit pod and vLLM version identities")
+            if bool(self.king_pool_path) != bool(self.king_pool_sha256):
+                raise ConfigError("king pool snapshot path and sha256 must be supplied together")
+        elif self.task_schedule or self.king_pool_path or self.king_pool_sha256 or self.pod_id:
+            raise ConfigError("king pooling is opt-in through the pooled decision preset")
+        if self.serve_mode == "lora" and self.vgpu.slots != 1:
+            raise ConfigError("lora serve mode uses one server and one liquid slot")
+        if not isinstance(self.contract, dict) or not isinstance(self.contract.get("params"), dict) or not isinstance(self.contract.get("head"), dict):
+            raise ConfigError("liquid job contract is not a mining.json document")
+
+    @property
+    def snapshot(self) -> Mapping[str, Any]:
+        if self.irt_snapshot is None:
+            import json
+            self_path = Path(self.irt_snapshot_path)
+            data = json.loads(self_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ConfigError("the IRT snapshot is not an object")
+            return data
+        return self.irt_snapshot
+
+
+@dataclasses.dataclass(frozen=True)
+class ResultRecord(Record):
+    schema: str
+    runner_id: str
+    batch_sha256: str
+    hotkey: str
+    uid: int
+    registration_block: int
+    head_version_id: str
+    params_hash: str
+    round_seed: str
+    block_hash: str
+    draw_digest: str
+    status: str  # win, lost, invalid, infra, no_decision
+    reason: str = ""
+    z: float = 0.0
+    delta: float = 0.0
+    se: float = 0.0
+    n: int = 0
+    pass_rate: float = 0.0
+    king_pass_rate: float = 0.0
+    stopped_at_look: int | None = None
+    stop_reason: str = ""
+    kl_gate: dict[str, Any] = dataclasses.field(default_factory=dict)
+    cap_hit: dict[str, Any] = dataclasses.field(default_factory=dict)
+    lora_hash: str = ""
+    train_report: dict[str, Any] = dataclasses.field(default_factory=dict)
+    wall_s: float = 0.0
+    gpu_hours: float = 0.0
+    code_digest: str = ""
+    install_digest: str = ""
+    king_mode: str = "own"
+    serve_mode: str = "merged"
+    king_bank_digest: str = ""
+    # Included for bank generation; never accepted as evidence by the orchestrator.
+    null_outcomes: tuple[str, ...] = ()
+    king_pool_sha256: str = ""
+    king_pool_n_king: tuple[int, ...] = ()
+    king_pool_excluded_pods: tuple[str, ...] = ()
+    king_pool_metadata: dict[str, Any] = dataclasses.field(default_factory=dict)
+    king_pool_rerun: bool = False
+    king_pool_identity: dict[str, Any] = dataclasses.field(default_factory=dict)
+    king_pool_estimator: str = ""
+    king_pool_cluster_se: float = 0.0
+    king_pool_cluster_z: float = 0.0
+    king_pool_bernoulli_se: float = 0.0
+    king_pool_bernoulli_z: float = 0.0
+    merged_weights_sha256: str = ""
+    challenger_outcomes: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.schema != "sn120-liquid-result-v1" or self.status not in ("win", "lost", "invalid", "infra", "no_decision"):
+            raise ConfigError("not a sn120 liquid result record")
+        if self.runner_id == "" or not is_sha256(self.batch_sha256) or not is_sha256(self.block_hash):
+            raise ConfigError("liquid result identity is invalid")
+        if self.uid < 0 or self.registration_block < 0 or self.n < 0:
+            raise ConfigError("liquid result registration and sample count must be nonnegative")
+        if self.stopped_at_look is not None and self.stopped_at_look < 0:
+            raise ConfigError("liquid stopped look must be nonnegative")
+        for value in (self.z, self.delta, self.se, self.pass_rate, self.king_pass_rate, self.wall_s, self.gpu_hours,
+                      self.king_pool_cluster_se, self.king_pool_cluster_z,
+                      self.king_pool_bernoulli_se, self.king_pool_bernoulli_z):
+            if not math.isfinite(value):
+                raise ConfigError("liquid result measurements must be finite")
+
+
+def write_result(record: ResultRecord, path: Path) -> str:
+    """Only this canonical JSON and its SHA survive cleanup on the pod."""
+    raw = record.to_json()
+    path.write_bytes(raw + b"\n")
+    path.with_suffix(".sha256").write_text(record.digest() + "\n", encoding="ascii")
+    return record.digest()
