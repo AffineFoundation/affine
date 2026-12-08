@@ -74,6 +74,7 @@ inference, TF32 disabled and `CUBLAS_WORKSPACE_CONFIG=:4096:8`. Core observed
 package pins are torch 2.14.0, transformers 5.14.1 and toploc 0.1.6; package
 versions alone do not establish equivalent results on another runtime/GPU.
 Follow the exact signed manifest's runtime profile and numerical policy.
+You can rent these GPUs by the hour on Lium: https://lium.io/gpu/h200
 
 The restored contract uses `text-tools-long-v2`, temperature 0.8, top-p 1 and
 2048 output tokens. The `forced-inverse-cdf-prefill-miner-bound-v5` contract
