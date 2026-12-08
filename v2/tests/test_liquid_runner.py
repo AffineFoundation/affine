@@ -223,8 +223,9 @@ def test_pooled_runner_does_not_prewarm_king(monkeypatch):
     runner._liquid_job = SimpleNamespace(king_mode="pooled")
     runner.settings = SoloSettings()
     calls = []
-    monkeypatch.setattr(SoloRunner, "run", lambda self, ticket: (self.settings.prewarm, calls.append(ticket)))
-    assert runner.run("ticket")[0] is False
+    monkeypatch.setattr(SoloRunner, "run", lambda self, ticket: (self.settings, calls.append(ticket)))
+    settings, _ = runner.run("ticket")
+    assert not settings.prewarm and settings.steal_block_tasks == 1
     assert calls == ["ticket"]
 def make_job(build, batch: Path, *, mode="own", bank="", vgpu=None):
     ticket = build.ticket(n_entries=1, n_tasks=8, params=build.params(n_tasks=8, n_gpus=2, looks=(1.0,), eval_chunk_tasks=4))

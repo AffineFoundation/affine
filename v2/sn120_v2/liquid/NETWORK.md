@@ -44,6 +44,14 @@ actual capped indicators. Local king shards are restored on restart, and only th
 winner's own published rows seed its crown/confirmation evidence. Three-SE pod
 exclusion, identity checks and merged-weights admission remain mandatory.
 
+Pooled seats use one-task claims and production's streaming worker, refilling its
+client slots as individual rollouts finish rather than waiting for a whole
+500-task chunk. A look still requires its exact complete prefix; lookahead never
+enters that prefix's statistic. The round deadline and cap-hit checks are the
+production paths. At the training deadline production stops all training jobs;
+a first full-budget batch is `TIMED_OUT`, while a later/interrupted batch is
+`NOT_TRAINED`. Liquid does not extend either deadline.
+
 For scored tasks, `d_t = challenger_mean_t - pooled_king_mean_t`; production's
 design-based paired estimator in `pooled.py` supplies `delta_n`, `se_n` and
 `z_n = delta_n/se_n`. At looks `n = 250,500,...,2000`, with the confirmed

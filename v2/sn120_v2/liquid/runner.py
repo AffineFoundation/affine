@@ -485,7 +485,10 @@ class LiquidSoloRunner(SoloRunner):
     def run(self, ticket):
         self.ticket, self.job = ticket, self._liquid_job
         if self.job.king_mode == "pooled":
-            self.settings = dataclasses.replace(self.settings, prewarm=False)
+            # One task per claim plus production's held-claim worker keeps the
+            # next prefix entering while the current prefix's long tail ends.
+            # This is execution-only: exact-prefix looks and cap semantics stay.
+            self.settings = dataclasses.replace(self.settings, prewarm=False, steal_block_tasks=1)
         return super().run(ticket)
 
     def _solo_run_round(self, ticket):
