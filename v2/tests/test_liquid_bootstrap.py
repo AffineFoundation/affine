@@ -5,6 +5,8 @@ import dataclasses
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from sn120_v2.liquid.bootstrap import bootstrap, parse_gpu_count, runner_plan
 
 
@@ -151,6 +153,33 @@ def test_run_once_reuses_runner_and_cleanup(tmp_path, build, monkeypatch):
     worker.run_once(root, "local-pod:0", lease_id, processor=worker.process_job)
     messages = transport.read("local-pod:0")
     assert any(row.get("kind") == "record" for row in messages)
+
+
+def test_worker_preserves_traceback_outside_lease_cleanup(tmp_path, build, monkeypatch):
+    from sn120_v2.liquid import worker
+    from sn120_v2.liquid.coordinator import LocalWorkerTransport
+    from test_liquid_runner import make_job
+
+    batch = tmp_path / "batch.json"
+    batch.write_bytes(b"synthetic")
+    job = make_job(build, batch)
+    root = tmp_path / "root"
+    inbox = root / "local-pod:0/inbox"
+    inbox.mkdir(parents=True)
+    localized = dataclasses.replace(job, batch_path=str(inbox / "lease-1-batch.json"))
+    (inbox / "lease-1-batch.json").write_bytes(batch.read_bytes())
+    monkeypatch.setattr(worker, "reap_after_exit", lambda work, gpu: None)
+    monkeypatch.setattr(worker, "reap_gpu", lambda gpu: None)
+
+    def fail(job, work, **kwargs):
+        raise AttributeError("synthetic diagnostic")
+
+    with pytest.raises(AttributeError, match="synthetic diagnostic"):
+        worker.process_one(localized, root / "local-pod:0/work", LocalWorkerTransport(root),
+                           "local-pod:0", "lease-1", processor=fail)
+    trace = root / "local-pod:0/work/lease-1-runner-traceback.log"
+    assert "AttributeError: synthetic diagnostic" in trace.read_text()
+    assert 'File "' in trace.read_text()
 
 
 def test_nvidia_smi_rows_exclude_mig_children():

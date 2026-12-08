@@ -10,7 +10,7 @@ import pytest
 
 from sn120_v2.canonical import canonical_json, digest, sha256_hex
 from sn120_v2.irt import IRTSampler
-from sn120_v2.liquid.pooled import PoolIdentity, PoolSnapshot
+from sn120_v2.liquid.pooled import PoolIdentity, PoolSnapshot, pooled_score_tasks
 from sn120_v2.liquid.runner import (BankSoloWorker, LiquidRunner, LiquidSoloRunner, PooledSoloScheduler,
                                     PodKingPool, contract_for, draw_for_job, failure_record, king_bank)
 from sn120_v2.liquid.pooled import reorder_draw
@@ -54,6 +54,161 @@ def test_pooled_record_has_no_fabricated_null_or_cap_pass(build, tmp_path):
     assert record.null_outcomes == ()
     assert record.cap_hit["passed"] and record.cap_hit["null_rate"] == 0.0
 
+
+def test_pooled_local_only_first_look_continue_and_drop(build, tmp_path, monkeypatch):
+    """Drive the real solo lifecycle through a local-only, 500-task first look."""
+    from sn120_v2.errors import InfraError
+
+    monkeypatch.setattr(runner_module.SoloRunner, "_close_resources", lambda self: None)
+    first_scores = []
+    scored = pooled_score_tasks
+
+    def observed_score(task_ids, *args, **kwargs):
+        result = scored(task_ids, *args, **kwargs)
+        if len(task_ids) == 500:
+            first_scores.append((outcome, result))
+        return result
+
+    monkeypatch.setattr(runner_module, "pooled_score_tasks", observed_score)
+    for outcome in ("continue", "drop"):
+        ticket = build.ticket(n_entries=1, n_tasks=2000, params=build.params(
+            n_tasks=2000, n_gpus=1, looks=(0.25, 0.5, 1.0), eval_chunk_tasks=500,
+            min_scored_tasks=500, null_samples_per_task=2, crown_gate="field_median", anchor_n=0))
+        batch_path = tmp_path / f"batch-{outcome}.json"
+        batch_path.write_bytes(b"synthetic")
+        job = dataclasses.replace(make_job(build, batch_path), decision=DecisionSettings(preset="pooled"),
+                                  king_mode="own", task_schedule=ticket.draw.task_ids,
+                                  pod_id="pod-a", vllm_version="v", king_pool_estimator="cluster")
+        artifact = build.artifact(ticket.head, ticket.entries[0], ticket.params)
+        identity = PoolIdentity("a" * 64, "b" * 64, "v", "image", "c" * 64)
+        pool = PodKingPool(job, tmp_path / outcome, identity, exchange=None)
+
+        class Evaluator:
+            http = None
+            _solo_servers = {0: SimpleNamespace(alive=lambda: True)}
+
+            def _serve_one(self, head, params, table, gpu, model=NULL_MODEL, base_dir=None):
+                return "synthetic"
+
+            def solo_worker(self, ticket, trained, deadline, gpu):
+                class Worker:
+                    def run(self, **callbacks):
+                        for index in range(500):
+                            code = "P" if outcome == "continue" or index % 2 else "F"
+                            pool.append([pool.row(ticket.draw.task_ids[index], sample, code, 10)
+                                         for sample in range(ticket.params.null_samples)])
+                            for sample in range(ticket.params.null_samples):
+                                callbacks["result"](NULL_MODEL, sample, index, "P")
+                        limit = 2000 if outcome == "continue" else 500
+                        for index in range(limit):
+                            callbacks["result"](artifact.lora_hash, 0, index,
+                                                "P" if outcome == "continue" else "F")
+                        if outcome == "drop":
+                            assert runner.evaluator._solo_scheduler.stop_decision is not None
+                            raise InfraError("liquid pooled futility stop")
+                        while (claim := callbacks["steal"](gpu, artifact.lora_hash, artifact.lora_hash)) is not None:
+                            model, start, stop = claim
+                            for index in range(start, stop):
+                                if model == NULL_MODEL:
+                                    pool.append([pool.row(ticket.draw.task_ids[index], sample, "P", 10)
+                                                 for sample in range(ticket.params.null_samples)])
+                                    for sample in range(ticket.params.null_samples):
+                                        callbacks["result"](model, sample, index, "P")
+                                else:
+                                    callbacks["result"](model, 0, index, "P")
+                return Worker()
+
+            def clients_for(self, params):
+                return 1
+
+            def close(self):
+                pass
+
+            def build_merged(self, *args):
+                return SimpleNamespace(path=tmp_path, base_hash="d" * 64, kernel="")
+
+        class Trainer:
+            def train(self, request):
+                return artifact
+
+            def close(self):
+                pass
+
+        runner = LiquidSoloRunner(Trainer(), Evaluator(), lambda: 1000, build.image)
+        runner._liquid_job, runner._liquid_bank, runner._liquid_pool = job, None, pool
+        try:
+            runner.run(ticket)
+        except InfraError as exc:
+            assert outcome == "drop" and str(exc) == "liquid pooled futility stop"
+            assert runner.evaluator._solo_scheduler.stop_decision.n == 500
+        else:
+            assert outcome == "continue"
+        scheduler = runner.evaluator._solo_scheduler
+        assert isinstance(scheduler, PooledSoloScheduler)
+        assert scheduler.pool_score is not None
+        assert scheduler.pool_score.n == (2000 if outcome == "continue" else 500)
+    assert [score.n for _, score in first_scores] == [500, 500]
+    assert first_scores[1][1].delta < 0 and first_scores[1][1].se > 0
+
+
+def test_pooled_local_only_drop_builds_early_record(build, tmp_path, monkeypatch):
+    """A local king cannot require network K/two-pod coverage at the final look."""
+    from sn120_v2.errors import InfraError
+    from sn120_v2.liquid.pooled import PoolSample
+
+    ticket = build.ticket(n_entries=1, n_tasks=2000, params=build.params(
+        n_tasks=2000, n_gpus=1, looks=(0.25, 1.0), eval_chunk_tasks=500,
+        min_scored_tasks=500, null_samples_per_task=2, crown_gate="field_median"))
+    batch_path = tmp_path / "batch.json"
+    batch_path.write_bytes(b"synthetic")
+    job = dataclasses.replace(make_job(build, batch_path), decision=DecisionSettings(preset="pooled"),
+                              king_mode="own", task_schedule=ticket.draw.task_ids,
+                              pod_id="pod-a", vllm_version="v", king_pool_estimator="bernoulli")
+    # The early-record regression uses the opt-in diagnostic estimator; the
+    # full lifecycle above exercises the default production cluster estimator.
+    identity = PoolIdentity("a" * 64, "b" * 64, "v", "image", "c" * 64)
+    pool = PodKingPool(job, tmp_path, identity, exchange=None)
+    pool.append([PoolSample(task, sample, 1.0, 10, False, identity.head_hash,
+                            identity.sampling_params_digest, identity.vllm_version,
+                            identity.image_digest, "pod-a", job.runner_id,
+                            identity.weights_sha256)
+                 for task in ticket.draw.task_ids for sample in range(2)])
+    runner = LiquidRunner.__new__(LiquidRunner)
+    runner.job, runner.ticket, runner.contract = job, ticket, contract_for(job)
+    runner.params, runner.draw, runner.notes = ticket.params, ticket.draw, []
+    runner.smoke_overrides = {}
+    runner.gpu_name = "synthetic"
+    runner.pool = pool
+    runner.clock = lambda: 1000
+    runner.work = tmp_path
+    runner.prepare = lambda: ("image", "code")
+    runner.local = ticket.params
+    scheduler = PooledSoloScheduler(SimpleNamespace(settings=SimpleNamespace(poll_s=0.01),
+                                                   evaluator=SimpleNamespace(http=None)),
+                                    ticket, 1000, job=job, pool_store=pool)
+    scheduler.add_lora(0, SimpleNamespace(lora_hash="candidate"),
+                       tested=SimpleNamespace(path=tmp_path))
+    scheduler.null[:] = ["P" * 2000] * 2
+    scheduler.scored[0][:] = ["F" * 2000]
+    scheduler.judge(0, 0)
+    runner.built = SimpleNamespace(evaluator=SimpleNamespace(_solo_scheduler=scheduler),
+                                   trainer=SimpleNamespace())
+
+    class Solo:
+        def __init__(self, trainer, evaluator, clock, image):
+            pass
+
+        def run(self, ticket):
+            raise InfraError("liquid pooled futility stop")
+
+    original = runner_module.LiquidSoloRunner
+    runner_module.LiquidSoloRunner = Solo
+    try:
+        record = runner.run()
+    finally:
+        runner_module.LiquidSoloRunner = original
+    assert record.status == "no_decision" and record.n == 500
+    assert record.king_pool_n_king == (2,) * 500
 
 def test_pooled_final_waits_for_k_two_pod_coverage(build, tmp_path):
     from sn120_v2.errors import InfraError

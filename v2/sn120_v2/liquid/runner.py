@@ -14,6 +14,7 @@ import json
 import os
 import sys
 import time
+import traceback
 from pathlib import Path
 from typing import Callable, Mapping
 
@@ -44,6 +45,14 @@ from .pooled import (PoolIdentity, PoolSample, PoolSnapshot, append_rows, covere
                      pooled_score_tasks, read_snapshot, reorder_draw, row_key, sampling_params_digest)
 
 RECORD = "record.json"
+TRACE = "runner-traceback.log"
+
+
+def preserve_traceback(work: Path) -> Path:
+    """Write code-location diagnostics outside the lease's disposable directory."""
+    destination = work.parent / f"{work.name}-{TRACE}"
+    destination.write_text(traceback.format_exc(), encoding="utf-8")
+    return destination
 
 
 def shared_cache(job: Job) -> tuple[Path, Path] | tuple[None, None]:
@@ -283,7 +292,11 @@ class PooledSoloScheduler(LiquidSoloScheduler):
                 return
             self.judged.add((pos, stop))
         snapshot = self.pool_store.refresh()
-        king = self.pool_store.eligible(snapshot)
+        local_rows = [row for row in getattr(self.pool_store, "rows", {}).values()
+                      if row.runner_id == self.job.runner_id and row.source == "local"]
+        king = self.pool_store.eligible(PoolSnapshot(snapshot.head_hash,
+                                                     (*snapshot.rows, *local_rows),
+                                                     snapshot.metadata, snapshot.excluded_pods))
         local = [row for row in king if row.runner_id == self.job.runner_id and row.source == "local"]
         if self.job.pod_id in snapshot.excluded_pods:
             self.pool_rerun = True
@@ -303,18 +316,23 @@ class PooledSoloScheduler(LiquidSoloScheduler):
         self.pool_n_king = self.pool_score.n_king
         self.pool_excluded = snapshot.excluded_pods
         if stop == self.n:
-            # A final decision needs K independent rows on every gated task.
-            # Missing rows remain claimable until the existing round deadline.
+            # Local-only scoring needs this seat's own complete samples, never
+            # a fabricated K/two-pod requirement. Network mode uses the shared
+            # K/two-pod pool. Missing samples remain claimable until deadline.
             if not self.pool_rerun:
-                covered = covered_tasks(king, target=self.job.king_pool_target,
-                                        min_pods=self.job.king_pool_min_pods)
+                target, min_pods = (self.job.king_pool_target, self.job.king_pool_min_pods) if self.job.king_mode == "pooled" else (self.null_samples, 1)
+                covered = covered_tasks(king, target=target, min_pods=min_pods)
                 if any(task not in covered for task in prefix.task_ids):
                     with self.changed:
                         self.judged.discard((pos, stop))
                         self.remaining[NULL_MODEL] = 0
                         self.next_result[NULL_MODEL, 0] = 0
                         self.changed.notify_all()
-            return
+                    return
+            # A complete local-only prefix still reaches the normal futility
+            # rule. Only incomplete final coverage waits for another claim.
+            if stop == self.n:
+                return
         # A pooled drop needs a complete king for every gated task in this
         # prefix. Missing samples wait for another chunk, not a zero-task look.
         if self.pool_score.n == len(prefix.task_ids) and all(task in king_by_task for task in prefix.task_ids):
@@ -838,6 +856,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"error": "infra", "reason": type(exc).__name__}))
             return code
         record = failure_record(job, f"infrastructure: {type(exc).__name__}", "infra")
+        preserve_traceback(work)
     elapsed = time.monotonic() - started
     record = dataclasses.replace(record, wall_s=elapsed, gpu_hours=elapsed / 3600, gpu_name=gpu_name())
     destination = work / RECORD

@@ -16,6 +16,7 @@ import subprocess
 import threading
 import sys
 import time
+import traceback
 from pathlib import Path
 
 from ..canonical import canonical_json, file_sha256, sha256_hex
@@ -230,6 +231,10 @@ def process_one(job: Job, work: Path, transport: LocalWorkerTransport, worker_na
     runner_processor = (lambda received, directory: processor(received, directory, pool_exchange=exchange))
     try:
         record = runner_processor(job, lease_work) if job.decision.preset == "pooled" else processor(job, lease_work)
+    except Exception:
+        # Python frames and source locations only: no task, gold or batch data.
+        (work / f"{lease_id}-runner-traceback.log").write_text(traceback.format_exc(), encoding="utf-8")
+        raise
     finally:
         reap_after_exit(lease_work, physical)
     rows = []
