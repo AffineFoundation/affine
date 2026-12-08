@@ -93,7 +93,7 @@ def bootstrap(tmp_path, build, registrations=3):
     manifest = HeadManifest(head, base_files, master_files, {})
     journal.append(GENESIS, {"genesis": dataclasses.replace(build.genesis_spec(), base_hash=head.base_hash,
                            base_fp32_master_digest=head.base_fp32_master_digest).to_dict(), "manifest": manifest.to_dict()}, 100)
-    params = build.params(batch_cap=6, max_infra_attempts=3)
+    params = build.params(batch_cap=6, max_infra_attempts=3, null_prune_from_round="r000001")
     journal.append(PARAMS_SET, {"params": params.to_dict()}, 100)
     regs = [build.reg(uid, uid) for uid in range(1, registrations + 1)]
     journal.append(REGISTRATIONS_SYNCED, {"removed": [], "rehotkeyed": [], "added": [reg.to_dict() for reg in regs]}, 101)
@@ -129,7 +129,18 @@ def test_gate_crown_confirmation_head_requeue_pool_salt_and_restart(tmp_path, bu
     assert lease["task_start"] == 1 and lease["task_stop"] == 2000
     assert control.settle_gate(seat_id, lease_id=lease["lease_id"], outcome="candidate", n=2000,
                                z=1.6, se=0.1, lora_hash=artifact.lora_hash, merged_weights_sha256=merged)
-    # Candidate leases take priority and the confirming node is different.
+    # Candidate leases take priority and confirmation must use another node.
+    with pytest.raises(ConfigError, match="different node"):
+        control.lease_next("pod-a:1", prepared=prepared)
+    assert control.state.liquid_confirmation is None
+    record = control.journal.records[-1]
+    from sn120_v2.journal import JournalRecord
+    from sn120_v2.state import CONFIRMATION_OPENED
+    same_node = {"confirmation_id": "c-" + seat_id, "seat_id": seat_id,
+                 "worker_id": "pod-a:1", "different_node_required": False,
+                 "expected_duration_s": 3600.0, "prepared_digest": prepared.digest()}
+    with pytest.raises(JournalCorrupt, match="different node"):
+        replay([*control.journal.records, JournalRecord(record.seq + 1, record.fence, 300, CONFIRMATION_OPENED, same_node, record.checksum)])
     confirmation = control.lease_next("pod-b:0")
     assert confirmation["role"] == "confirmation" and confirmation["task_start"] == 2001
     assert control.state.liquid_confirmation is not None
@@ -139,7 +150,7 @@ def test_gate_crown_confirmation_head_requeue_pool_salt_and_restart(tmp_path, bu
     seat = control.state.liquid_seats[seat_id]
     new_head = prepared.manifest.head
     assert control.resolve_confirmation(confirmation["confirmation_id"], passed=True, z=0.6, n=2000)
-    assert control.state.kings[-1].round_id == seat_id
+    assert control.state.kings[-1].round_id == "r000001"
     assert control.state.liquid_salts[-1]["salt"] == (bytes([0]) * 32).hex()
     assert control.state.liquid_salts[-1]["head_version_id"] == old_head.version_id
     assert all(row["head_version_id"] == new_head.version_id for row in control.state.liquid_seats.values()
@@ -148,7 +159,7 @@ def test_gate_crown_confirmation_head_requeue_pool_salt_and_restart(tmp_path, bu
     resumed = NetworkCoordinator(Journal(path, "restart", 300), random_bytes=lambda n: b"z" * n)
     assert resumed.state.kings == control.state.kings
     assert resumed.salt() == (bytes([1]) * 32).hex()
-    assert weights_dry_run(tmp_path)["kings"][-1]["round_id"] == seat_id
+    assert weights_dry_run(tmp_path)["kings"][-1]["round_id"] == "r000001"
     rebinding = [record for record in read_journal(path) if record.kind == "seat_requeued"]
     assert len(rebinding) == 2
     assert all(record.data["reason"] == "confirmed_new_head" for record in rebinding)
@@ -186,48 +197,69 @@ def test_lease_expiry_and_stale_results_are_fenced(tmp_path, build, monkeypatch)
 
 
 def test_many_non_crown_seats_preserve_payees_and_null_history(tmp_path, build):
-    path, control = open_control(tmp_path, build, registrations=6)
-    seat_id = next(iter(control.state.liquid_seats))
-    entry = build.entry(0, uid=1)
+    # Model inherited, already-closed production journal history. The writer
+    # reads these exact canonical records before and after liquid losses.
+    path, journal, state = bootstrap(tmp_path, build, registrations=0)
+    from sn120_v2.state import ROUND_CLOSED, ROUND_OPENED, RoundRecord
+    inherited_nulls = tuple(f"r{number:06d}" for number in range(1, 281))
+    for number in range(1, 281):
+        round_id = f"r{number:06d}"
+        record = RoundRecord(round_id, state.head.version_id, state.params.params_hash,
+                             state.params.recipe.recipe_id, "a" * 64, "snapshot", 0, number, ())
+        journal.append(ROUND_OPENED, {"round": record.to_dict()}, number)
+        journal.append(ROUND_CLOSED, {"round_id": round_id, "outcome": "null",
+            "served": [], "front": [], "attempted": [], "held": [], "released": []}, number)
+    state = load(path)
+    assert state.null_rounds == list(inherited_nulls)
+    # A real liquid crown gives the inherited payee a canonical r000281 row.
+    control = NetworkCoordinator(journal, random_bytes=lambda n: b"\x5a" * n)
+    from sn120_v2.types import Entry
+    entries = [Entry(0, reg, build.batch(reg)) for reg in (
+        build.reg(685, 685), *(build.reg(uid, uid) for uid in range(1, 7)))]
+    journal.append(REGISTRATIONS_SYNCED, {"removed": [], "rehotkeyed": [],
+        "added": [entry.reg.to_dict() for entry in entries]}, 280)
+    # Crown UID 685 before opening the ordinary non-crown seats.
+    entry = entries[0]
+    seat_id = control.open_seat(entry, block_hash="a" * 64)
     publisher, prepare = offline_artifacts(control.state, build, [entry])
     control.artifacts = publisher
-    artifact, _, merged, prepared = prepare(
-        seat_id, build.artifact(control.state.head, entry, control.state.params))
-    lease = control.lease_next("pod-a:0")
+    artifact = build.artifact(control.state.head, entry, control.state.params)
+    artifact, entry, merged, prepared = prepare(seat_id, artifact)
+    lease = control.lease_next("trainer:0")
+    assert lease["seat_id"] == seat_id and lease["role"] == "gate"
     control.settle_gate(seat_id, lease_id=lease["lease_id"], outcome="candidate", n=2000,
                         z=1.7, se=0.1, lora_hash=artifact.lora_hash, merged_weights_sha256=merged)
-    control.lease_next("pod-b:0")
+    control.lease_next("confirmer:0")
     control.resolve_confirmation("c-" + seat_id, passed=True, z=0.6, n=2000)
-    # A liquid king remains paid throughout arbitrarily many later non-crown
-    # settlements; liquid never synthesizes nulls or prunes it by time.
-    original = control.state.kings[-1]
-    before = list(control.state.null_rounds)
-    before_round_seq = control.state.round_seq
-    chain = FakeChain({0: control.state.genesis.validator_hotkey, original.uid: original.hotkey},
-                      control.state.genesis.validator_hotkey)
-    reader = Reader(chain, 120)
-    first = weights_dry_run(tmp_path, client=chain, reader=reader)
-    assert first["paid_kings"] == [original.uid] and first["weights"] == {original.uid: 1.0}
-    losses = 0
-    while True:
-        queued = [row["seat_id"] for row in control.state.liquid_seats.values() if row["status"] == "queued"]
-        if not queued:
-            break
-        current = queued[0]
-        lease = control.lease_next(f"pod-{losses}:0")
-        assert lease["seat_id"] == current
-        control.settle_gate(current, lease_id=lease["lease_id"], outcome="loss", n=2000, z=-1)
-        losses += 1
-    assert losses == 5
-    assert control.state.null_rounds == before and control.state.round_seq == before_round_seq
+    assert control.state.kings[-1].uid == 685 and control.state.kings[-1].round_id == "r000281"
+    chain = FakeChain({0: state.genesis.validator_hotkey, 685: "hk685"}, state.genesis.validator_hotkey, block=2000)
+    from sn120_v2.types import ChainSnapshot
+    snapshot = ChainSnapshot(120, chain.block, chain.now,
+        tuple(build.reg(uid, uid) for uid in (0, 685)))
+    reader = type("OfflineReader", (), {"snapshot": lambda self: snapshot})()
+    from sn120_v2.weights_writer import dry_run as production_writer_dry_run, read_view
+    first = production_writer_dry_run(lambda: read_view(tmp_path), chain, reader, control.state.params)
+    assert first["paid_kings"] == [685] and first["weights"] == {685: 1.0}
+    assert read_view(tmp_path).null_rounds == inherited_nulls
+    inherited_round_seq = control.state.round_seq
+    for number, entry in enumerate(entries[1:], 1):
+        control.open_seat(entry, block_hash="b" * 64)
+        lease = control.lease_next(f"pod-{number}:0")
+        seat_id = lease["seat_id"]
+        control.settle_gate(seat_id, lease_id=lease["lease_id"], outcome="loss", n=2000, z=-1)
+    assert control.state.null_rounds == list(inherited_nulls)
+    assert control.state.round_seq == inherited_round_seq
     assert not any(record.kind == "accounting_round_closed" for record in control.journal.records)
-    after = weights_dry_run(tmp_path, client=chain, reader=reader)
-    assert after["paid_kings"] == first["paid_kings"] and after["weights"] == first["weights"]
-    assert weights_dry_run(tmp_path)["null_rounds"] == before and after["pruned_by_null"] == 0
+    after = production_writer_dry_run(lambda: read_view(tmp_path), chain, reader, control.state.params)
+    assert after["paid_kings"] == first["paid_kings"] == [685]
+    assert after["weights"] == first["weights"] == {685: 1.0}
+    assert read_view(tmp_path).null_rounds == inherited_nulls
+    assert after["pruned_by_null"] == first["pruned_by_null"]
     assert chain.submissions == 0
     replayed = load(path)
-    assert replayed.null_rounds == before and replayed.kings == control.state.kings
-    assert weights_dry_run(tmp_path)["null_rounds"] == before
+    assert replayed.null_rounds == list(inherited_nulls)
+    assert replayed.kings == control.state.kings
+    assert weights_dry_run(tmp_path)["null_rounds"] == list(inherited_nulls)
 
 
 def test_cutover_check_requires_closed_round_and_pending_crown(tmp_path, build):
@@ -313,7 +345,7 @@ def test_publication_crash_recovers_intent_and_commits_exact_head(tmp_path, buil
     resumed = NetworkCoordinator(Journal(path, "restart", 300), random_bytes=lambda n: b"n" * n,
                                  artifacts=control.artifacts)
     assert resumed.state.head == prepared.manifest.head
-    assert resumed.state.kings[-1].round_id == prepared.seat_id
+    assert resumed.state.kings[-1].round_id == "r000001"
     assert resumed.state.liquid_confirmations[-1]["reason"] == "publication_recovery"
     assert not (tmp_path / "liquid-publication.json").exists()
     assert control.artifacts.load(prepared.seat_id) is None
@@ -350,7 +382,7 @@ def test_recovery_resumes_each_partially_committed_crown_step(tmp_path, build, m
     resumed = NetworkCoordinator(Journal(path, "restart", 300), random_bytes=lambda n: b"r" * n,
                                  artifacts=control.artifacts)
     assert resumed.state.head == prepared.manifest.head
-    assert resumed.state.kings[-1].round_id == prepared.seat_id
+    assert resumed.state.kings[-1].round_id == "r000001"
     assert len([row for row in resumed.state.liquid_confirmations
                 if row["confirmation_id"] == "c-" + prepared.seat_id]) == 1
     assert len(resumed.state.liquid_salts) == 1

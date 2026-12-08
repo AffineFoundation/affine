@@ -30,6 +30,19 @@ from ..state import (CONFIRMATION_OPENED, CONFIRMATION_REQUEUED,
                      SEAT_LEASED, SEAT_OPENED, SEAT_REQUEUED, SEAT_SETTLED, State, replay)
 from ..types import HeadManifest, King
 from ..weights_writer import read_view
+
+
+def liquid_round_id(state: State) -> str:
+    """A canonical payout-compatible crown ID; never a synthetic null round."""
+    number = max([state.round_seq, *(int(king.round_id[1:]) for king in state.kings
+                                    if len(king.round_id) == 7 and king.round_id.startswith("r")
+                                    and king.round_id[1:].isdecimal())] or [0])
+    candidate = f"r{number + 1:06d}"
+    if len(candidate) != 7:
+        raise ConfigError("liquid crown round id exceeds the production rNNNNNN format")
+    return candidate
+
+
 from .artifacts import CandidatePublisher, PreparedCandidate
 from .pooled import schedule_seed
 
@@ -315,6 +328,10 @@ class NetworkCoordinator:
             seat = candidates[0]
             previous_node = seat.get("worker_id", "").split(":", 1)[0]
             current_node = worker_id.split(":", 1)[0]
+            if current_node == previous_node:
+                # A different node is mandatory, not merely preferred. Pod
+                # tier never changes identity, artifact or evidence checks.
+                raise ConfigError("liquid confirmation requires a different node than its trainer")
             confirmation_id = f"c-{seat['seat_id']}"
             if prepared is None:
                 if self.artifacts is None:
@@ -326,7 +343,7 @@ class NetworkCoordinator:
                 prepared = self.artifacts.recover(prepared)
             self._validate_prepared(seat, prepared)
             self._append(CONFIRMATION_OPENED, {"confirmation_id": confirmation_id, "seat_id": seat["seat_id"],
-                "worker_id": worker_id, "different_node_required": True if current_node != previous_node else False,
+                "worker_id": worker_id, "different_node_required": True,
                 "expected_duration_s": expected_duration_s, "prepared_digest": prepared.digest()})
             return dict(self.state.liquid_confirmation, role="confirmation", task_start=2001, task_stop=4000,
                     merged_weights_sha256=seat["outcome"]["merged_weights_sha256"])
@@ -431,7 +448,7 @@ class NetworkCoordinator:
             raise ContractError("liquid publication recovery changed the folded head")
         if seat["status"] != "crowned":
             new_salt = self._stage_next_salt(manifest.head.version_id)
-            king = King(seat["uid"], seat["hotkey"], seat["seat_id"], manifest.head.version_id, self.at,
+            king = King(seat["uid"], seat["hotkey"], liquid_round_id(self.state), manifest.head.version_id, self.at,
                         seat["outcome"]["z"] if gate_z is None else gate_z)
             self._append(HEAD_APPLIED, {"liquid_seat_id": seat["seat_id"],
                 "manifest": prepared.stacked_manifest.to_dict(), "folded_manifest": manifest.to_dict(),

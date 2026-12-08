@@ -588,14 +588,17 @@ def _head_applied(state: State, data: dict, at: int) -> None:
         _need(head.parent_version_id == state.heads[-2].version_id and head.folded,
               "a confirmed liquid head is a CPU-verified fold of the candidate")
         king = King.from_dict(data["king"])
-        _need((king.uid, king.hotkey, king.head_version_id, king.round_id) ==
-              (seat["uid"], seat["hotkey"], head.version_id, seat_id),
+        _need((king.uid, king.hotkey, king.head_version_id) ==
+              (seat["uid"], seat["hotkey"], head.version_id),
               "a liquid king does not match its confirmed seat")
+        _need(len(king.round_id) == 7 and king.round_id.startswith("r") and king.round_id[1:].isdecimal(),
+              "a liquid crown needs a canonical production round id")
         _need(data["batch_sha256"] == seat["batch_sha256"] and data["lora_hash"] == seat["outcome"]["lora_hash"],
               "a liquid head does not match its candidate artifacts")
         _need(head.base_hash == seat["outcome"]["merged_weights_sha256"],
               "a liquid head does not match the gate's verified merged weights")
         seat.update(status="crowned", head_version_id=head.version_id,
+                    king_round_id=king.round_id,
                     confirmation_king_samples=list(data.get("king_samples", [])))
         state.liquid_pool_epochs.append({"old_head_version_id": parent.version_id, "head_version_id": head.version_id,
                                          "reset_at": at, "winner_round_id": seat_id, "winner_z": king.z,
@@ -971,8 +974,9 @@ def _confirmation_opened(state: State, data: dict, at: int) -> None:
     _need(seat is not None and seat["status"] == "candidate", "confirmation needs a candidate")
     _need(state.queue.get((seat["uid"], seat["registration_block"])) is not None, "a confirming liquid seat left the production queue")
     _need(seat["head_version_id"] == state.head.version_id, "confirmation opened on another head")
-    _need(data["worker_id"].split(":", 1)[0] != seat.get("worker_id", "").split(":", 1)[0] or not data.get("different_node_required", True),
-          "liquid confirmation did not prefer a different node")
+    _need(data.get("different_node_required") is True
+          and data["worker_id"].split(":", 1)[0] != seat.get("worker_id", "").split(":", 1)[0],
+          "liquid confirmation requires a different node than its trainer")
     active = {"confirmation_id": str(data["confirmation_id"]), "seat_id": seat["seat_id"],
               "head_version_id": seat["head_version_id"], "worker_id": str(data["worker_id"]), "opened_at": at,
               "expected_duration_s": float(data.get("expected_duration_s", 3600.0)),

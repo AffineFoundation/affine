@@ -49,7 +49,7 @@ def _number(row: Mapping[str, Any], field: str) -> int | float:
 
 def _crown(state: State, seat: Mapping[str, Any]) -> tuple[Any, str]:
     seat_id = _text(seat, "seat_id")
-    found = [king for king in state.kings if king.round_id == seat_id]
+    found = [king for king in state.kings if king.round_id == seat.get("king_round_id", seat_id)]
     if len(found) != 1:
         raise VerifyError("a crowned liquid seat needs exactly one canonical king")
     king = found[0]
@@ -156,7 +156,8 @@ def round_view(state: State, seat_id: str) -> dict[str, Any] | None:
 
     Unlike production ``round_report``, this report deliberately has no task
     draw, answers, gold, judge strings, per-task outcomes or training details.
-    Its seat ID is the canonical king's round ID when crowned.
+    Its round ID remains the seat ID; the canonical king's payout round ID is
+    deliberately separate from artifact and head lineage.
     """
     seat = state.liquid_seats.get(seat_id)
     if seat is None:

@@ -62,16 +62,19 @@ finite Monte Carlo result proves zero false futility.
 
 ## Confirmation, head and queue
 
-A candidate immediately obtains one confirmation lease, preferably on another
-node. One confirmation is in flight per head; later candidates wait by z. The
+A candidate immediately obtains one confirmation lease on a different node
+than its trainer. One confirmation is in flight per head; later candidates
+wait by z. The
 coordinator pulls the candidate LoRA, deterministically remerges on CPU as
 `fp32 master + LoRA -> round_bf16`, and requires the runner-reported served
 hash. Only the verified merged bytes go to the confirming runner. Fresh tasks
 `2001..4000` require `z>0.5`; the same futility rule may end a loss.
 
 A pass uses production fold/publication and appends direct `head_applied` with
-king `(uid, hotkey, batch, LoRA hash)` metadata, without `pending_king`. It
-journals both the stacked LoRA parent and folded head, and requires the fold's
+king `(uid, hotkey, batch, LoRA hash)` metadata, without `pending_king`. Its
+payout ID is the next canonical `rNNNNNN` after inherited production rounds;
+the separate seat ID remains the artifact, LoRA and public-lineage identifier.
+It journals both the stacked LoRA parent and folded head, and requires the fold's
 base hash to equal the served merged hash. A private durable pass intent fixes
 the result before public writes; journal-guided recovery finishes publication,
 head application, reveal, rebinding and finalization without double-crowning.
@@ -92,12 +95,15 @@ Only the coordinator accesses R2; pods receive batch bytes over SSH.
 
 Liquid has no accounting windows and never emits `accounting_round_closed`.
 It creates no synthetic null rounds, and no liquid seat, time interval or
-null-window rule prunes a king. Any number of losses, invalid outcomes,
-duplicates, infrastructure retries or failed confirmations leaves the paid set
-unchanged. A paid king leaves the payee set only when a later crown replaces
-it under the production payout rule. The existing sole hourly best-assessment
-writer, transaction cursor, six-hour contribution half-life, UID mapping and
-last valid assessment are preserved. No new null rounds reach the writer.
+null-window rule prunes a king. Inherited production history is frozen and
+read unchanged by the exact production writer: existing nulls are never
+filtered or reinterpreted, so previously pruned kings cannot reappear.
+Any number of losses, invalid outcomes, duplicates, infrastructure retries or
+failed confirmations leaves the paid set unchanged. A paid king leaves the
+payee set only when a later crown replaces it under the production crown and
+`kings_window` rule. The existing sole hourly best-assessment writer,
+transaction cursor, six-hour contribution half-life, UID mapping and last
+valid assessment are preserved. No new null rounds reach the writer.
 
 ## Operation and safety
 
@@ -111,7 +117,10 @@ rejected as corrupt if encountered, never emitted. The current `run` command is
 an initializer/lock smoke: its SSH worker, admission, pool and fleet loops are
 not complete, so it must not yet replace the production learner.
 
-Whole 8x B300 nodes are leased spot first, then secure. The fleet manager is a
+Whole 8x B300 nodes for every gate and confirmation runner are leased spot
+first, with secure only as an availability fallback. Both tiers are untrusted;
+tier never relaxes different-node confirmation, AV-built merged weights,
+three-SE pod drift exclusion, dedup or copy guards. The fleet manager is a
 separate process on the box where the Lium CLI is authenticated, not on AV; it
 communicates with AV over the production SSH `FileTransport`. The box-side
 process and its coordinator transport adapter remain under implementation.

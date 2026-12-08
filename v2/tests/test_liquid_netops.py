@@ -16,6 +16,7 @@ from sn120_v2.liquid.netops import (
     FleetConfig,
     FleetManager,
     ProductionFleet,
+    TIER_PREFERENCE,
     node_target,
 )
 from sn120_v2.liquid.orchestrator import Node
@@ -100,6 +101,7 @@ def test_documented_defaults_and_disabled_execute_gates(tmp_path):
 
 
 def test_spot_then_secure_and_exact_notice_schema(tmp_path):
+    assert TIER_PREFERENCE == ("spot", "secure")
     provider = Provider([node("secure", 16, secure=True), node("spot", 8)])
     fleet = FleetManager(tmp_path / "state", config=FleetConfig(enabled=True), provider=provider, clock=lambda: T0,
                          rental_path=tmp_path / "rentals.jsonl", devops_path=tmp_path / "devops.jsonl")
@@ -117,8 +119,12 @@ def test_spot_then_secure_and_exact_notice_schema(tmp_path):
     provider._nodes = [node("secure", 16, secure=True)]
     second = FleetManager(tmp_path / "second", config=FleetConfig(enabled=True), provider=provider, clock=lambda: T0,
                           rental_path=tmp_path / "second-rentals", devops_path=tmp_path / "second-devops")
-    second.run(8, execute=True)
-    assert json.loads((tmp_path / "second-rentals").read_text())["tier"] == "secure"
+    # The same whole-node policy supplies every role, including confirmations;
+    # secure is used only when this listing has no spot capacity.
+    second.run(16, execute=True)
+    rows = read_jsonl(tmp_path / "second-rentals")
+    assert [row["tier"] for row in rows] == ["secure"]
+    assert rows[0]["purpose"] == "liquid-seat"
 
 
 def test_budget_cap_is_inclusive_never_exceeded(tmp_path):

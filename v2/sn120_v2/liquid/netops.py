@@ -25,6 +25,9 @@ DEFAULT_RENTAL_PATH = Path("/workspace/sn120-pooled-rollout/rentals.jsonl")
 DEFAULT_DEVOPS_PATH = Path("/var/tmp/sn120rt/runner/devops_events.jsonl")
 DEFAULT_ALERT_DIR = Path("/home/const/sn120-liquid/alerts")
 NOTICE_FIELDS = ("ts_utc", "event", "pod_id", "huid", "node", "tier", "usd_per_hour", "purpose")
+# Capacity, not trust: every gate and confirmation uses this same policy.
+# Secure is considered only after the spot listing offers no usable capacity.
+TIER_PREFERENCE = ("spot", "secure")
 ALERT_KINDS = frozenset(("no_live_runner", "queue_stalled", "rental_failures", "seat_stuck", "coordinator_heartbeat"))
 
 
@@ -129,8 +132,9 @@ class _NoticeProvider:
 class FleetManager:
     """Compose the existing exact-ID autoscaler with production node notices.
 
-    ``run`` remains gated by both ``enabled`` and ``execute``.  Planning and
-    tests require no network provider.
+    Gate and confirmation capacity share one spot-first policy. Secure is only
+    an availability fallback; neither tier is trusted. ``run`` remains gated
+    by both ``enabled`` and ``execute``. Planning and tests need no provider.
     """
     def __init__(self, state_dir: str | Path, *, config: FleetConfig = FleetConfig(), provider=None,
                  clock: Callable[[], float] = time.time,
@@ -149,7 +153,7 @@ class FleetManager:
                 max_usd_per_hour=config.max_usd_per_hour,
                 max_workers=config.max_nodes * 8,
                 lease_ttl_s=config.lease_ttl_s,
-                tier_preference=("spot", "secure"),
+                tier_preference=TIER_PREFERENCE,
             ),
             provider=self._notice_provider,
             notifier=self._notice,
