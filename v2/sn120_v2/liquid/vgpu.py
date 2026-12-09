@@ -16,6 +16,30 @@ from ..gpu.procs import nvidia_smi
 from ..params import Params
 from .schema import VGpuLayout
 
+CHALLENGER_MEMORY_UTILIZATION = 0.92
+CHALLENGER_MAX_NUM_SEQS = 1024
+
+
+def replace_argv(argv: Sequence[str], flag: str, value: str) -> list[str]:
+    """Replace one separated vLLM option, or append it when absent."""
+    args = list(argv)
+    if flag in args:
+        index = args.index(flag)
+        if index + 1 >= len(args):
+            raise ConfigError(f"vLLM {flag} has no value")
+        args[index + 1] = value
+    else:
+        args.extend((flag, value))
+    return args
+
+
+def challenger_server_argv(argv: Sequence[str]) -> list[str]:
+    """Execution-only one-engine challenger tuning; prod and king argv stay separate."""
+    args = replace_argv(argv, "--gpu-memory-utilization", str(CHALLENGER_MEMORY_UTILIZATION))
+    args = replace_argv(args, "--max-num-seqs", str(CHALLENGER_MAX_NUM_SEQS))
+    args = replace_argv(args, "--compilation-config", '{"max_cudagraph_capture_size":1024}')
+    return [*args, "--no-enable-prefix-caching", "--scheduling-policy=priority"]
+
 
 def physical_gpu(environ: Mapping[str, str] | None = None) -> int:
     """Resolve the host index; logical slots remain zero inside each child."""
@@ -201,14 +225,25 @@ class VGpuEvaluator(prod_evaluator.VllmEvaluator):
         slot = gpu  # always explicit from SoloWorker; no thread-shared slot mode
         if slot >= self.vgpu.slots:
             raise ConfigError(f"liquid slot {slot} is outside its layout")
+        job = getattr(self, "_liquid_job", None)
+        challenger = (getattr(job, "execution_role", "gate") == "challenger"
+                      and self.vgpu == VGpuLayout(slots=1, king_slot=0, shares=(0.90,)))
         original_spawn = self.spawn
+        original_clients = self._solo_clients
+        if challenger:
+            self._solo_clients = CHALLENGER_MAX_NUM_SEQS
         try:
+            if challenger:
+                argv_for = challenger_server_argv
+            else:
+                argv_for = lambda argv: [*with_memory_share(argv, self.vgpu.shares[slot]),
+                                         "--no-enable-prefix-caching", "--scheduling-policy=priority"]
             self.spawn = lambda argv, env, log: original_spawn(
-                [*with_memory_share(argv, self.vgpu.shares[slot]),
-                 "--no-enable-prefix-caching", "--scheduling-policy=priority"],
+                argv_for(argv),
                 liquid_engine_env(physical_env(prod_evaluator.server_env(slot, self.config.work_dir / f"slot{slot}"))),
                 log.with_name(f"vllm-slot{slot}.log"),
             )
             return super()._start_one(head, params, table, slot, model=model, base_dir=base_dir)
         finally:
+            self._solo_clients = original_clients
             self.spawn = original_spawn

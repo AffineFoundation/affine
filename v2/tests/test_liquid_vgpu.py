@@ -11,7 +11,7 @@ from sn120_v2.errors import ConfigError
 from sn120_v2.gpu.evaluator import VllmEvaluator
 from sn120_v2.liquid.runner import LiquidSoloRunner, cleanup
 from sn120_v2.liquid.schema import VGpuLayout
-from sn120_v2.liquid.vgpu import (VGpuEvaluator, check_slot_memory, driver_memory, gpu_name,
+from sn120_v2.liquid.vgpu import (VGpuEvaluator, challenger_server_argv, check_slot_memory, driver_memory, gpu_name,
                                   physical_env, physical_gpu, serve_settings, with_memory_share, liquid_engine_env)
 from sn120_v2.liquid.runner import liquid_parts
 from sn120_v2.gpu.evaluator import ServeSettings
@@ -22,6 +22,20 @@ def test_vgpu_argv_injection_replaces_only_memory_share():
     changed = with_memory_share(original, 0.45)
     assert changed[changed.index("--gpu-memory-utilization") + 1] == "0.45"
     assert with_memory_share(original[:3], 0.45)[-2:] == ["--gpu-memory-utilization", "0.45"]
+
+
+def test_challenger_only_engine_has_the_measured_execution_flags():
+    argv = challenger_server_argv([
+        "python", "-m", "vllm", "--gpu-memory-utilization", "0.55",
+        "--max-num-seqs", "256", "--enable-prefix-caching",
+    ])
+    assert argv[argv.index("--gpu-memory-utilization") + 1] == "0.92"
+    assert argv[argv.index("--max-num-seqs") + 1] == "1024"
+    assert argv[argv.index("--compilation-config") + 1] == '{"max_cudagraph_capture_size":1024}'
+    assert argv[-2:] == ["--no-enable-prefix-caching", "--scheduling-policy=priority"]
+    for flag in ("--gpu-memory-utilization", "--max-num-seqs", "--compilation-config",
+                 "--no-enable-prefix-caching", "--scheduling-policy=priority"):
+        assert argv.count(flag) == 1
 
 
 def test_gpu_name_is_read_only_audit_metadata(monkeypatch):

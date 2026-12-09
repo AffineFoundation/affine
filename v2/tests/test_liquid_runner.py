@@ -413,13 +413,17 @@ def test_pooled_pair_score_uses_peers_when_this_seat_has_no_king(build, tmp_path
 def test_pooled_runner_does_not_prewarm_king(monkeypatch):
     from sn120_v2.gpu.solo import SoloRunner, SoloSettings
     runner = LiquidSoloRunner.__new__(LiquidSoloRunner)
-    runner._liquid_job = SimpleNamespace(king_mode="pooled")
+    runner._liquid_job = SimpleNamespace(king_mode="pooled", execution_role="gate")
+    runner.draw = SimpleNamespace(task_ids=tuple(f"t{i}" for i in range(2000)))
     runner.settings = SoloSettings()
     calls = []
     monkeypatch.setattr(SoloRunner, "run", lambda self, ticket: (self.settings, calls.append(ticket)))
     settings, _ = runner.run("ticket")
     assert not settings.prewarm and settings.steal_block_tasks == 1
-    assert calls == ["ticket"]
+    runner._liquid_job = SimpleNamespace(king_mode="pooled", execution_role="challenger")
+    settings, _ = runner.run("ticket")
+    assert settings.steal_block_tasks == 2000
+    assert calls == ["ticket", "ticket"]
 def make_job(build, batch: Path, *, mode="own", bank="", vgpu=None):
     ticket = build.ticket(n_entries=1, n_tasks=8, params=build.params(n_tasks=8, n_gpus=2, looks=(1.0,), eval_chunk_tasks=4))
     manifest = build.parent(ticket.head).manifest

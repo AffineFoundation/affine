@@ -590,10 +590,11 @@ class LiquidSoloRunner(SoloRunner):
             # full SoloRunner lifecycle and the production training budget.
             return self._run_king(ticket)
         if self.job.king_mode in ("pooled", "box"):
-            # One task per claim plus production's held-claim worker keeps the
-            # next prefix entering while the current prefix's long tail ends.
-            # This is execution-only: exact-prefix looks and cap semantics stay.
-            self.settings = dataclasses.replace(self.settings, prewarm=False, steal_block_tasks=1)
+            # Challenger-only execution tuning. The claim is the whole scheduled
+            # prefix, while ordered result draining keeps exact-prefix looks.
+            # King jobs retain their one-task claims and configured engine argv.
+            block = len(self.draw.task_ids) if getattr(self.job, "execution_role", "gate") == "challenger" else 1
+            self.settings = dataclasses.replace(self.settings, prewarm=False, steal_block_tasks=block)
         return super().run(ticket)
 
     def _run_king(self, ticket):

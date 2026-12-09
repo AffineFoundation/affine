@@ -130,10 +130,19 @@ def test_challenger_and_king_launch_one_full_engine(build, tmp_path, monkeypatch
                                   settings=SimpleNamespace(first_port=8100, start_timeout_s=0,
                                                            free_timeout_s=0, clients_per_server=1),
                                   memory_reader=lambda device: (0, 200000), vgpu=layout)
+        evaluator._liquid_job = SimpleNamespace(execution_role=role, king_mode=king_mode)
         evaluator._start_one(head, build.params(), 1, 0, base_dir=tmp_path)
         assert len(spawns) == 1
         argv, env, _ = spawns[0]
-        assert argv[argv.index("--gpu-memory-utilization") + 1] == "0.9"
+        if role == "challenger":
+            assert argv[argv.index("--gpu-memory-utilization") + 1] == "0.92"
+            assert argv[argv.index("--max-num-seqs") + 1] == "1024"
+            assert argv[argv.index("--compilation-config") + 1] == '{"max_cudagraph_capture_size":1024}'
+            assert evaluator._solo_server_clients[0] == 1024
+        else:
+            assert argv[argv.index("--gpu-memory-utilization") + 1] == "0.9"
+            assert "--compilation-config" not in argv
+        assert argv[-2:] == ["--no-enable-prefix-caching", "--scheduling-policy=priority"]
         assert argv.count("--scheduling-policy=priority") == 1
         assert env["CUDA_VISIBLE_DEVICES"] == "0"
 
