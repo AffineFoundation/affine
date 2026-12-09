@@ -12,7 +12,7 @@ from ..replicate import BaseOnly, local_params
 from ..store import LocalStore
 from ..types import Entry, FrozenBatch, Registration, RoundTicket
 from .. import layout
-from ..envs.math_pool import pool_for_draw
+from ..catalog_view import LiveCatalog
 from .pooled import PoolIdentity, sampling_params_digest
 from .runner import (LiquidSoloRunner, PodKingPool, contract_for, draw_for_job,
                      fetch_head, liquid_parts, training_gpus)
@@ -64,7 +64,7 @@ def run_king_job(job: Job, work: Path, exchange, *, built=None):
         resident = BaseOnly(LocalStore(work / "store"), work)
         resident.merged = False
         resident.tree(layout.public_base_prefix(contract.head.base_hash), contract.head.base_hash)
-        built = liquid_parts(work, vgpu=job.vgpu, pool=pool_for_draw(draw.task_ids),
+        built = liquid_parts(work, vgpu=job.vgpu, pool=LiveCatalog(allow_retired=True),
                              train_devices=training_gpus(job), job=job, job_draw=draw)
         built = dataclasses.replace(built, resident=resident)
     built.evaluator._liquid_pool_store = pool

@@ -23,7 +23,7 @@ from .. import judging, layout
 from ..admission import Invalid, LazyPool, check_batch, pool_grader
 from ..canonical import digest, is_sha256, sha256_hex
 from ..envs.math_grader import GradePool
-from ..envs.math_pool import pool_for_draw
+from ..catalog_view import LiveCatalog
 from ..errors import ConfigError, InfraError
 from ..gpu.fold_input import FoldInputs
 from ..gpu.plan import code_digest, install_digest
@@ -705,7 +705,7 @@ class LiquidRunner:
                 genesis = GenesisSpec(GENESIS_MODEL_REPO, GENESIS_MODEL_REVISION, GENESIS_BASE_HASH,
                                       self.contract.head.base_fp32_master_digest, "liquid-replication")
                 fold = FoldInputs(self.work, genesis)
-            self.built = liquid_parts(self.work, vgpu=self.job.vgpu, pool=pool_for_draw(self.draw.task_ids), fold_input=fold,
+            self.built = liquid_parts(self.work, vgpu=self.job.vgpu, pool=LiveCatalog(allow_retired=True), fold_input=fold,
                                       train_devices=training_gpus(self.job), job=self.job, job_draw=self.draw)
             self.built.evaluator.visible_gpus = list(training_gpus(self.job))
         else:

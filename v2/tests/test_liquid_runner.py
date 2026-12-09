@@ -618,7 +618,7 @@ def test_prepare_disables_round_clock_but_preserves_prod_training_budget(build, 
         return SimpleNamespace(sha256=job.batch_sha256, format="affine-batch-v4", n_prompts=1,
                                n_rollouts=1, train={}, stage_recipes=stages)
     monkeypatch.setattr(runner_module, "check_batch", batch)
-    monkeypatch.setattr(runner_module, "pool_for_draw", lambda tasks: None)
+    monkeypatch.setattr(runner_module, "LiveCatalog", lambda **kwargs: None)
     image, code = runner.prepare()
     assert runner.local.round_time_limit_s == 10**9
     assert runner.local.lease_timeout_s == 10**9
@@ -634,6 +634,50 @@ def test_prepare_disables_round_clock_but_preserves_prod_training_budget(build, 
     assert recipes == [runner.local.recipe]
     assert recipes[0] != runner.params.recipe
     assert graders == [("evaluator-pool", admission, runner_module.GRADE_WORKERS)]
+
+
+def test_reserve_schedule_builds_and_evaluates_through_live_catalog(build, tmp_path, monkeypatch):
+    """A reserve-only liquid schedule uses the production prompt lookup path."""
+    from test_generator_feed import reserve
+    from sn120_v2.envs.math_pool import load_pool
+    from sn120_v2.gpu.evaluator import VllmEvaluator
+    from sn120_v2.types import EvalRequest
+
+    reserve_root = tmp_path / "reserve"
+    reserve(reserve_root, 2, "gen", 8817)
+    monkeypatch.setenv("SN120_RESERVE_DIR", str(reserve_root))
+    batch = tmp_path / "batch.json"
+    batch.write_bytes(b"synthetic")
+    job = make_job(build, batch)
+    job = dataclasses.replace(job, irt_snapshot=IRTSampler(
+        ["gen:8817", "gen:8818"], build.params()).public_snapshot())
+    runner = LiquidRunner(job, tmp_path / "work")
+    parts = []
+    monkeypatch.setattr(runner_module.BaseOnly, "tree",
+                        lambda self, prefix, digest: tmp_path / "staged-head")
+    monkeypatch.setattr(runner_module, "liquid_parts",
+                        lambda work, **kwargs: parts.append(kwargs) or SimpleNamespace(
+                            trainer=SimpleNamespace(), evaluator=SimpleNamespace()))
+    with pytest.raises(OSError):
+        # The staged head has no tokenizer in this CPU test. Reaching that
+        # boundary proves the evaluator and reserve catalog were constructed.
+        runner.prepare()
+    assert len(parts) == 1
+    pool = parts[0]["pool"]
+    assert not load_pool().task_for_prompt("Unique reserve problem gen 8817")
+    evaluator = VllmEvaluator.__new__(VllmEvaluator)
+    evaluator.pool = pool
+    evaluator.http = lambda url, body, timeout: {
+        "choices": [{"message": {"content": "synthetic reply"}, "finish_reason": "stop"}],
+        "usage": {"completion_tokens": 1}, "request": body}
+    evaluator.capture = None
+    evaluator.settings = SimpleNamespace(retries=0)
+    request = EvalRequest("liquid", runner.contract.head, (), ("gen:8817",),
+                          runner.draw.round_seed, 0, build.params(), 0, 0)
+    written = []
+    assert VllmEvaluator._rollout(evaluator, request, "http://synthetic",
+                                  (NULL_MODEL, 0, 0), written) is not None
+    assert evaluator.pool.task("gen:8817").task_id == "gen:8817"
 
 
 def test_run_passes_local_null_sample_count_to_king_bank(build, tmp_path, monkeypatch):
