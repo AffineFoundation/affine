@@ -427,7 +427,11 @@ def test_needed_null_rollout_without_reply_is_retried_then_fails_specifically(bu
         assert result.null_outcomes == (PASS * 4,)
         assert attempts[NULL_MODEL, 0, 0] == 2
     else:
-        with pytest.raises(InfraError, match="a needed rollout returned no result after 3 tries: model null, sample 0, task index 0") as info:
+        with pytest.raises(InfraError, match="a needed rollout returned no result after 3 tries: model null, sample 0, task index [0-3]") as info:
             runner.run(ticket)
         assert "solo scoring ended before" not in str(info.value)
-        assert attempts[NULL_MODEL, 0, 0] == 3
+        # Concurrent failures form a set; the first exhausted rollout supplies
+        # the error's index. All in-flight attempts have joined on exit.
+        failed = next(job for job, attempts_used in attempts.items()
+                      if job[0] == NULL_MODEL and attempts_used == 3)
+        assert attempts[failed] == 3
