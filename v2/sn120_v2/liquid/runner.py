@@ -13,6 +13,7 @@ import dataclasses
 import json
 import os
 import sys
+import threading
 import time
 import traceback
 from pathlib import Path
@@ -243,13 +244,24 @@ class PooledSoloScheduler(LiquidSoloScheduler):
         self.pool_rerun = False
 
     def steal(self, gpu: int, owner: str, bound: str = ""):
-        if self.pool_store is None or self.job.king_mode != "pooled":
+        if self.pool_store is None or self.job.king_mode not in ("pooled", "box"):
             return super().steal(gpu, owner, bound)
         # One king task per claim keeps peer coverage useful immediately.
         # Candidate claims always retain production's own-first priority.
         with self.changed:
             own_pos = next((pos for pos in self.alive if self.trained[pos].lora_hash == owner), None)
             own_incomplete = own_pos is not None and any(len(text) < self.n for text in self.scored[own_pos])
+            if owner == NULL_MODEL and self.job.king_mode == "box":
+                # The null engine exists only in non-merged serving. It must
+                # neither claim a king nor hold the lock needed by judge().
+                self.remaining[NULL_MODEL] = self.n
+                if any((pos, self.n) not in self.judged for pos in self.alive):
+                    self.lock.release()
+                    try:
+                        self.pool_store.refresh()
+                    finally:
+                        self.lock.acquire()
+                return None
             if bound != NULL_MODEL and self.params.eval_merged:
                 if owner != NULL_MODEL and self.training_done and own_incomplete:
                     claim = super().steal(gpu, owner, bound)
@@ -263,6 +275,13 @@ class PooledSoloScheduler(LiquidSoloScheduler):
                 if owner == NULL_MODEL:
                     self.changed.wait(self.runner.settings.poll_s)
                     return None
+            if self.job.king_mode == "box":
+                # The candidate-bound engine must not switch to a king model.
+                self.remaining[NULL_MODEL] = self.n
+                claim = super().steal(gpu, owner, bound)
+                if claim is not None and claim[0] == NULL_MODEL:
+                    raise InfraError("box challenger received a local king claim")
+                return claim
             effective_bound = NULL_MODEL if bound != NULL_MODEL and not own_incomplete else bound
             while True:
                 claim = super().steal(gpu, owner, effective_bound)
@@ -292,7 +311,7 @@ class PooledSoloScheduler(LiquidSoloScheduler):
 
     def finish(self):
         with self.lock:
-            if self.job.king_mode == "pooled":
+            if self.job.king_mode in ("pooled", "box"):
                 if self.failure is not None:
                     raise self.failure
                 if self.cut:
@@ -316,18 +335,21 @@ class PooledSoloScheduler(LiquidSoloScheduler):
                 return
             if any(len(text) < stop for text in self.scored[pos]):
                 return
-            if self.job.king_mode != "pooled" and any(len(text) < stop for text in self.null):
+            if self.job.king_mode not in ("pooled", "box") and any(len(text) < stop for text in self.null):
                 return
             self.judged.add((pos, stop))
         snapshot = self.pool_store.refresh()
-        local_rows = [row for row in getattr(self.pool_store, "rows", {}).values()
-                      if row.runner_id == self.job.runner_id and row.source == "local"]
+        local_rows = [] if self.job.king_mode == "box" else [
+            row for row in getattr(self.pool_store, "rows", {}).values()
+            if row.runner_id == self.job.runner_id and row.source == "local"]
         king = self.pool_store.eligible(PoolSnapshot(snapshot.head_hash,
                                                      (*snapshot.rows, *local_rows),
                                                      snapshot.metadata, snapshot.excluded_pods))
         local = [row for row in king if row.runner_id == self.job.runner_id and row.source == "local"]
         if self.job.pod_id in snapshot.excluded_pods:
             self.pool_rerun = True
+            if self.job.king_mode == "box":
+                raise InfraError("box challenger needs an independent rerun after king-pod exclusion")
             king = local
         gated = gate_draw(self.draw)
         prefix = dataclasses.replace(gated, task_ids=gated.task_ids[:stop], weights=gated.weights[:stop])
@@ -348,7 +370,7 @@ class PooledSoloScheduler(LiquidSoloScheduler):
             # a fabricated K/two-pod requirement. Network mode uses the shared
             # K/two-pod pool. Missing samples remain claimable until deadline.
             if not self.pool_rerun:
-                target, min_pods = (self.job.king_pool_target, self.job.king_pool_min_pods) if self.job.king_mode == "pooled" else (self.null_samples, 1)
+                target, min_pods = (self.job.king_pool_target, self.job.king_pool_min_pods) if self.job.king_mode in ("pooled", "box") else (self.null_samples, 1)
                 covered = covered_tasks(king, target=target, min_pods=min_pods)
                 if any(task not in covered for task in prefix.task_ids):
                     with self.changed:
@@ -399,10 +421,12 @@ class PooledSoloWorker(SoloWorker):
                 if model != NULL_MODEL and store.job.serve_mode != "merged":
                     original_result(model, sample, index, code)
                     return  # LoRA evidence cannot be admitted to a merged-head pool
+                if model == NULL_MODEL and store.job.king_mode == "box":
+                    raise InfraError("box challenger must not publish local king measurements")
                 store.append([store.row(self.ticket.draw.task_ids[index], sample, code,
                                         store.tokens.get((model, sample, index), 0), model=model,
                                         weights_sha256=store.weights_for(model))])
-                if model == NULL_MODEL and store.job.king_mode == "pooled":
+                if model == NULL_MODEL and store.job.king_mode in ("pooled", "box"):
                     store.covered()
             original_result(model, sample, index, code)
         callbacks["result"] = result
@@ -438,6 +462,7 @@ class PodKingPool:
         self.tokens: dict[tuple, int] = {}
         self.merged_hashes: dict[str, str] = {}
         self.pending: set[tuple] = set()
+        self._refresh_lock = threading.Lock()
         self.snapshot = PoolSnapshot(identity.head_hash, ())
         self.sha256 = ""
         if job.king_pool_path:
@@ -475,18 +500,21 @@ class PodKingPool:
             append_rows(self.work, self.identity.head_hash, self.job.runner_id, fresh)
 
     def refresh(self) -> PoolSnapshot:
-        if self.exchange is not None:
-            pending = tuple(row for key, row in self.rows.items() if key in self.pending and row.source == "local")
-            response = self.exchange(pending)
-            raw = response if isinstance(response, bytes) else canonical_pool_bytes(response)
-            destination = self.work / "king-pool-snapshot.json"
-            temporary = destination.with_suffix(".tmp")
-            temporary.write_bytes(raw)
-            temporary.replace(destination)
-            self.snapshot = read_snapshot(destination, sha256_hex(raw))
-            self.sha256 = sha256_hex(raw)
-            self.pending.difference_update((row.task_id, row.sample_idx, row.source) for row in pending)
-        return self.snapshot
+        # Null workers may refresh outside the scheduler lock. Serialize their
+        # exchange and atomic snapshot replacement without blocking append().
+        with self._refresh_lock:
+            if self.exchange is not None:
+                pending = tuple(row for key, row in self.rows.items() if key in self.pending and row.source == "local")
+                response = self.exchange(pending)
+                raw = response if isinstance(response, bytes) else canonical_pool_bytes(response)
+                destination = self.work / "king-pool-snapshot.json"
+                temporary = destination.with_suffix(".tmp")
+                temporary.write_bytes(raw)
+                temporary.replace(destination)
+                self.snapshot = read_snapshot(destination, sha256_hex(raw))
+                self.sha256 = sha256_hex(raw)
+                self.pending.difference_update((row.task_id, row.sample_idx, row.source) for row in pending)
+            return self.snapshot
 
     def covered(self) -> set[str]:
         rows = self.eligible(self.refresh())
@@ -536,7 +564,7 @@ class LiquidSoloRunner(SoloRunner):
             # must never become a training job. Ordinary challengers retain the
             # full SoloRunner lifecycle and the production training budget.
             return self._run_king(ticket)
-        if self.job.king_mode == "pooled":
+        if self.job.king_mode in ("pooled", "box"):
             # One task per claim plus production's held-claim worker keeps the
             # next prefix entering while the current prefix's long tail ends.
             # This is execution-only: exact-prefix looks and cap semantics stay.
@@ -697,8 +725,8 @@ class LiquidRunner:
         started = time.monotonic()
         image, code = self.prepare()
         if self.pool is not None and self.job.king_mode == "pooled":
-            # Recover append-only local measurements before scheduling. A
-            # restarted seat must not repeat rows already delivered to AV.
+            # A box consumer has no producer rows to recover. Its trusted
+            # snapshot exchange remains live even with an empty pending set.
             from .pooled import merge_jsonl
             recovered = merge_jsonl((self.work / "king_pool" / self.pool.identity.head_hash).glob("*.jsonl"),
                                     self.pool.identity)
@@ -781,7 +809,7 @@ class LiquidRunner:
         row, mine = decision.entries[0], result.entries[0]
         score = row.score
         scheduler = getattr(self.built.evaluator, "_solo_scheduler", None)
-        if self.job.king_mode == "pooled":
+        if self.job.king_mode in ("pooled", "box"):
             # Production's null KL/cap evidence was not necessarily sampled.
             # Pooled rows replace its reference; never manufacture null outcomes.
             result = dataclasses.replace(result, null_outcomes=())

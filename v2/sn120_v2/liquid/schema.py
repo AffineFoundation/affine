@@ -10,7 +10,7 @@ from ..canonical import Record, is_sha256
 from ..errors import ConfigError
 from .decide import DecisionSettings
 
-KING_MODES = ("own", "own1", "pooled", "bank")
+KING_MODES = ("own", "own1", "pooled", "box", "bank")
 SERVE_MODES = ("merged", "lora")
 
 
@@ -98,7 +98,8 @@ class Job(Record):
                     or not self.king_task_ids or len(set(self.king_task_ids)) != len(self.king_task_ids)):
                 raise ConfigError("a dedicated king job needs one full engine and a unique assigned task prefix")
         elif self.execution_role == "challenger" and (
-                self.king_mode != "pooled" or self.vgpu != VGpuLayout(slots=1, king_slot=0, shares=(0.90,))):
+                self.king_mode not in ("pooled", "box")
+                or self.vgpu != VGpuLayout(slots=1, king_slot=0, shares=(0.90,))):
             raise ConfigError("a network challenger needs one full engine and pooled king evidence")
         elif self.king_task_ids:
             raise ConfigError("only a dedicated king job has an assigned king prefix")
