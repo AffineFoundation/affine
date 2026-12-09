@@ -438,15 +438,15 @@ class PooledSoloWorker(SoloWorker):
         self.evaluator._rollout = rollout
         def result(model, sample, index, code):
             if code in ("P", "F", "C"):
-                if model != NULL_MODEL and store.job.serve_mode != "merged":
+                if model != NULL_MODEL and scheduler.job.serve_mode != "merged":
                     original_result(model, sample, index, code)
                     return  # LoRA evidence cannot be admitted to a merged-head pool
-                if model == NULL_MODEL and store.job.king_mode == "box":
+                if model == NULL_MODEL and scheduler.job.king_mode == "box":
                     raise InfraError("box challenger must not publish local king measurements")
                 store.append([store.row(self.ticket.draw.task_ids[index], store.pool_sample(sample), code,
                                     store.tokens.get((model, sample, index), 0), model=model,
                                     weights_sha256=store.weights_for(model))])
-                if model == NULL_MODEL and store.job.king_mode in ("pooled", "box"):
+                if model == NULL_MODEL and scheduler.job.king_mode in ("pooled", "box"):
                     store.covered()
             original_result(model, sample, index, code)
         callbacks["result"] = result

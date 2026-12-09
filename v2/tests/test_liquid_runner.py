@@ -12,7 +12,7 @@ from sn120_v2.canonical import canonical_json, digest, sha256_hex
 from sn120_v2.irt import IRTSampler
 from sn120_v2.liquid.pooled import PoolIdentity, PoolSnapshot, pooled_score_tasks
 from sn120_v2.liquid.runner import (BankSoloWorker, LiquidRunner, LiquidSoloRunner, PooledSoloScheduler,
-                                    PodKingPool, contract_for, draw_for_job, failure_record, king_bank)
+                                    PodKingPool, PooledSoloWorker, contract_for, draw_for_job, failure_record, king_bank)
 from sn120_v2.liquid.pooled import reorder_draw
 from sn120_v2.liquid import runner as runner_module
 from sn120_v2.liquid.schema import DecisionSettings, Job, VGpuLayout
@@ -20,6 +20,43 @@ from sn120_v2.liquid.schema import DecisionSettings, Job, VGpuLayout
 runner_module.gpu_name = lambda device=None: "synthetic"
 from sn120_v2.replicate import Contract
 from sn120_v2.types import Entry, FrozenBatch, HeadManifest, Registration, RoundTicket, NULL_MODEL
+
+
+def test_pooled_worker_records_challenger_and_king_results_without_worker_job(build, tmp_path):
+    """The worker has no .job: both result branches use its scheduler's job."""
+    ticket = build.ticket(n_entries=1, n_tasks=1, params=build.params(
+        n_tasks=1, n_gpus=1, looks=(1.0,), eval_chunk_tasks=1, null_samples_per_task=1, anchor_n=0))
+    batch_path = tmp_path / "batch.json"
+    batch_path.write_bytes(b"synthetic")
+    job = dataclasses.replace(make_job(build, batch_path), decision=DecisionSettings(preset="pooled"),
+                              king_mode="pooled", task_schedule=ticket.draw.task_ids,
+                              pod_id="pod-a", vllm_version="v")
+    identity = PoolIdentity("a" * 64, "b" * 64, "v", "image", "c" * 64)
+    pool = PodKingPool(job, tmp_path / "work", identity, exchange=None)
+    pool.gpu_name = "synthetic"
+    scheduler = SimpleNamespace(job=job, pool_store=pool)
+    released = []
+
+    class Evaluator:
+        _solo_scheduler = scheduler
+
+        def clients_for(self, params):
+            return 1
+
+        _rollout = lambda self, request, url, job, written: None
+
+    worker = PooledSoloWorker(Evaluator(), ticket, {}, 1000, 0)
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(runner_module.SoloWorker, "run", lambda self, **callbacks: (
+            callbacks["result"]("challenger", 0, 0, "P"),
+            callbacks["result"](NULL_MODEL, 0, 0, "P"),
+        ))
+        worker.run(steal=lambda *args: None, result=lambda *args: released.append(args),
+                   judge=lambda *args: None, alive=lambda: True, deadline=lambda: 1000)
+    assert not hasattr(worker, "job")
+    assert released == [("challenger", 0, 0, "P"), (NULL_MODEL, 0, 0, "P")]
+    assert {(row.task_id, row.source) for row in pool.rows.values()} == {
+        (ticket.draw.task_ids[0], "crown"), (ticket.draw.task_ids[0], "local")}
 
 
 def test_pooled_record_has_no_fabricated_null_or_cap_pass(build, tmp_path):
