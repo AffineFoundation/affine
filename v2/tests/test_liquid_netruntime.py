@@ -138,13 +138,22 @@ def test_central_box_leases_are_qualified_bounded_and_not_challengers(tmp_path, 
     assert all(workers.dispatch(worker) for worker in names[:8])
     jobs = [workers._job(f"box-{worker}-1796774400-1") for worker in names[:8]]
     assert [job.king_task_ids for job in jobs] == [jobs[0].task_schedule[i::8] for i in range(8)]
+    assert [job.king_sample_start for job in jobs] == list(range(0, 256, 32))
+    assert JournalWorkers(network, Stack(tmp_path, build), workers=names, channels=channels,
+                          vllm_version="test", clock=lambda: 1796774400.0,
+                          box_enabled=True, box_workers=names[:8],
+                          box_qualification={"rollouts_per_s": 3.15, "scorer_wall_s": 13500,
+                                             "independent_coverage": 1}
+                          )._allocate_king_samples(king_samples_per_task=8, king_max_depth=32) == 256
     assert jobs[0].task_schedule != workers.schedule
     assert all(job.runner_id == BOX_RUNNER and job.king_mode == "box" and job.execution_role == "king"
                for job in jobs)
     assert all(job.pod_id == "golden-orbit-6e" and job.king_max_depth == 32 for job in jobs)
     assert not any(job.evidence_contract or job.head_links_path for job in jobs)
     assert workers.dispatch("node-a:0")  # the challenger uses a separate GPU seat
-    assert workers._job(network.state.liquid_seats[seat_id]["lease_id"]).king_mode == "pooled"
+    challenger = workers._job(network.state.liquid_seats[seat_id]["lease_id"])
+    assert challenger.king_mode == "pooled"
+    assert challenger.king_sample_start == 256
     assert all(not workers._dispatch_king(worker) for worker in names[:8])
     assert not workers._dispatch_king("node-a:0")
     workers.king_leases[next(iter(workers.king_leases))]["expires_at"] = 0.0
@@ -185,7 +194,8 @@ def test_box_only_requires_current_frontier_and_independent_coverage(tmp_path, b
     assert not workers._box_coverage_ready()
     assert not workers.dispatch("node-a:0")
     assert network.state.liquid_seats[seat_id]["status"] == "leased"
-    independent = [dataclasses.replace(row, pod_id="measurement-pod", runner_id="independent")
+    independent = [dataclasses.replace(row, sample_idx=row.sample_idx + 32,
+                                       pod_id="measurement-pod", runner_id="independent")
                    for row in local]
     network.pool.publish(independent, pod_id="measurement-pod", runner_id="independent")
     assert not workers._box_coverage_ready()
@@ -262,7 +272,8 @@ def test_dedicated_king_covers_prefix_persists_and_never_settles(tmp_path, build
     completed_rows = [PoolSample(task, sample, 1.0, 17, False, identity.head_hash,
                                  identity.sampling_params_digest, identity.vllm_version, identity.image_digest,
                                  "node-b", lease_id, identity.weights_sha256)
-                      for task in job.king_task_ids[:2] for sample in range(8)]
+                      for task in job.king_task_ids[:2]
+                      for sample in range(job.king_sample_start, job.king_sample_start + 8)]
     assert not resumed._ack_king("node-b:0", lease_id)
     resumed.pool_exchange("node-b:0", {"lease_id": lease_id, "sequence": 0,
                                        "rows": [row.to_dict() for row in completed_rows]})
@@ -280,18 +291,25 @@ def test_dedicated_king_covers_prefix_persists_and_never_settles(tmp_path, build
     rows = [PoolSample(task, sample, 1.0, 17, False, identity.head_hash,
                        identity.sampling_params_digest, identity.vllm_version, identity.image_digest,
                        "node-b", lease_id, identity.weights_sha256)
-            for task in job.king_task_ids for sample in range(8)]
+            for task in job.king_task_ids
+            for sample in range(job.king_sample_start, job.king_sample_start + 8)]
     # Only assigned local measurements can use this authenticated lease.
     forged = dataclasses.replace(rows[0], runner_id="foreign")
     assert not resumed.pool_exchange("node-b:0", {"lease_id": lease_id, "sequence": 0,
                                                   "rows": [forged.to_dict()]})
+    outside = dataclasses.replace(rows[0], sample_idx=job.king_sample_start + 8)
+    assert not resumed.pool_exchange("node-b:0", {"lease_id": lease_id, "sequence": 0,
+                                                  "rows": [outside.to_dict()]})
+    assert not resumed.pool_exchange("node-b:0", {"lease_id": lease_id, "sequence": 0,
+                                                  "rows": [rows[0].to_dict(), rows[0].to_dict()]})
     resumed.pool_exchange("node-b:0", {"lease_id": lease_id, "sequence": 0,
                                        "rows": [row.to_dict() for row in rows[:8]]})
     resumed.pool_exchange("node-b:0", {"lease_id": lease_id, "sequence": 1,
                                        "rows": [row.to_dict() for row in rows[8:]]})
     published = network.pool.load()[0].rows
     assert {(row.task_id, row.sample_idx, row.runner_id, row.token_count) for row in published} == {
-        (task, sample, lease_id, 17) for task in job.king_task_ids for sample in range(8)}
+        (task, sample, lease_id, 17) for task in job.king_task_ids
+        for sample in range(job.king_sample_start, job.king_sample_start + 8)}
     complete = {"schema": MESSAGE_SCHEMA, "kind": "heartbeat", "worker_id": "node-b:0",
                 "lease_id": lease_id, "progress": {"running": False, "completed": True}}
     channel.put_json("node-b", f"/var/lib/sn120/liquid/node-b:0/outbox/{lease_id}-heartbeat.json", complete)
@@ -336,7 +354,8 @@ def test_dedicated_king_incomplete_completion_waits_and_expired_lease_recovers(t
     rows = [PoolSample(task, sample, 1.0, 17, False, identity.head_hash,
                        identity.sampling_params_digest, identity.vllm_version, identity.image_digest,
                        "node-b", second, identity.weights_sha256)
-            for task in second_job.king_task_ids for sample in range(8)]
+            for task in second_job.king_task_ids
+            for sample in range(second_job.king_sample_start, second_job.king_sample_start + 8)]
     assert workers.pool_exchange("node-b:0", {"lease_id": second, "sequence": 0,
                                               "rows": [row.to_dict() for row in rows]})
     assert workers._ack_king("node-b:0", second)
@@ -528,7 +547,7 @@ def test_confirmation_job_uses_confirmed_evidence_and_private_stacked_head(tmp_p
     assert len(draw_for_job(job, network.state.params).task_ids) == 2000
     # The confirmation's immutable pool is independent of the gate lease.
     from sn120_v2.liquid.pooled import PoolSample, sampling_params_digest
-    row = PoolSample(next(iter(draw_for_job(job, network.state.params).task_ids)), 0, 1.0, 1, False,
+    row = PoolSample(next(iter(draw_for_job(job, network.state.params).task_ids)), job.king_sample_start, 1.0, 1, False,
                      active["head_version_id"], sampling_params_digest(network.state.params), "test", "test-image",
                      "node-b", seat_id, network.state.head.base_hash)
     message = {"kind": "king_pool", "lease_id": active["confirmation_id"], "sequence": 0, "rows": [row.to_dict()]}
@@ -739,7 +758,7 @@ def _result_fixture_confirmation(network, workers, build, active, node):
     draw = reorder_draw(draw_for_job(job, network.state.params), job.task_schedule)
     identity = PoolIdentity(network.state.head.version_id, sampling_params_digest(network.state.params),
                             "test", install_digest(), network.state.head.base_hash)
-    rows = [PoolSample(task, 0, 0.0, 10, False, identity.head_hash, identity.sampling_params_digest,
+    rows = [PoolSample(task, job.king_sample_start, 0.0, 10, False, identity.head_hash, identity.sampling_params_digest,
                        identity.vllm_version, identity.image_digest, node, job.runner_id,
                        identity.weights_sha256) for task in draw.task_ids]
     assert workers.pool_exchange(node + ":0", {"lease_id": active["confirmation_id"], "sequence": 0,

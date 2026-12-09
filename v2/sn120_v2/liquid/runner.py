@@ -42,7 +42,7 @@ from .schema import Job, ResultRecord, write_result
 def contract_head(job: Job) -> str:
     return contract_for(job).head.version_id
 from .vgpu import VGpuEvaluator, gpu_name, physical_env, physical_gpu
-from .pooled import (PoolIdentity, PoolSample, PoolSnapshot, append_rows, covered_tasks, eligible_rows,
+from .pooled import (PoolIdentity, PoolSample, PoolSnapshot, append_rows, covered_tasks, dedupe_samples, eligible_rows,
                      pooled_score_tasks, read_snapshot, reorder_draw, row_key, sampling_params_digest)
 
 RECORD = "record.json"
@@ -427,8 +427,12 @@ class PooledSoloWorker(SoloWorker):
         original_rollout = self.evaluator._rollout
         def rollout(request, url, job, written):
             before = len(written)
-            reply = original_rollout(request, url, job, written)
-            if reply is not None:
+            model, sample, index = job
+            measured = (model, store.pool_sample(sample), index) if model == NULL_MODEL else job
+            reply = original_rollout(request, url, measured, written)
+            # The HTTP request uses the globally allocated seed, while local
+            # scheduler/result keys keep this seat's paired sample numbering.
+            if model == NULL_MODEL and reply is not None:
                 store.note_rollout(job, written[-1][0] if len(written) > before else 0)
             return reply
         self.evaluator._rollout = rollout
@@ -439,9 +443,9 @@ class PooledSoloWorker(SoloWorker):
                     return  # LoRA evidence cannot be admitted to a merged-head pool
                 if model == NULL_MODEL and store.job.king_mode == "box":
                     raise InfraError("box challenger must not publish local king measurements")
-                store.append([store.row(self.ticket.draw.task_ids[index], sample, code,
-                                        store.tokens.get((model, sample, index), 0), model=model,
-                                        weights_sha256=store.weights_for(model))])
+                store.append([store.row(self.ticket.draw.task_ids[index], store.pool_sample(sample), code,
+                                    store.tokens.get((model, sample, index), 0), model=model,
+                                    weights_sha256=store.weights_for(model))])
                 if model == NULL_MODEL and store.job.king_mode in ("pooled", "box"):
                     store.covered()
             original_result(model, sample, index, code)
@@ -484,6 +488,12 @@ class PodKingPool:
         if job.king_pool_path:
             self.snapshot = read_snapshot(Path(job.king_pool_path), job.king_pool_sha256)
             self.sha256 = job.king_pool_sha256
+
+    def pool_sample(self, sample: int) -> int:
+        """Map a local paired sample to its disjoint global king seed."""
+        if not 0 <= sample < self.job.king_samples_per_task:
+            raise InfraError("liquid king sample is outside its allocated local range")
+        return self.job.king_sample_start + sample
 
     def note_rollout(self, job, tokens: int):
         self.tokens[job] = tokens
@@ -545,13 +555,12 @@ class PodKingPool:
                    for row in self.rows.values())
 
     def eligible(self, snapshot: PoolSnapshot):
-        # by claim key instead of counting them twice. Crown rows remain local.
-        combined = {row_key(row): row for row in self.rows.values()}
-        combined.update({row_key(row): row for row in snapshot.rows})
+        # Combine the local replay and coordinator snapshot by global seed.
+        combined = dedupe_samples((*self.rows.values(), *snapshot.rows))
         if self.job.pod_id in snapshot.excluded_pods:
-            combined = {key: row for key, row in combined.items()
-                        if row.pod_id == (self.job.pod_id or "local-pod") and row.source == "local"}
-        return eligible_rows(combined.values(), self.identity)
+            combined = tuple(row for row in combined
+                             if row.pod_id == (self.job.pod_id or "local-pod") and row.source == "local")
+        return eligible_rows(combined, self.identity)
 
 
 def canonical_pool_bytes(snapshot) -> bytes:

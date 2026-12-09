@@ -68,7 +68,8 @@ def test_box_wait_refreshes_pool_and_releases_scheduler_lock(build, tmp_path):
     peers = tuple(PoolSample(task, sample, 1.0, 10, False, identity.head_hash,
                              identity.sampling_params_digest, identity.vllm_version,
                              identity.image_digest, pod, f"{pod}-{sample}", identity.weights_sha256)
-                  for task in ticket.draw.task_ids for pod in ("pod-b", "pod-c") for sample in range(4))
+                  for task in ticket.draw.task_ids for pod, offset in (("pod-b", 0), ("pod-c", 4))
+                  for sample in range(offset, offset + 4))
     calls = []
     pool = PodKingPool(job, tmp_path, identity,
                        exchange=lambda rows: calls.append(rows) or PoolSnapshot(identity.head_hash, peers))
@@ -97,7 +98,8 @@ def test_box_scores_peer_rows_without_adding_or_attributing_local_rows(build, tm
     peers = tuple(PoolSample(task, sample, 1.0, 10, False, identity.head_hash,
                              identity.sampling_params_digest, identity.vllm_version,
                              identity.image_digest, pod, f"{pod}-{sample}", identity.weights_sha256)
-                  for task in ticket.draw.task_ids for pod in ("pod-b", "pod-c") for sample in range(4))
+                  for task in ticket.draw.task_ids for pod, offset in (("pod-b", 0), ("pod-c", 4))
+                  for sample in range(offset, offset + 4))
     pool = PodKingPool(job, tmp_path, identity, exchange=lambda rows: PoolSnapshot(identity.head_hash, peers))
     pool.gpu_name = "synthetic"
     scheduler = PooledSoloScheduler(SimpleNamespace(settings=SoloSettings(), evaluator=SimpleNamespace(http=None)),

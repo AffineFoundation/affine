@@ -118,8 +118,11 @@ def test_sampling_params_digest_covers_sampling_and_context_fields(build):
 
 def test_outlier_pods_flags_consistent_bad_pod_and_honors_exclusion(tmp_path):
     tasks = [f"t{i}" for i in range(8)]
-    honest = [item for pod in ("good-a", "good-b") for item in rows_for(tasks, 0.5, pod=pod)]
-    bad = rows_for(tasks, 0.0, pod="bad")
+    honest = [dataclasses.replace(item, sample_idx=item.sample_idx + offset)
+              for pod, offset in (("good-a", 0), ("good-b", 1))
+              for item in rows_for(tasks, 0.5, pod=pod)]
+    bad = [dataclasses.replace(item, sample_idx=item.sample_idx + 2)
+           for item in rows_for(tasks, 0.0, pod="bad")]
     # A small task-varying offset avoids a zero peer variance without hiding the bad pod.
     bad = [dataclasses.replace(item, reward=0.05 * (index % 2)) for index, item in enumerate(bad)]
     flagged = outlier_pods(honest + bad, sigma=3)
@@ -142,7 +145,7 @@ def test_trusted_pool_publish_excludes_outlier_and_snapshot_records_it(tmp_path)
     pool = TrustedKingPool(tmp_path, IDENTITY, outlier_sigma=3)
     for index, pod in enumerate(("good-a", "good-b", "bad")):
         rewards = [0.5 + (0.05 if i % 2 else -0.05) for i in range(8)] if pod != "bad" else [0.0, 0.05] * 4
-        rows = [row(task, reward=value, pod=pod, runner=pod) for task, value in zip(tasks, rewards)]
+        rows = [row(task, index, value, pod=pod, runner=pod) for task, value in zip(tasks, rewards)]
         snapshot, _ = pool.publish(rows, pod_id=pod, runner_id=pod)
     assert snapshot.excluded_pods == ("bad",)
     assert {item.pod_id for item in snapshot.rows} == {"good-a", "good-b"}
@@ -162,8 +165,8 @@ def test_crown_is_held_without_confirmation_and_mismatched_rows_never_mix():
 
 def test_crown_confirmation_bias_correction_and_weight_cap():
     tasks = ("a", "b")
-    crown = [row(task, reward=value, source="crown") for task, value in zip(tasks, (0.78, 0.92))]
-    confirmation = [row(task, reward=value, source="confirmation") for task, value in zip(tasks, (0.60, 0.70))]
+    crown = [row(task, 1, value, source="crown") for task, value in zip(tasks, (0.78, 0.92))]
+    confirmation = [row(task, 0, value, source="confirmation") for task, value in zip(tasks, (0.60, 0.70))]
     admitted, meta = crown_seed(crown, confirmation, IDENTITY, weight_cap=0.5)
     assert admitted[:2] == tuple(confirmation)
     assert meta["b"] == pytest.approx(0.2)
@@ -174,6 +177,22 @@ def test_crown_confirmation_bias_correction_and_weight_cap():
     score = pooled_score([0.8, 0.9], admitted)
     expected_king = ((0.6 + 0.7) + (0.78 + 0.92) / 2 - meta["b_hat"]) / 3
     assert score.delta == pytest.approx(0.85 - expected_king)
+
+
+def test_eight_duplicate_seed_claims_merge_and_score_as_one_sample(tmp_path):
+    duplicates = [dataclasses.replace(row(reward=0.25), pod_id=f"pod-{index}", runner_id=f"runner-{index}")
+                  for index in range(8)]
+    path = tmp_path / "duplicates.jsonl"
+    write_rows(path, duplicates)
+    merged = merge_jsonl([path], IDENTITY)
+    assert len(merged) == 1
+    reversed_path = tmp_path / "reversed.jsonl"
+    write_rows(reversed_path, reversed(duplicates))
+    assert merged == merge_jsonl([reversed_path], IDENTITY)
+    score = pooled_score_tasks(("t0",), (1.0,), duplicates)
+    assert score.n_king == (1,)
+    assert score.effective_n_king == (1.0,)
+    assert score.delta == 0.75
 
 
 def test_z_and_bernoulli_se_match_independent_brute_force_calculation():

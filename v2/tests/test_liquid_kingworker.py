@@ -51,7 +51,7 @@ def test_king_lifecycle_streams_measured_rows_without_training(build, tmp_path, 
 
     batch = tmp_path / "batch.json"
     batch.write_bytes(b"synthetic")
-    job = dedicated_job(build, batch)
+    job = dataclasses.replace(dedicated_job(build, batch), king_sample_start=24)
     monkeypatch.setattr(module, "fetch_head", lambda *args: None)
     monkeypatch.setattr(module, "install_digest", lambda: "synthetic-image")
     monkeypatch.setattr(runner_module, "gpu_name", lambda device=None: "synthetic")
@@ -69,7 +69,7 @@ def test_king_lifecycle_streams_measured_rows_without_training(build, tmp_path, 
         _solo_servers = {0: SimpleNamespace(alive=lambda: True)}
         def _rollout(self, request, url, job, written):
             model, sample, index = job
-            assert model == NULL_MODEL and 0 <= sample < 8
+            assert model == NULL_MODEL and 24 <= sample < 32
             task = request.task_ids[index]
             assert rollout_seed(request.round_seed, task, sample) == rollout_seed(job_seed, task, sample)
             written.append((17,))
@@ -89,12 +89,21 @@ def test_king_lifecycle_streams_measured_rows_without_training(build, tmp_path, 
 
     built = SimpleNamespace(trainer=Trainer(), evaluator=Evaluator())
     job_seed = job.round_seed
+    original_result = runner_module.LiquidSoloScheduler.result
+    local_results = []
+    def observed_result(scheduler, model, sample, index, code):
+        if model == NULL_MODEL:
+            local_results.append((sample, index, code))
+        return original_result(scheduler, model, sample, index, code)
+    monkeypatch.setattr(runner_module.LiquidSoloScheduler, "result", observed_result)
     run_king_job(job, tmp_path, lambda rows: publications.append(tuple(rows)) or PoolSnapshot(contract_for(job).head.version_id, ()), built=built)
     assert not trained and served == [(0, NULL_MODEL)]
     rows = tuple(row for publication in publications for row in publication)
     assert {(row.task_id, row.sample_idx, row.token_count, row.reward) for row in rows} == {
-        (task, sample, 17, 1.0) for task in job.king_task_ids for sample in range(8)}
+        (task, sample, 17, 1.0) for task in job.king_task_ids for sample in range(24, 32)}
     assert all(row.runner_id == job.runner_id and row.pod_id == job.pod_id for row in rows)
+    assert {(sample, index) for sample, index, _ in local_results} == {
+        (sample, index) for sample in range(8) for index in range(2)}
 
 
 def test_challenger_and_king_launch_one_full_engine(build, tmp_path, monkeypatch):

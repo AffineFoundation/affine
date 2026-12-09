@@ -87,6 +87,9 @@ class Job(Record):
     execution_role: str = "gate"
     king_task_ids: tuple[str, ...] = ()
     king_samples_per_task: int = 8
+    # Coordinator-reserved global king seed range [start, start + K). Local
+    # result bookkeeping still uses 0..K-1 for this seat's own paired record.
+    king_sample_start: int = 0
     king_execution_lease_s: int = 3600
     king_max_depth: int = 32
 
@@ -108,6 +111,8 @@ class Job(Record):
             raise ConfigError("king deepening must include the initial coverage target")
         if self.king_samples_per_task != 8 or (self.execution_role != "king" and self.king_samples_per_task != self.king_pool_target):
             raise ConfigError("network king sampling must provide the complete eight-row coverage target")
+        if self.king_sample_start < 0:
+            raise ConfigError("king sample allocation must be nonnegative")
         if self.training_gpus not in (1, 2):
             raise ConfigError("liquid training capacity is one GPU or the two-GPU whole-node retry")
         if self.smoke_overrides:

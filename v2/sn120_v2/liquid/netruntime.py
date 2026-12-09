@@ -364,6 +364,9 @@ class JournalWorkers:
                          execution_role="king", king_mode="box", king_task_ids=assigned,
                          vgpu=VGpuLayout(slots=1, king_slot=0, shares=(0.90,)))
         job = dataclasses.replace(job, runner_id=BOX_RUNNER, king_task_ids=assigned,
+                                  king_sample_start=self._allocate_king_samples(
+                                      king_samples_per_task=job.king_samples_per_task,
+                                      king_max_depth=job.king_max_depth),
                                   king_execution_lease_s=self.lease_ttl_s,
                                   vgpu=VGpuLayout(slots=1, king_slot=0, shares=(0.90,)))
         batch = self.network.directory / "worker-inputs" / lease_id / "batch.json"
@@ -449,7 +452,9 @@ class JournalWorkers:
                          vllm_version=self.vllm_version, pod_id=worker.rsplit(":", 1)[0],
                          king_pool_target=self.network.king_pool_target)
         job = dataclasses.replace(job, runner_id=lease_id, execution_role="king", king_task_ids=assigned,
-                                  king_mode="own", king_execution_lease_s=self.lease_ttl_s,
+                                  king_mode="own", king_sample_start=self._allocate_king_samples(
+                                      king_samples_per_task=job.king_samples_per_task),
+                                  king_execution_lease_s=self.lease_ttl_s,
                                   vgpu=VGpuLayout(slots=1, king_slot=0, shares=(0.90,)))
         batch = self.network.directory / "worker-inputs" / lease_id / "batch.json"
         batch.parent.mkdir(parents=True, exist_ok=True)
@@ -500,9 +505,9 @@ class JournalWorkers:
         else:
             required = job.king_samples_per_task
             assigned = job.king_task_ids
-        if any(sum(row.task_id == task and row.runner_id == job.runner_id
-                   and row.pod_id == job.pod_id and row.sample_idx < required
-                   for row in rows) != required for task in assigned):
+        expected = set(range(job.king_sample_start, job.king_sample_start + required))
+        if any({row.sample_idx for row in rows if row.task_id == task and row.runner_id == job.runner_id
+                and row.pod_id == job.pod_id} != expected for task in assigned):
             return False  # completion cannot abandon the missing coverage
         if row.get("done"):
             return False
@@ -569,16 +574,33 @@ class JournalWorkers:
         return Job.from_dict(json.loads(document)["job"])
 
     def _make_job(self, lease: Mapping[str, Any], seat: Mapping[str, Any], *, pod_id: str) -> Job:
+        king_mode = "box" if self._box_coverage_ready() else "pooled"
+        start = self._allocate_king_samples(king_samples_per_task=8)
         draw = draw_from_snapshot(self.snapshot, str(seat["round_seed"]), int(lease["task_stop"]))
         task_ids = draw.task_ids[int(lease["task_start"]):int(lease["task_stop"])]
-        return liquid_job(seat, self.contract, self.snapshot,
-                          self.network.schedule(task_ids), vllm_version=self.vllm_version,
-                          pod_id=pod_id, task_start=lease["task_start"], task_stop=lease["task_stop"],
-                          king_pool_target=self.network.king_pool_target,
-                          training_gpus=int(seat.get("training_gpus", 1)),
-                          vgpu=VGpuLayout(slots=1, king_slot=0, shares=(0.90,)),
-                          execution_role="challenger",
-                          king_mode="box" if self._box_coverage_ready() else "pooled")
+        job = liquid_job(seat, self.contract, self.snapshot,
+                         self.network.schedule(task_ids), vllm_version=self.vllm_version,
+                         pod_id=pod_id, task_start=lease["task_start"], task_stop=lease["task_stop"],
+                         king_pool_target=self.network.king_pool_target,
+                         training_gpus=int(seat.get("training_gpus", 1)),
+                         vgpu=VGpuLayout(slots=1, king_slot=0, shares=(0.90,)),
+                         execution_role="challenger", king_mode=king_mode)
+        return dataclasses.replace(job, king_sample_start=start)
+
+    def _allocate_king_samples(self, *, king_samples_per_task: int, king_max_depth: int = 32) -> int:
+        """Reserve a fresh full-depth range from durable dispatched jobs."""
+        depth = max(king_samples_per_task, king_max_depth)
+        used = set()
+        for document in self.delivered.values():
+            job = Job.from_dict(json.loads(document)["job"])
+            if job.execution_role not in ("king", "challenger"):
+                continue
+            reserved = job.king_max_depth if job.execution_role == "king" and job.king_mode == "box" else job.king_samples_per_task
+            used.update(range(job.king_sample_start, job.king_sample_start + reserved))
+        candidate = 0
+        while any(index in used for index in range(candidate, candidate + depth)):
+            candidate += 1
+        return candidate
 
     @property
     def contract(self) -> dict[str, Any]:
@@ -765,6 +787,7 @@ class JournalWorkers:
             runner_id = job.runner_id
         else:
             runner_id = seat["seat_id"] if seat is not None else ""
+            job = self._job(str(lease_id)) if seat is not None else None
         if (seat is None or type(sequence) is not int or sequence < 0
                 or sequence != self.pool_sequences.get(lease_id, 0) or not isinstance(message.get("rows"), list)):
             return False
@@ -775,10 +798,15 @@ class JournalWorkers:
             return False
         pod_id = worker.rsplit(":", 1)[0]
         rows = tuple(PoolSample.from_dict(row) for row in message["rows"])
+        allocated = (job.king_max_depth if job.execution_role == "king" and job.king_mode == "box"
+                     else job.king_samples_per_task)
         if any(row.pod_id != pod_id or (row.runner_id != runner_id and row.source == "local") or row.serve_mode != "merged"
+               or not job.king_sample_start <= row.sample_idx < job.king_sample_start + allocated
                or (king is None and row.source != "local")
                or (king is not None and (row.source != "local" or row.task_id not in job.king_task_ids))
                for row in rows):
+            return False
+        if len({(row.task_id, row.sample_idx) for row in rows}) != len(rows):
             return False
         raw = pool.publish(rows, pod_id=pod_id, runner_id=runner_id)
         from .pooled import PoolSnapshot

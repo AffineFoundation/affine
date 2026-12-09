@@ -241,7 +241,8 @@ def test_pooled_final_waits_for_k_two_pod_coverage(build, tmp_path):
     with pytest.raises(InfraError, match="pooled scoring reached the time limit"):
         scheduler.finish()
     scheduler.cut = False
-    peers.extend(dataclasses.replace(row, pod_id="pod-c", runner_id=f"pod-c-{row.sample_idx}") for row in list(peers))
+    peers.extend(dataclasses.replace(row, sample_idx=row.sample_idx + 8, pod_id="pod-c",
+                                     runner_id=f"pod-c-{row.sample_idx}") for row in list(peers))
     scheduler.judge(0, 0)
     assert (0, 8) in scheduler.judged
     assert scheduler.pool_score.n == 8 and scheduler.pool_score.n_king == (16,) * 8
@@ -298,7 +299,7 @@ def test_pooled_claims_skip_covered_tasks_without_local_king_samples(build, tmp_
     rows = [PoolSample(task, sample, 1.0, 10, False, identity.head_hash, identity.sampling_params_digest,
                        identity.vllm_version, identity.image_digest, f"pod-{pod}", f"runner-{pod}-{sample}",
                        identity.weights_sha256, "merged")
-            for pod in ("b", "c") for sample in range(4)]
+            for pod, offset in (("b", 0), ("c", 4)) for sample in range(offset, offset + 4)]
     pool.rows.update({(item.task_id, item.sample_idx, item.pod_id): item for item in rows})
     claim = scheduler.steal(0, NULL_MODEL, NULL_MODEL)
     assert claim == (NULL_MODEL, 2, 3)
@@ -356,7 +357,7 @@ def test_pooled_pair_score_uses_peers_when_this_seat_has_no_king(build, tmp_path
                                  identity.sampling_params_digest, identity.vllm_version, identity.image_digest,
                                  pod, f"{pod}-{sample}", identity.weights_sha256)
                       for index, task in enumerate(ticket.draw.task_ids)
-                      for pod in ("pod-b", "pod-c") for sample in range(4))
+                      for pod, offset in (("pod-b", 0), ("pod-c", 4)) for sample in range(offset, offset + 4))
     pool = PodKingPool(job, tmp_path, identity, exchange=lambda rows: PoolSnapshot(identity.head_hash, peer_rows))
     pool.gpu_name = "synthetic"
     pool.stripe = 0
@@ -488,7 +489,8 @@ def test_pooled_lifecycle_finishes_without_own_king_and_paired_scores(build, tmp
     peers = tuple(PoolSample(task, sample, 1.0, 10, False, identity.head_hash,
                              identity.sampling_params_digest, identity.vllm_version, identity.image_digest,
                              pod, f"{pod}-{sample}", identity.weights_sha256)
-                  for task in ticket.draw.task_ids for pod in ("pod-b", "pod-c") for sample in range(4))
+                  for task in ticket.draw.task_ids for pod, offset in (("pod-b", 0), ("pod-c", 4))
+                  for sample in range(offset, offset + 4))
 
     class Pool:
         sha256 = "synthetic-snapshot"
