@@ -7,6 +7,7 @@ the whole process group and ``wait_gpus_free`` checks the driver's report.
 
 from __future__ import annotations
 
+import ctypes
 import os
 import json
 import signal
@@ -31,6 +32,22 @@ class Process(Protocol):
 Spawn = Callable[[Sequence[str], Mapping[str, str], Path], Process]
 
 
+def kill_on_parent_death() -> None:
+    """Linux kills this process group leader when its runner disappears."""
+    if os.name != "posix" or not hasattr(ctypes, "CDLL"):
+        raise InfraError("GPU children need Linux parent-death supervision")
+    try:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        prctl = libc.prctl
+        prctl.argtypes = (ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong,
+                          ctypes.c_ulong, ctypes.c_ulong)
+        prctl.restype = ctypes.c_int
+        if prctl(1, signal.SIGKILL, 0, 0, 0) != 0:
+            raise OSError(ctypes.get_errno(), "prctl(PR_SET_PDEATHSIG)")
+    except (AttributeError, OSError) as exc:
+        raise InfraError(f"cannot supervise GPU child lifetime: {exc}") from exc
+
+
 class Child:
     """A real child process in a process group of its own. Its output goes to ``log``."""
 
@@ -38,7 +55,7 @@ class Child:
         self.grace_s = grace_s
         self.pid_path = None
         with open(log, "ab") as out:
-            self.proc = subprocess.Popen(list(argv), env=dict(env), stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+            self.proc = subprocess.Popen(list(argv), env=dict(env), stdout=out, stderr=subprocess.STDOUT, start_new_session=True, preexec_fn=kill_on_parent_death)
         pid_root = os.environ.get("SN120_LIQUID_CHILD_PID_DIR")
         if pid_root:
             # vLLM may detach EngineCore from this process group. The exact API

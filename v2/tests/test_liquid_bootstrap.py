@@ -30,7 +30,7 @@ def test_bootstrap_exports_physical_worker_and_shared_cache(tmp_path):
     def command(argv, **kwargs):
         return SimpleNamespace(returncode=0, stdout="GPU 0: fake\nGPU 1: fake\n")
     spawns = []
-    bootstrap(tmp_path / "work", tmp_path / "logs", command=command,
+    bootstrap(tmp_path / "work", tmp_path / "logs", command=command, reap=lambda gpu: None,
               spawn=lambda argv, **kwargs: spawns.append(kwargs["env"]) or SimpleNamespace(pid=len(spawns)))
     assert [env["SN120_LIQUID_PHYSICAL_GPU"] for env in spawns] == ["0", "1"]
     assert {env["SN120_LIQUID_SHARED"] for env in spawns} == {str(tmp_path / "work" / "shared")}
@@ -236,8 +236,10 @@ def test_bootstrap_detects_n_and_spawns_only_injected_processes(tmp_path):
         spawns.append((argv, kwargs))
         return SimpleNamespace(pid=len(spawns))
 
+    reaped = []
     plan = bootstrap(tmp_path / "work", tmp_path / "logs", command=command, spawn=spawn,
-                     lease_loop=tmp_path / "lease-loop")
+                     lease_loop=tmp_path / "lease-loop", reap=reaped.append)
+    assert reaped == [0, 1]
     assert calls == [["nvidia-smi", "-L"]]
     assert len(spawns) == len(plan) == 2
     for index, (argv, kwargs) in enumerate(spawns):
@@ -246,4 +248,5 @@ def test_bootstrap_detects_n_and_spawns_only_injected_processes(tmp_path):
                         str(tmp_path / "logs" / f"gpu-{index}.log")]
         assert kwargs["start_new_session"] is True
         assert kwargs["close_fds"] is True
+        assert kwargs["preexec_fn"] is not None
         assert kwargs["stdout"].name == str(tmp_path / "logs" / f"gpu-{index}.log")

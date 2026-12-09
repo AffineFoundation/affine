@@ -8,6 +8,7 @@ import json
 import os
 import resource
 import shutil
+import signal
 import subprocess
 import sys
 import textwrap
@@ -256,6 +257,33 @@ def test_derail_mask_keeps_the_tail_after_the_first_bad_window():
 
 
 # ---- processes and the GPU hand-over ----
+
+
+def test_sigkilled_runner_cannot_leave_a_gpu_child(tmp_path):
+    # Kill an intermediate runner, not the shell that owns the GPU process group.
+    ready = tmp_path / "ready"
+    runner_code = (
+        "import os, sys; from pathlib import Path; from sn120_v2.gpu.procs import Child; "
+        "child = Child(['sleep', '300'], os.environ, Path(sys.argv[2])); "
+        "Path(sys.argv[1]).write_text(str(child.proc.pid)); child.wait()"
+    )
+    runner = procs.Child([sys.executable, "-c", runner_code, str(ready), str(tmp_path / "inner.log")],
+                         os.environ, tmp_path / "runner.log")
+    deadline = time.monotonic() + 10
+    while not ready.exists():
+        assert runner.alive() and time.monotonic() < deadline
+        time.sleep(0.01)
+    inner_pid = int(ready.read_text())
+    os.kill(runner.proc.pid, signal.SIGKILL)
+    assert runner.wait(10) == -signal.SIGKILL
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            os.killpg(inner_pid, 0)
+        except ProcessLookupError:
+            break
+        assert time.monotonic() < deadline, "a GPU child survived its runner's SIGKILL"
+        time.sleep(0.05)
 
 
 def test_stopping_a_child_ends_its_whole_process_group(tmp_path):

@@ -17,6 +17,8 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 from ..errors import ConfigError, InfraError
+from ..gpu.procs import kill_on_parent_death
+from .worker import reap_gpu
 
 
 @dataclass(frozen=True)
@@ -60,7 +62,8 @@ def detect_gpus(*, command: Callable = subprocess.run) -> int:
 
 def bootstrap(work_root: str | Path, log_root: str | Path, *, command: Callable = subprocess.run,
               spawn: Callable = subprocess.Popen, python: str = sys.executable,
-              lease_loop: str | Path | None = None, gpu: int | None = None, gpu_count: int | None = None) -> list[RunnerProcess]:
+              lease_loop: str | Path | None = None, gpu: int | None = None, gpu_count: int | None = None,
+              reap: Callable = reap_gpu) -> list[RunnerProcess]:
     """The only spawning entry point; tests inject both command and spawn."""
     plan = runner_plan(detect_gpus(command=command) if gpu_count is None else gpu_count, work_root, log_root,
                        python=python, lease_loop=lease_loop)
@@ -69,6 +72,7 @@ def bootstrap(work_root: str | Path, log_root: str | Path, *, command: Callable 
             raise ConfigError("selected liquid GPU is outside nvidia-smi -L")
         plan = [plan[gpu]]
     for item in plan:
+        reap(item.gpu)
         item.work.mkdir(parents=True, exist_ok=True)
         (item.work / f"gpu-{item.gpu}").mkdir(parents=True, exist_ok=True)
         item.log.parent.mkdir(parents=True, exist_ok=True)
@@ -79,7 +83,8 @@ def bootstrap(work_root: str | Path, log_root: str | Path, *, command: Callable 
         env["SN120_LIQUID_WORKER"] = f"{os.environ.get('SN120_LIQUID_POD_ID', 'local-pod')}:{item.gpu}"
         with item.log.open("ab") as output:
             process = spawn(list(item.argv), env=env, stdout=output, stderr=subprocess.STDOUT,
-                            stdin=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+                            stdin=subprocess.DEVNULL, start_new_session=True, close_fds=True,
+                            preexec_fn=kill_on_parent_death)
         # Record the exact child PID, not a shell or pattern-matched process.
         (item.work / f"gpu-{item.gpu}" / "worker.pid").write_text(f"{process.pid}\n", encoding="ascii")
     return plan
