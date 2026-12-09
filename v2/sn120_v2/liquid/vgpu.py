@@ -12,6 +12,7 @@ from typing import Callable, Mapping, Sequence
 
 from ..errors import ConfigError, InfraError
 from ..gpu import evaluator as prod_evaluator
+from ..gpu.resident import resident_head
 from ..gpu.procs import nvidia_smi
 from ..params import Params
 from .schema import VGpuLayout
@@ -86,13 +87,30 @@ def with_memory_share(argv: Sequence[str], share: float) -> list[str]:
     return args
 
 
-def liquid_engine_env(env: Mapping[str, str], shared: str | Path | None = None) -> dict[str, str]:
-    """Reuse compiled kernels across every liquid engine on this node."""
+def model_architecture(base_dir: str | Path) -> str:
+    """Read only the public model architecture, never an evaluation payload."""
+    import json
+    config = json.loads((Path(base_dir) / "config.json").read_text(encoding="utf-8"))
+    architectures = config.get("architectures")
+    if (not isinstance(architectures, list) or len(architectures) != 1
+            or not isinstance(architectures[0], str) or not architectures[0]
+            or not architectures[0].replace("_", "").replace("-", "").isalnum()):
+        raise ConfigError("liquid model config needs one safe architecture name")
+    return architectures[0]
+
+
+def liquid_engine_env(env: Mapping[str, str], shared: str | Path | None = None, *,
+                      model_dir: str | Path, vllm_version: str = "") -> dict[str, str]:
+    """One node-wide cache per vLLM version and public model architecture."""
     root = os.environ.get("SN120_LIQUID_SHARED", "") if shared is None else str(shared)
     if not root:
         raise ConfigError("liquid engines need a node-wide compilation cache root")
+    import importlib.metadata
+    version = vllm_version or importlib.metadata.version("vllm")
+    if not version or "/" in version:
+        raise ConfigError("liquid vLLM version must be a safe cache path component")
+    cache = Path(root) / "compile-cache" / version / model_architecture(model_dir)
     result = dict(env)
-    cache = Path(root) / "compile-cache"
     names = {"VLLM_CACHE_ROOT": "vllm", "TRITON_CACHE_DIR": "triton", "TORCHINDUCTOR_CACHE_DIR": "inductor"}
     for key, name in names.items():
         (cache / name).mkdir(parents=True, exist_ok=True)
@@ -238,9 +256,11 @@ class VGpuEvaluator(prod_evaluator.VllmEvaluator):
             else:
                 argv_for = lambda argv: [*with_memory_share(argv, self.vgpu.shares[slot]),
                                          "--no-enable-prefix-caching", "--scheduling-policy=priority"]
+            verified_base = base_dir or resident_head(self.resident, head)
             self.spawn = lambda argv, env, log: original_spawn(
                 argv_for(argv),
-                liquid_engine_env(physical_env(prod_evaluator.server_env(slot, self.config.work_dir / f"slot{slot}"))),
+                liquid_engine_env(physical_env(prod_evaluator.server_env(slot, self.config.work_dir / f"slot{slot}")),
+                                  model_dir=verified_base),
                 log.with_name(f"vllm-slot{slot}.log"),
             )
             return super()._start_one(head, params, table, slot, model=model, base_dir=base_dir)

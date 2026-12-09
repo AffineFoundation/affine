@@ -12,6 +12,7 @@ import re
 import subprocess
 import shutil
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Sequence
@@ -103,6 +104,54 @@ def wipe(work: Path, shared: Path) -> list[str]:
     return remaining
 
 
+def prewarm_compile_cache(contract, shared: str | Path, *, spawn=None, sleep=time.sleep,
+                          memory_reader=None, http=None, settings=None) -> None:
+    """Start one real production engine, then stop it before any seat starts.
+
+    No tasks, request bodies, trainer or grader are constructed. The shared
+    verified bf16 directory also leaves its files in the kernel page cache.
+    Physical device zero is selected explicitly for this once-per-node job.
+    """
+    from types import SimpleNamespace
+    from ..gpu.evaluator import ServeSettings
+    from ..gpu.plan import BoxConfig
+    from ..gpu.procs import Child
+    from .vgpu import VGpuEvaluator
+    from .schema import VGpuLayout
+
+    shared = Path(shared)
+    model_dir = shared / "cache" / contract.head.base_hash
+    if not model_dir.is_dir():
+        raise ConfigError("compile prewarm needs the verified shared base directory")
+    evaluator = VGpuEvaluator(
+        store=None,
+        config=BoxConfig(shared / "prewarm", ""),
+        pool=None,
+        grader=None,
+        spawn=Child if spawn is None else spawn,
+        http=http,
+        settings=ServeSettings(first_port=18700) if settings is None else settings,
+        sleep=sleep,
+        vgpu=VGpuLayout(slots=1, king_slot=0, shares=(0.90,)),
+        **({} if memory_reader is None else {"memory_reader": memory_reader}),
+    )
+    evaluator.capture = None
+    evaluator._liquid_job = SimpleNamespace(execution_role="challenger")
+    previous_gpu = os.environ.get("SN120_LIQUID_PHYSICAL_GPU")
+    os.environ["SN120_LIQUID_PHYSICAL_GPU"] = "0"
+    evaluator.physical = 0
+    evaluator.visible_gpus = [0]
+    try:
+        evaluator._start_one(contract.head, contract.params, 0, 0, base_dir=model_dir)
+    finally:
+        # _start_one already cleans up failed starts; this handles success too.
+        evaluator.close_one(0)
+        if previous_gpu is None:
+            os.environ.pop("SN120_LIQUID_PHYSICAL_GPU", None)
+        else:
+            os.environ["SN120_LIQUID_PHYSICAL_GPU"] = previous_gpu
+
+
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(prog="python -m sn120_v2.liquid.bootstrap", description=__doc__)
     commands = result.add_subparsers(dest="command", required=True)
@@ -120,6 +169,7 @@ def parser() -> argparse.ArgumentParser:
     prefetch = commands.add_parser("prefetch")
     prefetch.add_argument("--contract", required=True)
     prefetch.add_argument("--shared", required=True)
+    prefetch.add_argument("--prewarm", action="store_true", help="compile once on GPU 0 after verified prefetch")
     wipe_cmd = commands.add_parser("wipe")
     wipe_cmd.add_argument("--work", required=True)
     wipe_cmd.add_argument("--shared", required=True)
@@ -140,6 +190,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"verified base={report['base_dir']} files={report['base_files']}")
         if "master_dir" in report:
             print(f"verified master={report['master_dir']} files={report['master_files']}")
+        if args.prewarm:
+            prewarm_compile_cache(contract, shared)
+            print("compile cache prewarm complete; temporary engine stopped")
         return 0
     if args.command == "wipe":
         for name in wipe(Path(args.work), Path(args.shared)):

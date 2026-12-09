@@ -301,9 +301,9 @@ def king_server_argv(argv: Sequence[str]) -> list[str]:
     return [*with_memory_share(args, 0.90), "--no-enable-prefix-caching", "--scheduling-policy=priority"]
 
 
-def king_server_env(env: Mapping[str, str]) -> dict[str, str]:
+def king_server_env(env: Mapping[str, str], *, model_dir: str | Path) -> dict[str, str]:
     """Restore physical GPU selection and share node-wide compilation caches."""
-    return liquid_engine_env(physical_env(env))
+    return liquid_engine_env(physical_env(env), model_dir=model_dir)
 
 
 def install_king_serving(evaluator, *, port: int) -> None:
@@ -316,7 +316,9 @@ def install_king_serving(evaluator, *, port: int) -> None:
     evaluator.settings = serve_settings(evaluator.settings, 0, port_stride=port - evaluator.settings.first_port)
     original_spawn = evaluator.spawn
     def spawn(argv, env, log):
-        return original_spawn(king_server_argv(argv), king_server_env(env), log)
+        # Production server_argv supplies its already-resolved verified model.
+        model_dir = argv[argv.index("--model") + 1]
+        return original_spawn(king_server_argv(argv), king_server_env(env, model_dir=model_dir), log)
     evaluator.spawn = spawn
 
 

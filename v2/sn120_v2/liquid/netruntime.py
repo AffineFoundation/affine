@@ -188,7 +188,7 @@ class NodeBootstrap:
         self.channel.remote(
             f"cd {shlex.quote(str(code))} && PYTHONPATH=. {shlex.quote(str(code / 'venv/bin/python'))} "
             f"-m sn120_v2.liquid.bootstrap prefetch --contract {shlex.quote(str(root / 'shared/mining.json'))} "
-            f"--shared {shlex.quote(str(root / 'shared'))}", timeout=7200)
+            f"--shared {shlex.quote(str(root / 'shared'))} --prewarm", timeout=7200)
         return [self.worker(gpu) for gpu in range(self.gpus)]
 
     def installed(self) -> bool:

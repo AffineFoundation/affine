@@ -443,6 +443,18 @@ def test_dry_nodes_and_ttl_reject_ambiguous_or_short_configuration(tmp_path, bui
                        channels={"node-a": MemoryChannel(tmp_path / "remote")}, lease_ttl_s=599)
 
 
+def test_node_bootstrap_prewarms_before_starting_any_worker(tmp_path):
+    channel = MemoryChannel(tmp_path / "remote")
+    freeze = tmp_path / "freeze"
+    freeze.write_text("synthetic pinned requirements")
+    node = NodeBootstrap(channel, pod_id="node-a", source=tmp_path, freeze=freeze, reserve=tmp_path)
+    assert len(node.run()) == 8
+    prefetch = next(index for index, command in enumerate(channel.commands) if "bootstrap prefetch" in command)
+    workers = [index for index, command in enumerate(channel.commands) if "sn120_v2.liquid.worker" in command]
+    assert "--prewarm" in channel.commands[prefetch]
+    assert len(workers) == 8 and prefetch < min(workers)
+
+
 def test_bootstrap_guard_keeps_each_foreground_gpu_worker(tmp_path):
     channel = MemoryChannel(tmp_path / "remote")
     bootstrapper = NodeBootstrap(channel, pod_id="node-a", source=tmp_path, freeze=tmp_path / "freeze",

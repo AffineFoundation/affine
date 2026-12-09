@@ -108,6 +108,9 @@ def test_king_lifecycle_streams_measured_rows_without_training(build, tmp_path, 
 
 def test_challenger_and_king_launch_one_full_engine(build, tmp_path, monkeypatch):
     monkeypatch.setenv("SN120_LIQUID_SHARED", str(tmp_path / "shared"))
+    from test_liquid_vgpu import public_model, fake_vllm_version
+    public_model(tmp_path)
+    fake_vllm_version(monkeypatch)
     ticket = build.ticket(n_entries=1, n_tasks=8)
     original = build.ticket()
     head = original.head

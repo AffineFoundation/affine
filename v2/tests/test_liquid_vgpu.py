@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from sn120_v2.canonical import sha256_hex
 from sn120_v2.errors import ConfigError
 from sn120_v2.gpu.evaluator import VllmEvaluator
@@ -15,6 +17,22 @@ from sn120_v2.liquid.vgpu import (VGpuEvaluator, challenger_server_argv, check_s
                                   physical_env, physical_gpu, serve_settings, with_memory_share, liquid_engine_env)
 from sn120_v2.liquid.runner import liquid_parts
 from sn120_v2.gpu.evaluator import ServeSettings
+
+
+def public_model(path: Path, architecture: str = "Qwen3_5ForCausalLM") -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "config.json").write_text(json.dumps({"architectures": [architecture]}), encoding="utf-8")
+    return path
+
+
+def fake_vllm_version(monkeypatch, version: str = "0.32.0"):
+    import importlib.metadata
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: version if name == "vllm" else (_ for _ in ()).throw(AssertionError(name)))
+    return tmp_cache_key(version)
+
+
+def tmp_cache_key(version: str) -> Path:
+    return Path("compile-cache") / version / "Qwen3_5ForCausalLM"
 
 
 def test_vgpu_argv_injection_replaces_only_memory_share():
@@ -81,6 +99,8 @@ def test_liquid_rollout_adds_schedule_priority_without_changing_sampling(build, 
 
 def test_prod_start_wrapper_maps_two_slots_to_device_zero(build, tmp_path, monkeypatch):
     monkeypatch.setenv("SN120_LIQUID_SHARED", str(tmp_path / "shared"))
+    cache_key = fake_vllm_version(monkeypatch)
+    public_model(tmp_path)
     spawns = []
     layout = VGpuLayout()
 
@@ -126,6 +146,8 @@ def test_physical_gpu_precedence_and_spawn_ports_cache_paths(build, tmp_path, mo
     assert serve_settings(SimpleNamespace(first_port=8100), 2).first_port == 8132
     monkeypatch.setenv("SN120_LIQUID_PHYSICAL_GPU", "1")
     monkeypatch.setenv("SN120_LIQUID_SHARED", str(tmp_path / "shared"))
+    cache_key = fake_vllm_version(monkeypatch)
+    public_model(tmp_path)
     spawns, memory = [], []
     class Spawn:
         def __init__(self, argv, env, log):
@@ -142,9 +164,9 @@ def test_physical_gpu_precedence_and_spawn_ports_cache_paths(build, tmp_path, mo
     for slot in (0, 1):
         assert evaluator._start_one(build.head(), build.params(), 1, slot, base_dir=tmp_path).endswith(str(8116 + slot))
     assert [env["CUDA_VISIBLE_DEVICES"] for _, env, _ in spawns] == ["1", "1"]
-    assert {env["TRITON_CACHE_DIR"] for _, env, _ in spawns} == {str(tmp_path / "shared/compile-cache/triton")}
-    assert {env["VLLM_CACHE_ROOT"] for _, env, _ in spawns} == {str(tmp_path / "shared/compile-cache/vllm")}
-    assert {env["TORCHINDUCTOR_CACHE_DIR"] for _, env, _ in spawns} == {str(tmp_path / "shared/compile-cache/inductor")}
+    assert {env["TRITON_CACHE_DIR"] for _, env, _ in spawns} == {str(tmp_path / "shared" / cache_key / "triton")}
+    assert {env["VLLM_CACHE_ROOT"] for _, env, _ in spawns} == {str(tmp_path / "shared" / cache_key / "vllm")}
+    assert {env["TORCHINDUCTOR_CACHE_DIR"] for _, env, _ in spawns} == {str(tmp_path / "shared" / cache_key / "inductor")}
     assert memory == [1, 1]
     assert gpu_name(run=lambda argv, **kwargs: SimpleNamespace(stdout="NVIDIA B300\n")) == "NVIDIA B300"
     assert evaluator.settings.first_port == 8116
@@ -152,17 +174,48 @@ def test_physical_gpu_precedence_and_spawn_ports_cache_paths(build, tmp_path, mo
 
 def test_liquid_cache_root_is_required_and_shared(tmp_path, monkeypatch):
     monkeypatch.delenv("SN120_LIQUID_SHARED", raising=False)
+    model = public_model(tmp_path / "model")
     try:
-        liquid_engine_env({})
+        liquid_engine_env({}, model_dir=model, vllm_version="0.32.0")
     except ConfigError:
         pass
     else:
         raise AssertionError("a lease-local compile cache was silently accepted")
-    env = liquid_engine_env({"VLLM_CACHE_ROOT": "/disposable/lease"}, tmp_path / "node-shared")
-    assert env["VLLM_CACHE_ROOT"] == str(tmp_path / "node-shared/compile-cache/vllm")
-    assert env["TRITON_CACHE_DIR"] == str(tmp_path / "node-shared/compile-cache/triton")
-    assert env["TORCHINDUCTOR_CACHE_DIR"] == str(tmp_path / "node-shared/compile-cache/inductor")
+    env = liquid_engine_env({"VLLM_CACHE_ROOT": "/disposable/lease"}, tmp_path / "node-shared",
+                            model_dir=model, vllm_version="0.32.0")
+    cache = tmp_path / "node-shared/compile-cache/0.32.0/Qwen3_5ForCausalLM"
+    assert env["VLLM_CACHE_ROOT"] == str(cache / "vllm")
+    assert env["TRITON_CACHE_DIR"] == str(cache / "triton")
+    assert env["TORCHINDUCTOR_CACHE_DIR"] == str(cache / "inductor")
     assert all(Path(env[key]).is_dir() for key in ("VLLM_CACHE_ROOT", "TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR"))
+    # The disposable cache path never identifies or contaminates the model key.
+    again = liquid_engine_env({"VLLM_CACHE_ROOT": "/another/lease"}, tmp_path / "node-shared",
+                              model_dir=model, vllm_version="0.32.0")
+    assert again == {"VLLM_CACHE_ROOT": env["VLLM_CACHE_ROOT"], "TRITON_CACHE_DIR": env["TRITON_CACHE_DIR"], "TORCHINDUCTOR_CACHE_DIR": env["TORCHINDUCTOR_CACHE_DIR"]}
+
+
+def test_compile_cache_is_shared_by_architecture_and_split_by_vllm_version(tmp_path):
+    first = public_model(tmp_path / "first")
+    second = public_model(tmp_path / "second")
+    other_arch = public_model(tmp_path / "other", "LlamaForCausalLM")
+    a = liquid_engine_env({}, tmp_path, model_dir=first, vllm_version="0.32.0")
+    b = liquid_engine_env({}, tmp_path, model_dir=second, vllm_version="0.32.0")
+    c = liquid_engine_env({}, tmp_path, model_dir=first, vllm_version="0.33.0")
+    d = liquid_engine_env({}, tmp_path, model_dir=other_arch, vllm_version="0.32.0")
+    assert a == b
+    assert len({a["VLLM_CACHE_ROOT"], c["VLLM_CACHE_ROOT"], d["VLLM_CACHE_ROOT"]}) == 3
+    assert c["VLLM_CACHE_ROOT"].endswith("0.33.0/Qwen3_5ForCausalLM/vllm")
+    assert d["VLLM_CACHE_ROOT"].endswith("0.32.0/LlamaForCausalLM/vllm")
+
+
+def test_compile_cache_rejects_missing_or_ambiguous_public_architecture(tmp_path):
+    for config in ({"architectures": []}, {"architectures": ["A", "B"]},
+                   {"architectures": ["../../escape"]}, {}):
+        (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        with pytest.raises(ConfigError):
+            liquid_engine_env({}, tmp_path / "cache", model_dir=tmp_path, vllm_version="0.32.0")
+    with pytest.raises((ConfigError, OSError)):
+        liquid_engine_env({}, tmp_path / "cache", model_dir=tmp_path / "missing", vllm_version="0.32.0")
 
 
 def test_vllm_freeze_contains_flashinfer_cache_wheels():

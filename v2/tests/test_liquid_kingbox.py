@@ -224,9 +224,12 @@ def test_box_serving_is_separate_fp8_and_keeps_shared_compilation(tmp_path, monk
                                 spawn=lambda argv, env, log: calls.append((argv, env, log)))
     monkeypatch.setenv("SN120_LIQUID_PHYSICAL_GPU", "3")
     monkeypatch.setenv("SN120_LIQUID_SHARED", str(tmp_path / "shared"))
+    from test_liquid_vgpu import fake_vllm_version, public_model
+    fake_vllm_version(monkeypatch)
+    model = public_model(tmp_path / "model")
     install_king_serving(evaluator, port=9100)
     params = __import__("sn120_v2.params", fromlist=["Params"]).Params()
-    evaluator.spawn(server_argv("/model", 9100, dataclasses.replace(params, eval_merged=True),
+    evaluator.spawn(server_argv(str(model), 9100, dataclasses.replace(params, eval_merged=True),
                                 max_loras=0, merged=True), {}, tmp_path / "engine.log")
     argv, env, _ = calls[0]
     assert argv[argv.index("--dtype") + 1] == "fp8"
@@ -235,7 +238,7 @@ def test_box_serving_is_separate_fp8_and_keeps_shared_compilation(tmp_path, monk
     assert argv[argv.index("--served-model-name") + 1] == NULL_MODEL
     assert "--no-enable-prefix-caching" in argv and "--scheduling-policy=priority" in argv
     assert env["CUDA_VISIBLE_DEVICES"] == "3"
-    assert env["VLLM_CACHE_ROOT"] == str(tmp_path / "shared/compile-cache/vllm")
+    assert env["VLLM_CACHE_ROOT"].endswith("compile-cache/0.32.0/Qwen3_5ForCausalLM/vllm")
 
 
 def test_box_persistent_journal_survives_lease_cleanup(build, tmp_path, monkeypatch):
