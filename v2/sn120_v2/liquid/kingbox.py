@@ -34,7 +34,7 @@ from .runner import (LiquidSoloRunner, PodKingPool, fetch_head, liquid_parts,
 from .schema import Job
 
 BOX_RUNNER = "king-box"
-KING_MAX_INFLIGHT = int(os.environ.get("KING_MAX_INFLIGHT", "448"))
+KING_MAX_INFLIGHT = int(os.environ.get("KING_MAX_INFLIGHT", "320"))
 
 
 def external_endpoints() -> tuple[str, ...]:
@@ -49,8 +49,8 @@ def external_endpoints() -> tuple[str, ...]:
 def external_box_parts(work: Path, *, urls: Sequence[str] = (), http=None,
                        grades=None) -> object:
     """Production rollout and grading parts, but no serving or training resources."""
-    if not 1 <= KING_MAX_INFLIGHT <= 448:
-        raise ConfigError("KING_MAX_INFLIGHT must preserve the generator's 64-request floor")
+    if not 1 <= KING_MAX_INFLIGHT <= 320:
+        raise ConfigError("KING_MAX_INFLIGHT must preserve KV room for the generator under priority preemption")
     from ..generator.http import LocalHttp
     from ..replicate import parts
     urls = tuple(urls) or external_endpoints()

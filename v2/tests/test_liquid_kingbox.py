@@ -353,17 +353,17 @@ def test_external_parts_never_launch_vllm_and_check_null_models(build, tmp_path,
     class Http:
         def check(self, url, timeout):
             checks.append(url)
-    monkeypatch.setattr(module, "KING_MAX_INFLIGHT", 448)
+    monkeypatch.setattr(module, "KING_MAX_INFLIGHT", 320)
     built = module.external_box_parts(tmp_path, http=Http(), grades=SimpleNamespace(close=lambda: closed.append(True)))
     assert len(checks) == 8
     assert built.evaluator._serve_one(None, None, None, 7) == "http://127.0.0.1:8107"
-    assert built.evaluator.clients_for(build.params()) == 448
+    assert built.evaluator.clients_for(build.params()) == 320
     built.evaluator.close()
     assert closed == [True]
     with pytest.raises(ConfigError, match="cannot launch"):
         built.evaluator._serve()
-    with pytest.raises(ConfigError, match="floor"):
-        monkeypatch.setattr(module, "KING_MAX_INFLIGHT", 449)
+    with pytest.raises(ConfigError, match="KV room"):
+        monkeypatch.setattr(module, "KING_MAX_INFLIGHT", 321)
         module.external_box_parts(tmp_path, http=Http(), grades=object())
 
 
