@@ -354,19 +354,30 @@ def cmd_refresh_public_queue(args: argparse.Namespace) -> int:
     Safe while ``run`` holds the journal. Mid-round chain registrations are
     previewed in memory only; the journal is not synced here.
     """
+    from .headchain import ChainWriter
     from .irt import IRTSampler
     from .queue_refresh import cache_path, load_journal, refresh, run_verdicts_path
 
+    def progress(stage: str) -> None:
+        print(f"refresh-public-queue: {stage}", file=sys.stderr, flush=True)
+
+    progress("building CPU-only stack")
     context, stack = open_stack(args, "refresh-public-queue")
+    progress("stack ready; no evaluator, vLLM or chain writer")
+    if isinstance(stack.head.chain, ChainWriter):
+        raise ConfigError("refresh-public-queue requires a read-only head view")
     if stack.publisher is None or stack.admission is None:
         raise ConfigError("this stack has no publisher or admission")
     params = context.params
 
     def once() -> dict:
+        progress("loading journal")
         current = load_journal(context.state_dir)
         current_params = current.params or params
+        progress("reading chain registrations" if stack.chain is not None else "using journal registrations")
         current_chain = stack.chain() if stack.chain is not None else None
         current_irt = stack.sampler.public_snapshot() if isinstance(getattr(stack, "sampler", None), IRTSampler) else None
+        progress("checking waiting files against same-byte run verdicts")
         report = refresh(
             state=current, params=current_params, admission=stack.admission, now=now(),
             chain=current_chain, head=stack.head, publisher=stack.publisher,

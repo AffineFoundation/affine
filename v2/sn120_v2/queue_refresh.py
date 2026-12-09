@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import copy
 import json
+import sys
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -104,6 +105,8 @@ def check_waiting(admission: Any, state: State, now: int, run: Mapping[str, Verd
     With ``run`` (the run process's last verdicts), a file whose bytes are those the run judged shows the
     run's verdict, so the public verdict is the verdict that admits seats; only a changed file shows this check.
     """
+    if run and hasattr(admission, "seed_verdicts"):
+        admission.seed_verdicts(run)
     verdicts = dict(admission.verdicts([seat.reg.hotkey for seat in waiting(state.queue)]))
     for hotkey, mine in verdicts.items():
         theirs = (run or {}).get(hotkey)
@@ -232,10 +235,13 @@ def refresh(
         irt_snapshot=irt_snapshot, last_round_note=last_round_note,
     )
     if cache is not None:
+        print("refresh-public-queue: writing public queue cache", file=sys.stderr, flush=True)
         write_cache(cache, snapshot, preview_added=preview_added)
     mode = None
     if publish and publisher is not None:
+        print("refresh-public-queue: publishing mining.json and llms.txt", file=sys.stderr, flush=True)
         mode = publish_refresh(publisher, snapshot)
+    print("refresh-public-queue: complete", file=sys.stderr, flush=True)
     queue = snapshot["queue"]
     return {
         "published": mode,

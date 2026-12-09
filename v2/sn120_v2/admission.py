@@ -197,7 +197,7 @@ class EnvGrader:
 
     def __call__(self, prompt: str, output: str, capped: bool) -> float | None:
         outcome = next(self.many([(prompt, output, capped)]))
-        if isinstance(outcome, Exception):
+        if isinstance(outcome, BaseException) and not isinstance(outcome, (KeyboardInterrupt, SystemExit)):
             raise outcome
         return outcome
 
@@ -207,10 +207,12 @@ class EnvGrader:
             known = [job for job in jobs if job[0] is not None]
             try:
                 grades = list(self.grade_many(known)) if known else []
-            except InfraError:
+            except (InfraError, KeyboardInterrupt, SystemExit):
                 raise
-            except Exception as exc:  # the whole call failed: every row of it has no grade, and the probe says whose fault it is
-                grades = [exc] * len(known)
+            except BaseException as exc:  # a library may raise AssertionError; never let it escape admission
+                # The whole call failed: every row has no grade. The probe
+                # distinguishes a bad row from a broken grader/runtime.
+                grades = [GraderFault(type(exc).__name__)] * len(known)
             if len(grades) != len(known):
                 raise InfraError(f"the official grader returned {len(grades)} grades for {len(known)} rows")
             answers = iter(grades)
@@ -219,7 +221,7 @@ class EnvGrader:
 
     @staticmethod
     def _outcome(grade: Any) -> float | Exception:
-        if isinstance(grade, Exception):
+        if isinstance(grade, BaseException) and not isinstance(grade, (KeyboardInterrupt, SystemExit)):
             return grade
         if grade.machine_cause == ENV_TIME_LIMIT:
             return GraderTimeLimit()
@@ -1082,6 +1084,22 @@ class StoreAdmission:
         # What the last call of ``verdicts`` found beside its verdicts, for the squat rule of the queue:
         self.missing_hotkeys: frozenset[str] = frozenset()  # the store said there is no object for the hotkey: no verdict
         self.final_hotkeys: frozenset[str] = frozenset()  # the verdict given is final: not a held TRANSIENT one, not short of FAULT_TRIES
+
+    def seed_verdicts(self, verdicts: Mapping[str, Verdict]) -> None:
+        """Seed the same-byte verdict cache from the run loop's public sidecar.
+
+        The sidecar is written only by the loop's full admission check. A seed
+        without a batch hash or current params cannot skip a check. The normal
+        sha256 lookup below still authenticates the stored object before the
+        cached verdict is used; changed bytes are checked afresh.
+        """
+        params_hash = self.params.params_hash
+        for hotkey, verdict in verdicts.items():
+            if isinstance(verdict.batch_sha256, str) and verdict.batch_sha256:
+                tag = verdict.batch_sha256, params_hash
+                self._seen[hotkey] = tag, verdict
+                self._tries.pop(hotkey, None)
+                self._held.pop(hotkey, None)
 
     def _raw(self, key: str) -> bytes | Invalid | None:
         """The object's bytes; the verdict of an oversized object, which is never downloaded; None when there is no object."""
