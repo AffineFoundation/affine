@@ -282,3 +282,271 @@ def test_box_run_once_routes_without_training_or_miner_record(build, tmp_path, m
     assert calls[0][1]["journal_work"] == root / "local-pod:0/work/box-journal"
     assert not (root / "local-pod:0/work/lease-1/record.json").exists()
     assert not any(message.get("kind") == "record" for message in transport.read("local-pod:0"))
+
+
+def test_standalone_external_box_uses_priority_local_endpoints_and_pullable_rows(build, tmp_path, monkeypatch):
+    import json
+    from sn120_v2.liquid import kingbox as module
+    from sn120_v2.liquid import runner as runner_module
+    from sn120_v2.liquid.pooled import read_snapshot
+
+    job = dataclasses.replace(dedicated_job(build, tmp_path / "batch.json"), king_mode="box",
+                              pod_id="golden-orbit-6e")
+    monkeypatch.setattr(runner_module, "gpu_name", lambda device=None: "B300")
+    monkeypatch.setattr(module, "KING_MAX_INFLIGHT", 2)
+    checked, requests, served = [], [], []
+    peak = {url: 0 for url in module.external_endpoints()}
+    active = dict.fromkeys(peak, 0)
+
+    class Http:
+        def check(self, url, timeout):
+            checked.append(url)
+        def reset(self):
+            pass
+
+    class Evaluator:
+        def __init__(self):
+            self.http = Http()
+            self.capture = object()
+        def _rollout(self, request, url, key, written):
+            model, sample, position = key
+            requests.append((url, key))
+            active[url] += 1
+            peak[url] = max(peak[url], active[url])
+            written.append((17,))
+            active[url] -= 1
+            return "synthetic",
+        def _grade(self, tasks, jobs, replies, request):
+            return {key: "P" for key in jobs}
+
+    evaluator = Evaluator()
+    built = SimpleNamespace(evaluator=evaluator)
+    snapshot = module.sample_external_job(job, tmp_path / "work", tmp_path / "store", built=built,
+                                          max_claims=16, sleep=lambda seconds: None)
+    assert all(row.pod_id == "golden-orbit-6e" and row.runner_id == module.BOX_RUNNER
+               and row.weights_sha256 == contract_for(job).head.base_hash
+               and row.token_count == 17 for row in snapshot.rows)
+    assert len(checked) == 8 and all(url.startswith("http://127.0.0.1:810") for url in checked)
+    assert evaluator._solo_clients == 2 and evaluator.capture is None
+    assert all(value <= 2 for value in peak.values())
+    assert not hasattr(built, "trainer")
+    assert {url for url, key in requests} == {f"http://127.0.0.1:{8100 + i}" for i in range(8)}
+    assert len(snapshot.rows) == 16
+    assert all(row.pod_id == "golden-orbit-6e" and row.runner_id == module.BOX_RUNNER
+               and row.weights_sha256 == contract_for(job).head.base_hash
+               and row.token_count == 17 for row in snapshot.rows)
+    pulled = read_snapshot(tmp_path / "store" / snapshot.head_hash / "snapshot.json")
+    assert pulled.rows == snapshot.rows
+    throughput = json.loads((tmp_path / "store" / snapshot.head_hash / "throughput.json").read_bytes())
+    assert throughput["rows"] == 16 and throughput["tokens_per_s"] > 0
+    restarted = module.sample_external_job(job, tmp_path / "work2", tmp_path / "store", built=built,
+                                           max_claims=1, sleep=lambda seconds: None)
+    assert len(restarted.rows) == 17
+    assert read_snapshot(tmp_path / "store" / snapshot.head_hash / "snapshot.json").rows == restarted.rows
+
+
+def test_external_parts_never_launch_vllm_and_check_null_models(build, tmp_path, monkeypatch):
+    from sn120_v2.errors import ConfigError
+    from sn120_v2.liquid import kingbox as module
+    checks = []
+    closed = []
+    class Http:
+        def check(self, url, timeout):
+            checks.append(url)
+    monkeypatch.setattr(module, "KING_MAX_INFLIGHT", 448)
+    built = module.external_box_parts(tmp_path, http=Http(), grades=SimpleNamespace(close=lambda: closed.append(True)))
+    assert len(checks) == 8
+    assert built.evaluator._serve_one(None, None, None, 7) == "http://127.0.0.1:8107"
+    assert built.evaluator.clients_for(build.params()) == 448
+    built.evaluator.close()
+    assert closed == [True]
+    with pytest.raises(ConfigError, match="cannot launch"):
+        built.evaluator._serve()
+    with pytest.raises(ConfigError, match="floor"):
+        monkeypatch.setattr(module, "KING_MAX_INFLIGHT", 449)
+        module.external_box_parts(tmp_path, http=Http(), grades=object())
+
+
+def test_external_frontier_extends_prefix_and_drains_at_period(build, tmp_path, monkeypatch):
+    from sn120_v2.liquid import kingbox as module
+    from sn120_v2.liquid import runner as runner_module
+    job = dataclasses.replace(dedicated_job(build, tmp_path / "batch.json"), king_mode="box")
+    monkeypatch.setattr(runner_module, "gpu_name", lambda device=None: "B300")
+    monkeypatch.setattr(module, "KING_MAX_INFLIGHT", 2)
+    frontier = tmp_path / "frontier.json"
+    frontier.write_text("0\n")
+    clock = [0.0]
+    submitted = []
+    class Http:
+        def check(self, url, timeout):
+            pass
+        def reset(self):
+            pass
+    class Evaluator:
+        http = Http()
+        capture = None
+        def _rollout(self, request, url, key, written):
+            submitted.append(key)
+            written.append((17,))
+            return "synthetic",
+        def _grade(self, tasks, jobs, replies, request):
+            return {key: "P" for key in jobs}
+    # An already observed file supplies a conservative prefix of F+1. Its
+    # extension happens on the next admission pass, without changing row keys.
+    module.sample_external_job(job, tmp_path / "work", tmp_path / "store",
+                               built=SimpleNamespace(evaluator=Evaluator()), frontier_path=frontier,
+                               stop=lambda: clock[0] > 0, max_claims=3, sleep=lambda seconds: None)
+    assert all(key[2] == 0 for key in submitted[:2])
+    assert all(key[2] <= 1 for key in submitted)
+
+
+def test_external_parts_send_king_priority_with_exact_production_sampling(build, tmp_path, monkeypatch):
+    from sn120_v2.liquid import kingbox as module
+    from sn120_v2.sampling import rollout_seed
+    bodies = []
+
+    class Http:
+        def check(self, url, timeout):
+            pass
+        def __call__(self, url, body, timeout):
+            bodies.append(body)
+            return {"choices": [{"message": {"content": "synthetic"}, "finish_reason": "stop"}],
+                    "usage": {"completion_tokens": 17}}
+
+    built = module.external_box_parts(tmp_path, http=Http(), grades=object())
+    evaluator = built.evaluator
+    evaluator.capture = None
+    evaluator.pool = SimpleNamespace(task=lambda task: SimpleNamespace(messages=lambda: []))
+    params = build.params(n_tasks=2)
+    request = SimpleNamespace(task_ids=("a", "b"), round_seed="0" * 64,
+                              deadline=0, params=params)
+    written = []
+    reply = evaluator._rollout(request, module.external_endpoints()[0],
+                               (NULL_MODEL, 3, 1), written)
+    assert reply == ("synthetic", False) and written[0][0] == 17
+    from sn120_v2.gpu.evaluator import chat_body
+    expected = chat_body(NULL_MODEL, [], rollout_seed(request.round_seed, "b", 3), params)
+    assert bodies[0]["priority"] == -10
+    assert {key: value for key, value in bodies[0].items() if key != "priority"} == expected
+
+
+def test_external_sampler_keeps_per_engine_cap_when_first_engine_blocks(build, tmp_path, monkeypatch):
+    import threading
+    from sn120_v2.liquid import kingbox as module
+    from sn120_v2.liquid import runner as runner_module
+    job = dataclasses.replace(dedicated_job(build, tmp_path / "batch.json"), king_mode="box")
+    monkeypatch.setattr(runner_module, "gpu_name", lambda device=None: "B300")
+    monkeypatch.setattr(module, "KING_MAX_INFLIGHT", 1)
+    gate = threading.Event()
+    submitted, lock = [], threading.Lock()
+
+    class Http:
+        def check(self, url, timeout):
+            pass
+        def reset(self):
+            pass
+
+    class Evaluator:
+        http = Http()
+        capture = None
+        def _rollout(self, request, url, key, written):
+            with lock:
+                submitted.append(key)
+            if key[2] == 0:
+                assert gate.wait(5)
+            written.append((17,))
+            return "synthetic",
+        def _grade(self, tasks, jobs, replies, request):
+            return {key: "P" for key in jobs}
+
+    # First-engine saturation must not prevent admissions to the other seven.
+    original_claims = module.BoxPlanner.claims
+    def claims(self, limit):
+        chosen = original_claims(self, limit)
+        with lock:
+            if len(submitted) + len(chosen) >= 8:
+                gate.set()
+        return chosen
+    monkeypatch.setattr(module.BoxPlanner, "claims", claims)
+    module.sample_external_job(job, tmp_path / "work", tmp_path / "store",
+                               built=SimpleNamespace(evaluator=Evaluator()),
+                               max_claims=8, sleep=lambda seconds: gate.set())
+    gate.set()
+    assert {(key[2], key[1]) for key in submitted} == {(position, 0) for position in range(8)}
+
+
+def test_external_head_change_retains_old_store_and_starts_new(build, tmp_path, monkeypatch):
+    from sn120_v2.liquid import kingbox as module
+    from sn120_v2.liquid import runner as runner_module
+    from sn120_v2.liquid.pooled import read_snapshot
+    from sn120_v2.types import HeadVersion
+    job = dataclasses.replace(dedicated_job(build, tmp_path / "batch.json"), king_mode="box")
+    monkeypatch.setattr(runner_module, "gpu_name", lambda device=None: "B300")
+
+    class Http:
+        def check(self, url, timeout):
+            pass
+        def reset(self):
+            pass
+    class Evaluator:
+        http = Http()
+        capture = None
+        def _rollout(self, request, url, key, written):
+            written.append((17,))
+            return "synthetic",
+        def _grade(self, tasks, jobs, replies, request):
+            return {key: "P" for key in jobs}
+
+    built = SimpleNamespace(evaluator=Evaluator())
+    old = module.sample_external_job(job, tmp_path / "work", tmp_path / "store", built=built,
+                                     max_claims=1, sleep=lambda seconds: None)
+    previous = contract_for(job).head
+    head = HeadVersion.make(parent_version_id=previous.version_id, base_hash=previous.base_hash,
+                            base_fp32_master_digest=previous.base_fp32_master_digest,
+                            loras=(), round_id="r000002", applied_at=2000)
+    contract = dict(job.contract)
+    contract["head"] = {**contract["head"], "head": head.to_dict()}
+    rotated = dataclasses.replace(job, contract=contract)
+    new = module.sample_external_job(rotated, tmp_path / "work2", tmp_path / "store", built=built,
+                                     max_claims=1, sleep=lambda seconds: None)
+    assert new.head_hash != old.head_hash
+    assert read_snapshot(tmp_path / "store" / old.head_hash / "snapshot.json").rows == old.rows
+    assert read_snapshot(tmp_path / "store" / new.head_hash / "snapshot.json").rows == new.rows
+
+
+def test_external_supervisor_drains_period_then_reloads_new_head(build, tmp_path, monkeypatch):
+    from sn120_v2.liquid import kingbox as module
+    from sn120_v2.types import HeadVersion
+    job = dataclasses.replace(dedicated_job(build, tmp_path / "batch.json"), king_mode="box")
+    job_path = tmp_path / "job.json"
+    job_path.write_bytes(job.to_json())
+    previous = contract_for(job).head
+    head = HeadVersion.make(parent_version_id=previous.version_id, base_hash=previous.base_hash,
+                            base_fp32_master_digest=previous.base_fp32_master_digest,
+                            loras=(), round_id="r000002", applied_at=2000)
+    contract = dict(job.contract)
+    contract["head"] = {**contract["head"], "head": head.to_dict()}
+    rotated = dataclasses.replace(job, contract=contract)
+    clock, seen, drained = [0.0], [], []
+
+    class NextPeriod(Exception):
+        pass
+
+    def sample(current, work, store, *, stop, **kwargs):
+        seen.append((contract_for(current).head.version_id, work))
+        if len(seen) == 2:
+            raise NextPeriod
+        assert not stop()
+        clock[0] = 14400.0
+        assert stop()
+        drained.append(True)
+        job_path.write_bytes(rotated.to_json())
+        return PoolSnapshot(seen[-1][0], ())
+
+    monkeypatch.setattr(module, "sample_external_job", sample)
+    with pytest.raises(NextPeriod):
+        module.run_external(job_path, tmp_path / "work", tmp_path / "store",
+                            clock=lambda: clock[0], sleep=lambda seconds: None)
+    assert drained == [True]
+    assert [work.name for _, work in seen] == ["0", "14400"]
+    assert seen[1][0] == head.version_id

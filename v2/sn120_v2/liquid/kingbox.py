@@ -1,9 +1,11 @@
 """Continuous production king sampling beside the separately served generator.
 
-Option D never edits generator argv, KV dtype, scoring jobs or its health
-watch. King work is keyed by confirmed head and shared task position, travels
-through the authenticated coordinator exchange and uses production rollouts
-and grading. A box worker has no batch, trainer, signer or settlement path.
+The standalone external sampler shares the scorer box's eight EVAL-identical
+engines: bf16 folded weights, fp8 KV cache, prefix caching and priority
+scheduling. It never edits generator argv, KV dtype, scoring jobs or health
+watch, and never launches an engine, trains, signs or settles. King rows are
+keyed by confirmed head and shared task position and use production rollouts
+and grading. The original coordinator box mode retains its own serving adapter.
 """
 from __future__ import annotations
 
@@ -32,6 +34,102 @@ from .runner import (LiquidSoloRunner, PodKingPool, fetch_head, liquid_parts,
 from .schema import Job
 
 BOX_RUNNER = "king-box"
+KING_MAX_INFLIGHT = int(os.environ.get("KING_MAX_INFLIGHT", "448"))
+
+
+def external_endpoints() -> tuple[str, ...]:
+    """Exactly the scorer box's eight unauthenticated loopback endpoints."""
+    from ..generator.http import loopback_url
+    urls = tuple(loopback_url(f"http://127.0.0.1:{8100 + gpu}") for gpu in range(8))
+    if len(set(urls)) != 8:
+        raise ConfigError("king-box endpoints must be eight distinct loopback servers")
+    return urls
+
+
+def external_box_parts(work: Path, *, urls: Sequence[str] = (), http=None,
+                       grades=None) -> object:
+    """Production rollout and grading parts, but no serving or training resources."""
+    if not 1 <= KING_MAX_INFLIGHT <= 448:
+        raise ConfigError("KING_MAX_INFLIGHT must preserve the generator's 64-request floor")
+    from ..generator.http import LocalHttp
+    from ..replicate import parts
+    urls = tuple(urls) or external_endpoints()
+    built = parts(work, gpus=1, pool=LiveCatalog(allow_retired=True), grades=grades,
+                  serve={"http": http if http is not None else LocalHttp()})
+    evaluator = built.evaluator
+    # A standalone box must never create or reap a vLLM process, inspect GPU
+    # memory or look for staged model files. It measures the served folded head.
+    evaluator._serve_one = lambda head, params, table, gpu, model=NULL_MODEL, base_dir=None: urls[gpu]
+    evaluator._serve = lambda *args, **kwargs: (_ for _ in ()).throw(
+        ConfigError("standalone king box cannot launch local vLLM"))
+    original_http = evaluator.http
+
+    class PriorityHttp:
+        check = original_http.check
+
+        def __call__(self, url, body, timeout_s):
+            if body is not None and url.endswith("/v1/chat/completions"):
+                body = {**body, "priority": -10}
+            return original_http(url, body, timeout_s)
+
+        def reset(self, **kwargs):
+            reset = getattr(original_http, "reset", None)
+            if reset is not None:
+                reset(**kwargs)
+
+        def cancel(self):
+            cancel = getattr(original_http, "cancel", None)
+            if cancel is not None:
+                cancel()
+
+    evaluator.http = PriorityHttp()
+    evaluator.settings = dataclasses.replace(evaluator.settings, clients_per_server=KING_MAX_INFLIGHT)
+    evaluator.close = evaluator._reset_grader
+    evaluator.close_one = lambda gpu: None
+    evaluator.cleanup_merged = lambda round_id: None
+    for url in urls:
+        evaluator.http.check(url, 30.0)
+    return built
+
+
+def local_box_exchange(store: Path, identity: PoolIdentity) -> Callable:
+    """Accept only this head's measurement rows; the pullable snapshot is separate."""
+    directory = Path(store) / identity.head_hash
+    directory.mkdir(parents=True, exist_ok=True)
+
+    def exchange(rows: Iterable[PoolSample]) -> PoolSnapshot:
+        rows = tuple(rows)
+        if any(row.head_hash != identity.head_hash or row.source != "local" for row in rows):
+            raise ConfigError("external king-box exchange received another identity's rows")
+        return PoolSnapshot(identity.head_hash, rows)
+    return exchange
+
+
+def write_external_snapshot(store: Path, snapshot: PoolSnapshot) -> Path:
+    """A single head's PoolSample records; no rollout text or private batch data."""
+    from .pooled import write_snapshot
+    path = Path(store) / snapshot.head_hash / "snapshot.json"
+    write_snapshot(snapshot, path)
+    return path
+
+
+def write_throughput(path: Path, rows: Iterable[PoolSample], *, started: float,
+                     monotonic: Callable[[], float] = time.monotonic) -> Path:
+    """Small operational summary; task ids and measurements only."""
+    import json
+    from ..canonical import canonical_json
+    rows = tuple(rows)
+    elapsed = max(0.001, monotonic() - started)
+    counts = coverage_counts(rows, tuple(dict.fromkeys(row.task_id for row in rows)))
+    document = {"schema": "sn120-king-box-throughput-v1", "rows": len(rows),
+                "tasks": len(counts), "rows_per_task": counts,
+                "tokens_per_s": sum(row.token_count for row in rows) / elapsed,
+                "rows_per_s": len(rows) / elapsed}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_bytes(canonical_json(document) + b"\n")
+    os.replace(temporary, path)
+    return path
 
 
 def coverage_counts(rows: Iterable[PoolSample], task_ids: Sequence[str]) -> dict[str, int]:
@@ -339,3 +437,158 @@ def sample_box_job(job: Job, work: Path, exchange: Callable, *, built=None,
         if cleanup is not None:
             cleanup(ticket.round_id)
     return pool.refresh()
+
+
+def sample_external_job(job: Job, work: Path, store: Path, *, built=None,
+                        frontier_path: Path | None = None,
+                        stop: Callable[[], bool] = lambda: False,
+                        max_claims: int | None = None, max_depth: int | None = None,
+                        sleep: Callable[[float], None] = time.sleep,
+                        poll_s: float = 0.1) -> PoolSnapshot:
+    """One finite scorer period; AV may pull only the head-keyed local store."""
+    job = box_job(job)
+    contract, draw, ticket = king_ticket(job)
+    if len(draw.task_ids) > 4000:
+        raise ConfigError("external king box samples the bounded 4000-task schedule")
+    identity = PoolIdentity(contract.head.version_id, sampling_params_digest(contract.params),
+                            job.vllm_version, install_digest(), contract.head.base_hash)
+    # The folded head already exists on the remote vLLM engines. No fetch or
+    # model directory belongs to this process.
+    work = Path(work)
+    work.mkdir(parents=True, exist_ok=True)
+    pool = PodKingPool(job, Path(store), identity, exchange=local_box_exchange(store, identity))
+    recovered = merge_jsonl((Path(store) / "king_pool" / identity.head_hash).glob("*.jsonl"), identity)
+    if any(row.pod_id != job.pod_id or row.runner_id != job.runner_id or row.source != "local"
+           for row in recovered):
+        raise ConfigError("external king-box recovery contains another producer's measurements")
+    pool.append(recovered)
+    evaluator = (built or external_box_parts(work)).evaluator
+    evaluator.http.reset()
+    if built is not None:
+        for url in external_endpoints():
+            evaluator.http.check(url, 30.0)
+    evaluator._liquid_pool_store = pool
+    evaluator._solo_clients = KING_MAX_INFLIGHT
+    evaluator.capture = None  # retain measurements, not completions or gold answers
+    original_rollout = evaluator._rollout
+
+    def rollout(request, url, key, output):
+        measurement = []
+        reply = original_rollout(request, url, key, measurement)
+        if reply is not None and measurement:
+            pool.note_rollout(key, measurement[-1][0])
+            output.extend(measurement)
+        return reply
+    request = EvalRequest(ticket.round_id, ticket.head, (), draw.task_ids, draw.round_seed,
+                          0, ticket.params, 0, 0)
+    planner = BoxPlanner(draw.task_ids, recovered, target=job.king_samples_per_task,
+                         max_depth=job.king_max_depth if max_depth is None else max_depth)
+    urls = external_endpoints()
+    started = time.monotonic()
+    frontier_started = frontier_path.stat().st_mtime_ns if frontier_path and frontier_path.exists() else 0
+    claims = 0
+    written = []
+    futures: dict[Future, tuple[str, int, int]] = {}
+    inflight = {url: 0 for url in urls}
+    tries: dict[tuple[str, int, int], int] = {}
+    def frontier() -> int:
+        if frontier_path is None or frontier_path.stat().st_mtime_ns == frontier_started:
+            return len(draw.task_ids)
+        try:
+            value = int(frontier_path.read_text(encoding="ascii"))
+        except (OSError, ValueError):
+            return len(draw.task_ids)
+        if not 0 <= value <= len(draw.task_ids):
+            raise ConfigError("king-box challenger frontier must fit its schedule")
+        return min(len(draw.task_ids), value + 1)
+    try:
+        with ThreadPoolExecutor(KING_MAX_INFLIGHT * 8) as executor:
+            while futures or (not stop() and (max_claims is None or claims < max_claims)):
+                tasks = draw.task_ids[:frontier()]
+                planner.task_ids = tasks
+                planner.counts = coverage_counts(pool.rows.values(), tasks)
+                capacity = 0 if stop() else KING_MAX_INFLIGHT * 8 - len(futures)
+                if max_claims is not None:
+                    capacity = min(capacity, max_claims - claims)
+                for position, sample in planner.claims(capacity):
+                    url = urls[position % len(urls)]
+                    if inflight[url] >= KING_MAX_INFLIGHT:
+                        break
+                    key = NULL_MODEL, sample, position
+                    future = executor.submit(rollout, request, url, key, written)
+                    futures[future] = key
+                    inflight[url] += 1
+                    claims += 1
+                if not futures:
+                    if stop() or (max_claims is not None and claims >= max_claims):
+                        break
+                    if not planner.claims(1) and len(tasks) == len(draw.task_ids):
+                        break
+                    sleep(poll_s)
+                    continue
+                done, _ = wait(tuple(futures), timeout=poll_s, return_when=FIRST_COMPLETED)
+                jobs, replies = [], []
+                for future in done:
+                    key = futures.pop(future)
+                    inflight[urls[key[2] % len(urls)]] -= 1
+                    try:
+                        reply = future.result()
+                    except Exception:
+                        planner.release([(key[2], key[1])])
+                        raise
+                    if reply is None:
+                        if tries.get(key, 0) >= NEEDED_RETRIES:
+                            raise InfraError("external king-box rollout exhausted production retry budget")
+                        tries[key] = tries.get(key, 0) + 1
+                        url = urls[key[2] % len(urls)]
+                        futures[executor.submit(rollout, request, url, key, written)] = key
+                        inflight[url] += 1
+                        continue
+                    jobs.append(key)
+                    replies.append(reply)
+                for key, code in evaluator._grade(request.task_ids, jobs, replies, request).items():
+                    _, sample, position = key
+                    row = pool.row(draw.task_ids[position], sample, code, pool.tokens.get(key, 0),
+                                   weights_sha256=identity.weights_sha256)
+                    pool.append([row])
+                    planner.publish(row, position)
+                snapshot = PoolSnapshot(identity.head_hash, tuple(pool.rows.values()))
+                write_external_snapshot(Path(store), snapshot)
+                write_throughput(Path(store) / identity.head_hash / "throughput.json", snapshot.rows,
+                                 started=started)
+        snapshot = pool.refresh()
+        write_external_snapshot(Path(store), snapshot)
+        write_throughput(Path(store) / identity.head_hash / "throughput.json", snapshot.rows, started=started)
+        return snapshot
+    finally:
+        close = getattr(evaluator, "close", None)
+        if close is not None:
+            close()
+
+
+def run_external(job_path: Path, work: Path, store: Path, *, frontier_path: Path | None = None,
+                 clock: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep) -> None:
+    """Stop at a scorer boundary, drain, then start a fresh store for a new head."""
+    while True:
+        period = int(clock()) // 14400 * 14400
+        job = Job.from_json(Path(job_path).read_bytes())
+        deadline = period + 14400
+        sample_external_job(job, work / str(period), store, frontier_path=frontier_path,
+                            stop=lambda: clock() >= deadline, sleep=sleep)
+        sleep(max(0.0, deadline - clock()))
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    import argparse
+    parser = argparse.ArgumentParser(prog="python -m sn120_v2.liquid.kingbox", description=__doc__)
+    parser.add_argument("--job", required=True, type=Path)
+    parser.add_argument("--work", required=True, type=Path)
+    parser.add_argument("--store", required=True, type=Path)
+    parser.add_argument("--frontier", type=Path)
+    args = parser.parse_args(argv)
+    run_external(args.job, args.work, args.store, frontier_path=args.frontier)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
