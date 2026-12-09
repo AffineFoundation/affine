@@ -134,6 +134,128 @@ def test_exact_range_schedule_is_not_a_permutation_of_another_slice(tmp_path, bu
     assert job.task_schedule == network.schedule(expected.task_ids)
 
 
+def test_dedicated_king_covers_prefix_persists_and_never_settles(tmp_path, build):
+    from sn120_v2.gpu.plan import install_digest
+    from sn120_v2.liquid.pooled import PoolIdentity, PoolSample, sampling_params_digest
+    from sn120_v2.liquid.coordinator import MESSAGE_SCHEMA
+
+    network, seat_id = control(tmp_path / "state", build)
+    channel = MemoryChannel(tmp_path / "remote")
+    stack = Stack(tmp_path, build)
+    workers = JournalWorkers(network, stack, workers=["node-a:0", "node-b:0"],
+                             channels={"node-a": channel, "node-b": channel}, vllm_version="test")
+    assert workers.dispatch("node-a:0")
+    seat = network.state.liquid_seats[seat_id]
+    identity = PoolIdentity(network.state.head.version_id, sampling_params_digest(network.state.params),
+                            "test", install_digest(), network.state.head.base_hash)
+    network.pool_identity = lambda state: dataclasses.replace(identity, head_hash=state.head.version_id,
+                                                              weights_sha256=state.head.base_hash)
+    network._refresh_pool()
+    assert workers.dispatch("node-b:0")
+    assert not workers.dispatch("node-c:0")  # only one global king stream
+    lease_id = next(iter(workers.king_leases))
+    job = workers._job(lease_id)
+    assert job.execution_role == "king" and job.king_mode == "own"
+    assert job.vgpu.slots == 1 and job.vgpu.shares == (0.90,)
+    assert len(job.king_task_ids) == len(job.task_schedule)
+    assert job.king_task_ids == job.task_schedule
+    assert job.king_samples_per_task == 8
+    resumed = JournalWorkers(network, stack, workers=["node-a:0", "node-b:0", "node-c:0"],
+                             channels={"node-a": channel, "node-b": channel, "node-c": channel}, vllm_version="test")
+    assert not resumed.dispatch("node-c:0")
+    assert resumed._job(lease_id) == job
+    completed_rows = [PoolSample(task, sample, 1.0, 17, False, identity.head_hash,
+                                 identity.sampling_params_digest, identity.vllm_version, identity.image_digest,
+                                 "node-b", lease_id, identity.weights_sha256)
+                      for task in job.king_task_ids[:2] for sample in range(8)]
+    assert not resumed._ack_king("node-b:0", lease_id)
+    resumed.pool_exchange("node-b:0", {"lease_id": lease_id, "sequence": 0,
+                                       "rows": [row.to_dict() for row in completed_rows]})
+    assert not resumed._ack_king("node-b:0", lease_id)  # completion cannot abandon the uncovered tail
+    # A king lease has no miner-record acknowledgement path.
+    record = ResultRecord("sn120-liquid-result-v1", job.runner_id, job.batch_sha256, job.hotkey,
+                          job.uid, job.registration_block, network.state.head.version_id,
+                          network.state.params.params_hash, job.round_seed, job.block_hash, "0" * 64, "win")
+    channel.put_json("node-b", f"/var/lib/sn120/liquid/node-b:0/outbox/{lease_id}-record.json",
+                     {"schema": MESSAGE_SCHEMA, "kind": "record", "worker_id": "node-b:0",
+                      "lease_id": lease_id, "record": record.to_dict()})
+    assert resumed.poll() == 0
+    assert network.state.liquid_seats[seat_id]["status"] == "leased"
+    assert not resumed.king_leases[lease_id]["done"]
+    rows = [PoolSample(task, sample, 1.0, 17, False, identity.head_hash,
+                       identity.sampling_params_digest, identity.vllm_version, identity.image_digest,
+                       "node-b", lease_id, identity.weights_sha256)
+            for task in job.king_task_ids for sample in range(8)]
+    # Only assigned local measurements can use this authenticated lease.
+    forged = dataclasses.replace(rows[0], runner_id="foreign")
+    assert not resumed.pool_exchange("node-b:0", {"lease_id": lease_id, "sequence": 0,
+                                                  "rows": [forged.to_dict()]})
+    resumed.pool_exchange("node-b:0", {"lease_id": lease_id, "sequence": 0,
+                                       "rows": [row.to_dict() for row in rows[:8]]})
+    resumed.pool_exchange("node-b:0", {"lease_id": lease_id, "sequence": 1,
+                                       "rows": [row.to_dict() for row in rows[8:]]})
+    published = network.pool.load()[0].rows
+    assert {(row.task_id, row.sample_idx, row.runner_id, row.token_count) for row in published} == {
+        (task, sample, lease_id, 17) for task in job.king_task_ids for sample in range(8)}
+    complete = {"schema": MESSAGE_SCHEMA, "kind": "heartbeat", "worker_id": "node-b:0",
+                "lease_id": lease_id, "progress": {"running": False, "completed": True}}
+    channel.put_json("node-b", f"/var/lib/sn120/liquid/node-b:0/outbox/{lease_id}-heartbeat.json", complete)
+    assert resumed.poll() == 1
+    assert resumed.king_leases[lease_id]["done"]
+    assert not channel.path(f"/var/lib/sn120/liquid/node-b:0/outbox/{lease_id}-heartbeat.json").exists()
+    assert network.state.liquid_seats[seat_id]["status"] == "leased"
+    assert network.state.liquid_seats[seat_id]["lease_id"] == seat["lease_id"]
+    assert not workers.dispatch("node-b:0")
+    assert not network.state.kings
+
+
+def test_dedicated_king_incomplete_completion_waits_and_expired_lease_recovers(tmp_path, build):
+    from sn120_v2.gpu.plan import install_digest
+    from sn120_v2.liquid.pooled import PoolIdentity, PoolSample, sampling_params_digest
+    clock = [1000.0]
+    network, seat_id = control(tmp_path / "state", build)
+    channel = MemoryChannel(tmp_path / "remote")
+    stack = Stack(tmp_path, build)
+    workers = JournalWorkers(network, stack, workers=["node-a:0", "node-b:0"],
+                             channels={"node-a": channel, "node-b": channel}, vllm_version="test",
+                             lease_ttl_s=600, clock=lambda: clock[0])
+    workers.dispatch("node-a:0")
+    identity = PoolIdentity(network.state.head.version_id, sampling_params_digest(network.state.params),
+                            "test", install_digest(), network.state.head.base_hash)
+    network.pool_identity = lambda state: identity
+    network._refresh_pool()
+    assert workers.dispatch("node-b:0")
+    first = next(iter(workers.king_leases))
+    job = workers._job(first)
+    assert not workers._ack_king("node-b:0", first)
+    clock[0] += 500
+    assert workers._heartbeat_king("node-b:0", first)
+    clock[0] += 500
+    assert not workers.dispatch("node-b:0")  # live streams outlast one nominal TTL
+    clock[0] += 601
+    assert workers.dispatch("node-b:0")
+    second = next(key for key in workers.king_leases if key != first)
+    second_job = workers._job(second)
+    assert second_job.king_task_ids == job.king_task_ids
+    assert second_job.runner_id != job.runner_id
+    rows = [PoolSample(task, sample, 1.0, 17, False, identity.head_hash,
+                       identity.sampling_params_digest, identity.vllm_version, identity.image_digest,
+                       "node-b", second, identity.weights_sha256)
+            for task in second_job.king_task_ids for sample in range(8)]
+    assert workers.pool_exchange("node-b:0", {"lease_id": second, "sequence": 0,
+                                              "rows": [row.to_dict() for row in rows]})
+    assert workers._ack_king("node-b:0", second)
+    assert workers.dispatch("node-b:0")  # the other pod is still required for K/two-pod coverage
+    assert workers.king_leases[second]["done"]
+    third = next(key for key in workers.king_leases if key not in (first, second))
+    assert workers._job(third).runner_id != second_job.runner_id
+    late = dataclasses.replace(rows[0], runner_id=first)
+    assert not workers.pool_exchange("node-b:0", {"lease_id": first, "sequence": 0,
+                                                  "rows": [late.to_dict()]})
+    assert not workers._ack_king("node-b:0", first)
+    assert not workers._ack_king("node-b:0", second)
+
+
 def test_infrastructure_failure_only_requeues_its_lease(tmp_path, build):
     path, journal, state = bootstrap(tmp_path, build, registrations=2)
     network = NetworkCoordinator(journal, random_bytes=lambda n: b"x" * n)
@@ -415,9 +537,14 @@ def _result_fixture(network, workers, stack, build, *, nodes=("node-a", "node-b"
     lease_id = seat["lease_id"]
     job = workers._job(lease_id)
     draw = reorder_draw(draw_for_job(job, network.state.params), job.task_schedule)
-    rows = [PoolSample(task, 0, 0.0, 10, False, identity.head_hash, identity.sampling_params_digest,
+    rows = [PoolSample(task, sample, 0.0, 10, False, identity.head_hash, identity.sampling_params_digest,
                        identity.vllm_version, identity.image_digest, nodes[0], seat_id,
-                       identity.weights_sha256) for task in draw.task_ids]
+                       identity.weights_sha256) for task in draw.task_ids for sample in range(4)]
+    rows += [PoolSample(task, sample, 0.0, 10, False, identity.head_hash, identity.sampling_params_digest,
+                        identity.vllm_version, identity.image_digest, nodes[1], "peer-king",
+                        identity.weights_sha256) for task in draw.task_ids for sample in range(4)]
+    network.pool.publish(rows[len(rows) // 2:], pod_id=nodes[1], runner_id="peer-king")
+    rows = rows[:len(rows) // 2]
     assert workers.pool_exchange(worker, {"lease_id": lease_id, "sequence": 0,
                                           "rows": [row.to_dict() for row in rows]})
     snapshot_path = network.directory / "lease-pools" / lease_id / "0.json"

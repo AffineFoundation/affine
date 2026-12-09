@@ -82,8 +82,28 @@ class Job(Record):
     # Journal-derived execution capability. A timed-out one-GPU attempt must
     # never be charged or retried in the same one-GPU process.
     training_gpus: int = 1
+    # Coordinator-assigned execution role. Challenger seats consume pooled
+    # evidence; only dedicated king jobs produce it.
+    execution_role: str = "gate"
+    king_task_ids: tuple[str, ...] = ()
+    king_samples_per_task: int = 8
+    king_execution_lease_s: int = 3600
 
     def __post_init__(self) -> None:
+        if self.execution_role not in ("gate", "challenger", "king"):
+            raise ConfigError("unknown liquid execution role")
+        if self.execution_role == "king":
+            if (self.king_mode != "own" or self.decision.preset != "pooled"
+                    or self.vgpu != VGpuLayout(slots=1, king_slot=0, shares=(0.90,))
+                    or not self.king_task_ids or len(set(self.king_task_ids)) != len(self.king_task_ids)):
+                raise ConfigError("a dedicated king job needs one full engine and a unique assigned task prefix")
+        elif self.execution_role == "challenger" and (
+                self.king_mode != "pooled" or self.vgpu != VGpuLayout(slots=1, king_slot=0, shares=(0.90,))):
+            raise ConfigError("a network challenger needs one full engine and pooled king evidence")
+        elif self.king_task_ids:
+            raise ConfigError("only a dedicated king job has an assigned king prefix")
+        if self.king_samples_per_task != 8 or (self.execution_role != "king" and self.king_samples_per_task != self.king_pool_target):
+            raise ConfigError("network king sampling must provide the complete eight-row coverage target")
         if self.training_gpus not in (1, 2):
             raise ConfigError("liquid training capacity is one GPU or the two-GPU whole-node retry")
         if self.smoke_overrides:

@@ -186,6 +186,18 @@ def run(root: Path, worker_name: str, *, poll_s: float = 30.0, heartbeat_s: floa
     def process(job: Job, lease):
         lease_id = lease["lease_id"]
         selected_processor = processor
+        if job.execution_role == "king":
+            previous = os.environ.get("SN120_LIQUID_CHILD_PID_DIR")
+            os.environ["SN120_LIQUID_CHILD_PID_DIR"] = str(work / lease_id / "server-children")
+            try:
+                record, _ = process_one(job, work, transport, worker_name, lease_id,
+                                        processor=process_job, pool_timeout_s=pool_timeout_s, sleep=sleep)
+            finally:
+                if previous is None:
+                    os.environ.pop("SN120_LIQUID_CHILD_PID_DIR", None)
+                else:
+                    os.environ["SN120_LIQUID_CHILD_PID_DIR"] = previous
+            return record
         if selected_processor is None:
             selected_processor = process_job
             if job.training_gpus > 1:
@@ -194,7 +206,7 @@ def run(root: Path, worker_name: str, *, poll_s: float = 30.0, heartbeat_s: floa
         os.environ["SN120_LIQUID_CHILD_PID_DIR"] = str(work / lease_id / "server-children")
         try:
             record, rows = process_one(job, work, transport, worker_name, lease_id,
-                                       processor=processor, pool_timeout_s=pool_timeout_s, sleep=sleep)
+                                       processor=selected_processor, pool_timeout_s=pool_timeout_s, sleep=sleep)
         finally:
             if previous is None:
                 os.environ.pop("SN120_LIQUID_CHILD_PID_DIR", None)
@@ -281,9 +293,10 @@ def process_one(job: Job, work: Path, transport: LocalWorkerTransport, worker_na
             for line in path.read_text(encoding="utf-8").splitlines():
                 if line.strip():
                     rows.append(PoolSample.from_json(line).to_dict())
-        write_result(record, record_path)
+        if record is not None:
+            write_result(record, record_path)
         king_rows = [PoolSample.from_dict(row) for row in rows]
-        cleanup(lease_work, keep=record_path, retain_lora=bool(record.lora_artifact))
+        cleanup(lease_work, keep=record_path, retain_lora=bool(record and record.lora_artifact))
         unlink_shared_links(lease_work, shared_cache(job))
         return record, tuple(king_rows)
     finally:
@@ -327,6 +340,10 @@ def run_once(root: Path, worker_name: str, lease_id: str, *, pool_timeout_s: flo
     work.mkdir(parents=True, exist_ok=True)
 
     def process(job, lease):
+        if job.execution_role == "king":
+            process_one(job, work, transport, worker_name, lease_id,
+                        processor=process_job, pool_timeout_s=pool_timeout_s, sleep=sleep)
+            return None
         previous = os.environ.get("SN120_LIQUID_CHILD_PID_DIR")
         os.environ["SN120_LIQUID_CHILD_PID_DIR"] = str(work / lease_id / "server-children")
         try:

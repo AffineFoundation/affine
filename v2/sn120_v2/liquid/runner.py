@@ -277,6 +277,12 @@ class PooledSoloScheduler(LiquidSoloScheduler):
                                    and self.pool_store.local_sample_count(self.draw.task_ids[index]) < self.null_samples), None)
                 if next_start is None:
                     self.remaining[NULL_MODEL] = stop
+                    if getattr(self.job, "execution_role", "gate") == "challenger":
+                        # Network king jobs are the sole local producers. Never
+                        # fall back to a second engine beside this challenger.
+                        if any((pos, self.n) not in self.judged for pos in self.alive):
+                            self.changed.wait(self.runner.settings.poll_s)
+                            continue
                     if self.training_done:
                         return None
                     self.changed.wait(self.runner.settings.poll_s)
@@ -376,7 +382,7 @@ class PooledSoloWorker(SoloWorker):
     """Append measurement-only rows before releasing each outcome to a look."""
     def run(self, **callbacks):
         scheduler = self.scheduler
-        store = getattr(scheduler, "pool_store", None)
+        store = getattr(scheduler, "pool_store", None) or getattr(self.evaluator, "_liquid_pool_store", None)
         if store is None:
             return super().run(**callbacks)
         original_result = callbacks["result"]
@@ -390,13 +396,13 @@ class PooledSoloWorker(SoloWorker):
         self.evaluator._rollout = rollout
         def result(model, sample, index, code):
             if code in ("P", "F", "C"):
-                if model != NULL_MODEL and self.job.serve_mode != "merged":
+                if model != NULL_MODEL and store.job.serve_mode != "merged":
                     original_result(model, sample, index, code)
                     return  # LoRA evidence cannot be admitted to a merged-head pool
                 store.append([store.row(self.ticket.draw.task_ids[index], sample, code,
                                         store.tokens.get((model, sample, index), 0), model=model,
                                         weights_sha256=store.weights_for(model))])
-                if model == NULL_MODEL and self.job.king_mode == "pooled":
+                if model == NULL_MODEL and store.job.king_mode == "pooled":
                     store.covered()
             original_result(model, sample, index, code)
         callbacks["result"] = result
@@ -416,7 +422,8 @@ class PooledVGpuEvaluator(VGpuEvaluator):
         return reply
 
     def solo_worker(self, ticket, trained, deadline, gpu):
-        if getattr(self, "_liquid_pool_store", None) is not None:
+        if getattr(self, "_liquid_pool_store", None) is not None or getattr(
+                getattr(self, "_liquid_job", None), "execution_role", "gate") == "king":
             return PooledSoloWorker(self, ticket, trained, deadline, gpu)
         return super().solo_worker(ticket, trained, deadline, gpu)
 
@@ -524,12 +531,40 @@ class LiquidSoloRunner(SoloRunner):
 
     def run(self, ticket):
         self.ticket, self.job = ticket, self._liquid_job
+        if getattr(self.job, "execution_role", "gate") == "king":
+            # An empty dummy entry is required by production's RoundTicket, but
+            # must never become a training job. Ordinary challengers retain the
+            # full SoloRunner lifecycle and the production training budget.
+            return self._run_king(ticket)
         if self.job.king_mode == "pooled":
             # One task per claim plus production's held-claim worker keeps the
             # next prefix entering while the current prefix's long tail ends.
             # This is execution-only: exact-prefix looks and cap semantics stay.
             self.settings = dataclasses.replace(self.settings, prewarm=False, steal_block_tasks=1)
         return super().run(ticket)
+
+    def _run_king(self, ticket):
+        """Production null serving/rollout/grading, without a trainee or a look."""
+        self._start_http_round()
+        self.evaluator._solo_clients = self.evaluator.clients_for(ticket.params)
+        scheduler = LiquidSoloScheduler(self, ticket, ticket.expires_at, job=self.job, bank=None)
+        self.evaluator._solo_scheduler = scheduler
+        # The measurement-only round is its own complete reference draw;
+        # without a trainee, production's unused-null cancellation must not
+        # discard this deliberately required null work.
+        scheduler.confirmation_needed = True
+        # This is not a trainee finishing early: the worker uses this state to
+        # apply its full in-flight budget and to reap its server on exit.
+        scheduler.training_finished()
+        worker = PooledSoloWorker(self.evaluator, ticket, scheduler.trained, ticket.expires_at, 0)
+        worker.run(steal=scheduler.steal, result=scheduler.result, judge=scheduler.judge,
+                   alive=lambda: bool(scheduler.alive), deadline=ticket.expires_at)
+        outcomes, _, _, stopped = scheduler.finish()
+        if stopped or any(len(text) != len(ticket.draw.task_ids) for text in outcomes):
+            raise InfraError("dedicated king did not complete its assigned draw")
+        expected_rows = len(ticket.draw.task_ids) * ticket.params.null_samples
+        if len(self._liquid_pool.rows) != expected_rows:
+            raise InfraError("dedicated king did not measure every assigned task")
 
     def _solo_run_round(self, ticket):
         # This standalone pod process owns the solo lifecycle. Production
@@ -656,6 +691,9 @@ class LiquidRunner:
         return image, code
 
     def run(self):
+        if getattr(self.job, "execution_role", "gate") == "king":
+            from .kingworker import run_king_job
+            return run_king_job(self.job, self.work, self.pool_exchange)
         started = time.monotonic()
         image, code = self.prepare()
         if self.pool is not None and self.job.king_mode == "pooled":

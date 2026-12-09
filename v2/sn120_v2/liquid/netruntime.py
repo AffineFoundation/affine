@@ -33,7 +33,8 @@ from .netpool import HeadPoolPaths
 from .netpool import NetworkKingPool
 from .net import TRAIN_CAPACITY_REASON
 from .orchestrator import CliProvider, _signer_from_env
-from .pooled import PoolIdentity, PoolSample, PoolSnapshot, eligible_rows, pooled_score_tasks, read_snapshot, sampling_params_digest
+from .pooled import (PoolIdentity, PoolSample, PoolSnapshot, covered_tasks, eligible_rows,
+                     pooled_score_tasks, read_snapshot, sampling_params_digest)
 from .schema import Job, ResultRecord, VGpuLayout
 from .smoke import SshChannel
 from ..anchors import gate_draw, gate_outcomes
@@ -65,14 +66,16 @@ def liquid_contract(state: Any, params: Params, manifest: HeadManifest | None = 
 def liquid_job(seat: Mapping[str, Any], contract: Mapping[str, Any], snapshot: Mapping[str, Any],
                schedule: Sequence[str], *, vllm_version: str, pod_id: str = "",
                batch_path: str = "batch.json", task_start: int = 0, task_stop: int = 0,
-               king_pool_target: int = 8, training_gpus: int = 1) -> Job:
+               king_pool_target: int = 8, training_gpus: int = 1,
+               vgpu: VGpuLayout | None = None, execution_role: str = "gate") -> Job:
     return Job(dict(contract), seat["seat_id"], seat["hotkey"], seat["uid"], seat["registration_block"],
                seat["batch_sha256"], batch_path, seat["round_seed"], seat["block_hash"],
                irt_snapshot=None, irt_snapshot_path="irt-snapshot.json",
                decision=DecisionSettings(preset="pooled"), king_mode="pooled", serve_mode="merged",
                task_schedule=tuple(schedule), task_start=task_start, task_stop=task_stop,
                schedule_salt_mode="secret", vllm_version=vllm_version, pod_id=pod_id,
-               king_pool_target=king_pool_target, training_gpus=training_gpus)
+               king_pool_target=king_pool_target, training_gpus=training_gpus,
+               vgpu=vgpu or VGpuLayout(), execution_role=execution_role)
 
 
 def parse_ssh_target(text: str) -> tuple[str, str]:
@@ -258,9 +261,119 @@ class JournalWorkers:
         self.delivered: dict[str, str] = {}
         self.pool_sequences: dict[str, int] = {}
         self.capacity_workers: set[str] = set()
+        self.king_leases: dict[str, dict[str, Any]] = {}
+        self._load_king_leases()
         self.audit_keys = self._load_audit_keys()
         self._load_dispatch_cache()
         self._seed_published_pools()
+
+    def _load_king_leases(self) -> None:
+        for path in (self.network.directory / "king-leases").glob("*.json"):
+            self.king_leases[path.stem] = json.loads(path.read_bytes())
+
+    def _remember_king_lease(self, lease_id: str, document: Mapping[str, Any]) -> None:
+        path = self.network.directory / "king-leases" / f"{lease_id}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(".tmp")
+        temporary.write_bytes(canonical_json(document) + b"\n")
+        os.replace(temporary, path)
+        self.king_leases[lease_id] = dict(document)
+
+    def _dispatch_king(self, worker: str) -> bool:
+        state = self.network.state
+        active_seats = [seat for seat in state.liquid_seats.values()
+                        if seat["status"] in ("queued", "leased") and seat["head_version_id"] == state.head.version_id]
+        now = self.clock()
+        # Expire abandoned streams before seat eligibility gates a retry. The
+        # old runner's later publications/completions remain invalid.
+        for row in self.king_leases.values():
+            if (not row.get("done") and (now >= row["expires_at"]
+                                         or row["lease"]["head"] != state.head.version_id)):
+                self._expire_king(row["lease"]["lease_id"])
+        if (not active_seats or self.network.pool is None or state.liquid_confirmation is not None
+                or any(not row.get("done") for row in self.king_leases.values())
+                or any(seat["status"] == "candidate" for seat in state.liquid_seats.values())
+                or not any(seat["status"] == "leased" for seat in active_seats)
+                or any(seat.get("worker_id") == worker and seat["status"] in ("leased", "candidate", "confirming")
+                       for seat in state.liquid_seats.values())
+                or any(seat.get("trainer_worker_id", seat.get("worker_id")) == worker
+                       and seat["status"] in ("candidate", "confirming")
+                       for seat in state.liquid_seats.values())):
+            return False
+        covered = covered_tasks(eligible_rows(self.network.pool.load()[0].rows, self.network.pool.identity),
+                                target=self.network.king_pool_target, min_pods=2)
+        tasks = list(self.schedule)
+        assigned = tuple(task for task in tasks if task not in covered)
+        if not assigned:
+            return False
+        # One whole-GPU king lease covers the whole currently uncovered prefix.
+        # Never create synthetic results or bypass the two-pod rule.
+        if any(not row.get("done") and worker == row["worker_id"] for row in self.king_leases.values()):
+            return False
+        active = active_seats[0]
+        self.network.prepare_batch(active["seat_id"])
+        sequence = sum(worker == row["worker_id"] for row in self.king_leases.values()) + 1
+        lease_id = f"king-{worker}-{sequence}"
+        lease = {"lease_id": lease_id, "worker_id": worker, "seat": "", "role": "king",
+                 "batch_sha256": active_seats[0]["batch_sha256"], "head": state.head.version_id,
+                 "status": "leased", "expires_at": self._expiry()}
+        job = liquid_job(active_seats[0], self.contract, self.snapshot, self.schedule,
+                         vllm_version=self.vllm_version, pod_id=worker.rsplit(":", 1)[0],
+                         king_pool_target=self.network.king_pool_target)
+        job = dataclasses.replace(job, runner_id=lease_id, execution_role="king", king_task_ids=assigned,
+                                  king_mode="own", king_execution_lease_s=self.lease_ttl_s,
+                                  vgpu=VGpuLayout(slots=1, king_slot=0, shares=(0.90,)))
+        batch = self.network.directory / "worker-inputs" / lease_id / "batch.json"
+        batch.parent.mkdir(parents=True, exist_ok=True)
+        batch.write_bytes(self.stack.store.get(active_seats[0]["batch_uri"]))
+        snapshot = batch.with_name("irt-snapshot.json")
+        snapshot.write_bytes(canonical_json(self.snapshot) + b"\n")
+        job = dataclasses.replace(job, batch_path=str(batch), irt_snapshot_path=str(snapshot),
+                                  king_pool_path=str(self.network.pool.paths.snapshot),
+                                  king_pool_sha256=sha256_hex(self.network.pool.paths.snapshot.read_bytes()))
+        # Durable dispatch identity precedes remote delivery, as for miner
+        # leases. A restart cannot hand the same king stream a second runner.
+        self._remember_lease(lease, job)
+        self._remember_king_lease(lease_id, {"lease": lease, "worker_id": worker,
+                                            "expires_at": now + self.lease_ttl_s, "done": False})
+        self.transport_for(worker).send_lease(lease, job)
+        return True
+
+    def _expire_king(self, lease_id: str) -> bool:
+        row = self.king_leases.get(lease_id)
+        if row is None or row.get("done"):
+            return False
+        row["done"] = True
+        self._remember_king_lease(lease_id, row)
+        return True
+
+    def _heartbeat_king(self, worker: str, lease_id: str) -> bool:
+        row = self.king_leases.get(lease_id)
+        if (row is None or row["worker_id"] != worker or row.get("done")
+                or self.clock() >= row["expires_at"]):
+            return False
+        # The normal 30-second worker heartbeat renews an actively producing
+        # stream. A dead worker still expires and receives a new runner identity.
+        row["expires_at"] = self.clock() + self.lease_ttl_s
+        row["lease"]["expires_at"] = self._expiry()
+        self._remember_king_lease(lease_id, row)
+        return True
+
+    def _ack_king(self, worker: str, lease_id: str) -> bool:
+        row = self.king_leases.get(lease_id)
+        if row is None or row["worker_id"] != worker:
+            return False
+        job = self._job(lease_id)
+        rows = eligible_rows(self.network.pool.load()[0].rows, self.network.pool.identity)
+        if any(sum(row.task_id == task and row.runner_id == job.runner_id
+                   and row.pod_id == job.pod_id for row in rows) != job.king_samples_per_task
+               for task in job.king_task_ids):
+            return False  # completion cannot abandon the missing coverage
+        if row.get("done"):
+            return False
+        row["done"] = True
+        self._remember_king_lease(lease_id, row)
+        return True
 
     def _load_audit_keys(self) -> dict[str, str]:
         path = self.network.directory / "audit-attempts.json"
@@ -327,7 +440,9 @@ class JournalWorkers:
                           self.network.schedule(task_ids), vllm_version=self.vllm_version,
                           pod_id=pod_id, task_start=lease["task_start"], task_stop=lease["task_stop"],
                           king_pool_target=self.network.king_pool_target,
-                          training_gpus=int(seat.get("training_gpus", 1)))
+                          training_gpus=int(seat.get("training_gpus", 1)),
+                          vgpu=VGpuLayout(slots=1, king_slot=0, shares=(0.90,)),
+                          execution_role="challenger")
 
     @property
     def contract(self) -> dict[str, Any]:
@@ -359,6 +474,11 @@ class JournalWorkers:
         return True
 
     def dispatch(self, worker: str) -> bool:
+        now = self.clock()
+        for row in self.king_leases.values():
+            if (not row.get("done") and (now >= row["expires_at"]
+                                         or row["lease"]["head"] != self.network.state.head.version_id)):
+                self._expire_king(row["lease"]["lease_id"])
         state = self.network.state
         capacity = next((row for row in state.liquid_seats.values()
                          if row["status"] == "queued" and row.get("training_gpus", 1) > 1), None)
@@ -367,6 +487,8 @@ class JournalWorkers:
             # launched with the second physical card may lease this seat.
             if worker.rsplit(":", 1)[0] not in self.capacity_workers and not self.prepare_capacity(worker):
                 return False
+        if self._dispatch_king(worker):
+            return True
         candidate = state.liquid_confirmation is None and any(row["status"] == "candidate" for row in state.liquid_seats.values())
         if any(row["status"] in ("leased", "confirming") and row.get("worker_id") == worker
                for row in state.liquid_seats.values()):
@@ -456,10 +578,21 @@ class JournalWorkers:
                     continue
                 if kind == "heartbeat":
                     handled = self.network.heartbeat(worker, str(message.get("lease_id", "")))
-                elif kind == "king_pool":
+                if kind == "heartbeat" and str(message.get("lease_id", "")) in self.king_leases:
+                    self._heartbeat_king(worker, str(message.get("lease_id", "")))
+                if kind == "heartbeat" and message.get("progress", {}).get("completed") is True and self._ack_king(worker, str(message.get("lease_id", ""))):
+                    accepted += 1
+                    transport.acknowledge_message(worker, message)
+                    continue
+                if kind == "heartbeat":
                     handled = self.pool_exchange(worker, message)
                 elif kind == "record":
-                    handled = self.receive(worker, message)
+                    if str(message.get("lease_id", "")) in self.king_leases:
+                        # Measurement-only leases never emit a miner record.
+                        # A forged record cannot acknowledge or settle a seat.
+                        handled = False
+                    else:
+                        handled = self.receive(worker, message)
                 if handled:
                     accepted += 1
                     transport.acknowledge_message(worker, message)
@@ -476,6 +609,17 @@ class JournalWorkers:
     def pool_exchange(self, worker: str, message: Mapping[str, Any]) -> bool:
         lease_id, sequence = message.get("lease_id"), message.get("sequence")
         seat = self._active_lease(worker, lease_id)
+        king = self.king_leases.get(str(lease_id))
+        if king is not None:
+            if king["worker_id"] != worker or king.get("done"):
+                return False
+            job = self._job(str(lease_id))
+            if job.execution_role != "king" or not job.king_task_ids:
+                return False
+            seat = {"seat_id": job.runner_id}
+            runner_id = job.runner_id
+        else:
+            runner_id = seat["seat_id"] if seat is not None else ""
         if (seat is None or type(sequence) is not int or sequence < 0
                 or sequence != self.pool_sequences.get(lease_id, 0) or not isinstance(message.get("rows"), list)):
             return False
@@ -484,10 +628,12 @@ class JournalWorkers:
         pool = self.network.pool
         if pool is None:
             return False
-        pod_id, runner_id = worker.rsplit(":", 1)[0], seat["seat_id"]
+        pod_id = worker.rsplit(":", 1)[0]
         rows = tuple(PoolSample.from_dict(row) for row in message["rows"])
-        if any(row.pod_id != pod_id or row.runner_id != runner_id or row.source != "local"
-               or row.serve_mode != "merged" for row in rows):
+        if any(row.pod_id != pod_id or (row.runner_id != runner_id and row.source == "local") or row.serve_mode != "merged"
+               or (king is None and row.source != "local")
+               or (king is not None and (row.source != "local" or row.task_id not in job.king_task_ids))
+               for row in rows):
             return False
         raw = pool.publish(rows, pod_id=pod_id, runner_id=runner_id)
         from .pooled import PoolSnapshot
@@ -760,6 +906,9 @@ class NetworkRuntime:
             for row in self.network.state.liquid_seats.values()
             if row["status"] in ("leased", "candidate", "confirming")
         }
+        for lease in self.workers.king_leases.values():
+            if not lease.get("done") and self.clock() < lease["expires_at"]:
+                busy.add(lease["worker_id"].rsplit(":", 1)[0])
         for pod_id, pod in self.fleet.state["pods"].items():
             if (pod_id in self.workers.channels and pod_id not in busy
                     and pod.get("status") == "leased"):

@@ -610,7 +610,11 @@ class WorkerLoop:
         heartbeat.start()
         try:
             result = process(job, lease)
-            if result is not None:
+            if result is None and job.execution_role == "king":
+                # Measurement-only leases complete without synthesizing a miner result.
+                self.transport.heartbeat(self.worker, lease_id, progress={"running": False, "completed": True})
+                self._completed.add(lease_id)
+            else:
                 record = result if isinstance(result, ResultRecord) else ResultRecord.from_dict(result)
                 self.transport.result(self.worker, lease_id, record, king_rows=self.king_rows.pop(lease_id, ()))
                 self._completed.add(lease_id)
