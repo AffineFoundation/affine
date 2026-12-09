@@ -134,7 +134,11 @@ class PoolIdentity:
 
 
 def eligibility_reason(row: PoolSample, identity: PoolIdentity) -> str:
-    for field in ("head_hash", "sampling_params_digest", "vllm_version", "image_digest", "weights_sha256"):
+    # A king_pool shard also holds challengers' merged-weight rows. The head's
+    # king weights identity is an explicit admission condition at every merge.
+    if row.weights_sha256 != identity.weights_sha256:
+        return "weights_sha256"
+    for field in ("head_hash", "sampling_params_digest", "vllm_version", "image_digest"):
         if getattr(row, field) != getattr(identity, field):
             return field
     if row.serve_mode != "merged":

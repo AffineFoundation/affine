@@ -17,6 +17,7 @@ from sn120_v2.liquid.pooled import (
     PoolSample,
     PoolSnapshot,
     TrustedKingPool,
+    covered_tasks,
     crown_seed,
     eligibility_reason,
     merge_jsonl,
@@ -66,6 +67,36 @@ def test_merge_rejects_each_identity_mismatch(tmp_path, field, value):
     write_rows(path, [row(), row(sample=1, **{field: value})])
     assert merge_jsonl([path], IDENTITY) == (row(),)
     assert eligibility_reason(row(**{field: value}), IDENTITY) == field
+
+
+def test_mixed_seat_store_merges_only_the_head_king_weights(tmp_path):
+    """Challenger rows share the shard, head and runner but not the king weights."""
+    challenger_weights = "e" * 64
+    king = [row("t0", 0, 0.0), row("t0", 1, 0.0, pod="pod-b", runner="runner-b"),
+            row("t1", 0, 0.0), row("t1", 1, 0.0, pod="pod-b", runner="runner-b")]
+    challengers = [dataclasses.replace(item, sample_idx=item.sample_idx + 2, reward=1.0,
+                                      weights_sha256=challenger_weights, source="crown")
+                   for item in king]
+    path = tmp_path / "seat.jsonl"
+    write_rows(path, [*king, *challengers])
+    merged = merge_jsonl([path], IDENTITY)
+    assert merged == tuple(king)
+    assert {item.weights_sha256 for item in merged} == {IDENTITY.weights_sha256}
+    assert covered_tasks(merged, target=2, min_pods=2) == {"t0", "t1"}
+    score = pooled_score_tasks(("t0", "t1"), (0.5, 0.5), merged)
+    assert score.n_king == (2, 2) and score.delta == 0.5
+    assert pooled_score_tasks(("t0", "t1"), (0.5, 0.5), [*merged, *challengers]).delta == 0.0, "the unfiltered rows must differ"
+    write_snapshot(PoolSnapshot(HEAD, tuple(merged)), tmp_path / "snapshot.json")
+    assert read_snapshot(tmp_path / "snapshot.json").rows == tuple(king)
+
+    pool = TrustedKingPool(tmp_path / "trusted", IDENTITY)
+    pool.publish([item for item in king if item.pod_id == "pod-a"], pod_id="pod-a", runner_id="runner-a")
+    pool.publish([item for item in king if item.pod_id == "pod-b"], pod_id="pod-b", runner_id="runner-b")
+    snapshot, _ = pool.publish([item for item in challengers if item.pod_id == "pod-a"], pod_id="pod-a", runner_id="runner-a")
+    assert snapshot.rows == tuple(king)
+    assert snapshot.metadata["admitted_rows"] == 4
+    assert snapshot.metadata["rejected_by_reason"]["weights_sha256"] == 2
+    assert snapshot.metadata["pool_identity"]["weights_sha256"] == IDENTITY.weights_sha256
 
 
 def test_merge_excludes_lora_excluded_pods_malformed_and_conflicting_duplicates(tmp_path):
