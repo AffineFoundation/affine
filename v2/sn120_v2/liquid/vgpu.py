@@ -62,6 +62,20 @@ def with_memory_share(argv: Sequence[str], share: float) -> list[str]:
     return args
 
 
+def liquid_engine_env(env: Mapping[str, str], shared: str | Path | None = None) -> dict[str, str]:
+    """Reuse compiled kernels across every liquid engine on this node."""
+    root = os.environ.get("SN120_LIQUID_SHARED", "") if shared is None else str(shared)
+    if not root:
+        raise ConfigError("liquid engines need a node-wide compilation cache root")
+    result = dict(env)
+    cache = Path(root) / "compile-cache"
+    names = {"VLLM_CACHE_ROOT": "vllm", "TRITON_CACHE_DIR": "triton", "TORCHINDUCTOR_CACHE_DIR": "inductor"}
+    for key, name in names.items():
+        (cache / name).mkdir(parents=True, exist_ok=True)
+        result[key] = str(cache / name)
+    return result
+
+
 def gpu_name(device: int | None = None, *, run=None) -> str:
     """Read the visible GPU's name for records, never for admission or pooling."""
     if callable(device) and run is None:
@@ -190,8 +204,9 @@ class VGpuEvaluator(prod_evaluator.VllmEvaluator):
         original_spawn = self.spawn
         try:
             self.spawn = lambda argv, env, log: original_spawn(
-                [*with_memory_share(argv, self.vgpu.shares[slot]), "--scheduling-policy=priority"],
-                physical_env(prod_evaluator.server_env(slot, self.config.work_dir / f"slot{slot}")),
+                [*with_memory_share(argv, self.vgpu.shares[slot]),
+                 "--no-enable-prefix-caching", "--scheduling-policy=priority"],
+                liquid_engine_env(physical_env(prod_evaluator.server_env(slot, self.config.work_dir / f"slot{slot}"))),
                 log.with_name(f"vllm-slot{slot}.log"),
             )
             return super()._start_one(head, params, table, slot, model=model, base_dir=base_dir)

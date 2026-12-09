@@ -12,7 +12,7 @@ from sn120_v2.gpu.evaluator import VllmEvaluator
 from sn120_v2.liquid.runner import LiquidSoloRunner, cleanup
 from sn120_v2.liquid.schema import VGpuLayout
 from sn120_v2.liquid.vgpu import (VGpuEvaluator, check_slot_memory, driver_memory, gpu_name,
-                                  physical_env, physical_gpu, serve_settings, with_memory_share)
+                                  physical_env, physical_gpu, serve_settings, with_memory_share, liquid_engine_env)
 from sn120_v2.liquid.runner import liquid_parts
 from sn120_v2.gpu.evaluator import ServeSettings
 
@@ -65,7 +65,8 @@ def test_liquid_rollout_adds_schedule_priority_without_changing_sampling(build, 
     assert {key: value for key, value in body.items() if key != "priority"} == expected
 
 
-def test_prod_start_wrapper_maps_two_slots_to_device_zero(build, tmp_path):
+def test_prod_start_wrapper_maps_two_slots_to_device_zero(build, tmp_path, monkeypatch):
+    monkeypatch.setenv("SN120_LIQUID_SHARED", str(tmp_path / "shared"))
     spawns = []
     layout = VGpuLayout()
 
@@ -91,6 +92,9 @@ def test_prod_start_wrapper_maps_two_slots_to_device_zero(build, tmp_path):
     assert [int(env["CUDA_VISIBLE_DEVICES"]) for argv, env, log in spawns] == [0, 0]
     assert [float(argv[argv.index("--gpu-memory-utilization") + 1]) for argv, env, log in spawns] == [0.55, 0.35]
     assert all("--enable-prefix-caching" in argv for argv, _, _ in spawns)
+    assert all(argv[-2:] == ["--no-enable-prefix-caching", "--scheduling-policy=priority"] for argv, _, _ in spawns)
+    assert len({env["VLLM_CACHE_ROOT"] for _, env, _ in spawns}) == 1
+    assert len({env["TORCHINDUCTOR_CACHE_DIR"] for _, env, _ in spawns}) == 1
     assert {log.name for argv, env, log in spawns} == {"vllm-slot0.log", "vllm-slot1.log"}
 
 
@@ -107,6 +111,7 @@ def test_physical_gpu_precedence_and_spawn_ports_cache_paths(build, tmp_path, mo
             raise AssertionError("ambiguous physical GPU was accepted")
     assert serve_settings(SimpleNamespace(first_port=8100), 2).first_port == 8132
     monkeypatch.setenv("SN120_LIQUID_PHYSICAL_GPU", "1")
+    monkeypatch.setenv("SN120_LIQUID_SHARED", str(tmp_path / "shared"))
     spawns, memory = [], []
     class Spawn:
         def __init__(self, argv, env, log):
@@ -123,10 +128,39 @@ def test_physical_gpu_precedence_and_spawn_ports_cache_paths(build, tmp_path, mo
     for slot in (0, 1):
         assert evaluator._start_one(build.head(), build.params(), 1, slot, base_dir=tmp_path).endswith(str(8116 + slot))
     assert [env["CUDA_VISIBLE_DEVICES"] for _, env, _ in spawns] == ["1", "1"]
-    assert {env["TRITON_CACHE_DIR"].split("/slot")[-1].split("/")[0] for _, env, _ in spawns} == {"0", "1"}
+    assert {env["TRITON_CACHE_DIR"] for _, env, _ in spawns} == {str(tmp_path / "shared/compile-cache/triton")}
+    assert {env["VLLM_CACHE_ROOT"] for _, env, _ in spawns} == {str(tmp_path / "shared/compile-cache/vllm")}
+    assert {env["TORCHINDUCTOR_CACHE_DIR"] for _, env, _ in spawns} == {str(tmp_path / "shared/compile-cache/inductor")}
     assert memory == [1, 1]
     assert gpu_name(run=lambda argv, **kwargs: SimpleNamespace(stdout="NVIDIA B300\n")) == "NVIDIA B300"
     assert evaluator.settings.first_port == 8116
+
+
+def test_liquid_cache_root_is_required_and_shared(tmp_path, monkeypatch):
+    monkeypatch.delenv("SN120_LIQUID_SHARED", raising=False)
+    try:
+        liquid_engine_env({})
+    except ConfigError:
+        pass
+    else:
+        raise AssertionError("a lease-local compile cache was silently accepted")
+    env = liquid_engine_env({"VLLM_CACHE_ROOT": "/disposable/lease"}, tmp_path / "node-shared")
+    assert env["VLLM_CACHE_ROOT"] == str(tmp_path / "node-shared/compile-cache/vllm")
+    assert env["TRITON_CACHE_DIR"] == str(tmp_path / "node-shared/compile-cache/triton")
+    assert env["TORCHINDUCTOR_CACHE_DIR"] == str(tmp_path / "node-shared/compile-cache/inductor")
+    assert all(Path(env[key]).is_dir() for key in ("VLLM_CACHE_ROOT", "TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR"))
+
+
+def test_vllm_freeze_contains_flashinfer_cache_wheels():
+    root = Path(__file__).parents[2]
+    names = ("v2/bench/deploy/requirements-vllm.txt", "bench/deploy/requirements-vllm.txt", "miner/requirements-gate-vllm.txt")
+    freezes = [(root / name).read_text(encoding="utf-8").splitlines() for name in names]
+    for lines in freezes:
+        assert lines[0] == "--extra-index-url https://flashinfer.ai/whl/cu130"
+        assert "flashinfer-cubin==0.6.13" in lines
+        assert "flashinfer-jit-cache==0.7.0.post1+cu130" in lines
+        assert "flashinfer_python==0.7.0.post1" in lines
+    assert freezes[0] == freezes[1] == freezes[2]
 
 
 def test_merge_child_sees_physical_gpu(build, tmp_path, monkeypatch):
