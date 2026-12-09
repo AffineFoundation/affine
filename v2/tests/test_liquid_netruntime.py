@@ -211,6 +211,45 @@ def test_box_only_requires_current_frontier_and_independent_coverage(tmp_path, b
                              network.state.liquid_seats[seat_id], pod_id="node-a").king_mode == "box"
 
 
+def test_kingbox_dispatch_uses_pod_bank_and_add_node_copies_it_first(tmp_path, build):
+    from sn120_v2.liquid.kingstream import head_bank_name
+    network, seat_id = control(tmp_path / "state", build)
+    channel = MemoryChannel(tmp_path / "remote")
+    source = tmp_path / "av-banks" / head_bank_name(network.state.head.version_id)
+    source.parent.mkdir()
+    workers = JournalWorkers(network, Stack(tmp_path, build), workers=["node-a:0", "node-b:0"],
+                             channels={"node-a": channel, "node-b": channel},
+                             remote_root="/var/lib/sn120/liquid", vllm_version="test",
+                             king_bank_dir=source.parent)
+    seat = network.state.liquid_seats[seat_id]
+    lease = {**seat, "task_start": 0, "task_stop": 2000}
+    assert workers._current_bank_path() is None
+    assert workers._make_job(lease, seat, pod_id="node-b").king_mode == "pooled"
+    source.write_bytes(b'{"synthetic": "bank"}\n')
+    job = workers._make_job(lease, seat, pod_id="node-b")
+    remote_bank = f"/root/liq/kingbank/{source.name}"
+    assert job.king_mode == "kingbox" and job.king_bank_path == remote_bank
+    assert job.king_pool_min_pods == 1
+    node = NodeBootstrap(channel, pod_id="node-b", source=tmp_path, freeze=tmp_path / "freeze",
+                         reserve=tmp_path, current_bank=source)
+    node.worker = lambda gpu: channel.commands.append(f"start:{gpu}") or f"pid:{gpu}"
+    assert len(node.ensure(bootstrap=False)) == 8
+    assert channel.read_bytes("node-b", remote_bank) == source.read_bytes()
+    assert channel.commands[1:] == ["start:0", "start:1", "start:2", "start:3",
+                                "start:4", "start:5", "start:6", "start:7"]
+    original_put = channel.put_bytes
+    channel.put_bytes = lambda pod, path, raw: original_put(pod, path, b"corrupt")
+    with pytest.raises(ConfigError, match="verification"):
+        node.ensure(bootstrap=False)
+    assert channel.commands[-1] == "start:7"  # no new worker starts after a bad bank
+    channel.put_bytes = original_put
+    workers.bootstrap = lambda pod, ssh: NodeBootstrap(ssh, pod_id=pod, source=tmp_path,
+                                                       freeze=tmp_path / "freeze", reserve=tmp_path)
+    assert workers.distribute_current_bank()
+    assert channel.read_bytes("node-a", remote_bank) == source.read_bytes()
+    assert channel.read_bytes("node-b", remote_bank) == source.read_bytes()
+
+
 def test_king_box_launch_uses_separate_ports_and_reported_evidence(tmp_path, monkeypatch):
     channel = MemoryChannel(tmp_path / "remote")
     node = NodeBootstrap(channel, pod_id="golden-orbit-6e", source=tmp_path,

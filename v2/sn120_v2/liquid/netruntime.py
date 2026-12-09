@@ -69,7 +69,8 @@ def liquid_job(seat: Mapping[str, Any], contract: Mapping[str, Any], snapshot: M
                batch_path: str = "batch.json", task_start: int = 0, task_stop: int = 0,
                king_pool_target: int = 8, training_gpus: int = 1,
                vgpu: VGpuLayout | None = None, execution_role: str = "gate",
-               king_mode: str = "pooled", king_task_ids: Sequence[str] = ()) -> Job:
+               king_mode: str = "pooled", king_task_ids: Sequence[str] = (),
+               king_bank_path: str = "", king_pool_min_pods: int = 2) -> Job:
     return Job(dict(contract), seat["seat_id"], seat["hotkey"], seat["uid"], seat["registration_block"],
                seat["batch_sha256"], batch_path, seat["round_seed"], seat["block_hash"],
                irt_snapshot=None, irt_snapshot_path="irt-snapshot.json",
@@ -77,6 +78,7 @@ def liquid_job(seat: Mapping[str, Any], contract: Mapping[str, Any], snapshot: M
                task_schedule=tuple(schedule), task_start=task_start, task_stop=task_stop,
                schedule_salt_mode="secret", vllm_version=vllm_version, pod_id=pod_id,
                king_pool_target=king_pool_target, training_gpus=training_gpus,
+               king_bank_path=king_bank_path, king_pool_min_pods=king_pool_min_pods,
                vgpu=vgpu or VGpuLayout(), execution_role=execution_role,
                king_task_ids=tuple(king_task_ids))
 
@@ -153,11 +155,20 @@ class NodeBootstrap:
 
     def __init__(self, channel: SshChannel, *, pod_id: str, source: Path, freeze: Path,
                  reserve: Path, remote_root: str = "/var/lib/sn120/liquid",
-                 code_root: str = "/var/lib/sn120/code", gpus: int = 8):
+                 code_root: str = "/var/lib/sn120/code", gpus: int = 8,
+                 current_bank: Path | None = None):
         if gpus != 8:
             raise ConfigError("liquid production nodes are whole 8x B300 nodes")
         self.channel, self.pod_id, self.source, self.freeze, self.reserve = channel, pod_id, Path(source), Path(freeze), Path(reserve)
         self.root, self.code, self.gpus = remote_root, code_root, gpus
+        self.current_bank = Path(current_bank) if current_bank is not None else None
+
+    def copy_current_bank(self) -> bool:
+        from .kingstream import copy_current_bank
+        if self.current_bank is None:
+            return False
+        return copy_current_bank(self.channel, self.pod_id, self.current_bank,
+                                 remote_root="/root/liq/kingbank")
 
     def run(self) -> list[str]:
         root, code = PurePosixPath(self.root), PurePosixPath(self.code)
@@ -197,6 +208,7 @@ class NodeBootstrap:
         return bool(self.channel.remote(probe).strip() == "")
 
     def ensure(self, *, bootstrap: bool = True) -> list[str]:
+        self.copy_current_bank()
         if bootstrap or not self.installed():
             return self.run()
         return [self.worker(gpu) for gpu in range(self.gpus)]
@@ -262,7 +274,8 @@ class JournalWorkers:
                  vllm_version: str = "", clock: Callable[[], float] = time.time,
                  box_enabled: bool = False, box_workers: Sequence[str] = (),
                  box_qualification: Mapping[str, float] | None = None,
-                 scorer_active: Callable[[], bool] = lambda: False):
+                 scorer_active: Callable[[], bool] = lambda: False,
+                 king_bank_dir: Path | None = None):
         if lease_ttl_s < 600:
             raise ConfigError("liquid network worker lease TTL must be at least 600 seconds")
         box_workers = tuple(box_workers)
@@ -283,6 +296,7 @@ class JournalWorkers:
         self.lease_ttl_s, self.vllm_version = lease_ttl_s, vllm_version
         self.box_enabled = box_enabled
         self.box_workers, self.scorer_active = box_workers, scorer_active
+        self.king_bank_dir = Path(king_bank_dir) if king_bank_dir is not None else None
         self.delivered: dict[str, str] = {}
         self.pool_sequences: dict[str, int] = {}
         self.capacity_workers: set[str] = set()
@@ -573,8 +587,32 @@ class JournalWorkers:
             raise ConfigError("liquid result has no durably dispatched job")
         return Job.from_dict(json.loads(document)["job"])
 
+    def _current_bank_path(self) -> Path | None:
+        from .kingstream import head_bank_name
+        if self.king_bank_dir is None:
+            return None
+        path = self.king_bank_dir / head_bank_name(self.network.state.head.version_id)
+        return path if path.is_file() else None
+
+    def _pod_bank_path(self) -> Path:
+        from .kingstream import head_bank_name
+        return Path("/root/liq/kingbank") / head_bank_name(self.network.state.head.version_id)
+
+    def distribute_current_bank(self) -> bool:
+        """Copy the current bank through the configured node bootstrap factory."""
+        if self.king_bank_dir is None or not hasattr(self, "bootstrap"):
+            return False
+        source = self._current_bank_path()
+        if source is None:
+            return False
+        for pod_id, channel in self.channels.items():
+            bootstrapper = self.bootstrap(pod_id, channel)
+            bootstrapper.current_bank = source
+            bootstrapper.copy_current_bank()
+        return True
+
     def _make_job(self, lease: Mapping[str, Any], seat: Mapping[str, Any], *, pod_id: str) -> Job:
-        king_mode = "box" if self._box_coverage_ready() else "pooled"
+        king_mode = "kingbox" if self._current_bank_path() is not None else "box" if self._box_coverage_ready() else "pooled"
         start = self._allocate_king_samples(king_samples_per_task=8)
         draw = draw_from_snapshot(self.snapshot, str(seat["round_seed"]), int(lease["task_stop"]))
         task_ids = draw.task_ids[int(lease["task_start"]):int(lease["task_stop"])]
@@ -584,7 +622,9 @@ class JournalWorkers:
                          king_pool_target=self.network.king_pool_target,
                          training_gpus=int(seat.get("training_gpus", 1)),
                          vgpu=VGpuLayout(slots=1, king_slot=0, shares=(0.90,)),
-                         execution_role="challenger", king_mode=king_mode)
+                         execution_role="challenger", king_mode=king_mode,
+                         king_bank_path=str(self._pod_bank_path()) if king_mode == "kingbox" else "",
+                         king_pool_min_pods=1 if king_mode == "kingbox" else 2)
         return dataclasses.replace(job, king_sample_start=start)
 
     def _allocate_king_samples(self, *, king_samples_per_task: int, king_max_depth: int = 32) -> int:

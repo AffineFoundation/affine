@@ -127,6 +127,30 @@ def read_king_bank(path: str, job: Job, draw, null_samples: int | None = None) -
     return outcomes
 
 
+class LazyKingBank:
+    """Resolve a complete bank on the first king claim, after training overlaps."""
+
+    def __init__(self, path: str | Path, job: Job, draw, null_samples: int | None, *,
+                 timeout_s: float = 3 * 3600, poll_s: float = 5.0,
+                 clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep):
+        self.path, self.job, self.draw, self.null_samples = Path(path), job, draw, null_samples
+        self.timeout_s, self.poll_s, self.clock, self.sleep = timeout_s, poll_s, clock, sleep
+        self.outcomes: tuple[str, ...] | None = None
+        self.deadline: float | None = None
+
+    def __call__(self) -> tuple[str, ...]:
+        if self.outcomes is not None:
+            return self.outcomes
+        if self.deadline is None:
+            self.deadline = self.clock() + self.timeout_s
+        while not self.path.is_file():
+            if self.clock() >= self.deadline:
+                raise InfraError("timed out waiting for the lazy liquid king bank")
+            self.sleep(self.poll_s)
+        self.outcomes = read_king_bank(str(self.path), self.job, self.draw, self.null_samples)
+        return self.outcomes
+
+
 def king_bank(job: Job, draw, outcomes) -> dict:
     return {"schema": "sn120-liquid-king-bank-v1", "head_version_id": contract_head(job),
             "draw_digest": digest(draw.to_dict()), "null_outcomes": list(outcomes)}
@@ -198,7 +222,7 @@ class LiquidSoloScheduler(SoloScheduler):
             # A bank claim is fulfilled synchronously and never returned to a
             # worker: no king HTTP rollout is generated in bank mode.
             _, start, stop = claim
-            for sample, text in enumerate(self.bank):
+            for sample, text in enumerate(self.bank() if callable(self.bank) else self.bank):
                 for index in range(start, stop):
                     super().result(NULL_MODEL, sample, index, text[index])
             return self.steal(gpu, owner, bound)
@@ -261,14 +285,14 @@ class PooledSoloScheduler(LiquidSoloScheduler):
         self.pool_rerun = False
 
     def steal(self, gpu: int, owner: str, bound: str = ""):
-        if self.pool_store is None or self.job.king_mode not in ("pooled", "box"):
+        if self.pool_store is None or self.job.king_mode not in ("pooled", "box", "kingbox"):
             return super().steal(gpu, owner, bound)
         # One king task per claim keeps peer coverage useful immediately.
         # Candidate claims always retain production's own-first priority.
         with self.changed:
             own_pos = next((pos for pos in self.alive if self.trained[pos].lora_hash == owner), None)
             own_incomplete = own_pos is not None and any(len(text) < self.n for text in self.scored[own_pos])
-            if owner == NULL_MODEL and self.job.king_mode == "box":
+            if owner == NULL_MODEL and self.job.king_mode in ("box", "kingbox"):
                 # The null engine exists only in non-merged serving. It must
                 # neither claim a king nor hold the lock needed by judge().
                 self.remaining[NULL_MODEL] = self.n
@@ -292,7 +316,7 @@ class PooledSoloScheduler(LiquidSoloScheduler):
                 if owner == NULL_MODEL:
                     self.changed.wait(self.runner.settings.poll_s)
                     return None
-            if self.job.king_mode == "box":
+            if self.job.king_mode in ("box", "kingbox"):
                 # The candidate-bound engine must not switch to a king model.
                 self.remaining[NULL_MODEL] = self.n
                 claim = super().steal(gpu, owner, bound)
@@ -328,7 +352,7 @@ class PooledSoloScheduler(LiquidSoloScheduler):
 
     def finish(self):
         with self.lock:
-            if self.job.king_mode in ("pooled", "box"):
+            if self.job.king_mode in ("pooled", "box", "kingbox"):
                 if self.failure is not None:
                     raise self.failure
                 if self.cut:
@@ -344,6 +368,8 @@ class PooledSoloScheduler(LiquidSoloScheduler):
         return super().finish()
 
     def judge(self, pos: int, look: int) -> None:
+        if self.job.king_mode == "bank":
+            return LiquidSoloScheduler.judge(self, pos, look)
         if self.pool_store is None:
             return
         stop = self.look_points[look]
@@ -352,11 +378,11 @@ class PooledSoloScheduler(LiquidSoloScheduler):
                 return
             if any(len(text) < stop for text in self.scored[pos]):
                 return
-            if self.job.king_mode not in ("pooled", "box") and any(len(text) < stop for text in self.null):
+            if self.job.king_mode not in ("pooled", "box", "kingbox") and any(len(text) < stop for text in self.null):
                 return
             self.judged.add((pos, stop))
         snapshot = self.pool_store.refresh()
-        local_rows = [] if self.job.king_mode == "box" else [
+        local_rows = [] if self.job.king_mode in ("box", "kingbox") else [
             row for row in getattr(self.pool_store, "rows", {}).values()
             if row.runner_id == self.job.runner_id and row.source == "local"]
         king = self.pool_store.eligible(PoolSnapshot(snapshot.head_hash,
@@ -365,7 +391,7 @@ class PooledSoloScheduler(LiquidSoloScheduler):
         local = [row for row in king if row.runner_id == self.job.runner_id and row.source == "local"]
         if self.job.pod_id in snapshot.excluded_pods:
             self.pool_rerun = True
-            if self.job.king_mode == "box":
+            if self.job.king_mode in ("box", "kingbox"):
                 raise InfraError("box challenger needs an independent rerun after king-pod exclusion")
             king = local
         gated = gate_draw(self.draw)
@@ -387,7 +413,8 @@ class PooledSoloScheduler(LiquidSoloScheduler):
             # a fabricated K/two-pod requirement. Network mode uses the shared
             # K/two-pod pool. Missing samples remain claimable until deadline.
             if not self.pool_rerun:
-                target, min_pods = (self.job.king_pool_target, self.job.king_pool_min_pods) if self.job.king_mode in ("pooled", "box") else (self.null_samples, 1)
+                target, min_pods = (self.job.king_pool_target, self.job.king_pool_min_pods) if self.job.king_mode in ("pooled", "box", "kingbox") else (self.null_samples, 1)
+                min_pods = 1 if self.job.king_mode == "kingbox" else min_pods
                 covered = covered_tasks(king, target=target, min_pods=min_pods)
                 if any(task not in covered for task in prefix.task_ids):
                     with self.changed:
@@ -447,7 +474,7 @@ class PooledSoloWorker(SoloWorker):
                 store.append([store.row(self.ticket.draw.task_ids[index], store.pool_sample(sample), code,
                                     store.tokens.get((model, sample, index), 0), model=model,
                                     weights_sha256=store.weights_for(model))])
-                if model == NULL_MODEL and scheduler.job.king_mode in ("pooled", "box"):
+                if model == NULL_MODEL and scheduler.job.king_mode in ("pooled", "box", "kingbox"):
                     store.covered()
             original_result(model, sample, index, code)
         callbacks["result"] = result
@@ -590,7 +617,7 @@ class LiquidSoloRunner(SoloRunner):
             # must never become a training job. Ordinary challengers retain the
             # full SoloRunner lifecycle and the production training budget.
             return self._run_king(ticket)
-        if self.job.king_mode in ("pooled", "box"):
+        if self.job.king_mode in ("pooled", "box", "kingbox", "bank"):
             # Challenger-only execution tuning. The claim is the whole scheduled
             # prefix, while ordered result draining keeps exact-prefix looks.
             # King jobs retain their one-task claims and configured engine argv.
@@ -677,6 +704,13 @@ class LiquidRunner:
             identity = PoolIdentity(evidence.head.version_id, sampling_params_digest(self.params),
                                     self.job.vllm_version, image, evidence.head.base_hash)
             self.pool = PodKingPool(job, self.work, identity, exchange=pool_exchange)
+            if self.job.king_mode == "kingbox":
+                from .kingstream import KingBoxExchange
+                evidence = self.job.evidence_contract or self.job.contract
+                evidence_job = dataclasses.replace(self.job, contract=evidence)
+                evidence_draw = draw_for_job(evidence_job, self.params)
+                self.pool = PodKingPool(self.job, self.work, identity, exchange=KingBoxExchange(
+                    self.job.king_bank_path, identity, evidence_draw))
             self.built = built
         else:
             self.pool = None
@@ -765,7 +799,8 @@ class LiquidRunner:
         runner = LiquidSoloRunner(self.built.trainer, self.built.evaluator, self.clock, image)
         runner._liquid_job = self.job
         runner._liquid_progress = self.work / "challenger-frontier.json"
-        runner._liquid_bank = read_king_bank(self.job.king_bank_path, self.job, self.draw, self.local.null_samples_per_task) if self.job.king_mode == "bank" else None
+        runner._liquid_bank = LazyKingBank(self.job.king_bank_path, self.job, self.draw,
+                                           self.local.null_samples_per_task) if self.job.king_mode == "bank" else None
         runner._liquid_pool = self.pool
         if self.pool is not None:
             self.built.evaluator._liquid_pool_store = self.pool
@@ -840,8 +875,7 @@ class LiquidRunner:
         row, mine = decision.entries[0], result.entries[0]
         score = row.score
         scheduler = getattr(self.built.evaluator, "_solo_scheduler", None)
-        if self.job.king_mode in ("pooled", "box"):
-            # Production's null KL/cap evidence was not necessarily sampled.
+        if self.job.king_mode in ("pooled", "box", "kingbox"):
             # Pooled rows replace its reference; never manufacture null outcomes.
             result = dataclasses.replace(result, null_outcomes=())
         pooled = isinstance(scheduler, PooledSoloScheduler) and scheduler.pool_score is not None

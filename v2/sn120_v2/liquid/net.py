@@ -739,6 +739,8 @@ def parser() -> argparse.ArgumentParser:
             command.add_argument("--reserve", required=True, help="prepared production reserve catalog directory")
             command.add_argument("--vllm-version", required=True)
             command.add_argument("--king-pool-target", type=int, default=8)
+            command.add_argument("--king-bank-dir", default="",
+                                 help="optional AV /root/liq/kingbank directory, containing <head8>.json")
             command.add_argument("--box-enabled", action="store_true",
                                  help="opt in only after independent qualification; default stays pooled")
             command.add_argument("--box-workers", nargs="*", default=(),
@@ -845,7 +847,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                                          remote_root="/var/lib/sn120/liquid", lease_ttl_s=args.lease_ttl_s,
                                          vllm_version=args.vllm_version, box_enabled=args.box_enabled,
                                          box_workers=args.box_workers, box_qualification=qualification,
-                                         scorer_active=scorer_active)
+                                         scorer_active=scorer_active,
+                                         king_bank_dir=Path(args.king_bank_dir) if args.king_bank_dir else None)
         holder["workers"] = workers_adapter
         runtime = NetworkRuntime(stack, network, fleet=fleet, workers=workers_adapter, poll_s=args.poll_s)
         # Only channels created from an explicit dry list or the exact rental
@@ -853,7 +856,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         from .netruntime import rental_ssh
         def prepare(pod_id, channel, bootstrap=True):
             bootstrapper = NodeBootstrap(channel, pod_id=pod_id, source=Path(args.source), freeze=Path(args.freeze),
-                                         reserve=Path(args.reserve))
+                                         reserve=Path(args.reserve),
+                                         current_bank=workers_adapter._current_bank_path() if args.king_bank_dir else None)
             bootstrapper.ensure(bootstrap=bootstrap)
             if pod_id == "golden-orbit-6e" and args.box_enabled:
                 if scorer_active():

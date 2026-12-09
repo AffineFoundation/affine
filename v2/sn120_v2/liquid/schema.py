@@ -10,7 +10,7 @@ from ..canonical import Record, is_sha256
 from ..errors import ConfigError
 from .decide import DecisionSettings
 
-KING_MODES = ("own", "own1", "pooled", "box", "bank")
+KING_MODES = ("own", "own1", "pooled", "box", "bank", "kingbox")
 SERVE_MODES = ("merged", "lora")
 
 
@@ -104,7 +104,7 @@ class Job(Record):
                     or not self.king_task_ids or len(set(self.king_task_ids)) != len(self.king_task_ids)):
                 raise ConfigError("a dedicated king job needs one full engine and a unique assigned task prefix")
         elif self.execution_role == "challenger" and (
-                self.king_mode not in ("pooled", "box")
+                self.king_mode not in ("pooled", "box", "kingbox")
                 or self.vgpu != VGpuLayout(slots=1, king_slot=0, shares=(0.90,))):
             raise ConfigError("a network challenger needs one full engine and pooled king evidence")
         elif self.king_task_ids:
@@ -139,16 +139,16 @@ class Job(Record):
             raise ConfigError("liquid job needs exactly one inline IRT snapshot or snapshot path")
         if self.king_mode not in KING_MODES or self.serve_mode not in SERVE_MODES:
             raise ConfigError("unknown liquid king or serve mode")
-        if (self.king_mode == "bank") != bool(self.king_bank_path):
+        if (self.king_mode in ("bank", "kingbox")) != bool(self.king_bank_path):
             raise ConfigError("bank king mode needs a bank file; other modes must not have one")
         if self.decision.preset == "pooled":
-            if self.king_pool_target < 1 or self.king_pool_min_pods < 2:
+            if self.king_pool_target < 1 or self.king_pool_min_pods < (1 if self.king_mode == "kingbox" else 2):
                 raise ConfigError("pooled king coverage needs positive rows and at least two pods")
             if not self.task_schedule or self.schedule_salt_mode not in ("none", "secret"):
                 raise ConfigError("pooled jobs need a common schedule and salt mode")
             if self.king_mode == "bank" or self.king_pool_estimator not in ("bernoulli", "cluster"):
                 raise ConfigError("pooled jobs sample their own king and use a supported estimator")
-            if self.execution_role not in ("king", "challenger") and self.king_mode not in ("own", "own1", "pooled"):
+            if self.execution_role not in ("king", "challenger") and self.king_mode not in ("own", "own1", "pooled", "bank"):
                 raise ConfigError("only a dedicated king can execute central box sampling")
             if not self.pod_id or not self.vllm_version or self.vllm_version == "unspecified":
                 raise ConfigError("pooled jobs need explicit pod and vLLM version identities")

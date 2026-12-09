@@ -747,7 +747,48 @@ def test_run_passes_local_null_sample_count_to_king_bank(build, tmp_path, monkey
     monkeypatch.setattr(runner_module, "LiquidSoloRunner", Solo)
     with pytest.raises(AssertionError, match="before the runner starts"):
         runner.run()
-    assert banks == [("bank", "draw", 1)]
+    assert banks == []
+
+
+def test_lazy_bank_waits_at_first_king_claim_and_caches_validation(build, tmp_path, monkeypatch):
+    import json
+    from sn120_v2.errors import InfraError
+    from sn120_v2.liquid.runner import LazyKingBank, LiquidSoloScheduler
+    from sn120_v2.types import NULL_MODEL
+    ticket = build.ticket(n_entries=1, n_tasks=8, params=build.params(
+        n_tasks=8, n_gpus=1, looks=(1.0,), eval_chunk_tasks=8, null_samples_per_task=2))
+    batch = tmp_path / "batch.json"
+    batch.write_bytes(b"synthetic")
+    path = tmp_path / "missing-bank.json"
+    job = make_job(build, batch, mode="bank", bank=str(path))
+    waits, calls = [], []
+    def sleep(seconds):
+        waits.append(seconds)
+        path.write_text(json.dumps(king_bank(job, ticket.draw, ("P" * 8, "F" * 8))))
+    monkeypatch.setattr(runner_module, "read_king_bank",
+                        lambda *args: calls.append(args) or ("P" * 8, "F" * 8))
+    lazy = LazyKingBank(path, job, ticket.draw, 2, sleep=sleep)
+    scheduler = LiquidSoloScheduler(SimpleNamespace(settings=SimpleNamespace(poll_s=0, steal_block_tasks=8),
+                                                     evaluator=SimpleNamespace(http=None)),
+                                    ticket, 1000, job=job, bank=lazy)
+    scheduler.add_lora(0, SimpleNamespace(lora_hash="candidate"), tested=SimpleNamespace(path=tmp_path))
+    scheduler.training_finished()
+    scheduler.scored[0][:] = ["P" * 8]
+    scheduler.remaining["candidate"] = 8
+    assert scheduler.steal(0, NULL_MODEL, NULL_MODEL) is None
+    assert waits == [5.0] and len(calls) == 1
+    assert scheduler.null == ["P" * 8, "F" * 8]
+    assert lazy() == lazy() and len(calls) == 1
+    monkeypatch.undo()
+    path.unlink()
+    clock_values = iter((0.0, 1.0, 4.0))
+    expired = LazyKingBank(path, job, ticket.draw, 2, timeout_s=3,
+                           clock=lambda: next(clock_values), sleep=lambda seconds: None)
+    with pytest.raises(InfraError, match="timed out"):
+        expired()
+    path.write_text("not a valid bank")
+    with pytest.raises(Exception):
+        LazyKingBank(path, job, ticket.draw, 2)()
 
 
 def test_one_gpu_training_timeout_is_capacity_infrastructure(build, tmp_path, monkeypatch):
