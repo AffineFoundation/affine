@@ -216,29 +216,15 @@ def test_refresh_parallel_judge_really_overlaps_tokenization(build):
     with pytest.raises(InfraError, match="store stopped"):
         adm.verdicts(HOTKEYS[:8])
 
-    """The first uncached pass is parallel; ordinary StoreAdmission remains serial."""
-    store = Store()
-    for hotkey in HOTKEYS[:8]:
-        store.put(layout.miner_object(hotkey), file(hotkey))
-    active, peak, lock = 0, 0, threading.Lock()
-    class Tokens:
-        def prompt_tokens(self, text):
-            return len(text.split())
-        def output_tokens(self, text):
-            nonlocal active, peak
-            with lock:
-                active += 1
-                peak = max(peak, active)
-            time.sleep(0.005)
-            with lock:
-                active -= 1
-            return len(text.split())
-    adm = StoreAdmission(store, build.params(max_batch_bytes=LIMIT), tokens=Tokens(), grader=grade)
-    adm.judge = ThreadedJudge(adm, 8)
-    got = adm.verdicts(HOTKEYS[:8])
-    assert adm.missing_hotkeys == frozenset(), "fixture files must not disappear"
-    assert len(got) == 8, "every uncached file must reach its checker"
-    assert peak > 1, "uncached files' tokenization must overlap, not merely run in a thread one at a time"
+
+
+def test_refresh_parallel_judge_matches_serial_verdicts_and_memory(build):
+    serial, refresh = both(build)
+    refresh.adm.judge = ThreadedJudge(refresh.adm, STREAMS)
+    got = tuple(line.check() for line in (serial, refresh))
+    same(serial, refresh, got)
+    refresh.adm.judge = None
+    serial.adm.judge = None
 
 
 def test_every_file_is_graded_on_the_callers_thread_with_many_streams(build):

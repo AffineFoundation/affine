@@ -354,14 +354,14 @@ class ThreadedJudge:
                 pending.set_result(None)
             self.fetches.append((hotkey, fetched, pending, None))
 
-    def next(self) -> tuple[str, Callable[[], _Fetched], Future[tuple[bytes, Batch | Invalid] | None]] | None:
+    def next(self) -> tuple[str, Callable[[], _Fetched], tuple[_Fetched, Future[tuple[bytes, Batch | Invalid] | None]]] | None:
         self._fill()
         if not self.fetches:
             return None
         hotkey, fetched, pending, failure = self.fetches.popleft()
         if failure is not None:
-            return hotkey, lambda: (_ for _ in ()).throw(failure), pending
-        return hotkey, lambda: fetched, pending
+            return hotkey, lambda: (_ for _ in ()).throw(failure), (fetched, pending)
+        return hotkey, lambda: fetched, (fetched, pending)
 
     def close(self) -> None:
         if self.pool is not None:
@@ -1123,7 +1123,8 @@ class StoreAdmission:
     ) -> None:
         self.store, self.params, self.tokens, self.grader, self.clock = store, params, tokens, grader, clock
         self.judge: ThreadedJudge | None = None  # opt-in only for the read-only public queue refresh
-        self.judged: collections.deque[Future[tuple[bytes, Batch | Invalid] | None]] = collections.deque()
+        self.judged: collections.deque[tuple[_Fetched, Future[tuple[bytes, Batch | Invalid] | None]]] = collections.deque()
+        self.judge_fetched: tuple[_Fetched, Future[tuple[bytes, Batch | Invalid] | None]] | None = None
         self.streams = max(SERIAL_STREAMS, int(streams))
         self.timer = timer  # seconds that only go forward: the time that a second try of the freeze takes
         self._second_used = 0.0  # seconds that the second tries of the freeze have used since the last call of ``verdicts``
@@ -1270,6 +1271,9 @@ class StoreAdmission:
             for hotkey, fetch in fetches:
                 fetched = fetch()
                 tag = fetched.tag
+                if self.judge is not None:
+                    self.judge_fetched = self.judged.popleft()
+                    assert self.judge_fetched[0] == fetched
                 if tag is None:
                     if self.judge is not None and fetched.error is not None:
                         raise fetched.error
@@ -1287,8 +1291,8 @@ class StoreAdmission:
                         raise fetched.error
                     raw = fetched.raw if fetched.read else self._raw(layout.miner_object(hotkey))
                     if self.judge is not None:
-                        pending = self.judged.popleft()
-                        found = pending.result() if fetched.read and isinstance(fetched.raw, bytes) else self._judged(hotkey, raw)
+                        assert self.judge_fetched is not None
+                        found = self.judge_fetched[1].result() if fetched.read and isinstance(fetched.raw, bytes) else self._judged(hotkey, raw)
                     else:
                         found = self._judged(hotkey, raw)
                     if found is None:
