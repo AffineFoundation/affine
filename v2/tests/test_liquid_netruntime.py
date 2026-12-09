@@ -470,24 +470,29 @@ def test_bootstrap_guard_keeps_each_foreground_gpu_worker(tmp_path):
         assert "kill -TERM" in command and "kill -KILL" in command
 
 
-def test_candidate_lora_cleanup_matches_production_pending_path(tmp_path, build):
+def test_candidate_lora_cleanup_matches_verified_keep_path(tmp_path, build):
     from sn120_v2 import layout
     from sn120_v2.liquid.netruntime import JournalWorkers
+    from sn120_v2.liquid.runner import retain_lora_artifact
+    from test_liquid_bootstrap import retained_result_fixture
     network, seat_id = control(tmp_path / "state", build)
     lease = network.lease_next("node-a:0")
     path = JournalWorkers(network, Stack(tmp_path, build), workers=["node-a:0"],
                           channels={"node-a": MemoryChannel(tmp_path / "remote")}).transport.root
     root = tmp_path / "remote"
     work = root / str(path).removeprefix("/") / "node-a:0/work" / lease["lease_id"]
-    prefix = layout.pending_lora_prefix("liquid", seat_id, 0)
-    artifact = work / "store" / prefix / "adapter.bin"
-    artifact.parent.mkdir(parents=True)
-    artifact.write_bytes(b"synthetic weights")
+    from test_liquid_runner import make_job
+    batch = tmp_path / "batch.json"
+    batch.write_bytes(b"synthetic")
+    job = make_job(build, batch)
+    record = retained_result_fixture(build, job, work)
+    from sn120_v2.types import LoRAArtifact
+    destination = retain_lora_artifact(work, LoRAArtifact.from_dict(record.lora_artifact))
     cleanup(work, retain_lora=True)
-    assert artifact.is_file()
-    assert str(artifact).endswith("/store/" + prefix + "/adapter.bin")
-    cleanup(work, retain_lora=False)
-    assert not artifact.exists()
+    assert all((destination / name).is_file() for name in record.lora_artifact["files"])
+    assert not (work / "store").exists()
+    cleanup(work)
+    assert not (work / "keep/lora").exists()
 
 
 def test_confirmation_job_uses_confirmed_evidence_and_private_stacked_head(tmp_path, build):
@@ -722,12 +727,14 @@ def test_receive_candidate_prepares_av_fold_then_confirmation_crowns(tmp_path, b
     artifact = build.artifact(network.state.head, entry, network.state.params)
     artifact = dataclasses.replace(artifact, prefix=layout.pending_lora_prefix("liquid", seat_id, 0),
                                    batch_sha256=seat["batch_sha256"])
-    pod_files = {"adapter_config.json": b"abc", "adapter_model.safetensors": b"defg"}
+    report_json = canonical_json(artifact.report.to_dict()) + b"\n"
+    pod_files = {"adapter_config.json": b"abc", "adapter_model.safetensors": b"defg",
+                 "train_report.json": report_json}
     files = {name: sha256_hex(raw) for name, raw in pod_files.items()}
     artifact = dataclasses.replace(artifact, files=files, lora_hash=manifest_digest(files),
                                    sizes={name: len(raw) for name, raw in pod_files.items()})
     for name, raw in pod_files.items():
-        path = f"/var/lib/sn120/liquid/node-a:0/work/{seat['lease_id']}/store/{artifact.prefix}/{name}"
+        path = f"/var/lib/sn120/liquid/node-a:0/work/{seat['lease_id']}/keep/lora/{name}"
         channel.put_bytes("node-a", path, raw)
     confirmation_artifact = dataclasses.replace(
         artifact, prefix=layout.pending_lora_prefix(seat_id, "confirmation", 0))
@@ -735,9 +742,15 @@ def test_receive_candidate_prepares_av_fold_then_confirmation_crowns(tmp_path, b
                          lora_ref(seat_id, entry, confirmation_artifact), network.at)
     merged = manifest_digest({"model": sha256_hex(f"folded:{stacked.version_id}".encode())})
     record = dataclasses.replace(record, lora_hash=artifact.lora_hash,
-                                 lora_artifact=artifact.to_dict(), merged_weights_sha256=merged)
+                                 lora_artifact=artifact.to_dict(), merged_weights_sha256=merged,
+                                 lora_kept="keep/lora")
     assert workers.receive("node-a:0", {"lease_id": seat["lease_id"], "record": record.to_dict()})
     seat = network.state.liquid_seats[seat_id]
+    assert all((network.directory / "loras" / seat_id / name).read_bytes() == raw
+               for name, raw in pod_files.items())
+    release = next(command for command in channel.commands
+                   if "type f -delete" in command)
+    assert "/store " in release and "/keep/lora -type f -delete" in release
     assert seat["status"] == "candidate"
     assert store.sha256(seat["batch_uri"]) == seat["batch_sha256"]
     assert network.artifacts.load(seat_id).fold.base_hash == merged

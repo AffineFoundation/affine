@@ -12,6 +12,7 @@ import contextlib
 import dataclasses
 import json
 import os
+import shutil
 import sys
 import threading
 import time
@@ -33,7 +34,7 @@ from ..irt import draw_from_snapshot
 from ..params import GENESIS_BASE_HASH, GENESIS_MODEL_REPO, GENESIS_MODEL_REVISION, GenesisSpec, Params
 from ..replicate import GRADE_TIMEOUT_S, GRADE_WORKERS, NO_ROUND_LIMIT_S, BaseOnly, Contract, fetch, head_tokens, local_params, parts
 from ..store import LocalStore
-from ..types import CAP, FAIL, NULL_MODEL, OUTCOME_CODES, TIMED_OUT, Entry, FrozenBatch, HeadManifest, Registration, RoundTicket
+from ..types import CAP, FAIL, NULL_MODEL, OUTCOME_CODES, TIMED_OUT, Entry, FrozenBatch, HeadManifest, LoRAArtifact, Registration, RoundTicket
 from ..anchors import gate_draw, gate_outcomes
 from .decide import PrefixDecision, look_fractions, prefix_decision
 from .schema import Job, ResultRecord, write_result
@@ -916,11 +917,47 @@ def phase_timings(work: Path) -> dict[str, float]:
     return result
 
 
+def retain_lora_artifact(work: Path, artifact: LoRAArtifact) -> Path:
+    """Move exactly the scored adapter into a small AV-fetchable directory.
+
+    The source identity comes from the record, never from an arbitrary pending
+    directory. Hash both sides of the move so a partial or altered file cannot
+    masquerade as the exact candidate that won.
+    """
+    from ..canonical import file_sha256
+    source = (work / "store" / artifact.prefix).resolve()
+    if not source.is_relative_to((work / "store").resolve()) or not source.is_dir():
+        raise InfraError("liquid scored LoRA directory is unavailable")
+    required = {"adapter_config.json", "adapter_model.safetensors", "train_report.json"}
+    if set(artifact.files) != required or set(artifact.sizes) != required:
+        raise InfraError("liquid retained LoRA has an unexpected file set")
+    # Validate every scored file before removing any old keep or moving bytes.
+    for name, expected in sorted(artifact.files.items()):
+        path = source / name
+        if (not path.is_file() or path.is_symlink()
+                or path.stat().st_size != artifact.sizes[name]
+                or file_sha256(path) != expected):
+            raise InfraError("liquid scored LoRA does not match its result artifact")
+    destination = work / "keep" / "lora"
+    shutil.rmtree(destination, ignore_errors=True)
+    destination.mkdir(parents=True)
+    try:
+        for name, expected in sorted(artifact.files.items()):
+            os.replace(source / name, destination / name)
+        for name, expected in sorted(artifact.files.items()):
+            path = destination / name
+            if path.stat().st_size != artifact.sizes[name] or file_sha256(path) != expected:
+                raise InfraError("liquid retained LoRA changed during its move")
+    except BaseException:
+        shutil.rmtree(destination, ignore_errors=True)
+        raise
+    return destination
+
+
 def cleanup(work: Path, *, keep: Path | None = None, retain_lora: bool = False) -> None:
-    """Retain only candidate LoRA bytes for AV's verified SSH fetch."""
-    lora = next((path for path in (work / "store" / "pending").glob("rounds/*/*/loras/*") if path.is_dir()), None) if retain_lora else None
+    """Remove disposable inputs and weights, retaining only this result's LoRA."""
     for path in sorted(work.rglob("*"), key=lambda p: len(p.parts), reverse=True):
-        if lora is not None and path.is_relative_to(lora):
+        if retain_lora and path.is_relative_to(work / "keep" / "lora"):
             continue
         if keep is not None and (path == keep or path == keep.with_suffix(".sha256")):
             continue

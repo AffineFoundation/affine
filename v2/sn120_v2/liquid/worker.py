@@ -24,10 +24,11 @@ from pathlib import Path
 
 from ..canonical import canonical_json, file_sha256, sha256_hex
 from ..errors import ConfigError, InfraError
+from ..types import LoRAArtifact
 from .coordinator import LocalWorkerTransport, WorkerLoop
 from .orchestrator import remote_job
 from .pooled import PoolSample
-from .runner import LiquidRunner, cleanup, failure_record, fetch_head, preserve_traceback, shared_cache, training_gpus
+from .runner import LiquidRunner, cleanup, failure_record, fetch_head, preserve_traceback, retain_lora_artifact, shared_cache, training_gpus
 from .schema import Job, ResultRecord, write_result
 
 
@@ -345,10 +346,15 @@ def process_one(job: Job, work: Path, transport: LocalWorkerTransport, worker_na
             for line in path.read_text(encoding="utf-8").splitlines():
                 if line.strip():
                     rows.append(PoolSample.from_json(line).to_dict())
+        if record is not None and (record.status == "win" or job.keep_lora):
+            if not record.lora_artifact:
+                raise InfraError("a retained liquid result needs its scored LoRA artifact")
+            retain_lora_artifact(lease_work, LoRAArtifact.from_dict(record.lora_artifact))
+            record = dataclasses.replace(record, lora_kept="keep/lora")
         if record is not None:
             write_result(record, record_path)
         king_rows = [PoolSample.from_dict(row) for row in rows]
-        cleanup(lease_work, keep=record_path, retain_lora=bool(record and record.lora_artifact))
+        cleanup(lease_work, keep=record_path, retain_lora=bool(record and record.lora_kept))
         unlink_shared_links(lease_work, shared_cache(job))
         return record, tuple(king_rows)
     finally:

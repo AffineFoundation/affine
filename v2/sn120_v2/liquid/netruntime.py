@@ -920,6 +920,9 @@ class JournalWorkers:
         outcome = "candidate" if record.status == "win" else "loss"
         if outcome == "candidate":
             artifact = self.pull_artifact(seat, record)
+            if record.lora_kept == "keep/lora":
+                from .artifacts import collect_kept_lora
+                collect_kept_lora(seat["seat_id"], record, self.network.directory / "loras", pull=self.pull_candidate)
             queue = self.network.state.queue[(seat["uid"], seat["registration_block"])]
             if self.network.artifacts.load(seat["seat_id"]) is None:
                 self.network.artifacts.prepare(self.network.state, Entry(0, queue.reg, FrozenBatch(
@@ -938,8 +941,11 @@ class JournalWorkers:
     def release_candidate(self, seat: Mapping[str, Any]) -> None:
         """Release pod weights only after AV has staged and folded their bytes."""
         worker = str(seat["worker_id"])
-        directory = self.transport.root / worker / "work" / str(seat["lease_id"]) / "store"
-        script = f"find {shlex.quote(str(directory))} -type f -delete"
+        directory = self.transport.root / worker / "work" / str(seat["lease_id"])
+        # CandidatePublisher and collect_kept_lora have both verified their AV
+        # copies before this command removes the original pod-side weights.
+        script = (f"find {shlex.quote(str(directory / 'store'))} "
+                  f"{shlex.quote(str(directory / 'keep/lora'))} -type f -delete")
         self.channels[worker.rsplit(":", 1)[0]].remote(script)
         marker = self.network.directory / "candidate-fetched" / str(seat["seat_id"])
         marker.parent.mkdir(parents=True, exist_ok=True)
@@ -956,6 +962,8 @@ class JournalWorkers:
             raise InfraError("liquid candidate LoRA metadata does not match its admitted seat")
         # CandidatePublisher re-reads each byte over SSH and verifies the exact
         # name, length and SHA before its independent AV CPU fold.
+        self._retained_lora_paths = getattr(self, "_retained_lora_paths", {})
+        self._retained_lora_paths[seat["seat_id"]] = record.lora_kept == "keep/lora"
         return artifact
 
     def pull_candidate(self, seat_id: str, name: str) -> bytes:
@@ -964,7 +972,9 @@ class JournalWorkers:
             raise InfraError("liquid candidate pod bytes were already released")
         seat = self.network.state.liquid_seats[seat_id]
         worker = seat["worker_id"]
-        path = self.transport.root / worker / "work" / seat["lease_id"] / "store" / layout.pending_lora_prefix("liquid", seat_id, 0) / name
+        kept = getattr(self, "_retained_lora_paths", {}).get(seat_id, False)
+        path = (self.transport.root / worker / "work" / seat["lease_id"] / "keep" / "lora" / name if kept else
+                self.transport.root / worker / "work" / seat["lease_id"] / "store" / layout.pending_lora_prefix("liquid", seat_id, 0) / name)
         raw = self.channels[worker.rsplit(":", 1)[0]].read_bytes(worker.rsplit(":", 1)[0], str(path))
         if raw is None:
             raise InfraError("liquid candidate artifact is unavailable over SSH")

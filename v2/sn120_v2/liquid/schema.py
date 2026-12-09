@@ -92,6 +92,8 @@ class Job(Record):
     king_sample_start: int = 0
     king_execution_lease_s: int = 3600
     king_max_depth: int = 32
+    # Hand-run confirmations may retain their exact adapter even without a win.
+    keep_lora: bool = False
 
     def __post_init__(self) -> None:
         if self.execution_role not in ("gate", "challenger", "king"):
@@ -107,6 +109,8 @@ class Job(Record):
             raise ConfigError("a network challenger needs one full engine and pooled king evidence")
         elif self.king_task_ids:
             raise ConfigError("only a dedicated king job has an assigned king prefix")
+        if type(self.keep_lora) is not bool:
+            raise ConfigError("liquid keep_lora must be an explicit boolean")
         if self.king_max_depth < self.king_samples_per_task:
             raise ConfigError("king deepening must include the initial coverage target")
         if self.king_samples_per_task != 8 or (self.execution_role != "king" and self.king_samples_per_task != self.king_pool_target):
@@ -182,6 +186,8 @@ class Job(Record):
 
 @dataclasses.dataclass(frozen=True)
 class ResultRecord(Record):
+    LEFT_OUT_AT_DEFAULT = ("lora_kept",)
+
     schema: str
     runner_id: str
     batch_sha256: str
@@ -239,8 +245,12 @@ class ResultRecord(Record):
     king_pool_bernoulli_z: float = 0.0
     merged_weights_sha256: str = ""
     challenger_outcomes: tuple[str, ...] = ()
+    # Digest-only location marker; adapter bytes never enter canonical JSON.
+    lora_kept: str = ""
 
     def __post_init__(self) -> None:
+        if self.lora_kept not in ("", "keep/lora"):
+            raise ConfigError("liquid retained LoRA marker is invalid")
         if self.schema != "sn120-liquid-result-v1" or self.status not in ("win", "lost", "invalid", "infra", "no_decision"):
             raise ConfigError("not a sn120 liquid result record")
         if self.runner_id == "" or not is_sha256(self.batch_sha256) or not is_sha256(self.block_hash):
