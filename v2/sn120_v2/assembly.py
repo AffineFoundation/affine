@@ -46,7 +46,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import layout
-from .admission import SERIAL_STREAMS, STREAMS_ENV, HFTokens, LazyPool, StoreAdmission, check_batch, check_streams, pool_grader
+from .admission import SERIAL_STREAMS, STREAMS_ENV, HFTokens, LazyPool, StoreAdmission, ThreadedJudge, check_batch, check_streams, pool_grader
 from .afterking import ORDER_ENV, OVERLAP, after_king
 from .canonical import file_sha256
 from .catalog_view import LiveCatalog
@@ -201,6 +201,8 @@ def stack(context: StackContext) -> Stack:
     # One chunk is one row for each worker: a file whose rows all hang costs one time limit, not several.
     streams = check_streams()
     admission = StoreAdmission(store, params, tokens=tokens, grader=pool_grader(admission_pool, grades, chunk=ADMISSION_GRADE_WORKERS), streams=streams)
+    if context.command in LOCK_FREE_COMMANDS:
+        admission.judge = ThreadedJudge(admission, max(streams, ADMISSION_GRADE_WORKERS))
     order = after_king()
     if order == OVERLAP and mode() != CHAIN:
         raise ConfigError(f"{ORDER_ENV}={OVERLAP} needs {MODE_ENV}={CHAIN}: in the mode {mode()!r} the upload of the folded head is the wait, and this order does not move it")

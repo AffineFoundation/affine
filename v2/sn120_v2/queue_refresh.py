@@ -29,6 +29,7 @@ from .queue import plan_sync, waiting
 from .state import State, _registrations_synced, load
 from .store import ObjectStore
 from .types import ChainSnapshot, Verdict
+from .admission import TRANSIENT
 
 CACHE = "public-queue-refresh.json"  # local sidecar cache, next to the journal; not a public object
 RUN_VERDICTS = "run-verdicts.json"  # the run process's last file check: public verdict fields only; not in the journal
@@ -99,14 +100,34 @@ def read_run_verdicts(path: Path | None) -> dict[str, Verdict]:
         return {}
 
 
-def check_waiting(admission: Any, state: State, now: int, run: Mapping[str, Verdict] | None = None) -> Mapping[str, Verdict]:
+def read_verdict_cache(path: Path | None, params_hash: str) -> dict[str, Verdict]:
+    """Final verdicts made with the current admission params, or none."""
+    cache = read_cache(path) if path is not None else None
+    saved = (cache or {}).get("admission") or {}
+    if not isinstance(saved, dict) or saved.get("params_hash") != params_hash or not params_hash:
+        return {}
+    rows = saved.get("verdicts")
+    if not isinstance(rows, dict):
+        return {}
+    try:
+        return {
+            hotkey: Verdict.from_dict(row) for hotkey, row in rows.items()
+            if isinstance(hotkey, str) and isinstance(row, dict) and row.get("hotkey") == hotkey
+            and row.get("batch_sha256") and row.get("rule") not in TRANSIENT
+        }
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return {}
+
+
+def check_waiting(admission: Any, state: State, now: int, run: Mapping[str, Verdict] | None = None,
+                  cached: Mapping[str, Verdict] | None = None) -> Mapping[str, Verdict]:
     """Admission's verdict on the stored file of every waiting seat. Read-only for the journal.
 
     With ``run`` (the run process's last verdicts), a file whose bytes are those the run judged shows the
     run's verdict, so the public verdict is the verdict that admits seats; only a changed file shows this check.
     """
-    if run and hasattr(admission, "seed_verdicts"):
-        admission.seed_verdicts(run)
+    if (run or cached) and hasattr(admission, "seed_verdicts"):
+        admission.seed_verdicts({**(cached or {}), **(run or {})})
     verdicts = dict(admission.verdicts([seat.reg.hotkey for seat in waiting(state.queue)]))
     for hotkey, mine in verdicts.items():
         theirs = (run or {}).get(hotkey)
@@ -115,9 +136,19 @@ def check_waiting(admission: Any, state: State, now: int, run: Mapping[str, Verd
     return verdicts
 
 
-def write_cache(path: Path, snapshot: Mapping[str, Any], *, preview_added: int = 0) -> None:
-    """Atomically write the public queue cache used by the run loop's later publish."""
+def write_cache(path: Path, snapshot: Mapping[str, Any], *, preview_added: int = 0,
+                verdicts: Mapping[str, Verdict] | None = None, params_hash: str = "",
+                final_hotkeys: frozenset[str] = frozenset()) -> None:
+    """Atomically write the public queue cache and final same-byte verdicts.
+
+    Transient failures are deliberately absent: their retry count and hold are
+    in-memory state. A final verdict with no batch hash cannot skip a check.
+    """
     queue = snapshot.get("queue") or {}
+    saved = {
+        hotkey: verdict for hotkey, verdict in (verdicts or {}).items()
+        if hotkey in final_hotkeys and verdict.batch_sha256 and verdict.rule not in TRANSIENT
+    }
     payload = {
         "files_checked_at": queue.get("files_checked_at"),
         "refreshed_at": snapshot.get("generated_at"),
@@ -125,6 +156,10 @@ def write_cache(path: Path, snapshot: Mapping[str, Any], *, preview_added: int =
         "round_id": (snapshot.get("round") or {}).get("round_id") if snapshot.get("round") else None,
         "preview_added": preview_added,
         "queue": queue,
+        "admission": {
+            "params_hash": params_hash,
+            "verdicts": {hotkey: verdict.to_dict() for hotkey, verdict in sorted(saved.items())},
+        },
     }
     refuse_private(payload, "queue-refresh-cache")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -226,7 +261,7 @@ def refresh(
 
     checked_at = now
     view, preview_added = preview_queue(state, chain, params, now)
-    verdicts = check_waiting(admission, view, now, read_run_verdicts(run_verdicts))
+    verdicts = check_waiting(admission, view, now, read_run_verdicts(run_verdicts), read_verdict_cache(cache, params.params_hash))
     valid = sum(verdict.valid for verdict in verdicts.values())
     snapshot = public_snapshot(
         head if head is not None else HeadPublish(),
@@ -236,7 +271,8 @@ def refresh(
     )
     if cache is not None:
         print("refresh-public-queue: writing public queue cache", file=sys.stderr, flush=True)
-        write_cache(cache, snapshot, preview_added=preview_added)
+        write_cache(cache, snapshot, preview_added=preview_added, verdicts=verdicts,
+                    params_hash=params.params_hash, final_hotkeys=getattr(admission, "final_hotkeys", frozenset()))
     mode = None
     if publish and publisher is not None:
         print("refresh-public-queue: publishing mining.json and llms.txt", file=sys.stderr, flush=True)

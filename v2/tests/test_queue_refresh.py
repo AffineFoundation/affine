@@ -15,11 +15,12 @@ from sn120_v2.queue_refresh import (
     merge_cached_queue,
     preview_queue,
     refresh,
+    read_verdict_cache,
     write_cache,
 )
 from sn120_v2.sim import SimWorld, sim_params
 from sn120_v2.state import load
-from sn120_v2.types import ChainSnapshot, Registration
+from sn120_v2.types import ChainSnapshot, Registration, Verdict
 
 
 def test_refresh_during_a_running_round_advances_files_checked_at(tmp_path):
@@ -127,3 +128,14 @@ def test_write_cache_refuses_private_keys(tmp_path):
     snap = {"generated_at": 1, "phase": "IDLE", "round": None, "queue": {"files_checked_at": 1, "put_url": "http://secret"}}
     with pytest.raises(Exception):
         write_cache(tmp_path / CACHE, snap)
+
+
+def test_sidecar_keeps_only_final_verdicts_for_the_same_params(tmp_path):
+    path = tmp_path / CACHE
+    final = Verdict("final", False, rule="json", batch_sha256="ab" * 32)
+    transient = Verdict("transient", False, rule="tokenizer_fault", batch_sha256="cd" * 32)
+    not_final = Verdict("not-final", False, rule="json", batch_sha256="ef" * 32)
+    snap = {"generated_at": 1, "phase": "IDLE", "round": None, "queue": {}}
+    write_cache(path, snap, params_hash="params", verdicts={v.hotkey: v for v in (final, transient, not_final)}, final_hotkeys=frozenset({"final", "transient"}))
+    assert read_verdict_cache(path, "params") == {"final": final}
+    assert read_verdict_cache(path, "other") == {}

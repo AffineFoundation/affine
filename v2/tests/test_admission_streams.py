@@ -16,7 +16,7 @@ import time
 import pytest
 
 from sn120_v2 import cli, layout
-from sn120_v2.admission import FAULT_HOLD_S, MAX_STREAMS, SERIAL_STREAMS, STREAMS_ENV, GraderTimeLimit, StoreAdmission, check_streams, final_answer
+from sn120_v2.admission import FAULT_HOLD_S, MAX_STREAMS, SERIAL_STREAMS, STREAMS_ENV, GraderTimeLimit, StoreAdmission, ThreadedJudge, check_streams, final_answer
 from sn120_v2.canonical import sha256_hex
 from sn120_v2.errors import ConfigError, InfraError
 from sn120_v2.sim import SimWorld, sim_params
@@ -186,6 +186,59 @@ def test_the_verdicts_with_many_streams_are_byte_for_byte_the_verdicts_of_one_st
     got = tuple(line.check(repeated) for line in lines)
     assert got[0] == got[1] and serial.memory() == many.memory() and serial.clock.now == many.clock.now
     assert len(serial.store.threads) == 1 and len(many.store.threads) > 1, "one stream calls the store from the caller's thread only"
+
+
+def test_refresh_parallel_judge_really_overlaps_tokenization(build):
+    """The first uncached pass is parallel; ordinary StoreAdmission remains serial."""
+    store = Store()
+    for hotkey in HOTKEYS[:8]:
+        store.put(layout.miner_object(hotkey), file(hotkey))
+    active, peak, lock = 0, 0, threading.Lock()
+    class Tokens:
+        def prompt_tokens(self, text):
+            return len(text.split())
+        def output_tokens(self, text):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            time.sleep(0.005)
+            with lock:
+                active -= 1
+            return len(text.split())
+    adm = StoreAdmission(store, build.params(max_batch_bytes=LIMIT), tokens=Tokens(), grader=grade)
+    adm.judge = ThreadedJudge(adm, 8)
+    got = adm.verdicts(HOTKEYS[:8])
+    assert adm.missing_hotkeys == frozenset(), "fixture files must not disappear"
+    assert len(got) == 8, "every uncached file must reach its checker"
+    assert peak > 1, "uncached files' tokenization must overlap, not merely run in a thread one at a time"
+    store.fail[("sha256", layout.miner_object(HOTKEYS[0]), 2)] = InfraError("store stopped")
+    with pytest.raises(InfraError, match="store stopped"):
+        adm.verdicts(HOTKEYS[:8])
+
+    """The first uncached pass is parallel; ordinary StoreAdmission remains serial."""
+    store = Store()
+    for hotkey in HOTKEYS[:8]:
+        store.put(layout.miner_object(hotkey), file(hotkey))
+    active, peak, lock = 0, 0, threading.Lock()
+    class Tokens:
+        def prompt_tokens(self, text):
+            return len(text.split())
+        def output_tokens(self, text):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            time.sleep(0.005)
+            with lock:
+                active -= 1
+            return len(text.split())
+    adm = StoreAdmission(store, build.params(max_batch_bytes=LIMIT), tokens=Tokens(), grader=grade)
+    adm.judge = ThreadedJudge(adm, 8)
+    got = adm.verdicts(HOTKEYS[:8])
+    assert adm.missing_hotkeys == frozenset(), "fixture files must not disappear"
+    assert len(got) == 8, "every uncached file must reach its checker"
+    assert peak > 1, "uncached files' tokenization must overlap, not merely run in a thread one at a time"
 
 
 def test_every_file_is_graded_on_the_callers_thread_with_many_streams(build):

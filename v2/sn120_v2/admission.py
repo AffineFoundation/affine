@@ -322,6 +322,53 @@ class HFTokens:
         return len(self._tokenizer.encode(text, add_special_tokens=False))
 
 
+class ThreadedJudge:
+    """Refresh-only parallel file checks; normal admission grades on its caller thread."""
+
+    def __init__(self, admission: "StoreAdmission", workers: int) -> None:
+        self.admission, self.workers = admission, max(1, workers)
+        self.admission.judge = self
+        self.todo: Iterator[str] = iter(())
+        self.fetches: collections.deque[tuple[str, _Fetched, Future[tuple[bytes, Batch | Invalid] | None], BaseException | None]] = collections.deque()
+        self.pool: ThreadPoolExecutor | None = None
+
+    def _fill(self) -> None:
+        if self.pool is None:
+            self.pool = ThreadPoolExecutor(self.workers, thread_name_prefix="file-check")
+        while len(self.fetches) < self.workers:
+            hotkey = next(self.todo, None)
+            if hotkey is None:
+                return
+            try:
+                fetched = self.admission._fetch(hotkey)
+            except Exception as exc:
+                failed = Future()
+                failed.set_exception(exc)
+                self.fetches.append((hotkey, _Fetched(None, error=exc), failed, exc))
+                self.todo = iter(())
+                return
+            if fetched.read and fetched.error is None and fetched.raw is not None:
+                pending = self.pool.submit(self.admission._judged, hotkey, fetched.raw)
+            else:
+                pending = Future()
+                pending.set_result(None)
+            self.fetches.append((hotkey, fetched, pending, None))
+
+    def next(self) -> tuple[str, Callable[[], _Fetched], Future[tuple[bytes, Batch | Invalid] | None]] | None:
+        self._fill()
+        if not self.fetches:
+            return None
+        hotkey, fetched, pending, failure = self.fetches.popleft()
+        if failure is not None:
+            return hotkey, lambda: (_ for _ in ()).throw(failure), pending
+        return hotkey, lambda: fetched, pending
+
+    def close(self) -> None:
+        if self.pool is not None:
+            self.pool.shutdown(wait=True, cancel_futures=True)
+            self.pool = None
+
+
 class Invalid(ValueError):
     """The file breaks a published rule.
 
@@ -1075,6 +1122,8 @@ class StoreAdmission:
         streams: int = SERIAL_STREAMS, timer: Callable[[], float] = time.monotonic,
     ) -> None:
         self.store, self.params, self.tokens, self.grader, self.clock = store, params, tokens, grader, clock
+        self.judge: ThreadedJudge | None = None  # opt-in only for the read-only public queue refresh
+        self.judged: collections.deque[Future[tuple[bytes, Batch | Invalid] | None]] = collections.deque()
         self.streams = max(SERIAL_STREAMS, int(streams))
         self.timer = timer  # seconds that only go forward: the time that a second try of the freeze takes
         self._second_used = 0.0  # seconds that the second tries of the freeze have used since the last call of ``verdicts``
@@ -1160,6 +1209,16 @@ class StoreAdmission:
         After an error, or when the consumer stops, the call waits for the store calls that are in flight, so
         that no thread of it lives on. The timeouts of the store client are the bound of that wait.
         """
+        if self.judge is not None:
+            self.judge.todo = iter(hotkeys)
+            self.judged.clear()
+            try:
+                while (item := self.judge.next()) is not None:
+                    self.judged.append(item[2])
+                    yield item[0], item[1]
+            finally:
+                self.judge.close()
+            return
         if self.streams <= SERIAL_STREAMS or len(hotkeys) <= 1:
             for hotkey in hotkeys:
                 yield hotkey, lambda hotkey=hotkey: self._fetch(hotkey)
@@ -1212,6 +1271,8 @@ class StoreAdmission:
                 fetched = fetch()
                 tag = fetched.tag
                 if tag is None:
+                    if self.judge is not None and fetched.error is not None:
+                        raise fetched.error
                     for memory in (self._seen, self._tries, self._held):
                         memory.pop(hotkey, None)
                     missing.add(hotkey)
@@ -1225,7 +1286,11 @@ class StoreAdmission:
                     if fetched.error is not None:
                         raise fetched.error
                     raw = fetched.raw if fetched.read else self._raw(layout.miner_object(hotkey))
-                    found = self._judged(hotkey, raw)
+                    if self.judge is not None:
+                        pending = self.judged.popleft()
+                        found = pending.result() if fetched.read and isinstance(fetched.raw, bytes) else self._judged(hotkey, raw)
+                    else:
+                        found = self._judged(hotkey, raw)
                     if found is None:
                         missing.add(hotkey)  # the object went away between the hash and the download
                         continue

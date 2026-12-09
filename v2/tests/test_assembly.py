@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import sys
 import time
@@ -200,6 +201,36 @@ def test_refresh_seeds_same_byte_run_verdicts_and_checks_only_changed_files(tmp_
     assert main(["refresh-public-queue", *common]) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["valid_files"] == 0
+
+
+def test_refresh_reuses_its_sidecar_until_the_file_or_params_change(tmp_path, box, monkeypatch, capsys):
+    common = start(tmp_path, box)
+    raw = json.dumps({"version": "affine-batch-v3", "hotkey": "hk1", "groups": []}).encode()
+    box.put(layout.miner_object("hk1"), raw)
+    capsys.readouterr()
+    assert main(["refresh-public-queue", *common]) == 0
+    assert json.loads((tmp_path / "state" / "public-queue-refresh.json").read_text())["admission"]["verdicts"]["hk1"]["rule"] == "groups"
+    auto, grades = assembly._AutoTokenizer, assembly._admission_grade_pool
+    def forbidden(*args, **kwargs):
+        raise AssertionError("unchanged cached bytes were checked again")
+    monkeypatch.setattr(assembly, "_AutoTokenizer", forbidden)
+    monkeypatch.setattr(assembly, "_admission_grade_pool", forbidden)
+    assert main(["refresh-public-queue", *common]) == 0
+    monkeypatch.setattr(assembly, "_AutoTokenizer", auto)
+    monkeypatch.setattr(assembly, "_admission_grade_pool", grades)
+    long_raw = json.dumps({"version": "affine-batch-v3", "hotkey": "hk1", "groups": [{"prompt": "x", "rollouts": [{"output": "word " * 65537, "reward": 1}]}]}).encode()
+    box.put(layout.miner_object("hk1"), long_raw)
+    assert main(["refresh-public-queue", *common]) == 0
+    assert json.loads((tmp_path / "state" / "public-queue-refresh.json").read_text())["admission"]["verdicts"]["hk1"]["rule"] == "output_tokens"
+    box.put(layout.miner_object("hk1"), raw)
+    assert main(["refresh-public-queue", *common]) == 0
+    original = assembly.StackContext.load
+    def changed(self, store=None):
+        state = original(self, store)
+        self.params = dataclasses.replace(self.params, max_batch_bytes=12345)
+        return state
+    monkeypatch.setattr(assembly.StackContext, "load", changed)
+    assert main(["refresh-public-queue", *common]) == 0
 
 
 def test_an_assertion_from_a_grader_dependency_becomes_a_classified_admission_fault(build):
