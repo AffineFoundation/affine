@@ -169,11 +169,27 @@ def liquid_parts(work: Path, *, vgpu, pool, fold_input=None, grades=None, train_
 class LiquidSoloScheduler(SoloScheduler):
     """Same ordered outcomes and claims, with only the look rule overridden."""
 
-    def __init__(self, *args, job: Job, bank: tuple[str, ...] | None = None, **kwargs):
+    def __init__(self, *args, job: Job, bank: tuple[str, ...] | None = None,
+                 progress_path: Path | None = None, **kwargs):
         super().__init__(*args, **kwargs)
         self.job, self.bank = job, bank
+        self.progress_path = progress_path
         self.stop_decision: PrefixDecision | None = None
         self.look_points = tuple(round(t * self.n) for t in look_fractions(self.n, self.params))
+
+    @property
+    def challenger_frontier(self) -> int:
+        """Longest actual challenger prefix; local king rows never advance it."""
+        return max((len(text) for values in self.scored.values() for text in values), default=0)
+
+    def result(self, model: str, sample: int, pos: int, text: str) -> None:
+        super().result(model, sample, pos, text)
+        if model == NULL_MODEL or self.progress_path is None:
+            return
+        path = self.progress_path
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(str(self.challenger_frontier) + "\n", encoding="ascii")
+        os.replace(temporary, path)
 
     def steal(self, gpu: int, owner: str, bound: str = ""):
         claim = super().steal(gpu, owner, bound)
@@ -613,6 +629,7 @@ class LiquidSoloRunner(SoloRunner):
         scheduler_class = PooledSoloScheduler if pool_store is not None else LiquidSoloScheduler
         def make_scheduler(owner, ticket, deadline):
             arguments = {"pool_store": pool_store} if pool_store is not None else {}
+            arguments["progress_path"] = getattr(self, "_liquid_progress", None)
             return scheduler_class(owner, ticket, deadline, job=self.job, bank=self._liquid_bank, **arguments)
         solo.SoloScheduler = make_scheduler
         if self.job.king_mode == "bank":
@@ -736,6 +753,7 @@ class LiquidRunner:
             self.pool.append(recovered)
         runner = LiquidSoloRunner(self.built.trainer, self.built.evaluator, self.clock, image)
         runner._liquid_job = self.job
+        runner._liquid_progress = self.work / "challenger-frontier.json"
         runner._liquid_bank = read_king_bank(self.job.king_bank_path, self.job, self.draw, self.local.null_samples_per_task) if self.job.king_mode == "bank" else None
         runner._liquid_pool = self.pool
         if self.pool is not None:
@@ -766,6 +784,7 @@ class LiquidRunner:
             return {"merged_weights_sha256": mine.tested_base_hash}
         score = scheduler.pool_score
         return {"king_pool_sha256": scheduler.pool_snapshot_sha256,
+                "challenger_frontier": getattr(scheduler, "challenger_frontier", 0),
                 "king_pool_n_king": scheduler.pool_n_king,
                 "king_pool_excluded_pods": scheduler.pool_excluded,
                 "king_pool_metadata": scheduler.pool_metadata,
@@ -801,7 +820,8 @@ class LiquidRunner:
                                          king_pool_bernoulli_se=score.se if score else 0.0,
                                          king_pool_bernoulli_z=score.delta / score.se if score and score.se > 0 else 0.0,
                                          null_outcomes=tuple(text[:decision.n] for text in scheduler.null),
-                                         challenger_outcomes=tuple(text[:decision.n] for text in scheduler.scored[0]))
+                                         challenger_outcomes=tuple(text[:decision.n] for text in scheduler.scored[0]),
+                                         challenger_frontier=getattr(scheduler, "challenger_frontier", 0))
         return record
 
     def record_from_box(self, result, code, image):

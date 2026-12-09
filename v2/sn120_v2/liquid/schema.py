@@ -88,12 +88,13 @@ class Job(Record):
     king_task_ids: tuple[str, ...] = ()
     king_samples_per_task: int = 8
     king_execution_lease_s: int = 3600
+    king_max_depth: int = 32
 
     def __post_init__(self) -> None:
         if self.execution_role not in ("gate", "challenger", "king"):
             raise ConfigError("unknown liquid execution role")
         if self.execution_role == "king":
-            if (self.king_mode != "own" or self.decision.preset != "pooled"
+            if (self.king_mode not in ("own", "box") or self.decision.preset != "pooled"
                     or self.vgpu != VGpuLayout(slots=1, king_slot=0, shares=(0.90,))
                     or not self.king_task_ids or len(set(self.king_task_ids)) != len(self.king_task_ids)):
                 raise ConfigError("a dedicated king job needs one full engine and a unique assigned task prefix")
@@ -103,6 +104,8 @@ class Job(Record):
             raise ConfigError("a network challenger needs one full engine and pooled king evidence")
         elif self.king_task_ids:
             raise ConfigError("only a dedicated king job has an assigned king prefix")
+        if self.king_max_depth < self.king_samples_per_task:
+            raise ConfigError("king deepening must include the initial coverage target")
         if self.king_samples_per_task != 8 or (self.execution_role != "king" and self.king_samples_per_task != self.king_pool_target):
             raise ConfigError("network king sampling must provide the complete eight-row coverage target")
         if self.training_gpus not in (1, 2):
@@ -136,6 +139,8 @@ class Job(Record):
                 raise ConfigError("pooled jobs need a common schedule and salt mode")
             if self.king_mode == "bank" or self.king_pool_estimator not in ("bernoulli", "cluster"):
                 raise ConfigError("pooled jobs sample their own king and use a supported estimator")
+            if self.execution_role not in ("king", "challenger") and self.king_mode not in ("own", "own1", "pooled"):
+                raise ConfigError("only a dedicated king can execute central box sampling")
             if not self.pod_id or not self.vllm_version or self.vllm_version == "unspecified":
                 raise ConfigError("pooled jobs need explicit pod and vLLM version identities")
             if bool(self.king_pool_path) != bool(self.king_pool_sha256):
@@ -216,6 +221,8 @@ class ResultRecord(Record):
     null_outcomes: tuple[str, ...] = ()
     king_pool_sha256: str = ""
     king_pool_n_king: tuple[int, ...] = ()
+    # Digest-only progress; no task text, prompts, answers or batch contents.
+    challenger_frontier: int = 0
     king_pool_excluded_pods: tuple[str, ...] = ()
     king_pool_metadata: dict[str, Any] = dataclasses.field(default_factory=dict)
     king_pool_rerun: bool = False

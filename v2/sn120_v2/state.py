@@ -928,7 +928,8 @@ def _seat_leased(state: State, data: dict, at: int) -> None:
     _need(seat["status"] != "leased" or seat["lease_id"] != data["lease_id"], "a liquid lease repeated")
     seat.update(status="leased", lease_id=str(data["lease_id"]), worker_id=str(data["worker_id"]),
                 leased_at=at, heartbeat_at=at, expected_duration_s=float(data["expected_duration_s"]),
-                role=data.get("role", "gate"), lease_seq=seat["lease_seq"] + 1)
+                role=data.get("role", "gate"), lease_seq=seat["lease_seq"] + 1,
+                task_start=int(data.get("task_start", 0)), task_stop=int(data.get("task_stop", 2000)))
 
 
 def _seat_heartbeat(state: State, data: dict, at: int) -> None:
@@ -949,6 +950,11 @@ def _seat_heartbeat(state: State, data: dict, at: int) -> None:
           and seat.get("worker_id") == worker, "a liquid heartbeat names no active lease")
     _need(at >= seat["leased_at"], "a liquid heartbeat predates its lease")
     seat["heartbeat_at"] = at
+    frontier = data.get("challenger_frontier", 0)
+    _need(type(frontier) is int and 0 <= frontier <= 2000,
+          "a liquid heartbeat frontier must be a bounded integer")
+    if frontier:
+        seat["challenger_frontier"] = max(seat.get("challenger_frontier", 0), frontier)
 
 
 def _seat_settled(state: State, data: dict, at: int) -> None:

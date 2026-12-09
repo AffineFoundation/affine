@@ -30,10 +30,13 @@ def box_job(build, tmp_path):
     return ticket, job
 
 
-def test_box_mode_is_explicit_and_never_a_king_producer(tmp_path, build):
+def test_box_mode_distinguishes_central_producer_from_challenger(tmp_path, build):
     ticket, job = box_job(build, tmp_path)
-    with pytest.raises(ConfigError, match="dedicated king"):
-        dataclasses.replace(job, execution_role="king", king_task_ids=ticket.draw.task_ids)
+    producer = dataclasses.replace(job, execution_role="king", king_task_ids=ticket.draw.task_ids,
+                                   runner_id="king-box")
+    assert producer.king_mode == "box"
+    with pytest.raises(ConfigError, match="only a dedicated king"):
+        dataclasses.replace(job, king_task_ids=ticket.draw.task_ids)
 
 
 def test_box_challenger_consumes_candidate_work_without_local_king_claims(build, tmp_path):

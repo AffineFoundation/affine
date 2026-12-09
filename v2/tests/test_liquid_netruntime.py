@@ -121,6 +121,101 @@ def test_first_dispatch_uses_seat_draw_and_survives_restart(tmp_path, build):
     assert workers.pool_sequences == {}
 
 
+def test_central_box_leases_are_qualified_bounded_and_not_challengers(tmp_path, build):
+    from sn120_v2.liquid.kingbox import BOX_RUNNER
+    network, seat_id = control(tmp_path / "state", build, n_tasks=8)
+    channel = MemoryChannel(tmp_path / "remote")
+    names = [f"golden-orbit-6e:{gpu}" for gpu in range(8)] + ["node-a:0"]
+    channels = {name.rsplit(":", 1)[0]: channel for name in names}
+    with pytest.raises(ConfigError, match="qualified throughput"):
+        JournalWorkers(network, Stack(tmp_path, build), workers=names, channels=channels,
+                       box_enabled=True, box_workers=names[:8])
+    workers = JournalWorkers(network, Stack(tmp_path, build), workers=names, channels=channels,
+                             vllm_version="test", clock=lambda: 1796774400.0,
+                             box_enabled=True, box_workers=names[:8],
+                             box_qualification={"rollouts_per_s": 3.15, "scorer_wall_s": 13500,
+                                                "independent_coverage": 1})
+    assert all(workers.dispatch(worker) for worker in names[:8])
+    jobs = [workers._job(f"box-{worker}-1796774400-1") for worker in names[:8]]
+    assert [job.king_task_ids for job in jobs] == [jobs[0].task_schedule[i::8] for i in range(8)]
+    assert jobs[0].task_schedule != workers.schedule
+    assert all(job.runner_id == BOX_RUNNER and job.king_mode == "box" and job.execution_role == "king"
+               for job in jobs)
+    assert all(job.pod_id == "golden-orbit-6e" and job.king_max_depth == 32 for job in jobs)
+    assert not any(job.evidence_contract or job.head_links_path for job in jobs)
+    assert workers.dispatch("node-a:0")  # the challenger uses a separate GPU seat
+    assert workers._job(network.state.liquid_seats[seat_id]["lease_id"]).king_mode == "pooled"
+    assert all(not workers._dispatch_king(worker) for worker in names[:8])
+    assert not workers._dispatch_king("node-a:0")
+    workers.king_leases[next(iter(workers.king_leases))]["expires_at"] = 0.0
+    assert not workers._dispatch_box("golden-orbit-6e:0")  # no hourly duplicate lease
+    message = {"lease_id": jobs[0].runner_id, "sequence": 0, "rows": []}
+    assert not workers.pool_exchange("node-a:0", message)
+    lease_id = next(iter(workers.king_leases))
+    workers.king_leases[lease_id]["lease"]["head"] = "0" * 64
+    assert not workers.pool_exchange("golden-orbit-6e:0", {"lease_id": lease_id, "sequence": 0, "rows": []})
+    assert not workers._heartbeat_king("golden-orbit-6e:0", lease_id)
+
+
+def test_box_only_requires_current_frontier_and_independent_coverage(tmp_path, build):
+    from sn120_v2.liquid.kingbox import BOX_RUNNER
+    from sn120_v2.gpu.plan import install_digest
+    from sn120_v2.liquid.pooled import PoolIdentity, PoolSample, sampling_params_digest
+    network, seat_id = control(tmp_path, build, n_tasks=4000)
+    network.pool_root = tmp_path / "pool"
+    network.pool_identity = lambda state: PoolIdentity(
+        state.head.version_id, sampling_params_digest(state.params), "test", install_digest(), state.head.base_hash)
+    network._refresh_pool()
+    assert network.lease_next("node-a:0")
+    workers = JournalWorkers(network, Stack(tmp_path, build), workers=["golden-orbit-6e:0", "node-a:0"],
+                             channels={"golden-orbit-6e": MemoryChannel(tmp_path / "remote"),
+                                       "node-a": MemoryChannel(tmp_path / "remote")},
+                             vllm_version="test", box_enabled=True, box_workers=["golden-orbit-6e:0"],
+                             box_qualification={"rollouts_per_s": 3.15, "scorer_wall_s": 13500,
+                                                "independent_coverage": 1})
+    identity = PoolIdentity(network.state.head.version_id, sampling_params_digest(network.state.params),
+                            "test", install_digest(), network.state.head.base_hash)
+    from sn120_v2.irt import draw_from_snapshot
+    seat = network.state.liquid_seats[seat_id]
+    tasks = network.schedule(draw_from_snapshot(workers.snapshot, seat["round_seed"], 2000).task_ids)[:2]
+    local = [PoolSample(task, sample, 1.0, 17, False, *dataclasses.astuple(identity)[:4],
+                        "golden-orbit-6e", BOX_RUNNER, identity.weights_sha256)
+             for task in tasks for sample in range(8)]
+    network.pool.publish(local, pod_id="golden-orbit-6e", runner_id=BOX_RUNNER)
+    assert not workers._box_coverage_ready()
+    assert not workers.dispatch("node-a:0")
+    assert network.state.liquid_seats[seat_id]["status"] == "leased"
+    independent = [dataclasses.replace(row, pod_id="measurement-pod", runner_id="independent")
+                   for row in local]
+    network.pool.publish(independent, pod_id="measurement-pod", runner_id="independent")
+    assert not workers._box_coverage_ready()
+    assert network.heartbeat("node-a:0", network.state.liquid_seats[seat_id]["lease_id"],
+                             progress={"challenger_frontier": 1})
+    network._refresh_pool()
+    assert network.state.liquid_seats[seat_id]["challenger_frontier"] == 1
+    assert workers._gate_schedule(network.state.liquid_seats[seat_id])[:2] == tasks
+    assert workers.network.state.liquid_seats[seat_id]["challenger_frontier"] == 1
+    assert workers._box_coverage_ready()
+    assert workers._box_coverage_ready()
+    assert workers._make_job({**network.state.liquid_seats[seat_id], "task_stop": 2000},
+                             network.state.liquid_seats[seat_id], pod_id="node-a").king_mode == "box"
+
+
+def test_king_box_launch_uses_separate_ports_and_reported_evidence(tmp_path, monkeypatch):
+    channel = MemoryChannel(tmp_path / "remote")
+    node = NodeBootstrap(channel, pod_id="golden-orbit-6e", source=tmp_path,
+                         freeze=tmp_path / "freeze", reserve=tmp_path)
+    node.worker(3, king_box_port=9103, generator_root="/srv/generator")
+    assert "SN120_KING_BOX_PORT=9103" in channel.commands[-1]
+    assert "SN120_GENERATOR_ROOT=/srv/generator" in channel.commands[-1]
+    assert "SN120_LIQUID_PHYSICAL_GPU=3" in channel.commands[-1]
+    monkeypatch.setenv("SN120_LIQUID_PHYSICAL_GPU", "3")
+    monkeypatch.setenv("SN120_KING_BOX_PORT", "9103")
+    from sn120_v2.liquid.worker import worker_evidence
+    job = type("CentralJob", (), {"execution_role": "king", "king_mode": "box"})()
+    assert worker_evidence(job) == {"physical_gpu": 3, "vllm_first_port": 9103}
+
+
 def test_exact_range_schedule_is_not_a_permutation_of_another_slice(tmp_path, build):
     network, seat_id = control(tmp_path, build)
     lease = network.lease_next("node-a:0", expected_duration_s=600)
@@ -266,6 +361,14 @@ def test_infrastructure_failure_only_requeues_its_lease(tmp_path, build):
     first, second = network.lease_next("node-a:0"), network.lease_next("node-b:0")
     assert network.heartbeat("node-a:0", first["lease_id"])
     assert network.state.liquid_seats[first["seat_id"]]["heartbeat_at"] == network.at
+    assert network.heartbeat("node-a:0", first["lease_id"], progress={"challenger_frontier": 750})
+    assert network.state.liquid_seats[first["seat_id"]]["challenger_frontier"] == 750
+    assert network.heartbeat("node-a:0", first["lease_id"], progress={"challenger_frontier": 500})
+    assert network.state.liquid_seats[first["seat_id"]]["challenger_frontier"] == 750
+    with pytest.raises(ConfigError, match="exceeds"):
+        network.heartbeat("node-a:0", first["lease_id"], progress={"challenger_frontier": 2001})
+    with pytest.raises(ConfigError, match="nonnegative"):
+        network.heartbeat("node-a:0", first["lease_id"], progress={"challenger_frontier": -1})
     assert network.fail_seat(first["seat_id"], lease_id=first["lease_id"], reason="synthetic")
     assert network.state.liquid_seats[first["seat_id"]]["status"] == "queued"
     assert network.state.liquid_seats[second["seat_id"]]["status"] == "leased"

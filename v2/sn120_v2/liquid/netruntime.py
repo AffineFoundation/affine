@@ -31,7 +31,8 @@ from .coordinator import FileTransport, MESSAGE_SCHEMA
 from .decide import DecisionSettings
 from .netpool import HeadPoolPaths
 from .netpool import NetworkKingPool
-from .net import TRAIN_CAPACITY_REASON
+from .kingbox import BOX_RUNNER
+from .net import TRAIN_CAPACITY_REASON, liquid_schedule_seed
 from .orchestrator import CliProvider, _signer_from_env
 from .pooled import (PoolIdentity, PoolSample, PoolSnapshot, covered_tasks, eligible_rows,
                      pooled_score_tasks, read_snapshot, sampling_params_digest)
@@ -67,15 +68,17 @@ def liquid_job(seat: Mapping[str, Any], contract: Mapping[str, Any], snapshot: M
                schedule: Sequence[str], *, vllm_version: str, pod_id: str = "",
                batch_path: str = "batch.json", task_start: int = 0, task_stop: int = 0,
                king_pool_target: int = 8, training_gpus: int = 1,
-               vgpu: VGpuLayout | None = None, execution_role: str = "gate") -> Job:
+               vgpu: VGpuLayout | None = None, execution_role: str = "gate",
+               king_mode: str = "pooled", king_task_ids: Sequence[str] = ()) -> Job:
     return Job(dict(contract), seat["seat_id"], seat["hotkey"], seat["uid"], seat["registration_block"],
                seat["batch_sha256"], batch_path, seat["round_seed"], seat["block_hash"],
                irt_snapshot=None, irt_snapshot_path="irt-snapshot.json",
-               decision=DecisionSettings(preset="pooled"), king_mode="pooled", serve_mode="merged",
+               decision=DecisionSettings(preset="pooled"), king_mode=king_mode, serve_mode="merged",
                task_schedule=tuple(schedule), task_start=task_start, task_stop=task_stop,
                schedule_salt_mode="secret", vllm_version=vllm_version, pod_id=pod_id,
                king_pool_target=king_pool_target, training_gpus=training_gpus,
-               vgpu=vgpu or VGpuLayout(), execution_role=execution_role)
+               vgpu=vgpu or VGpuLayout(), execution_role=execution_role,
+               king_task_ids=tuple(king_task_ids))
 
 
 def parse_ssh_target(text: str) -> tuple[str, str]:
@@ -198,7 +201,10 @@ class NodeBootstrap:
             return self.run()
         return [self.worker(gpu) for gpu in range(self.gpus)]
 
-    def worker(self, gpu: int) -> str:
+    def worker(self, gpu: int, *, king_box_port: int | None = None,
+               generator_root: str = "/root/gen") -> str:
+        if king_box_port is not None and not 1 <= king_box_port <= 65535:
+            raise ConfigError("king-box launch needs a valid separate port")
         root, code = PurePosixPath(self.root), PurePosixPath(self.code)
         worker = f"{self.pod_id}:{gpu}"
         work, pid, log = root / worker, root / worker / "worker.pid", root / worker / "worker.log"
@@ -210,6 +216,8 @@ class NodeBootstrap:
             f"mkdir -p -- {shlex.quote(str(work))}; cd {shlex.quote(str(code))}; " + guard + clear_gpu +
             f"SN120_RESERVE_DIR={shlex.quote(str(root / 'reserve'))} SN120_LIQUID_SHARED={shlex.quote(str(root / 'shared'))} "
             f"SN120_LIQUID_WORKER={shlex.quote(worker)} SN120_LIQUID_PHYSICAL_GPU={gpu} CUDA_VISIBLE_DEVICES={gpu} "
+            + (f"SN120_GENERATOR_ROOT={shlex.quote(generator_root)} " if king_box_port is not None else "")
+            + (f"SN120_KING_BOX_PORT={king_box_port} " if king_box_port is not None else "") +
             f"PYTHONPATH=. setsid sh -c 'printf \"%s\\n\" $$ > {shlex.quote(str(pid))}; "
             f"exec {shlex.quote(str(code / 'venv/bin/python'))} -m sn120_v2.liquid.worker --root {shlex.quote(str(root))} "
             f"--worker {shlex.quote(worker)} --poll-s 30 --heartbeat-s 30' </dev/null >>{shlex.quote(str(log))} 2>&1 &")
@@ -251,13 +259,30 @@ class JournalWorkers:
 
     def __init__(self, network: Any, stack: Any, *, workers: Sequence[str],
                  channels: Mapping[str, SshChannel], remote_root: str = "/var/lib/sn120/liquid", lease_ttl_s: int = 3600,
-                 vllm_version: str = "", clock: Callable[[], float] = time.time):
+                 vllm_version: str = "", clock: Callable[[], float] = time.time,
+                 box_enabled: bool = False, box_workers: Sequence[str] = (),
+                 box_qualification: Mapping[str, float] | None = None,
+                 scorer_active: Callable[[], bool] = lambda: False):
         if lease_ttl_s < 600:
             raise ConfigError("liquid network worker lease TTL must be at least 600 seconds")
+        box_workers = tuple(box_workers)
+        if box_enabled:
+            if (not box_workers or not set(box_workers) <= set(workers)
+                    or len({worker.rsplit(":", 1)[0] for worker in box_workers}) != 1):
+                raise ConfigError("king-box workers must name one explicit physical pod")
+            if (not isinstance(box_qualification, Mapping)
+                    or box_qualification.get("rollouts_per_s", 0) < 3.15
+                    or box_qualification.get("scorer_wall_s", 13501) > 13500
+                    or box_qualification.get("independent_coverage") != 1):
+                raise ConfigError("challenger-only mode needs qualified throughput, scorer wall time and independent coverage")
+        elif box_workers or box_qualification is not None:
+            raise ConfigError("king-box workers and measurements require explicit opt-in")
         self.network, self.stack, self.clock = network, stack, clock
         self.workers, self.channels = tuple(workers), dict(channels)
         self.transport = FileTransport(None, remote_root=remote_root, acknowledge=True)
         self.lease_ttl_s, self.vllm_version = lease_ttl_s, vllm_version
+        self.box_enabled = box_enabled
+        self.box_workers, self.scorer_active = box_workers, scorer_active
         self.delivered: dict[str, str] = {}
         self.pool_sequences: dict[str, int] = {}
         self.capacity_workers: set[str] = set()
@@ -279,7 +304,109 @@ class JournalWorkers:
         os.replace(temporary, path)
         self.king_leases[lease_id] = dict(document)
 
+    def _box_period(self) -> int:
+        # The scorer-active callback owns DONE/failed markers. This UTC period
+        # is solely a crown-switch boundary, not a claim deadline.
+        return int(self.clock()) // 14400 * 14400
+
+    def _box_seat(self) -> dict[str, Any]:
+        state = self.network.state
+        king = state.kings[-1] if state.kings else None
+        return {"seat_id": BOX_RUNNER, "uid": king.uid if king is not None else 0,
+                "hotkey": king.hotkey if king is not None else "king-box",
+                "registration_block": 0, "batch_sha256": sha256_hex(b""),
+                "block_hash": "0" * 64, "round_seed": liquid_schedule_seed(
+                    state.head.version_id, self.network.salt())}
+
+    def _dispatch_box(self, worker: str) -> bool:
+        if worker not in self.box_workers:
+            return False
+        state = self.network.state
+        now = self.clock()
+        self.network._refresh_pool()
+        for row in self.king_leases.values():
+            if not row.get("done") and row["lease"]["head"] != state.head.version_id:
+                self._expire_king(row["lease"]["lease_id"])
+        current = next((row for row in self.king_leases.values()
+                        if row["worker_id"] == worker and not row.get("done")), None)
+        if current is not None:
+            # Expiry is a liveness probe, not a sampling limit. Live workers
+            # renew it; a replacement resumes only missing durable samples.
+            return False
+        path = self.network.directory / "king-box-period.json"
+        try:
+            previous = json.loads(path.read_bytes()) if path.exists() else {}
+        except (OSError, ValueError):
+            previous = {}  # recover an interrupted marker; head fencing remains authoritative
+        period = self._box_period()
+        if (previous and (previous.get("head") != state.head.version_id
+                          and previous.get("period") == period)):
+            return False  # a new crown starts at the next scorer boundary
+        if previous != {"head": state.head.version_id, "period": period}:
+            temporary = path.with_suffix(".tmp")
+            temporary.write_bytes(canonical_json({"head": state.head.version_id, "period": period}) + b"\n")
+            os.replace(temporary, path)
+        sequence = sum(row["worker_id"] == worker for row in self.king_leases.values()) + 1
+        lease_id = f"box-{worker}-{period}-{sequence}"
+        lease = {"lease_id": lease_id, "worker_id": worker, "seat": BOX_RUNNER,
+                 "role": "king", "batch_sha256": sha256_hex(b""),
+                 "head": state.head.version_id, "status": "leased", "expires_at": self._expiry()}
+        seat = self._box_seat()
+        schedule = self.network.schedule(draw_from_snapshot(
+            self.snapshot, seat["round_seed"], state.params.n_tasks).task_ids)
+        index = self.box_workers.index(worker)
+        assigned = schedule[index::len(self.box_workers)]
+        if not assigned:
+            raise ConfigError("king-box worker has no shared task positions")
+        job = liquid_job(seat, self.contract, self.snapshot, schedule,
+                         vllm_version=self.vllm_version,
+                         pod_id=worker.rsplit(":", 1)[0], king_pool_target=self.network.king_pool_target,
+                         execution_role="king", king_mode="box", king_task_ids=assigned,
+                         vgpu=VGpuLayout(slots=1, king_slot=0, shares=(0.90,)))
+        job = dataclasses.replace(job, runner_id=BOX_RUNNER, king_task_ids=assigned,
+                                  king_execution_lease_s=self.lease_ttl_s,
+                                  vgpu=VGpuLayout(slots=1, king_slot=0, shares=(0.90,)))
+        batch = self.network.directory / "worker-inputs" / lease_id / "batch.json"
+        batch.parent.mkdir(parents=True, exist_ok=True)
+        batch.write_bytes(b"")  # schema placeholder; no miner batch is read
+        snapshot = batch.with_name("irt-snapshot.json")
+        snapshot.write_bytes(canonical_json(self.snapshot) + b"\n")
+        job = dataclasses.replace(job, batch_path=str(batch), irt_snapshot_path=str(snapshot))
+        self._remember_lease(lease, job)
+        self._remember_king_lease(lease_id, {"lease": lease, "worker_id": worker,
+                                            "expires_at": now + self.lease_ttl_s, "done": False})
+        self.transport_for(worker).send_lease(lease, job)
+        return True
+
+    def _box_coverage_ready(self) -> bool:
+        """Lead the observed challenger frontier on its exact gate schedule."""
+        if not self.box_enabled or self.network.pool is None:
+            return False
+        rows = eligible_rows(self.network.pool.load()[0].rows, self.network.pool.identity)
+        covered = covered_tasks(rows, target=self.network.king_pool_target, min_pods=2)
+        active = [row for row in self.network.state.liquid_seats.values()
+                  if row.get("status") in ("leased", "candidate", "confirming", "crowned")]
+        observed = [row for row in self.network.state.liquid_seats.values()
+                    if row.get("challenger_frontier", 0) > 0]
+        if not observed:
+            # Before the first observed result, qualify the entire initial gate
+            # schedule. An idle network is not itself evidence of readiness.
+            return bool(active) and all(task in covered for task in self.schedule[:2000])
+        frontier = max(int(row["challenger_frontier"]) for row in observed)
+        required = min(frontier + 1, 2000)
+        for seat in observed:
+            if any(task not in covered for task in self._gate_schedule(seat)[:required]):
+                return False
+        return required > 0  # at 2000 the complete bounded gate prefix is sufficient
+
+    def _gate_schedule(self, seat: Mapping[str, Any]) -> tuple[str, ...]:
+        draw = draw_from_snapshot(self.snapshot, seat["round_seed"], int(seat.get("task_stop", 2000)))
+        return self.network.schedule(draw.task_ids[int(seat.get("task_start", 0)):int(seat.get("task_stop", 2000))])
+
+
     def _dispatch_king(self, worker: str) -> bool:
+        if worker in self.box_workers or self.box_enabled:
+            return False  # qualified central mode never falls back to a local king
         state = self.network.state
         active_seats = [seat for seat in state.liquid_seats.values()
                         if seat["status"] in ("queued", "leased") and seat["head_version_id"] == state.head.version_id]
@@ -291,7 +418,8 @@ class JournalWorkers:
                                          or row["lease"]["head"] != state.head.version_id)):
                 self._expire_king(row["lease"]["lease_id"])
         if (not active_seats or self.network.pool is None or state.liquid_confirmation is not None
-                or any(not row.get("done") for row in self.king_leases.values())
+                or any(not row.get("done") and row["lease"]["lease_id"].startswith("king-")
+                       for row in self.king_leases.values())
                 or any(seat["status"] == "candidate" for seat in state.liquid_seats.values())
                 or not any(seat["status"] == "leased" for seat in active_seats)
                 or any(seat.get("worker_id") == worker and seat["status"] in ("leased", "candidate", "confirming")
@@ -350,6 +478,7 @@ class JournalWorkers:
     def _heartbeat_king(self, worker: str, lease_id: str) -> bool:
         row = self.king_leases.get(lease_id)
         if (row is None or row["worker_id"] != worker or row.get("done")
+                or row["lease"]["head"] != self.network.state.head.version_id
                 or self.clock() >= row["expires_at"]):
             return False
         # The normal 30-second worker heartbeat renews an actively producing
@@ -365,9 +494,15 @@ class JournalWorkers:
             return False
         job = self._job(lease_id)
         rows = eligible_rows(self.network.pool.load()[0].rows, self.network.pool.identity)
+        if job.king_mode == "box":
+            required = job.king_max_depth
+            assigned = job.king_task_ids
+        else:
+            required = job.king_samples_per_task
+            assigned = job.king_task_ids
         if any(sum(row.task_id == task and row.runner_id == job.runner_id
-                   and row.pod_id == job.pod_id for row in rows) != job.king_samples_per_task
-               for task in job.king_task_ids):
+                   and row.pod_id == job.pod_id and row.sample_idx < required
+                   for row in rows) != required for task in assigned):
             return False  # completion cannot abandon the missing coverage
         if row.get("done"):
             return False
@@ -442,7 +577,8 @@ class JournalWorkers:
                           king_pool_target=self.network.king_pool_target,
                           training_gpus=int(seat.get("training_gpus", 1)),
                           vgpu=VGpuLayout(slots=1, king_slot=0, shares=(0.90,)),
-                          execution_role="challenger")
+                          execution_role="challenger",
+                          king_mode="box" if self._box_coverage_ready() else "pooled")
 
     @property
     def contract(self) -> dict[str, Any]:
@@ -474,6 +610,8 @@ class JournalWorkers:
         return True
 
     def dispatch(self, worker: str) -> bool:
+        if worker in self.box_workers:
+            return self._dispatch_box(worker)
         now = self.clock()
         for row in self.king_leases.values():
             if (not row.get("done") and (now >= row["expires_at"]
@@ -577,7 +715,11 @@ class JournalWorkers:
                 if message.get("schema") != MESSAGE_SCHEMA or message.get("worker_id") != worker:
                     continue
                 if kind == "heartbeat":
-                    handled = self.network.heartbeat(worker, str(message.get("lease_id", "")))
+                    progress = message.get("progress", {})
+                    if not isinstance(progress, Mapping):
+                        continue
+                    handled = self.network.heartbeat(worker, str(message.get("lease_id", "")),
+                                                   progress=progress)
                 if kind == "heartbeat" and str(message.get("lease_id", "")) in self.king_leases:
                     self._heartbeat_king(worker, str(message.get("lease_id", "")))
                 if kind == "heartbeat" and message.get("progress", {}).get("completed") is True and self._ack_king(worker, str(message.get("lease_id", ""))):
@@ -611,10 +753,13 @@ class JournalWorkers:
         seat = self._active_lease(worker, lease_id)
         king = self.king_leases.get(str(lease_id))
         if king is not None:
-            if king["worker_id"] != worker or king.get("done"):
+            if (king["worker_id"] != worker or king.get("done")
+                    or king["lease"]["head"] != self.network.state.head.version_id):
                 return False
             job = self._job(str(lease_id))
-            if job.execution_role != "king" or not job.king_task_ids:
+            if job.execution_role != "king" or not job.king_task_ids or job.king_mode not in ("own", "box"):
+                return False
+            if job.king_mode == "box" and self.clock() >= king["expires_at"]:
                 return False
             seat = {"seat_id": job.runner_id}
             runner_id = job.runner_id

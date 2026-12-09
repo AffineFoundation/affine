@@ -18,6 +18,8 @@ from typing import Sequence
 import sys
 import time
 import traceback
+from contextlib import suppress
+from functools import partial
 from pathlib import Path
 
 from ..canonical import canonical_json, file_sha256, sha256_hex
@@ -173,6 +175,15 @@ def localized_job(job: Job, root: Path, lease_id: str, worker_name: str | None =
     return local
 
 
+def box_processor(job: Job, lease_work: Path, *, pool_exchange, persistent_work: Path,
+                  scorer_active=None):
+    from .kingbox import BoxScorerActivity, sample_box_job
+    # Per-lease engine/log paths remain disposable; the row journal does not.
+    persistent_work.mkdir(parents=True, exist_ok=True)
+    return sample_box_job(job, lease_work, pool_exchange, journal_work=persistent_work,
+                          scorer_active=scorer_active or BoxScorerActivity.from_environment())
+
+
 def run(root: Path, worker_name: str, *, poll_s: float = 30.0, heartbeat_s: float = 30.0,
         sleep=time.sleep, should_drain=lambda: False, processor=None,
         pool_timeout_s: float = 300.0) -> None:
@@ -186,6 +197,19 @@ def run(root: Path, worker_name: str, *, poll_s: float = 30.0, heartbeat_s: floa
     def process(job: Job, lease):
         lease_id = lease["lease_id"]
         selected_processor = processor
+        if job.execution_role == "king" and job.king_mode == "box":
+            previous = os.environ.get("SN120_LIQUID_CHILD_PID_DIR")
+            os.environ["SN120_LIQUID_CHILD_PID_DIR"] = str(work / lease_id / "server-children")
+            try:
+                process_one(job, work, transport, worker_name, lease_id,
+                            processor=partial(box_processor, persistent_work=work / "box-journal"),
+                            pool_timeout_s=pool_timeout_s, sleep=sleep)
+            finally:
+                if previous is None:
+                    os.environ.pop("SN120_LIQUID_CHILD_PID_DIR", None)
+                else:
+                    os.environ["SN120_LIQUID_CHILD_PID_DIR"] = previous
+            return None
         if job.execution_role == "king":
             previous = os.environ.get("SN120_LIQUID_CHILD_PID_DIR")
             os.environ["SN120_LIQUID_CHILD_PID_DIR"] = str(work / lease_id / "server-children")
@@ -223,6 +247,11 @@ def worker_evidence(job: Job) -> dict[str, int]:
     from .vgpu import physical_gpu
     from ..gpu.evaluator import ServeSettings
     physical = physical_gpu()
+    if job.execution_role == "king" and job.king_mode == "box":
+        port = os.environ.get("SN120_KING_BOX_PORT")
+        if port is None or not port.isdecimal() or not 1 <= int(port) <= 65535:
+            raise ConfigError("central king-box launch needs a separate king port")
+        return {"physical_gpu": physical, "vllm_first_port": int(port)}
     return {"physical_gpu": physical, "vllm_first_port": ServeSettings().first_port + 16 * physical}
 
 
@@ -247,6 +276,8 @@ def process_one(job: Job, work: Path, transport: LocalWorkerTransport, worker_na
         transport.heartbeat(worker_name, lease_id, progress={"phase": "fetch", **evidence})
         (lease_work / "job.json").write_bytes(job.to_json() + b"\n")
         record_path = lease_work / "record.json"
+        frontier_path = lease_work / "challenger-frontier.json"
+        frontier_path.unlink(missing_ok=True)
         if job.decision.preset == "pooled":
             king_dir = lease_work / "king_pool" / sha256_hex(job.round_seed.encode()) / job.runner_id
             king_dir.mkdir(parents=True, exist_ok=True)
@@ -274,6 +305,19 @@ def process_one(job: Job, work: Path, transport: LocalWorkerTransport, worker_na
             raise ConfigError("timed out waiting for a coordinator king pool snapshot")
 
         runner_processor = (lambda received, directory: processor(received, directory, pool_exchange=exchange))
+        frontier_stop = threading.Event()
+        def report_frontier():
+            while not frontier_stop.wait(30.0):
+                with suppress(OSError, ValueError):
+                    frontier = int(frontier_path.read_text(encoding="ascii"))
+                    if type(frontier) is int and 0 <= frontier <= len(job.task_schedule):
+                        transport.heartbeat(worker_name, lease_id,
+                                            progress={"challenger_frontier": frontier})
+        frontier = threading.Thread(target=report_frontier, daemon=True)
+        if job.execution_role == "challenger" and job.king_task_ids == ():
+            # Confirmation measures its own independent prefix; it is not the
+            # gate progress used to schedule the shared central pool.
+            frontier.start()
         try:
             record = runner_processor(job, lease_work) if job.decision.preset == "pooled" else processor(job, lease_work)
         except InfraError as exc:
@@ -286,8 +330,16 @@ def process_one(job: Job, work: Path, transport: LocalWorkerTransport, worker_na
             (work / f"{lease_id}-runner-traceback.log").write_text(traceback.format_exc(), encoding="utf-8")
             raise
         finally:
+            frontier_stop.set()
+            if job.execution_role == "challenger":
+                frontier.join()
             if capacity:
                 reap_after_exit(lease_work, physical, gpus=devices)
+        if job.king_mode == "box" and job.execution_role == "king":
+            # This head-keyed local journal supports restart; the coordinator
+            # snapshot is authoritative, and no rollout text is retained here.
+            unlink_shared_links(lease_work, shared_cache(job))
+            return None, ()
         rows = []
         for path in sorted((lease_work / "king_pool").glob("*/*.jsonl")):
             for line in path.read_text(encoding="utf-8").splitlines():
@@ -341,8 +393,17 @@ def run_once(root: Path, worker_name: str, lease_id: str, *, pool_timeout_s: flo
 
     def process(job, lease):
         if job.execution_role == "king":
-            process_one(job, work, transport, worker_name, lease_id,
-                        processor=process_job, pool_timeout_s=pool_timeout_s, sleep=sleep)
+            previous = os.environ.get("SN120_LIQUID_CHILD_PID_DIR")
+            os.environ["SN120_LIQUID_CHILD_PID_DIR"] = str(work / lease_id / "server-children")
+            selected = partial(box_processor, persistent_work=work / "box-journal") if job.king_mode == "box" else process_job
+            try:
+                process_one(job, work, transport, worker_name, lease_id,
+                            processor=selected, pool_timeout_s=pool_timeout_s, sleep=sleep)
+            finally:
+                if previous is None:
+                    os.environ.pop("SN120_LIQUID_CHILD_PID_DIR", None)
+                else:
+                    os.environ["SN120_LIQUID_CHILD_PID_DIR"] = previous
             return None
         previous = os.environ.get("SN120_LIQUID_CHILD_PID_DIR")
         os.environ["SN120_LIQUID_CHILD_PID_DIR"] = str(work / lease_id / "server-children")
