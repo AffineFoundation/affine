@@ -30,10 +30,16 @@ def training():
 
 def activity_data(evals,mining):
     end=evals['generated_at']
-    rows=[[r['uid'],r['started_at'],r['finished_at'],r['status']] for r in evals['evals']
-          if r.get('started_at') and r.get('finished_at') and r['status']!='infra']
-    rows.extend([r['uid'],r['started_at'],end,'running'] for r in evals['in_flight'] if r.get('started_at'))
-    return dict(asof=end,rows=rows,kings=sorted([k['applied_at'],k['uid']] for k in mining['kings']))
+    def row(r,live=False):
+        seq=r.get('sequential') or {}
+        points=[[v['n'],v['ln_lambda'],v.get('ln_fut')] for v in seq.get('trajectory',[]) if v.get('ln_lambda') is not None]
+        return [r['uid'],r['started_at'],end if live else r['finished_at'],
+                'running' if live else r['status'],r['seat'],seq.get('L'),points,seq.get('K')]
+    rows=[row(r) for r in evals['evals'] if r.get('started_at') and r.get('finished_at') and r['status']!='infra']
+    rows.extend(row(r,True) for r in evals['in_flight'] if r.get('started_at'))
+    return dict(asof=end,rows=rows,threshold=evals['rules']['sequential_params']['L'],
+                dropK=evals['rules']['sequential_params']['K'],
+                kings=sorted([k['applied_at'],k['uid']] for k in mining['kings']))
 
 @cached
 def activity():

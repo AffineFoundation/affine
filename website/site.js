@@ -1,5 +1,12 @@
 (()=>{
 const q=s=>document.querySelector(s),all=s=>[...document.querySelectorAll(s)]
+const demos=q('#demos'),film=demos.querySelector('video')
+q('#watch-demos').onclick=()=>{
+ demos.showModal()
+ if(film.ended)film.currentTime=0
+ film.play().catch(()=>{}) // Native controls remain available if playback is blocked.
+}
+demos.onclose=()=>film.pause()
 const mobile=matchMedia('(max-width:1023px),(max-height:630px)'),reduce=matchMedia('(prefers-reduced-motion: reduce)')
 const story=q('#network'),panels=all('article')
 const chapterButtons=panels.map(p=>p.querySelector('h3 button'))
@@ -150,16 +157,35 @@ const compare=q('#compare')
 function results(){
  const data=scores[compare.value]
  const wins=data.filter(r=>r[1]>0).length
- const x=v=>50+v*1.25
+ const high=30,low=compare.value==='start'?0:-30
+ const y=v=>100*(high-v)/(high-low)
+ const chart=q('#results'),readout=q('#benchmark-value')
  q('#description strong').textContent=`Affine-I-9B leads on ${wins} of ${data.length} benchmarks`
- const axis='<div class="ticks">'+Array.from({length:9},(_,i)=>{
-  const v=i*10-40
-  return '<span style="left:'+x(v)+'%">'+(v>0?'+':'')+v+'</span>'
- }).join('')+'</div>'
- q('#results').innerHTML=axis+data.map(([name,v,l,h])=>{
-  const style='--low:'+x(l)+'%;--range:'+((h-l)*1.25)+'%;--estimate:'+x(v)+'%'
-  return '<div class="result"><span>'+name+'</span><div class="interval '+(l>0?'lead':v>0?'soft':'loss')+'" aria-hidden="true" style="'+style+'"></div><b>'+diff(v)+' ['+diff(l)+', '+diff(h)+']</b></div>'
- }).join('')+axis
+ const ticks=[]
+ for(let v=high;v>=low;v-=low===0?5:10){
+  ticks.push(`<div class="benchmark-tick ${v===0?'zero':''}" style="top:${y(v)}%"><span>${v>0?'+':''}${v}</span></div>`)
+ }
+ chart.innerHTML=`<div class="benchmark-frame">${ticks.join('')}<div class="benchmark-columns"></div></div>`
+ const columns=chart.querySelector('.benchmark-columns')
+ readout.textContent=''
+ data.forEach(([name,v])=>{
+  const item=document.createElement('div')
+  item.tabIndex=0
+  item.className='benchmark-item'
+  const value=name+'  '+diff(v)+' pts'
+  item.setAttribute('role','img')
+  item.setAttribute('aria-label',value)
+  item.style.setProperty('--tip',y(v)+'%')
+  item.style.setProperty('--base',y(0)+'%')
+  item.style.color=v>0?'#186747':'#666'
+  const label=document.createElement('span')
+  label.textContent=name
+  item.append(label)
+  item.onpointerenter=item.onfocus=item.onclick=()=>{readout.textContent=value}
+  item.onpointerleave=item.onblur=()=>{if(document.activeElement!==item)readout.textContent=''}
+  columns.append(item)
+ })
+ chart.scrollLeft=0
 }
 compare.onchange=()=>{
  history.replaceState(null,'',compare.value==='start'?'#starting-model':'#comparison')

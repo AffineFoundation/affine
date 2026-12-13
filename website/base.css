@@ -157,8 +157,3 @@ header .action[aria-current]{background:var(--pressed)}
   header.open nav>a,header.open summary,header.open details a{display:flex;align-items:center;min-height:44px}
   header.open details div{width:100%}
 }
-
-@media(min-width:768px){
- #dashboard-links{max-height:calc(100dvh - var(--bar) - 12px);overflow-y:auto;overscroll-behavior:contain}
-}
-#dashboard-links a[aria-current]{background:var(--rest)}

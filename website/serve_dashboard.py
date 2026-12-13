@@ -2,7 +2,7 @@
 import guest_api
 from trace_store import read
 from training_feed import activity,training
-import json, threading, time
+import json, threading, time, re
 from http.server import ThreadingHTTPServer,BaseHTTPRequestHandler
 from urllib.parse import urlsplit,parse_qs
 from terminal_data import ROOT,refresh,encode,A
@@ -33,14 +33,14 @@ class Handler(BaseHTTPRequestHandler):
   if self.path=="/v1/models":return guest_api.handle(self)
   url=urlsplit(self.path)
   if self.headers.get('Host') not in ('localhost:52820','127.0.0.1:52820'):return self.send_error(403)
-  name=url.path[1:] or 'dashboard.html'
+  name=url.path[1:] or 'index.html'
   content='application/json'
   try:
    if name=='data':body=data().encode()
    elif name=='training':body=encode(training()).encode()
    elif name=='activity':body=encode(activity()).encode()
    elif name=='trace':body=traces(parse_qs(url.query)).encode()
-   elif '/' not in name and (name.endswith(('.html','.css','.js','.woff2')) or name=='llms.txt') and (ROOT/name).resolve().parent==ROOT:
+   elif '/' not in name and (name.endswith(('.html','.css','.js','.woff2','.mp4','.jpg')) or name=='llms.txt') and (ROOT/name).resolve().parent==ROOT:
     body=(ROOT/name).read_bytes()
     content=guess_type(name)[0] or 'application/octet-stream'
    else:return self.send_error(404)
@@ -48,7 +48,21 @@ class Handler(BaseHTTPRequestHandler):
   except Exception as e:
    self.log_error('%r',e)
    return self.send_error(502)
-  self.send_response(200)
+  size=len(body)
+  requested=self.headers.get('Range','')
+  partial=content=='video/mp4' and re.fullmatch(r'bytes=(\d+)-(\d*)',requested)
+  if partial:
+   start=int(partial[1])
+   end=min(int(partial[2] or size-1),size-1)
+   if start>end:
+    self.send_response(416)
+    self.send_header('Content-Range',f'bytes */{size}')
+    self.end_headers()
+    return
+   body=body[start:end+1]
+  self.send_response(206 if partial else 200)
+  if content=='video/mp4':self.send_header('Accept-Ranges','bytes')
+  if partial:self.send_header('Content-Range',f'bytes {start}-{end}/{size}')
   self.send_header('Content-type',content)
   self.send_header('Cache-Control','no-store')
   self.send_header('Content-Length',str(len(body)))

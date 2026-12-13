@@ -29,8 +29,8 @@ for part,k,n in zip(parts,keys,names):
   body=('Check the [live evaluation rules](#live) and [fee](#fees) before uploading. '
         'A valid submission can start a paid evaluation immediately.\n\n'
         + '\n\n'.join(f'{i}. {items[i].strip()}' for i in range(1,5))
-        + '\n\n5. **Check the result.** Find your UID in [Evaluations](dashboard.html#activity). '
-        'The dashboard shows a dated snapshot. See the [public feed](https://affine.io/public/evals.json) for newer results.\n\n'
+        + '\n\n5. **Check the result.** Find your UID in [the public evaluation feed](https://affine.io/public/evals.json).'
+        '\n\n'
         + '### Earlier round rules (historical)\n\n'
         + 'The original quickstart continued with these five steps. Since December 11, one sequential test replaces the separate confirmation round.\n\n'
         + '\n\n'.join(f'{i}. {items[i].strip()}' for i in range(5,10))

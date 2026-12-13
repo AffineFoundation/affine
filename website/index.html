@@ -16,7 +16,7 @@ addEventListener('hashchange',legacyMine)
   <circle cx="14" cy="15" r="5.45" stroke-width="1.05"/>
 </svg></a>
 <nav id="links" aria-label="Main navigation">
-<a href="#models">Models</a><a href="#live">Live</a><a href="#benchmarks">Benchmarks</a><details><summary>Dashboard <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></summary><div id="dashboard-links"></div></details></nav>
+<a href="#models">Models</a><a href="#live">Live</a><a href="#evaluations">Evals</a><a href="#benchmarks">Benchmarks</a></nav>
 <a class="action" href="developers.html">Developers</a>
 <button class="toggle" aria-label="Menu" aria-controls="links" aria-expanded="false"><svg width="24" height="24" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path d="M4 5h16M4 12h16M4 19h16"/></svg></button></header>
 <script src="navigation.js"></script><script defer src="inference.js"></script>
@@ -47,18 +47,19 @@ addEventListener('hashchange',legacyMine)
 <div id="participation" class="diagram" role="img" aria-label="Illustration of training examples from around the world reaching one shared Affine model"></div></article>
 <article><h3><button aria-controls="collab">Collaboration <i>[02]</i></button></h3>
 <div class="reveal" id="collab"><div><p>Miners send their agents to explore different ways to train one model. When an update wins, Affine publishes its training settings. The entire swarm can build on one miner’s discovery.</p>
-<a class="btn" href="dashboard.html#evals">Explore evaluations</a></div></div><div class="diagram" data-diagram="swarm" role="img" aria-label="Independent agents test training settings. One winning configuration becomes public and informs the next round of experiments."></div></article>
+<a class="btn" href="#evaluations">Explore evaluations</a></div></div><div class="diagram" data-diagram="swarm" role="img" aria-label="Independent agents test training settings. One winning configuration becomes public and informs the next round of experiments."></div></article>
 <article><h3><button aria-controls="search">Competition <i>[03]</i></button></h3>
 <div class="reveal" id="search"><div><p>Bitcoin miners race around the clock to find the next block. On Affine, they race to improve the shared model. Each win raises the bar for the next reward, pushing miners to find faster ways to train.</p>
 <a class="btn" href="developers.html#live">Read the evaluation rules</a></div></div><div class="diagram" data-diagram="race" role="img" aria-label="Miners submit competing updates from the same model. The winning update raises the bar and becomes the starting point for the next round."></div></article>
 <article><h3><button aria-controls="feedback">Incentives <i>[04]</i></button></h3>
 <div class="reveal" id="feedback"><div><p>Affine pays miners in digital currency for improving the shared model. Miners can use those rewards to buy more compute on Bittensor and test their next idea.</p>
-<a class="btn" href="dashboard.html#kings">See miner rewards</a></div></div><div class="diagram" data-diagram="cycle" role="img" aria-label="A winning update earns a miner reward. The miner can reinvest that reward in compute for the next round."></div></article>
+<a class="btn" href="developers.html#payout">See miner rewards</a></div></div><div class="diagram" data-diagram="cycle" role="img" aria-label="A winning update earns a miner reward. The miner can reinvest that reward in compute for the next round."></div></article>
 </div></div></section>
 <section id="models" class="feature">
 <h2>Affine-I-9B<span> / At the 9B frontier.</span></h2>
 <div class="intro"><p>Miners around the world are training Affine-I-9B together. Our 9-billion-parameter model already outperforms Qwen3.5-9B on <a class="report-link" href="#comparison">26 of 36 benchmarks</a>, including a 22.1-point lead on SWE-bench Verified.</p>
 <div class="model-actions"><button data-inference class="btn">Use the model</button>
+<button class="btn light" id="watch-demos" aria-haspopup="dialog" aria-controls="demos">Watch demos</button>
 <a class="btn light" href="#live">Watch it learn →</a></div></div>
 <div id="engine">
 <canvas data-art="engine" role="img" aria-label="An illustration of independent experiments converging into the Affine mark"></canvas>
@@ -67,22 +68,33 @@ addEventListener('hashchange',legacyMine)
 <section class="feature" id="live"><h2>Live <span>/ Current training run</span></h2>
 <div class="intro"><p>Miners compete to create batches of training data that make Affine-I-9B a little better. Each winning update becomes the starting point for the next round.</p><a class="btn light" href="#comparison">Compare benchmarks ↓</a></div>
 <div class="chart" id="history">
-<div class="key"><div><b id="current"></b>Affine</div><div><b id="baseline"></b>Qwen3.5-9B</div><div><b id="initial"></b>Starting model</div></div>
+<div class="key"><div><b id="current"></b>Affine</div><div><b id="baseline"></b>Qwen3.5-9B</div><div><b id="initial"></b>Genesis</div></div>
 <div id="plot"></div><div id="readout" class="label" aria-live="polite"></div>
 </div>
-<div id="evaluations">
-<h3>Live evaluations</h3>
-<div class="intro"><p>Miners test updates against the reigning model, known as the king. Each line shows how long one evaluation takes. The top line marks changes in the reigning model.</p><a class="btn light" href="dashboard.html#evals">Explore evaluations →</a></div>
-<div class="chart">
-<div class="activity-head"><div id="activity-count"></div><div class="tabs" role="group" aria-label="Evaluation time window"><button data-hours="6">6h</button><button data-hours="24">24h</button><button data-hours="72">72h</button></div></div>
-<div id="durations"></div>
+</section>
+<section id="evaluations" class="feature">
+<h2>Evals</h2>
+<div class="intro"><p>Miners test updates against the reigning model, known as the king. Each line shows how long one evaluation takes. Select a line to inspect its score below.</p></div>
+<div class="chart" id="evidence">
+<div class="activity-head">
+<div id="activity-count"></div>
 <div class="activity-key"><span>Running</span><span>Finished</span><span>Won</span></div>
+<div class="tabs" role="group" aria-label="Decision threshold"><button data-test="crown" aria-pressed="true">Crown</button><button data-test="drop" aria-pressed="false">Drop</button></div>
+<div class="tabs" role="group" aria-label="Evaluation time window"><button data-hours="6">6h</button><button data-hours="24">24h</button><button data-hours="72">72h</button></div>
 </div>
-</div></section>
+<div class="eval-grid">
+<div id="durations"></div>
+<div id="score-plot"></div>
+</div>
+<div class="score-footer"><p id="score-note"></p><button id="all-runs" class="btn light" hidden>Show all</button></div>
+<div id="score-info" aria-live="polite"></div>
+</div>
+</section>
 <section class="feature" id="benchmarks"><div id="comparison"><div id="starting-model"><h2>Benchmarks<span> / Affine</span></h2></div>
-<div class="intro"><p id="description"><strong aria-live="polite"></strong> against <select id="compare" aria-label="Comparison model"><option value="tests">Qwen3.5-9B</option><option value="start">the starting model</option></select></p></div>
+<div class="intro"><p id="description"><strong aria-live="polite"></strong> against <select id="compare" aria-label="Comparison model"><option value="tests">Qwen3.5-9B</option><option value="start">Genesis</option></select></p></div>
 <div id="tests">
-<div id="results" role="group" aria-label="Score differences in points with 95% intervals"></div>
+<div class="benchmark-key"><span>Performance difference (points)</span><output id="benchmark-value"></output></div>
+<div id="results" role="group" aria-label="Score differences in points"></div>
 </div>
 <small class="source">2 Dec 2026 · <a href="https://affine.io/models/">Benchmark report ↗</a></small></div>
 </section>
@@ -97,6 +109,13 @@ addEventListener('hashchange',legacyMine)
 </div>
 <div class="bottom"><div><a href="mailto:hello@affine.io">Email Affine ↗</a><a href="https://t.me/share/url?url=https%3A%2F%2Faffine.io%2F">Share on Telegram</a><a href="https://discord.gg/bittensor" title="Bittensor community">Discord</a><a href="https://x.com/affine_io">X (Twitter)</a></div><span>© Affine 2026</span></div>
 </footer>
+<dialog id="demos" aria-label="Model demos">
+<form method="dialog"><button aria-label="Close demos">×</button></form>
+<video controls playsinline preload="none" poster="affine-demos.jpg" src="affine-demos.mp4" aria-label="Silent comparison of three models building an operating system and a platformer" aria-describedby="demo-summary">
+<a href="affine-demos.mp4">Download the video</a>
+</video>
+<p hidden id="demo-summary">Affine’s calculator produces 42 and its Tetris, Snake and platformer are playable. Qwen’s apps fail to open and its platformer lacks ground. MiMo’s Tetris works, its calculator gives no result, Snake freezes and it produces no platformer files.</p>
+</dialog>
 <dialog id="inference" aria-labelledby="model-title">
 <form method="dialog"><button aria-label="Close">×</button></form>
 <h2 id="model-title">Use Affine-I-9B</h2>

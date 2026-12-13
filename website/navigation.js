@@ -1,17 +1,9 @@
-const dashboardPages={status:'Status',evals:'Evaluations',rollouts:'Rollouts',kings:'Kings',benchmarks:'Benchmarks',market:'Market',miner:'Miners',rules:'Rules',fees:'Fees',pool:'Pool',v1:'V1 archive'};
 (()=>{
 const q=s=>document.querySelector(s)
-const menu=q('#links details'),header=q('header'),toggle=q('.toggle')
-for(const [key,label] of Object.entries(dashboardPages)){
- const link=document.createElement('a')
- link.href='dashboard.html#'+key
- link.textContent=label
- q('#dashboard-links').append(link)
-}
+const header=q('header'),toggle=q('.toggle')
 function expand(open){
  header.classList.toggle('open',open)
  toggle.setAttribute('aria-expanded',String(open))
- if(!open)menu.open=false
 }
 const compact=matchMedia('(max-width:767px)'),nav=q('#links')
 function positionMenu(){
@@ -27,19 +19,14 @@ positionMenu()
 header.addEventListener('focusout',e=>{
  if(!e.relatedTarget)return
  if(!header.contains(e.relatedTarget))expand(false)
- else if(!menu.contains(e.relatedTarget))menu.open=false
 })
 toggle.onclick=()=>expand(!header.classList.contains('open'))
 document.addEventListener('click',e=>{
- if(!menu.contains(e.target))menu.open=false
  if(!header.contains(e.target)||e.target.closest('a'))expand(false)
 })
 document.addEventListener('keydown',e=>{
  if(e.key==='Escape'){
-  if(menu.open){
-   menu.open=false
-   menu.querySelector('summary').focus()
-  }else if(header.classList.contains('open')){
+  if(header.classList.contains('open')){
    expand(false)
    toggle.focus()
   }
@@ -95,11 +82,9 @@ document.addEventListener('DOMContentLoaded',()=>{
 const page=location.pathname.split('/').pop()
 function highlight(){
  const section=['#comparison','#starting-model'].includes(location.hash)?'#benchmarks':location.hash
- const key=location.hash.slice(1).split('/')[0]
- const current=Object.hasOwn(dashboardPages,key)?key:key==='activity'?'evals':key==='rewards'?'kings':'status'
  for(const link of header.querySelectorAll('a')){
   const href=link.getAttribute('href')
-  if(href===page||href===page+'#'+current)link.setAttribute('aria-current','page')
+  if(href===page)link.setAttribute('aria-current','page')
   else if(href.startsWith('#')&&href===section)link.setAttribute('aria-current','location')
   else link.removeAttribute('aria-current')
  }
