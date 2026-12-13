@@ -5,13 +5,7 @@
  const utc=t=>new Date(t).toISOString().slice(11,16)
  const day=t=>new Date(t).toISOString().slice(5,10)
  let data=activitySnapshot,hours=6,busy=false
- let selected=null,offline=true,drop=false
- const tests=[...document.querySelectorAll('#evidence [data-test]')]
- tests.forEach(button=>button.onclick=()=>{
-  drop=button.dataset.test==='drop'
-  tests.forEach(b=>b.setAttribute('aria-pressed',String(b===button)))
-  draw()
- })
+ let selected=null,offline=true
  const plane=$('.eval-grid')
  plane.onpointermove=e=>{
   const offset=e.clientX-plane.getBoundingClientRect().left
@@ -39,22 +33,18 @@
   const focus=rows.find(r=>r.id===selected)
   if(!focus)selected=null
   reset.hidden=!focus
-  const current=drop?Math.log(data.dropK):data.threshold
-  const name=drop?'Drop':'Crown',metric=drop?'ln fut':'ln λ'
-  const accent=drop?'#a53d30':'#19734a'
-  const runs=(focus?[focus]:rows).filter(r=>r.points.length&&r.limit>0)
-   .map(r=>focus?r:{...r,points:r.points.map(([n,v])=>[n,v/r.limit])})
-  // Compare runs under different rules in multiples of their own cutoff.
-  // An isolated run uses the original log evidence scale.
-  const limit=focus?.limit??1
-  const label=focus?limit.toFixed(3):'1×'
-  $('#score-note').textContent=(focus?
-   'This run’s '+name.toLowerCase()+' threshold is '+metric+' ≥ '+limit.toFixed(3)+'. ':
-   'Each line reaches 1× at its own '+name.toLowerCase()+' threshold. Today’s cutoff is '+metric+' ≥ '+current.toFixed(3)+'. ')+
-   'Active scores are shown only when published.'
+  const tests=[
+   {name:'Crown',color:'#19734a',key:'crown',limit:focus?.crown??data.threshold,index:1},
+   {name:'Drop',color:'#a53d30',key:'drop',limit:focus?.drop??Math.log(data.dropK),index:2}
+  ]
+  const scored=(focus?[focus]:rows).filter(r=>r.points.length)
+  const runs=scored.flatMap(r=>tests.map(test=>({
+   ...r,test,points:r.points.filter(p=>Number.isFinite(p[test.index])).map(p=>[p[0],p[test.index],p])
+  })).filter(run=>run.points.length))
+  $('#score-note').textContent=(focus?'Selected run':'Current rules')+' · Crown at ln λ ≥ '+tests[0].limit.toFixed(3)+' · Drop at ln fut ≥ '+tests[1].limit.toFixed(3)
   const info=$('#score-info')
   const identity=r=>'UID '+Number(r.uid)+' · '+day(r.a)+' '+utc(r.a)+'–'+utc(r.b)+' UTC'
-  const overview=runs.length+' scored · UTC · Checkpoint times estimated from task counts'
+  const overview=scored.length+' scored · UTC · Checkpoint times estimated from task counts'
   const state=focus?identity(focus)+' · '+focus.status.replaceAll('_',' '):overview
   const stamp=offline?' · Snapshot '+day(Date.parse(data.asof))+' '+utc(Date.parse(data.asof))+' UTC':''
   info.textContent=state+stamp
@@ -62,7 +52,7 @@
    const pending=focus?.status==='running'?'Scores pending': 'No published checkpoints'
    info.textContent=(focus?state+' · ':'')+pending+stamp
   }
-  const h=264
+  const h=310
   const points=runs.flatMap(r=>r.points)
   // The feed reports task counts, not wall-clock timestamps for each look.
   // Map the first and last observations to the run bounds before clipping.
@@ -71,47 +61,58 @@
    return x(last===first?r.b:r.a+(r.b-r.a)*(n-first)/(last-first))
   }
   const lo=Math.min(-.5,Math.floor(Math.min(...points.map(p=>p[1]))*2)/2)
-  const hi=Math.max(limit,...points.map(p=>p[1]))+.25
+  const hi=Math.max(...tests.map(t=>t.limit),...points.map(p=>p[1]))+.25
   const y=v=>18+(hi-v)/(hi-lo)*(h-60)
   let svg=grid(0,h)
   if(focus){
    const a=Math.max(left,x(focus.a)),b=Math.min(right,x(focus.b))
-   svg+=`<rect x="${a}" y="18" width="${b-a}" height="${h-53}" fill="${accent}" opacity=".055"/>`
+   svg+=`<rect x="${a}" y="18" width="${b-a}" height="${h-53}" fill="#171717" opacity=".035"/>`
   }
   const step=Math.max(.5,Math.ceil((hi-lo)/3)/2)
-  for(let v=lo;v<hi;v+=step){
-   if(Math.abs(y(v)-y(limit))<23)continue
-   svg+=`<path d="M${left} ${y(v)}H${right}" stroke="${v===0?'#bbb':'#ddd'}"/>`+text(left-9,y(v)+4,v.toFixed(1)+(focus?'':'×'),'end')
+  for(let v=0;v<hi;v+=step)tick(v)
+  for(let v=-step;v>=lo;v-=step)tick(v)
+  function tick(v){
+   svg+=`<path d="M${left} ${y(v)}H${right}" stroke="${v===0?'#bbb':'#ddd'}"/>`+text(left-9,y(v)+4,v.toFixed(1),'end')
   }
-  svg+=`<path d="M${left} ${y(limit)}H${right}" stroke="${accent}" stroke-dasharray="4 4"/>`+text(left-9,y(limit)+4,label,'end')
+  for(const t of tests){
+   const pos=y(t.limit)
+   svg+=`<path class="threshold" d="M${left} ${pos}H${right}" stroke="${t.color}" stroke-dasharray="5 4"/>`
+  }
   svg+=`<clipPath id="score-window"><rect x="${left}" width="${right-left}" height="${h}"/></clipPath>`
   for(const r of runs){
-   const last=r.points.at(-1),won=r.status===(drop?'lost':'win')&&r.limit!=null&&last[1]>=limit
-   const color=won?accent:focus?'#161616':'#595959'
-   svg+=`<g stroke="${color}" opacity="${focus||won?1:Math.max(.13,1/Math.sqrt(runs.length))}">
-   <polyline clip-path="url(#score-window)" fill="none" stroke-width="${focus||won?2:1.3}" points="${r.points.map(([n,v])=>at(r,n)+','+y(v)).join(' ')}"/>
-   <circle cx="${at(r,last[0])}" cy="${y(last[1])}" r="${won?5:3}" fill="${color}"/></g>`
-   if(won)svg+=`<circle cx="${at(r,last[0])}" cy="${y(last[1])}" r="9" fill="none" stroke="${accent}"/>`
+   const last=r.points.at(-1),color=r.test.color
+   const won=r.status===(r.test.key==='drop'?'lost':'win')&&last[1]>=r[r.test.key]
+   const highlight=focus||won&&r.test.key==='crown'
+   svg+=`<g stroke="${color}" opacity="${highlight?1:won ? .42:Math.max(.16,1/Math.sqrt(runs.length))}">
+   <polyline clip-path="url(#score-window)" fill="none" stroke-width="${highlight?2:1.3}" points="${r.points.map(([n,v])=>at(r,n)+','+y(v)).join(' ')}"/>
+   <circle cx="${at(r,last[0])}" cy="${y(last[1])}" r="${highlight?5:3}" fill="${color}"/></g>`
+   if(won&&highlight)svg+=`<circle cx="${at(r,last[0])}" cy="${y(last[1])}" r="9" fill="none" stroke="${color}"/>`
   }
-  scoresBox.innerHTML=`<svg width="100%" height="${h}" role="img" aria-label="Log evidence over time in UTC, threshold ${limit}">${svg}<circle r="5" fill="#161616" stroke="white" stroke-width="2" visibility="hidden"/></svg>`
+  for(const t of tests){
+   const isDrop=t.key==='drop'
+   svg+=`<text x="${isDrop?right-4:left+4}" y="${y(t.limit)-6}" text-anchor="${isDrop?'end':'start'}" style="fill:${t.color};paint-order:stroke;stroke:#f5f5f5;stroke-width:4px">${t.name} ${t.limit.toFixed(3)}</text>`
+  }
+  scoresBox.innerHTML=`<svg width="100%" height="${h}" role="img" aria-label="Log evidence over time in UTC, ${$('#score-note').textContent}">${svg}<circle r="5" fill="#161616" stroke="white" stroke-width="2" visibility="hidden"/></svg>`
   const marker=scoresBox.querySelector('svg > circle:last-child')
-  function show(r,[n,v]){
+  function show(r,[n,v,p]){
    marker.setAttribute('cx',at(r,n));marker.setAttribute('cy',y(v));marker.setAttribute('visibility','visible')
-   info.textContent=identity(r)+' · '+n+' tasks · '+metric+' '+(focus?v:v*r.limit).toFixed(3)+' / '+r.limit.toFixed(3)+' · '+r.status.replaceAll('_',' ')+' · Estimated timing'+stamp
+   marker.setAttribute('fill',r.test.color)
+   const values=tests.filter(t=>Number.isFinite(p[t.index])).map(t=>t.name+' '+p[t.index].toFixed(3)+' / '+r[t.key].toFixed(3))
+   info.textContent=identity(r)+' · '+n+' tasks · '+values.join(' · ')+' · '+r.status.replaceAll('_',' ')+' · Estimated timing'+stamp
   }
   const plot=scoresBox.firstChild
   plot.onpointermove=e=>{
    let nearest=Infinity,best
    for(const r of runs)for(const p of r.points){
     if(at(r,p[0])<left)continue
-    const d=Math.hypot(at(r,p[0])-e.offsetX,focus?0:y(p[1])-e.offsetY)
+    const d=Math.hypot(at(r,p[0])-e.offsetX,y(p[1])-e.offsetY)
     if(d<nearest){nearest=d;best=[r,p]}
    }
    if(best)show(...best)
   }
   plot.onpointerleave=()=>{
    if(!runs.length)return
-   if(focus)show(focus,focus.points.at(-1))
+   if(focus)show(runs[0],runs[0].points.at(-1))
    else{marker.setAttribute('visibility','hidden');info.textContent=state+stamp}
   }
   plot.onpointerleave()
@@ -125,9 +126,8 @@
   const {left,right}=axis
   const x=t=>axis.x(Math.max(start,Math.min(now,t)))
   const rows=data.rows.map(([uid,a,b,status,seat,L,history,K])=>{
-   const limit=drop?Math.log(K??data.dropK):L??data.threshold
-   const points=history.map(p=>[p[0],p[drop?2:1]]).filter(p=>Number.isFinite(p[1]))
-   return {uid,id:seat+"@"+a,limit,points,a:Date.parse(a),b:Date.parse(b),status}
+   const points=history.filter(p=>Number.isFinite(p[1])||Number.isFinite(p[2]))
+   return {uid,id:seat+"@"+a,crown:L??data.threshold,drop:Math.log(K??data.dropK),points,a:Date.parse(a),b:Date.parse(b),status}
   })
    .filter(r=>r.b>=start&&r.a<=now&&r.a<=r.b).sort((r,s)=>r.a-s.a)
   scoresFor(rows,axis)

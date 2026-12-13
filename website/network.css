@@ -1,0 +1,15 @@
+/* The validator's HTML representation of /llms.txt requests this stylesheet. */
+@import url("/base.css");
+@font-face{font-family:ContractMono;src:url(/mono.woff2) format("woff2");font-display:swap}
+:root{color-scheme:light;--mono:ContractMono,monospace;--line:#ddd;--guide:#aaa;--control:#f2f2f2;--muted:#626262}
+.skip-link:not(:focus){position:absolute;clip-path:inset(50%)}
+body:has(.text-document) header{display:flex;align-items:center;justify-content:space-between;padding:0 var(--gutter);height:64px;background:var(--paper);border-bottom:1px solid var(--line)}
+.wordmark svg{display:block;width:28px;height:28px;fill:currentColor}
+nav[aria-label="Project links"]{display:flex;gap:24px;font:var(--action)}
+.link-arrow{width:12px;height:12px}
+#main.text-document article{font:400 16px/1.7 var(--type)}
+#main.text-document h1{font:var(--title);letter-spacing:var(--tracking)}
+#main.text-document h2{font-weight:400;letter-spacing:-.04em;border-top:1px solid var(--line);padding-top:24px}
+#main.text-document table{display:block;overflow-x:auto;border-collapse:collapse;font-size:14px}
+#main.text-document :is(td,th){padding:8px;text-align:left;border-bottom:1px solid var(--line)}
+@media(max-width:700px){#main.text-document h1{font-size:34px;line-height:1.12;letter-spacing:-1.5px}}

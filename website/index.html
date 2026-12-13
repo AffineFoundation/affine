@@ -61,13 +61,13 @@ addEventListener('hashchange',legacyMine)
 <div class="model-actions"><button data-inference class="btn">Use the model</button>
 <button class="btn light" id="watch-demos" aria-controls="demos">Watch demos</button>
 <a class="btn light" href="#live">Watch it learn →</a></div></div>
+<div id="engine">
+<canvas data-art="engine" role="img" aria-label="An illustration of independent experiments converging into the Affine mark"></canvas>
+</div>
 <video id="demos" width="1920" height="900" controls playsinline preload="none" poster="affine-demos.jpg" src="affine-demos.mp4" aria-label="Silent comparison of three models building an operating system and a platformer" aria-describedby="demo-summary">
 <a href="affine-demos.mp4">Download the video</a>
 </video>
 <p hidden id="demo-summary">Affine’s calculator produces 42 and its Tetris, Snake and platformer are playable. Qwen’s apps fail to open and its platformer lacks ground. MiMo’s Tetris works, its calculator gives no result, Snake freezes and it produces no platformer files.</p>
-<div id="engine">
-<canvas data-art="engine" role="img" aria-label="An illustration of independent experiments converging into the Affine mark"></canvas>
-</div>
 </section>
 <section class="feature" id="live"><h2>Live <span>/ Current training run</span></h2>
 <div class="intro"><p>Miners compete to create batches of training data that make Affine-I-9B a little better. Each winning update becomes the starting point for the next round.</p><a class="btn light" href="#comparison">Compare benchmarks ↓</a></div>
@@ -78,12 +78,11 @@ addEventListener('hashchange',legacyMine)
 </section>
 <section id="evaluations" class="feature">
 <h2>Evals</h2>
-<div class="intro"><p>Miners test updates against the reigning model, known as the king. Each line shows how long one evaluation takes. Select a line to inspect its score below.</p></div>
+<div class="intro"><p>Miners test updates against the reigning model, known as the king. Each line shows how long one evaluation takes. Select a line to inspect both scores below.</p></div>
 <div class="chart" id="evidence">
 <div class="activity-head">
 <div id="activity-count"></div>
 <div class="activity-key"><span>Running</span><span>Finished</span><span>Won</span></div>
-<div class="tabs" role="group" aria-label="Decision threshold"><button data-test="crown" aria-pressed="true">Crown</button><button data-test="drop" aria-pressed="false">Drop</button></div>
 <div class="tabs" role="group" aria-label="Evaluation time window"><button data-hours="6">6h</button><button data-hours="24">24h</button><button data-hours="72">72h</button></div>
 </div>
 <div class="eval-grid">
