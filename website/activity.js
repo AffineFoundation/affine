@@ -4,7 +4,7 @@
  const controls=[...document.querySelectorAll('[data-hours]')]
  const utc=t=>new Date(t).toISOString().slice(11,16)
  const day=t=>new Date(t).toISOString().slice(5,10)
- let data=activitySnapshot,hours=6,busy=false
+ let data=activitySnapshot,liveSeries=null,hours=6,busy=false,liveBusy=false
  let selected=null,offline=true
  const plane=$('.eval-grid')
  plane.onpointermove=e=>{
@@ -12,6 +12,7 @@
   plane.style.setProperty('--cursor',offset+'px')
  }
  const scoresBox=$('#score-plot'),reset=$('#all-runs')
+ const fmt=v=>Number.isFinite(v)?v.toFixed(3):'–'
  const text=(x,y,t,align='start')=>`<text x="${x}" y="${y}" text-anchor="${align}">${t}</text>`
  function timeline(w,start,now){
   const left=w<540?40:48,right=w-12
@@ -41,25 +42,34 @@
   // This is a visual scale only. Keep the published evidence for inspection.
   const runs=(focus?[focus]:rows).filter(r=>r.points.length).map(r=>{
    const points=r.points.map(p=>{
-    const up=Number.isFinite(p[1])?Math.max(0,p[1]/r.crown):0
-    const down=Number.isFinite(p[2])?Math.max(0,p[2]/r.drop):0
-    return [p[0],up>=down?Math.min(1,up):-Math.min(1,down),p]
+    const raw=p.raw||p,up=Number.isFinite(raw[1])?Math.max(0,raw[1]/r.crown):0
+    const down=Number.isFinite(raw[2])?Math.max(0,raw[2]/r.drop):0
+    return {...p,n:p.n??p[0],v:up>=down?Math.min(1,up):-Math.min(1,down),raw,r}
    })
    return {...r,points}
   })
   const info=$('#score-info')
-  const identity=r=>'UID '+Number(r.uid)+' · '+day(r.a)+' '+utc(r.a)+'–'+utc(r.b)+' UTC'
+  const identity=r=>'UID '+Number(r.uid)+' · '+day(r.a)+' '+utc(r.a)+'–'+utc(r.live?.b??r.b)+' UTC'
+  const liveAt=Date.parse(liveSeries?.generated_at)
+  const stamp=offline?' · Snapshot '+day(Date.parse(data.asof))+' '+utc(Date.parse(data.asof))+' UTC':
+   focus?.live?' · Live '+utc(liveAt)+' UTC'+(Date.now()-liveAt>180000?' · Stale feed':''):''
   const overview=runs.length+' scored · UTC · Checkpoint times estimated from task counts'
-  const state=focus?identity(focus)+' · '+focus.status.replaceAll('_',' '):overview
-  const stamp=offline?' · Snapshot '+day(Date.parse(data.asof))+' '+utc(Date.parse(data.asof))+' UTC':''
-  info.textContent=state+stamp
+  function summary(r){
+   if(!r.live)return identity(r)+' · '+r.status.replaceAll('_',' ')+stamp
+   const {live}=r,latest=live.latest
+   return identity(r)+' · '+live.nScored+' of '+live.nTotal+' tasks scored'+
+    (latest?' · estimate ln λ '+fmt(latest[1]):'')+
+    (live.officialN!=null?' · official look n='+live.officialN:'')+' · running'+stamp
+  }
+  const state=focus?summary(focus):overview
+  info.textContent=state
   if(!runs.length){
    const pending=focus?.status==='running'?'Scores pending': 'No published checkpoints'
-   info.textContent=(focus?state+' · ':'')+pending+stamp
+   info.textContent=focus?.live?state:(focus?state+' · ':'')+pending+stamp
   }
   const h=310
   // Task zero starts at neutral. Only published checkpoints are inspectable.
-  const at=(r,n)=>x(r.a+(r.b-r.a)*n/r.points.at(-1)[0])
+  const at=(r,p)=>p.time!=null?x(p.time):x(r.a+(r.b-r.a)*p.n/r.lastN)
   const y=v=>24+(1-v)*(h-80)/2
   let svg=grid(0,h)
   if(focus){
@@ -82,47 +92,93 @@
    const won=r.status==='win'
    const color=won?'#19734a':focus||live?'#171717':'#808080'
    const opacity=focus||won?1:live ? .65 : .35
-   const path=[x(r.a)+','+y(0),...r.points.map(([n,v])=>at(r,n)+','+y(v))]
+   const path=[x(r.a)+','+y(0),...r.points.map(p=>at(r,p)+','+y(p.v))]
    svg+=`<g stroke="${color}" opacity="${opacity}" clip-path="url(#score-window)">
-   <polyline fill="none" stroke-width="${focus||won?2:1.3}" points="${path.join(' ')}"/>
-   <circle cx="${at(r,last[0])}" cy="${y(last[1])}" r="${focus||won?4:2.5}" fill="${color}"/></g>`
+   <polyline fill="none" stroke-width="${focus||won?2:1.3}" points="${path.join(' ')}"/>`
+   if(r.live?.estimate.length>1)svg+=`<polyline data-estimate="${r.id}" fill="none" stroke-width="1.5" stroke-dasharray="5 4" points="${r.live.estimate.map(p=>at(r,p)+','+y(p.v)).join(' ')}"/>`
+   svg+=`<circle cx="${at(r,last)}" cy="${y(last.v)}" r="${focus||won?4:2.5}" fill="${last.kind==='estimate'?'white':color}"/></g>`
   }
   scoresBox.innerHTML=`<svg width="100%" height="${h}" role="img" aria-label="Progress toward Crown or Drop in UTC">${svg}<circle r="5" fill="#161616" stroke="white" stroke-width="2" visibility="hidden"/></svg>`
   const marker=scoresBox.querySelector('svg > circle:last-child')
-  function show(r,[n,v,p]){
-   marker.setAttribute('cx',at(r,n));marker.setAttribute('cy',y(v));marker.setAttribute('visibility','visible')
+  function show(r,p){   marker.setAttribute('cx',at(r,p));marker.setAttribute('cy',y(p.v));marker.setAttribute('visibility','visible')
    marker.setAttribute('fill',r.status==='win'?'#19734a':'#161616')
-   const values=tests.filter(t=>Number.isFinite(p[t.index])).map(t=>t.name+' '+p[t.index].toFixed(3)+' / '+r[t.key].toFixed(3))
-   info.textContent=identity(r)+' · '+n+' tasks · '+values.join(' · ')+' · '+r.status.replaceAll('_',' ')+' · Estimated timing'+stamp
+   const values=tests.filter(t=>Number.isFinite(p.raw[t.index])).map(t=>t.name+' '+fmt(p.raw[t.index])+' / '+fmt(r[t.key]))
+   if(p.kind){
+    const timing=p.time!=null?utc(p.time)+' UTC':'timing estimated'
+    info.textContent=identity(r)+' · '+timing+' · n='+p.n+' · ln λ '+fmt(p.raw[1])+' / '+fmt(r.crown)+' · '+
+     (p.kind==='estimate'?'estimate':'official look')+' · running'+stamp
+   }else info.textContent=identity(r)+' · '+p.n+' tasks · '+values.join(' · ')+' · '+r.status.replaceAll('_',' ')+' · Estimated timing'+stamp
   }
   const plot=scoresBox.firstChild
   plot.onpointermove=e=>{
    let nearest=Infinity,best
    for(const r of runs)for(const p of r.points){
-    if(at(r,p[0])<left)continue
-    const d=Math.hypot(at(r,p[0])-e.offsetX,y(p[1])-e.offsetY)
+    if(at(r,p)<left)continue
+    const d=Math.hypot(at(r,p)-e.offsetX,y(p.v)-e.offsetY)
     if(d<nearest){nearest=d;best=[r,p]}
    }
    if(best)show(...best)
   }
   plot.onpointerleave=()=>{
    if(!runs.length)return
-   if(focus)show(runs[0],runs[0].points.at(-1))
-   else{marker.setAttribute('visibility','hidden');info.textContent=state+stamp}
+   marker.setAttribute('visibility','hidden')
+   if(focus)focus.live?info.textContent=state:show(runs[0],runs[0].points.at(-1))
+   else{marker.setAttribute('visibility','hidden');info.textContent=state}
   }
   plot.onpointerleave()
  }
  reset.onclick=()=>{selected=null;draw()}
  function draw(){
-  const now=Date.parse(data.asof),start=now-hours*3600000
+  const now=Math.max(Date.parse(data.asof),Date.parse(liveSeries?.generated_at)||0),start=now-hours*3600000
   const w=box.clientWidth
   if(!w)return
   const axis=timeline(w,start,now)
   const {left,right}=axis
   const x=t=>axis.x(Math.max(start,Math.min(now,t)))
   const rows=data.rows.map(([uid,a,b,status,seat,L,history,K])=>{
-   const points=history.filter(p=>Number.isFinite(p[1])||Number.isFinite(p[2]))
-   return {uid,id:seat+"@"+a,crown:L??data.threshold,drop:Math.log(K??data.dropK),points,a:Date.parse(a),b:Date.parse(b),status}
+   const r={uid,seat,crown:L??data.threshold,drop:Math.log(K??data.dropK),a:Date.parse(a),b:Date.parse(b),status}
+   r.id=seat+"@"+a
+   const source=status==='running'?liveSeries?.in_flight?.find(s=>s.seat===seat):null
+   let points=history.filter(p=>Number.isFinite(p[1])||Number.isFinite(p[2]))
+   if(source&&Number.isFinite(r.a)&&Number.isFinite(source.seq_l)&&Number.isFinite(source.seq_ln_k)&&
+    source.seq_l>0&&source.seq_ln_k>0){
+    r.crown=source.seq_l;r.drop=source.seq_ln_k
+    const time=t=>{const v=Date.parse(t);return Number.isFinite(v)?v:null}
+    const latest=source.estimate?.latest
+    const current=now
+    const latestN=Number.isFinite(latest?.n)?latest.n:null
+    const official=(source.official?.points||[]).filter(p=>Array.isArray(p)&&Number.isFinite(p[1])&&
+     (latestN==null||p[1]<latestN)).map(p=>({
+     n:p[1],raw:[p[1],p[2],p[3]],time:time(p[0]),kind:'official'}))
+    r.lastN=Math.max(1,...official.map(p=>p.n).filter(Number.isFinite))
+    const estimate=(source.estimate?.points||[]).filter(p=>Array.isArray(p)&&time(p[0])!=null&&
+     Number.isFinite(p[1])&&p[1]>=16).map(p=>({
+     n:p[1],raw:[p[1],p[2],p[3]],time:time(p[0]),kind:'estimate'}))
+    const firstEstimate=estimate.length?Math.min(...estimate.map(p=>p.time)):now
+    // Publication can backfill several looks at once. Spread a shared timestamp
+    // proportionally through the run so their trajectory remains readable.
+    official.forEach(p=>{
+     if(p.time>=firstEstimate||official.filter(q=>q.time===p.time).length>1)p.time=null
+    })
+    if(latest&&Number.isFinite(latest.n)&&latest.n>=16&&(Number.isFinite(latest.ln_lambda)||Number.isFinite(latest.ln_fut))){
+     const p={n:latest.n,raw:[latest.n,latest.ln_lambda,latest.ln_fut],time:current,kind:'estimate'}
+     if(estimate.at(-1)?.n===p.n)estimate[estimate.length-1]=p
+     else estimate.push(p)
+    }
+    estimate.sort((p,q)=>p.time-q.time)
+    points=[...official,...estimate].filter(p=>Number.isFinite(p.n)&&
+     (Number.isFinite(p.raw[1])||Number.isFinite(p.raw[2]))).sort((p,q)=>(p.time??0)-(q.time??0))
+    r.live={b:now,nScored:source.n_scored??latest?.n??'–',nTotal:source.n_total??'–',
+     officialN:official.at(-1)?.n,latest:latest?[latest.n,latest.ln_lambda,latest.ln_fut]:null,estimate:[]}
+    const mapped=points.map(p=>{
+     const raw=p.raw,up=Number.isFinite(raw[1])?Math.max(0,raw[1]/r.crown):0
+     const down=Number.isFinite(raw[2])?Math.max(0,raw[2]/r.drop):0
+     return {...p,v:up>=down?Math.min(1,up):-Math.min(1,down)}
+    })
+    r.live.estimate=mapped.filter(p=>p.kind==='estimate')
+   }
+   r.points=points;r.lastN??=Math.max(1,...points.map(p=>p[0]).filter(Number.isFinite))
+   return r
   })
    .filter(r=>r.b>=start&&r.a<=now&&r.a<=r.b).sort((r,s)=>r.a-s.a)
   scoresFor(rows,axis)
@@ -182,6 +238,17 @@
  controls.forEach(b=>b.onclick=()=>{hours=+b.dataset.hours;selected=null;draw()})
  let width=0
  new ResizeObserver(()=>{if(width!==box.clientWidth){width=box.clientWidth;draw()}}).observe(box)
+ async function refreshLive(){
+  if(liveBusy||document.hidden||location.protocol==='file:')return
+  liveBusy=true
+  try{
+   const response=await fetch('/public/evals/live-series.json',{cache:'no-store',signal:AbortSignal.timeout(15000)})
+   if(!response.ok)return
+   const next=await response.json()
+   if(next.schema==='sn120-liquid-live-series-1'&&Date.parse(next.generated_at)&&Array.isArray(next.in_flight))liveSeries=next
+  }catch{}finally{liveBusy=false}
+  draw()
+ }
  async function refresh(){
   if(busy||document.hidden||location.protocol==='file:')return
   busy=true
@@ -209,7 +276,9 @@
   draw()
   if(active)box.querySelector('g[data-id="'+CSS.escape(active)+'"]')?.focus({preventScroll:true})
  }
- draw();refresh()
+ draw();refresh();refreshLive()
  setInterval(refresh,60000)
+ setInterval(refreshLive,30000)
  document.addEventListener('visibilitychange',refresh)
+ document.addEventListener('visibilitychange',refreshLive)
 })()
