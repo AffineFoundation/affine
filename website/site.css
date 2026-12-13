@@ -252,6 +252,7 @@ article [aria-expanded="true"] i,article h3>i{color:var(--ink)}
  .activity-head,.activity-key{gap:10px}
  .activity-key{font-size:12px}
 }
+#inference #guest-note{font:400 13px/20px var(--type);color:var(--caption);margin-top:6px}
 #inference #guest-state{font:400 14px/21px var(--type);color:var(--caption)}
 #inference .credential{margin-top:18px;font-size:14px}
 #inference .credential>div{background:var(--wash);padding:6px 10px 6px 12px;display:flex;align-items:center;gap:8px;margin-top:6px}
