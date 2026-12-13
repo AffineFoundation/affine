@@ -77,20 +77,23 @@
     `<text x="${left-5}" y="${pos+4}" text-anchor="end" style="fill:${t.color}">${t.name}</text>`
   }
   svg+=`<clipPath id="score-window"><rect x="${left}" width="${right-left+6}" height="${h}"/></clipPath>`
-  for(const r of runs){
+  // Draw winners last so overlapping gray runs cannot obscure them.
+  for(const r of [...runs].sort((a,b)=>(a.status==='win')-(b.status==='win'))){
    const last=r.points.at(-1)
    const live=r.status==='running'
-   const color=focus||live?'#171717':'#808080'
-   const opacity=focus?1:live ? .65 : .35
+   const won=r.status==='win'
+   const color=won?'#19734a':focus||live?'#171717':'#808080'
+   const opacity=focus||won?1:live ? .65 : .35
    const path=[x(r.a)+','+y(0),...r.points.map(([n,v])=>at(r,n)+','+y(v))]
    svg+=`<g stroke="${color}" opacity="${opacity}" clip-path="url(#score-window)">
-   <polyline fill="none" stroke-width="${focus?2:1.3}" points="${path.join(' ')}"/>
-   <circle cx="${at(r,last[0])}" cy="${y(last[1])}" r="${focus?4:2.5}" fill="${color}"/></g>`
+   <polyline fill="none" stroke-width="${focus||won?2:1.3}" points="${path.join(' ')}"/>
+   <circle cx="${at(r,last[0])}" cy="${y(last[1])}" r="${focus||won?4:2.5}" fill="${color}"/></g>`
   }
   scoresBox.innerHTML=`<svg width="100%" height="${h}" role="img" aria-label="Progress toward Crown or Drop in UTC, ${$('#score-note').textContent}">${svg}<circle r="5" fill="#161616" stroke="white" stroke-width="2" visibility="hidden"/></svg>`
   const marker=scoresBox.querySelector('svg > circle:last-child')
   function show(r,[n,v,p]){
    marker.setAttribute('cx',at(r,n));marker.setAttribute('cy',y(v));marker.setAttribute('visibility','visible')
+   marker.setAttribute('fill',r.status==='win'?'#19734a':'#161616')
    const values=tests.filter(t=>Number.isFinite(p[t.index])).map(t=>t.name+' '+p[t.index].toFixed(3)+' / '+r[t.key].toFixed(3))
    info.textContent=identity(r)+' · '+n+' tasks · '+values.join(' · ')+' · '+r.status.replaceAll('_',' ')+' · Estimated timing'+stamp
   }
