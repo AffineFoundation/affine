@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Training a 9B model in public — Affine Research</title>
+<meta name="description" content="How Affine selects training data and what changed across 500 GitHub issues, 89 terminal tasks and six math benchmarks.">
+<link rel="stylesheet" href="base.css"><link rel="stylesheet" href="site.css"><link rel="stylesheet" href="research.css">
+</head>
+<body id="top" class="report">
+<header><a href="index.html#top" aria-label="Affine home"><svg class="affine-mark" width="28" height="28" viewBox="0 0 28 28" fill="none" stroke="currentColor" aria-hidden="true">
+  <circle cx="14" cy="14" r="13" stroke-width="1.3"/>
+  <path d="M14 1 25.258 20.5H2.742Z" stroke-width="1.15" style="stroke-linejoin:bevel"/>
+  <path d="M8.5 20.5v-11h11v11" stroke-width="1.05" style="stroke-linejoin:miter;stroke-linecap:butt"/>
+  <circle cx="14" cy="15" r="5.45" stroke-width="1.05"/>
+</svg></a>
+<nav id="links" aria-label="Main navigation"><details><summary>Network <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></summary><div>
+<a href="index.html#network">How Affine works</a><a href="dashboard.html#activity">Evaluations</a></div></details>
+<a href="index.html#models">Models</a><a href="index.html#benchmarks">Benchmarks</a><a href="research.html">Research</a><a href="dashboard.html">Dashboard</a><a href="mine.html">Mine</a></nav>
+<a class="action" href="developers.html">Developers</a>
+<button class="toggle" aria-label="Menu" aria-controls="links" aria-expanded="false"><svg width="24" height="24" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path d="M4 5h16M4 12h16M4 19h16"/></svg></button></header>
+<script src="navigation.js"></script>
+<main>
+<section>
+<div class="page-meta"><span>Affine / Research</span><span>December 2026</span></div>
+<h1>Training a 9B model in public</h1>
+<p class="lead">Miners competed on math problems. We tested whether the resulting model could also fix more bugs.</p>
+<div class="actions"><a class="btn" href="#learn">Watch it learn</a><a class="btn light" href="#coding">Coding results</a></div>
+</section>
+<div class="study-nav" role="navigation" aria-label="Research sections">
+<select id="study-picker" aria-label="Jump to research section">
+<option value="top">Research overview</option>
+<optgroup label="Demonstrations">
+<option value="learn">01 · Watch it learn</option>
+<option value="django">02 · Race the models</option>
+<option value="winner">03 · Inside a win</option>
+<option value="recipes">04 · Winning recipes</option>
+<option value="curriculum">05 · Evolving curriculum</option>
+</optgroup>
+<optgroup label="Report">
+<option value="coding">Coding results</option>
+<option value="protocol">Training method</option>
+<option value="record">Public record</option>
+</optgroup>
+</select>
+<a href="#top" aria-label="Previous research section">↑</a>
+<a href="#learn" aria-label="Next research section">↓</a>
+</div>
+<section id="learn" class="split">
+<div><div class="label">01 / Watch it learn</div><h2>Six math tests, <span>35 checkpoints</span></h2><p class="note">Each point averages six math tests. None of the six determined which updates won.</p></div>
+<div class="lab">
+<div class="lab-row"><span id="round"></span><span id="date"></span></div>
+<div class="readout"><span id="score"></span> <small id="change"></small></div>
+<svg id="trajectory" viewBox="0 0 560 188" preserveAspectRatio="none" aria-hidden="true"></svg>
+<input type="range" id="checkpoint" aria-label="Training checkpoint" min="0" max="35" value="35">
+<div class="lab-row"><span>Genesis</span><span>Round 281</span></div>
+<div class="actions"><button class="btn" id="play">Replay training</button><a class="report-link" href="#record">Method and dates ↓</a></div>
+<p class="note">One tick per checkpoint. Genesis used different sampling settings.</p></div>
+</section>
+<section class="split" id="django">
+<div><div class="label">02 / Race the models</div><h2>One bug, <span>two attempts</span></h2><p class="note">Django #15569 · Removing a lookup left stale entries in the cache. Both models had 250 steps to fix it.</p></div>
+<div class="lab"><div class="lab-row"><span>SWE-bench Verified</span><span>Recorded task</span></div>
+<div class="lanes">
+<div><h3>Genesis</h3><div class="readout" id="base-count"></div><div class="meter"><b></b></div><span id="base-state"></span></div>
+<div><h3>Round 289</h3><div class="readout" id="new-count"></div><div class="meter"><b></b></div><span id="new-state"></span></div>
+</div>
+<div class="patch"><code>del cls.class_lookups[lookup_name]</code><code id="fix">+ cls._clear_cached_lookups()</code></div>
+<input type="range" id="steps" aria-label="Step in the Django replay" min="0" max="250" value="250">
+<div class="actions"><button class="btn" id="replay-case">Replay race</button><button class="report-link" id="jump">Jump to fix</button><a class="report-link" href="https://github.com/django/django/pull/15569">Original fix ↗</a></div>
+<p class="note" id="summary" aria-live="polite"></p><p class="note">Playback follows step counts. <a class="report-link" href="#coding">All coding results ↓</a></p></div>
+</section>
+<section class="split" id="winner">
+<div><div class="label">03 / Inside a winning submission</div><h2>Four draws, <span>one update</span></h2><p class="note">Round 281 · December 8, 2026. Follow one training file through the selection rules in effect that day.</p></div>
+<div class="lab"><div class="lab-row"><span>Round 281</span><span id="progress"></span></div>
+<div id="stages" role="group" aria-label="Submission stages"></div>
+<div id="story-text" aria-live="polite"><div class="readout" id="result"></div><p id="detail"></p></div>
+<div class="actions"><button class="btn" id="advance">Next stage →</button><a class="report-link" href="https://affine.io/public/rounds/r000281/batch.json">Winning file ↗</a></div>
+<p class="note"><a class="report-link" href="#protocol">How selection changed ↓</a> &nbsp; <a class="report-link" href="developers.html#live">Current rules ↗</a></p></div>
+</section>
+<section class="split" id="recipes">
+<div><div class="label">04 / Winning recipes</div>
+<h2>10 out of 10 winners <span>used a higher learning rate.</span></h2>
+<p class="note">In the December 9, 2026 sample, winning submissions used learning rates <strong>10× to 25× the default</strong>.</p>
+<p class="note">Compare any two files to see what else varied. These comparisons can’t isolate the effect of learning rate.</p></div>
+<div class="lab">
+<div class="lab-row"><span>Training settings</span><span>Dec 9, 2026</span></div>
+<div class="recipe-picks"><label>First file<select id="recipe-a"></select></label><label>Second file<select id="recipe-b"></select></label></div>
+<div id="recipe-stats"></div>
+<p class="note" id="contrast" aria-live="polite"></p>
+<div class="actions"><a class="report-link" id="file-a"></a><a class="report-link" id="file-b"></a></div>
+<p class="note">Learning rates use the default of 0.00001 as a baseline. For staged files we read settings from the training stage. Each file won in its own round.</p>
+</div></section>
+<section class="split" id="curriculum">
+<div><div class="label">05 / Evolving curriculum</div><h2>As the model improves, <span>the challenge changes.</span></h2>
+<p class="note">On December 9, contributors had supplied 6,540 of the 10,000 active problems through the Generator. The archive held 43,084 retired problems.</p></div>
+<div class="lab"><div class="lab-row"><span>Illustration</span><span>One problem</span></div>
+<div class="readout"><span id="solve-rate"></span> <small>solve rate</small></div>
+<svg id="landscape" viewBox="0 0 500 205" aria-hidden="true"></svg>
+<input type="range" id="ability" min="0" max="100" value="50" aria-label="Illustrative probability of solving this problem">
+<div class="lab-row"><span>0%</span><span>50%</span><span>100%</span></div>
+<p id="pool-state"></p>
+<div class="actions"><button class="btn" id="pool-play">Play</button><button class="report-link" id="peak">Find the peak</button></div>
+<p class="note">The curve shows how the December 9 rule ranked problems by p × (1 − p), where p is the solve rate. Ordinary rotation could replace up to 10% of the pool per round.</p>
+<div class="retention"><h3>Checking for forgetting</h3>
+<p class="note">The validator checked up to 300 problems the model had already mastered. Solving them added no points, but a significant decline could rule out a win.</p>
+<button class="report-link" id="anchor-toggle" aria-expanded="false" aria-controls="anchor-record">See the December 9 record</button>
+<div id="anchor-record" hidden><div class="readout">31 <small>of 508 checks failed</small></div>
+<div class="anchor-bar" aria-hidden="true"></div>
+<p class="note">Under those rules, a z-score below −1.645 on the retired problems disqualified the candidate, even if its main score improved.</p></div></div>
+</div></section>
+<section class="split" id="coding">
+<div><div class="label">Model report</div><h2>63 more issues resolved <span>in fewer steps</span></h2></div>
+<div>
+<figure>
+<div id="issues" aria-hidden="true"></div>
+<figcaption>
+<div class="legend"><span><b class="both"></b>Both models · 238</span><span><b class="new"></b>Round 289 only · 119</span><span><b class="lost"></b>Start only · 56</span><span><b class="neither"></b>Neither · 87</span></div>
+<p class="note" style="margin-top:16px">Each square is one SWE-bench Verified issue. The starting model resolved 294 of 500. The round 289 checkpoint resolved 357.</p>
+</figcaption>
+</figure>
+<p>The average fell from 77 to 50 steps per issue. The starting model hit the 250-step limit on 41 issues. Round 289 solved 28 of those and never hit the limit.</p>
+<p>The gain of 12.6 percentage points includes some regressions. The new checkpoint missed 56 issues the starting model had solved.</p>
+<table aria-label="Local coding evaluations, percentage of successful runs">
+<thead><tr><th scope="col">Test</th><th scope="col">Qwen3.5-9B</th><th scope="col">Start</th><th scope="col">Round 289</th></tr></thead>
+<tbody><tr><th scope="row">SWE-bench Verified</th><td>49.8%</td><td>58.8%</td><td>71.4%</td></tr><tr><th scope="row">Terminal-Bench 2.1</th><td>20.6%</td><td>21.7%</td><td>42.3%</td></tr></tbody>
+</table>
+<p class="note">Local runs with the December 10 checkpoint. We used mini-swe-agent 2.4.6 and the official SWE-bench harness for 500 issues. On Terminal-Bench, MiMo Code ran 89 tasks three times each. Successful runs rose from 58 to 113 out of 267.</p>
+<p class="note">These runs are separate from the <a class="report-link" href="https://affine.io/models/">December 2 benchmark suite</a>. Coding scores never selected winners. Contributors could include other kinds of training examples, so we cannot isolate the effect of math training alone.</p>
+</div>
+</section>
+<section class="split" id="protocol">
+<div><div class="label">Technical overview</div><h2>How an update <span>earns its place</span></h2></div>
+<div><ol class="flow">
+<li><h3>Submit examples</h3>Miners choose prompts, sample solutions and assign rewards. They can vary settings such as learning rate, adapter rank and how many times the trainer sees each example.</li>
+<li><h3>Train a candidate</h3>The validator follows a published recipe to train a small set of additional weights called an adapter. Each candidate starts from the shared model.</li>
+<li><h3>Compare on the same problems</h3>The candidate and the current model answer the same 2,000 math problems with matched random seeds. Each round has at most one winner.</li>
+<li><h3>Test again</h3>A lucky draw can flatter a winner. Under the December 9 rules, the update has to pass again on fresh problems before the validator merges it. Under those rules, the winning file became public and the next miners started from the improved model.</li>
+</ol>
+<p class="note" style="margin-top:20px">On December 11, a sequential test replaced the confirmation round. Batch files now stay private.</p>
+<div class="actions"><a class="btn" href="developers.html#live">Current rules</a><a class="btn light" href="developers.html#training">Training recipe</a></div></div>
+</section>
+<section class="split" id="record">
+<div><div class="label">Public record</div><h2>286 rounds <span>in 25 days</span></h2></div>
+<div><p>From November 14 to December 9, Affine tracked performance on six math benchmarks outside the selection process. The starting model, MiMo-V2.6-Distill-Qwen-9B, averaged 48.1%. By round 281, the average reached 80.2%, ahead of Qwen3.5-9B on all six tests.</p>
+<p class="note">The starting model and Qwen reference used different sampling settings from the Affine checkpoints. The December 9 record covers the last 200 rounds in detail. Across those rounds, 80 distinct registration keys won at least once and 37 qualified for payment.</p>
+<p class="note">Adapted from Affine’s December model report and draft technical report, <cite>A Competition over Training Data for an Open Reasoning Model</cite>.</p>
+<div class="actions"><a class="btn" href="index.html#benchmarks">Explore benchmarks</a><a class="btn light" href="https://affine.io/research/">Inspect the data ↗</a></div>
+</div></section>
+</main>
+<footer class="secondary"><div class="columns">
+<div><h3>Mining</h3><a href="developers.html#start">Quickstart</a><a href="developers.html#local">Local testing</a><a href="developers.html#live">Evaluation rules</a></div>
+<div><h3>Models</h3><button data-inference>Use the model</button><a href="research.html#coding">Coding results</a><a href="research.html#protocol">Training method</a></div>
+<div id="data"><h3>Public data</h3><a href="https://affine.io/public/evals.json">Evaluations ↗</a><a href="https://affine.io/public/evals/rollouts/index.json">Rollouts ↗</a><a href="https://affine.io/head.json">Current model ↗</a></div>
+<div><h3>Resources</h3><a href="https://github.com/AffineFoundation/affine">GitHub ↗</a><a href="https://affine.io/llms.txt">llms.txt ↗</a><a href="https://affine.io/mining.json">mining.json ↗</a></div>
+</div>
+<div class="bottom"><div><a href="mailto:hello@affine.io">Email Affine ↗</a><a href="https://t.me/share/url?url=https%3A%2F%2Faffine.io%2F">Share on Telegram</a><a href="https://discord.gg/bittensor" title="Bittensor community">Discord</a><a href="https://x.com/affine_io">X (Twitter)</a></div><span>© Affine 2026</span></div>
+</footer>
+<dialog id="inference" aria-labelledby="model-title"><form method="dialog"><button aria-label="Close">×</button></form>
+<h2 id="model-title">Run Affine locally</h2>
+<p>These steps use the latest checkpoint, which may differ from the December report. Hosted inference and API access are unavailable in this preview.</p>
+<div class="tabs" role="group" aria-label="Local setup steps"><button data-step="install" aria-pressed="true">1. Setup</button><button data-step="fetch" aria-pressed="false">2. Download</button><button data-step="run" aria-pressed="false">3. Run</button></div>
+<div id="install"><p>Use Linux with an NVIDIA GPU and Python 3.12. The comparison command checks your environment without starting training.</p>
+<pre id="install-command">git clone --branch v2 https://github.com/AffineFoundation/affine
+cd affine
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e './v2[gpu,envs,r2]' accelerate
+python -m sn120_v2.replicate compare --mining-json https://affine.io/mining.json --gpus 1</pre>
+<button class="btn" data-copy="install-command">Copy setup</button></div>
+<div id="fetch" hidden><p>From the same terminal, fetch and verify the model. Reserve tens of GB for weights and the full-precision master. Use a fresh work directory.</p>
+<pre id="fetch-command">python -m sn120_v2.replicate fetch --mining-json https://affine.io/mining.json --work ./work</pre>
+<button class="btn" data-copy="fetch-command">Copy download command</button></div>
+<div id="run" hidden><p>Run this Python example after the download. It uses the verified model in your work directory.</p>
+<pre id="run-command">from pathlib import Path
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+path, = [p.parent for p in Path("work/cache").glob("*/config.json")]
+tok = AutoTokenizer.from_pretrained(path)
+model = AutoModelForCausalLM.from_pretrained(
+    path, torch_dtype="bfloat16", device_map="auto"
+)
+chat = [{"role": "user", "content": "What is the sum of 1 to 100?"}]
+prompt = tok.apply_chat_template(chat, tokenize=False, add_generation_prompt=True)
+inputs = tok(prompt, return_tensors="pt", add_special_tokens=False).to(model.device)
+out = model.generate(**inputs, max_new_tokens=512)
+print(tok.decode(out[0, inputs.input_ids.shape[1]:], skip_special_tokens=True))</pre>
+<button class="btn" data-copy="run-command">Copy Python</button></div>
+<div class="actions"><a class="report-link" href="https://github.com/AffineFoundation/affine/blob/v2/v2/REPLICATE.md">Setup guide ↗</a><a class="report-link" href="https://affine.io/public/read_links.json">Weight links ↗</a></div></dialog>
+<script>
+const grid=document.querySelector('#issues')
+for(const [name,count] of Object.entries({both:238,new:119,lost:56,neither:87})){
+ for(let i=0;i<count;i++) grid.appendChild(document.createElement('b')).className=name
+}
+</script>
+<script src="demos.js"></script></body></html>

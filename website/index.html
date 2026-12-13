@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Affine — Open Recursive Intelligence</title>
+<meta name="description" content="Train an open model together on Bittensor. Explore Affine-I-9B, compare benchmarks and start mining on subnet 120.">
+<link rel="preload" href="roboto.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="base.css"><link rel="stylesheet" href="site.css?v=shared-layout"><script>
+function legacyMine(){if(location.hash==='#mine')location.replace('developers.html#start')}
+legacyMine()
+addEventListener('hashchange',legacyMine)
+</script></head>
+<body id="top">
+<header><a href="#top" aria-label="Affine home"><svg class="affine-mark" width="28" height="28" viewBox="0 0 28 28" fill="none" stroke="currentColor" aria-hidden="true">
+  <circle cx="14" cy="14" r="13" stroke-width="1.3"/>
+  <path d="M14 1 25.258 20.5H2.742Z" stroke-width="1.15" style="stroke-linejoin:bevel"/>
+  <path d="M8.5 20.5v-11h11v11" stroke-width="1.05" style="stroke-linejoin:miter;stroke-linecap:butt"/>
+  <circle cx="14" cy="15" r="5.45" stroke-width="1.05"/>
+</svg></a>
+<nav id="links" aria-label="Main navigation"><details><summary>Network <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></summary><div>
+<a href="#network">How Affine works</a><a href="dashboard.html#activity">Evaluations</a></div></details>
+<a href="#models">Models</a><a href="#live">Live</a><a href="#benchmarks">Benchmarks</a><a href="dashboard.html">Dashboard</a></nav>
+<a class="action" href="developers.html">Developers</a>
+<button class="toggle" aria-label="Menu" aria-controls="links" aria-expanded="false"><svg width="24" height="24" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path d="M4 5h16M4 12h16M4 19h16"/></svg></button></header>
+<script src="navigation.js"></script><script defer src="inference.js"></script>
+<main><section class="hero">
+<h1>Open Recursive Intelligence</h1>
+<p>Affine rewards anyone who improves our shared models.</p>
+<div class="actions"><a class="btn" href="developers.html#start">Start mining</a><button class="btn light" data-inference>Use models</button></div>
+<button id="construction" aria-label="Replay the Affine logo construction">
+<svg viewBox="-195 -125 390 250" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.08">
+<defs><g id="outlines">
+<path pathLength="1" d="M0 -100A100 100 0 1 1 0 100A100 100 0 1 1 0 -100Z"/>
+<path pathLength="1" d="M0 -100L86.60254 50H-86.60254Z"/>
+<path pathLength="1" d="M-40.19238 50V-30.38476H40.19238V50Z"/>
+<path pathLength="1" d="M0 50a40.19238 40.19238 0 1 1 0 -80.38476a40.19238 40.19238 0 1 1 0 80.38476Z"/>
+</g></defs><use href="#outlines" opacity=".105" stroke-width=".72"/><g id="tracing"><use href="#outlines"/></g>
+</svg></button></section>
+<script src="construction.js"></script>
+<section class="signal" aria-label="Selected benchmark results">
+<p>Our collaboratively trained model, Affine-I-9B, outscored Qwen3.5-9B on <a href="#comparison" id="showtests" class="report-link">26 of 36 benchmarks</a>.</p>
+<div class="ribbon" aria-hidden="true"></div>
+</section>
+<section class="story" id="network" aria-labelledby="why">
+<div class="pin">
+<div class="side"><div><h2 id="why">Hyper-competitive<br><span>agentic mega projects.</span></h2><p class="thesis">Our goal is to build models faster than any single lab can on its own by harnessing the world’s collective intelligence and aligning it through shared incentives.</p></div><div class="figures" aria-hidden="true"></div></div>
+<div class="chapters">
+<article><h3><button aria-controls="open">Open participation <i>[01]</i></button></h3>
+<div class="reveal" id="open"><div><p>Anyone, anywhere can help train Affine’s model without asking permission. The same scoring rules apply regardless of who submits an update.</p>
+<a class="btn" href="developers.html#start">Start mining</a></div></div>
+<div id="participation" class="diagram" role="img" aria-label="Illustration of training examples from around the world reaching one shared Affine model"></div></article>
+<article><h3><button aria-controls="collab">Collaboration <i>[02]</i></button></h3>
+<div class="reveal" id="collab"><div><p>Miners send their agents to explore different ways to train one model. When an update wins, Affine publishes its training settings. The entire swarm can build on one miner’s discovery.</p>
+<a class="btn" href="dashboard.html#evals">Explore evaluations</a></div></div><div class="diagram" data-diagram="swarm" role="img" aria-label="Independent agents test training settings. One winning configuration becomes public and informs the next round of experiments."></div></article>
+<article><h3><button aria-controls="search">Competition <i>[03]</i></button></h3>
+<div class="reveal" id="search"><div><p>Bitcoin miners race around the clock to find the next block. On Affine, they race to improve the shared model. Each win raises the bar for the next reward, pushing miners to find faster ways to train.</p>
+<a class="btn" href="developers.html#live">Read the evaluation rules</a></div></div><div class="diagram" data-diagram="race" role="img" aria-label="Miners submit competing updates from the same model. The winning update raises the bar and becomes the starting point for the next round."></div></article>
+<article><h3><button aria-controls="feedback">Incentives <i>[04]</i></button></h3>
+<div class="reveal" id="feedback"><div><p>Affine pays miners in digital currency for improving the shared model. Miners can use those rewards to buy more compute on Bittensor and test their next idea.</p>
+<a class="btn" href="dashboard.html#kings">See miner rewards</a></div></div><div class="diagram" data-diagram="cycle" role="img" aria-label="A winning update earns a miner reward. The miner can reinvest that reward in compute for the next round."></div></article>
+</div></div></section>
+<section class="feature" id="experiments">
+<h2>Many training algorithms.<br><span>One shared model.</span></h2>
+<div class="intro"><p>Miners can compete with any training technique — distillation, supervised fine-tuning, GRPO, or an entirely new approach — so innovations from anywhere can accelerate the shared model’s improvement, whichever technique wins.</p><a class="btn light" href="developers.html#training">Training guide</a></div>
+<div id="engine">
+<canvas data-art="engine" role="img" aria-label="An illustration of independent experiments converging into the Affine mark"></canvas>
+</div>
+<dl class="counts"><div><dt>Total contributions</dt><dd>411</dd></div><div><dt>Unique batches</dt><dd>374</dd></div><div><dt>Accepted updates</dt><dd>4</dd></div></dl>
+<details class="count-note"><summary>How we count contributions</summary>These figures cover 8–13 December 2026, through 14:10 UTC. Each miner’s batch counts once per model version, including interrupted attempts. We count unique batches by file hash and accepted updates by promotions in the same period. <a class="report-link" href="https://affine.io/public/evals.json">Evaluations ↗</a> · <a class="report-link" href="https://affine.io/mining.json">Promotions ↗</a></details>
+</section>
+<section id="models" class="feature">
+<h2>Affine-I-9B<span> / At the 9B frontier.</span></h2>
+<div class="intro"><p>Miners around the world trained Affine-I-9B together. It beat the leading 9-billion-parameter model, Qwen3.5-9B, on <a class="report-link" href="#comparison">26 of 36 benchmarks</a>, including a 22.1-point lead on SWE-bench Verified.</p>
+<div class="model-actions"><button data-inference class="btn">Use the model</button>
+<a class="btn light" href="#live">Watch it learn →</a></div></div>
+<figure class="showcase"><canvas data-art="model" aria-label="Individual layers of the Affine symbol aligning into one model"></canvas>
+<figcaption>Affine-I-9B</figcaption><span class="label">[ 9B ]</span></figure>
+<div class="passport"><div><h3>Model passport</h3><p>December 2026</p></div>
+<dl><div><dt>Parameters</dt><dd>9 billion</dd></div><div><dt>Starting model</dt><dd>MiMo-V2.6-Distill-Qwen-9B</dd></div><div><dt>Training</dt><dd>Reinforcement learning with low-rank adapters</dd></div><div><dt>Selection</dt><dd>Mathematics</dd></div><div><dt>Evaluation</dt><dd>Math, coding and reasoning</dd></div><div><dt>Access</dt><dd><a class="report-link" href="https://affine.io/public/read_links.json">Latest weights ↗</a> · <a class="report-link" href="#comparison">Benchmark results</a></dd></div></dl></div>
+</section>
+<section class="feature" id="live"><h2>Live <span>/ Current training run</span></h2>
+<div class="intro"><p>Affine improves over time as miners compete to outperform the current model. Each winning submission becomes the model that miners compete to beat next.</p><a class="btn light" href="#comparison">Compare benchmarks ↓</a></div>
+<div class="chart" id="history">
+<div class="key"><div><b id="current"></b>Affine</div><div><b id="baseline"></b>Qwen3.5-9B</div><div><b id="initial"></b>Starting model</div></div>
+<div id="plot"></div><div id="readout" class="label" aria-live="polite"></div>
+</div>
+<small class="source"><span id="training-state">Snapshot · 12 Dec 2026</span> · <a href="https://affine.io/">Training results ↗</a></small>
+<div id="evaluations">
+<h3>Live evaluations</h3>
+<div class="intro"><p>Miners test updates against the reigning model, known as the king. Each line shows how long one evaluation takes. The top row tracks who holds the crown.</p><a class="btn light" href="dashboard.html#evals">Explore evaluations →</a></div>
+<div class="chart">
+<div class="activity-head"><div id="activity-count"></div><div class="tabs" role="group" aria-label="Evaluation time window"><button data-hours="6">6h</button><button data-hours="24">24h</button><button data-hours="72">72h</button></div></div>
+<div id="durations"></div>
+<div class="activity-key"><span>Running</span><span>Finished</span><span>Won</span></div>
+<output id="duration-detail"></output>
+</div>
+</div></section>
+<section class="feature" id="benchmarks"><div id="comparison"><div id="starting-model"><h2>Benchmarks<span> / Affine</span></h2></div>
+<div class="intro"><p id="description"></p></div>
+<div id="tests">
+<div class="test-controls"><label>Compare with <select id="compare"><option value="tests">Qwen3.5-9B</option><option value="start">Starting model</option></select></label><button class="btn light" id="flip" aria-pressed="false">Flip horizontally ↔</button></div>
+<div class="forest-key"><span>Difference in points · 95% interval</span><span id="direction"></span></div>
+<div id="results"></div>
+<div class="forest-key"><span>Solid dots show intervals above zero. Faded dots show other leads. Grey dots show losses.</span></div>
+</div>
+<small class="source">2 Dec 2026 · <a href="https://affine.io/models/">Benchmark report ↗</a></small></div>
+</section>
+
+</main>
+<footer id="community">
+<div class="columns">
+<div><h3>Mining</h3><a href="developers.html#start">Quickstart</a><a href="developers.html#local">Local testing</a><a href="developers.html#live">Evaluation rules</a></div>
+<div><h3>Models</h3><button data-inference>Use the model</button><a href="#comparison">Benchmark results</a><a href="developers.html#training">Training method</a></div>
+<div id="data"><h3>Public data</h3><a href="https://affine.io/public/evals.json">Evaluations ↗</a><a href="https://affine.io/public/evals/rollouts/index.json">Rollouts ↗</a><a href="https://affine.io/head.json">Current model ↗</a></div>
+<div><h3>Resources</h3><a href="https://github.com/AffineFoundation/affine">GitHub ↗</a><a href="https://affine.io/llms.txt">llms.txt ↗</a><a href="https://affine.io/mining.json">mining.json ↗</a></div>
+</div>
+<div class="bottom"><div><a href="mailto:hello@affine.io">Email Affine ↗</a><a href="https://t.me/share/url?url=https%3A%2F%2Faffine.io%2F">Share on Telegram</a><a href="https://discord.gg/bittensor" title="Bittensor community">Discord</a><a href="https://x.com/affine_io">X (Twitter)</a></div><span>© Affine 2026</span></div>
+</footer>
+<dialog id="inference" aria-labelledby="model-title">
+<form method="dialog"><button aria-label="Close">×</button></form>
+<h2 id="model-title">Use Affine-I-9B</h2>
+<p id="guest-state" role="status">Requesting a guest key…</p>
+<div class="credential"><label for="guest-secret">Guest API key</label>
+<div><input id="guest-secret" readonly type="password" autocomplete="off" spellcheck="false"><button id="reveal-key">Show</button><button id="copy-key">Copy</button></div></div>
+<div class="credential"><span>API base URL</span>
+<div><code id="guest-url"></code><button data-copy="guest-url">Copy</button></div></div>
+<div id="clients" class="tabs" role="group" aria-label="Client setup"><button>Claude Code</button><button>Codex</button><button>Cursor</button><button>curl</button></div>
+<p id="client-note"></p>
+<pre id="guest-code"></pre>
+<div class="actions"><button class="btn" id="copy-client" data-copy="guest-code">Copy code</button><a class="report-link" href="https://github.com/AffineFoundation/affine/blob/v2/v2/REPLICATE.md">Run locally ↗</a></div>
+</dialog>
+<script src="participation.js"></script><script src="chapters.js"></script><script src="scores.js"></script><script src="activity-snapshot.js"></script><script src="activity.js"></script><script src="site.js?v=live"></script><script src="art.js?v=relay-size"></script></body></html>

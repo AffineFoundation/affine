@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Network dashboard — Affine</title>
+<meta name="description" content="Follow evaluations, compare submissions and inspect reward weights on Affine, Bittensor subnet 120.">
+<link rel="stylesheet" href="base.css"><link rel="stylesheet" href="site.css"><link rel="stylesheet" href="research.css"><link rel="stylesheet" href="dashboard.css">
+</head>
+<body id="top" class="report dash">
+<header><a href="index.html#top" aria-label="Affine home"><svg class="affine-mark" width="28" height="28" viewBox="0 0 28 28" fill="none" stroke="currentColor" aria-hidden="true">
+  <circle cx="14" cy="14" r="13" stroke-width="1.3"/>
+  <path d="M14 1 25.258 20.5H2.742Z" stroke-width="1.15" style="stroke-linejoin:bevel"/>
+  <path d="M8.5 20.5v-11h11v11" stroke-width="1.05" style="stroke-linejoin:miter;stroke-linecap:butt"/>
+  <circle cx="14" cy="15" r="5.45" stroke-width="1.05"/>
+</svg></a>
+<nav id="links" aria-label="Main navigation"><details><summary>Network <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></summary><div>
+<a href="index.html#network">How Affine works</a><a href="dashboard.html#activity">Evaluations</a></div></details>
+<a href="index.html#models">Models</a><a href="index.html#live">Live</a><a href="index.html#benchmarks">Benchmarks</a><a href="dashboard.html">Dashboard</a></nav>
+<a class="action" href="developers.html">Developers</a>
+<button class="toggle" aria-label="Menu" aria-controls="links" aria-expanded="false"><svg width="24" height="24" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path d="M4 5h16M4 12h16M4 19h16"/></svg></button></header>
+<script src="navigation.js"></script><script defer src="inference.js"></script>
+<main id="desk">
+<div class="mast"><div><div class="eyebrow">Affine &nbsp; / &nbsp; Subnet 120 &nbsp; / &nbsp; <span id="stamp"></span></div><h1>Network activity</h1></div>
+<div class="tools"><button data-op="search" aria-label="Search dashboard">Search &nbsp; ⌘ K</button><button data-op="sync" title="Refresh data" aria-label="Refresh data">↻</button><button data-op="theme" aria-label="Switch theme">◐</button><button data-op="help" aria-label="Keyboard shortcuts">?</button></div></div>
+<div id="sections" role="navigation" aria-label="Dashboard sections"></div>
+<div id="pulse"></div><div class="tape"><button data-op="tape" data-v="-1" aria-label="Previous network items">‹</button><div id="ticker" tabindex="0" role="region" aria-label="Network highlights"></div><button data-op="tape" data-v="1" aria-label="Next network items">›</button></div>
+<div id="view"></div><div id="provenance"></div>
+</main>
+<footer class="secondary"><div class="columns">
+<div><h3>Mining</h3><a href="developers.html#start">Quickstart</a><a href="developers.html#local">Local testing</a><a href="developers.html#live">Evaluation rules</a></div>
+<div><h3>Models</h3><button data-inference>Use the model</button><a href="index.html#comparison">Benchmark results</a><a href="developers.html#training">Training method</a></div>
+<div id="data"><h3>Public data</h3><a href="https://affine.io/public/evals.json">Evaluations ↗</a><a href="https://affine.io/public/evals/rollouts/index.json">Rollouts ↗</a><a href="https://affine.io/head.json">Current model ↗</a></div>
+<div><h3>Resources</h3><a href="https://github.com/AffineFoundation/affine">GitHub ↗</a><a href="https://affine.io/llms.txt">llms.txt ↗</a><a href="https://affine.io/mining.json">mining.json ↗</a></div>
+</div>
+<div class="bottom"><div><a href="mailto:hello@affine.io">Email Affine ↗</a><a href="https://t.me/share/url?url=https%3A%2F%2Faffine.io%2F">Share on Telegram</a><a href="https://discord.gg/bittensor" title="Bittensor community">Discord</a><a href="https://x.com/affine_io">X (Twitter)</a></div><span>© Affine 2026</span></div>
+</footer>
+<dialog id="inference" aria-labelledby="model-title">
+<form method="dialog"><button aria-label="Close">×</button></form>
+<h2 id="model-title">Use Affine-I-9B</h2>
+<p id="guest-state" role="status">Requesting a guest key…</p>
+<div class="credential"><label for="guest-secret">Guest API key</label>
+<div><input id="guest-secret" readonly type="password" autocomplete="off" spellcheck="false"><button id="reveal-key">Show</button><button id="copy-key">Copy</button></div></div>
+<div class="credential"><span>API base URL</span>
+<div><code id="guest-url"></code><button data-copy="guest-url">Copy</button></div></div>
+<div id="clients" class="tabs" role="group" aria-label="Client setup"><button>Claude Code</button><button>Codex</button><button>Cursor</button><button>curl</button></div>
+<p id="client-note"></p>
+<pre id="guest-code"></pre>
+<div class="actions"><button class="btn" id="copy-client" data-copy="guest-code">Copy code</button><a class="report-link" href="https://github.com/AffineFoundation/affine/blob/v2/v2/REPLICATE.md">Run locally ↗</a></div>
+</dialog>
+<dialog id="drawer" aria-labelledby="dtitle"></dialog>
+<div id="hint" hidden></div>
+<script src="terminal-data.js"></script><script src="dashboard.js"></script>
+</body></html>

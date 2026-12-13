@@ -1,0 +1,53 @@
+from playwright.sync_api import sync_playwright
+with sync_playwright() as p:
+ b=p.chromium.launch(channel='chrome')
+ page=b.new_page(viewport={'width':1280,'height':960})
+ page.set_default_timeout(5000)
+ errors=[]
+ page.on('pageerror',lambda e:errors.append(e.stack[:350]))
+ page.goto('http://127.0.0.1:52820/dashboard.html')
+ page.wait_for_selector('#stamp:has-text("Fetched")',timeout=90000)
+ def click(sel):page.locator(sel).first.click()
+ def op(key):click('[data-op="'+key+'"]')
+ def tab(key):click('#sections a[href="#'+key+'"]')
+ try:
+  page.screenshot(path='review/terminal/preview.png')
+  op('collapse');op('collapse');op('maximize');page.keyboard.press('Escape')
+  tab('evals')
+  click('tr[data-op=inspect]')
+  print(page.locator('#dtitle').inner_text())
+  click('#drawer [data-op=compare]')
+  page.locator('tr[data-op=inspect]').nth(1).click()
+  print(page.locator('#dtitle').inner_text())
+  page.keyboard.press('Escape')
+  tab('benchmarks');op('metric');op('benchrow');op('close')
+  page.keyboard.press('/');page.fill('#lookup','225');page.keyboard.press('Enter');page.wait_for_url('**#miner/225')
+  tab('rollouts')
+  feeds=[]
+  page.on('response',lambda r:feeds.append(r) if '/trace?' in r.url else None)
+  page.select_option('select[data-field=seat]',index=1)
+  op('trace')
+  page.wait_for_selector('#trace summary',timeout=90000)
+  a,b=[r.json() for r in feeds]
+  assert len(a)==40 and b
+  pairs=sum(any(all(x[k]==y[k] for k in ('task_pos','sample_index','task_id','prompt')) for y in b) for x in a)
+  assert f'{pairs} verified pairs' in page.locator('#count').inner_text()
+  if not pairs:assert 'draws differ' in page.locator('#count').inner_text()
+  print(page.locator('#count').inner_text())
+  page.fill('#taskfilter',a[0]['task_id'])
+  assert page.locator('#samples article').count()==1
+  page.locator('#trace').scroll_into_view_if_needed()
+  page.screenshot(path='review/terminal/current-rollout.png')
+  click('[data-op=trace][data-v="40"]')
+  page.wait_for_selector('#samples article')
+  print(page.locator('#count').inner_text())
+  page.fill('#pos',str(a[0]['task_pos']))
+  op('trace')
+  page.wait_for_selector('#samples article')
+  print(page.locator('#count').inner_text())
+  samples=feeds[-2].json()
+  assert len(samples)>0 and all(row['task_pos']==a[0]['task_pos'] for row in samples)
+  assert page.locator('#samples article').count()==len(samples)
+  assert not errors,errors
+  print('done')
+ finally:print(errors)

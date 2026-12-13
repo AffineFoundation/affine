@@ -1,0 +1,33 @@
+.guide main{display:grid;grid-template-columns:212px minmax(0,1fr);gap:48px 72px;align-items:start}
+.guide aside{display:flex;flex-direction:column;position:sticky;top:96px;max-height:calc(100dvh - 112px);overflow:auto;gap:2px}
+.guide aside .label{margin-bottom:20px}
+.guide aside a{font-size:14px;line-height:20px;padding:6px 0;color:var(--caption)}
+.guide aside a:hover,.guide aside a[aria-current]{color:var(--ink);font-weight:500}
+.reader{overflow-wrap:anywhere;min-width:0;max-width:736px}
+.reader select{display:none}
+.reader .notice{font-size:14px;line-height:21px;color:var(--on-wash);background:var(--wash);padding:16px;margin-top:0}
+.reader a:not(.btn){text-decoration:underline;text-underline-offset:3px}
+.reader section{margin-top:52px;padding-top:24px;border-top:1px solid var(--line)}
+.reader h2{margin:0 0 24px;font-size:32px;line-height:38px;letter-spacing:-1.5px;max-width:none}
+.reader h3{margin:40px 0 16px;font-size:22px;line-height:28px;letter-spacing:-.65px}
+.reader p,.reader li{line-height:1.65}
+.reader li+li{margin-top:10px}
+.reader ul,.reader ol{padding-left:24px}
+.reader code{font:400 13px/1.6 Mono,monospace;background:#0000000a;padding:1px 3px}
+.reader pre,.scrollbox{overflow:auto;background:var(--wash);margin:20px 0;padding:16px}
+.reader pre code{background:transparent;padding:0}
+.reader table{margin:0;width:100%;font-size:14px;line-height:20px;overflow-wrap:normal}
+.reader th,.reader td{padding:10px 14px 10px 0;text-align:left;vertical-align:top;min-width:108px;color:var(--ink);white-space:normal}
+.reader th{font-weight:500}
+.reader td:last-child{font-weight:400}
+.reader .back{display:inline-block;font-size:14px;margin-top:24px;color:var(--caption)}
+@media(max-width:900px){
+ .guide main{display:block}
+ .guide aside{display:none}
+ .reader{margin:0}
+ .reader select{display:block;position:sticky;top:64px;width:100%;padding:12px 0;margin:28px 0 0;background:var(--paper);font:var(--body);border:none;border-bottom:1px solid var(--line);color:var(--ink)}
+ .reader section,.reader section :is(a,[tabindex]){scroll-margin-top:40px}
+}
+
+.guide-head{grid-column:1/-1}
+@media(max-width:900px){.reader .notice{margin-top:16px}.reader{max-width:100%}}

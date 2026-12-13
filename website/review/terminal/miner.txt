@@ -1,0 +1,110 @@
+MINER
+1,000 neurons · 1 live seats
+
+Subnet 120 miner directory, live GPU occupancy, and per-UID intelligence dossier lookup. Search any UID or hotkey.
+
+METAGRAPH & ACTIVE UIDS
+1,000
+167 with evals / live runs
+PAID KING SLOT (1/10)
+11.34 τ/d
+$1,684.04 / day per slot
+LIVE GPU SEATS
+1 running
+0 confirm · 1 seq · 0 gate
+SLOT REGISTRATION
+0.308 τ
+5,000 blk (~16.7h)
+EVAL FEE (SN51)
+30 γ / eval
+30 ledger accts · 584 γ bal
+DIR
+MINER DIRECTORY & DOSSIER LOOKUP
+167 shown
+Open dossier
+ACTIVE 167
+IN-FLIGHT 1
+KINGS 10
+ALL 1000
+Best z
+Recent
+Emission
+UID
+UID	HOTKEY	STATUS	BEST Z	W / N	LAST EVAL	EMISSION	IMMUNITY
+800	5GLuuZe7…	SCORED	5.22	2 / 3	seq · 14h ago	0	passed
+118	5EkQvH44…	SCORED	5.21	3 / 3	confirm · 2d ago	0	passed
+180	5GF7p4si…	KING #3	5.19	2 / 3	confirm · 2d ago	13.32 α	passed
+375	5E1diTPV…	SCORED	4.80	1 / 3	seq · 11h ago	0	passed
+53	5HauT4JT…	SCORED	4.63	2 / 4	seq · 5h ago	0.00 α	passed
+140	5C4hrfxm…	SCORED	4.44	2 / 7	seq · 4h ago	0	passed
+157	5C4hrg3H…	SCORED	4.25	2 / 6	seq · 6h ago	0	passed
+215	5HEZp22A…	SCORED	4.24	4 / 4	confirm · 2d ago	0.09 α	passed
+17	5CGZSpqW…	SCORED	3.95	1 / 2	seq · 21h ago	0	passed
+107	5FfmM6AL…	SCORED	3.87	3 / 4	seq · 6h ago	0	passed
+23	5ETCJ5Z8…	SCORED	3.77	1 / 3	seq · 5h ago	0.03 α	passed
+271	5FxrffNt…	KING #2	3.44	2 / 3	confirm · 2d ago	13.29 α	passed
+799	5GbQvCMc…	KING #4	3.27	4 / 4	confirm · 3d ago	13.32 α	passed
+464	5GRGTqJt…	SCORED	3.25	2 / 4	seq · 5h ago	0	passed
+187	5Ey1PGhs…	SCORED	3.11	3 / 4	seq · 6h ago	0	passed
+267	5GF31536…	KING #9	3.08	2 / 2	confirm · 4d ago	13.28 α	passed
+482	5Ckzfkth…	SCORED	3.06	2 / 3	confirm · 17h ago	0.09 α	passed
+238	5EDshqKs…	KING #6	2.87	3 / 5	seq · 11h ago	13.29 α	passed
+225	5DokxSjC…	KING #1	2.82	2 / 3	confirm · 18h ago	13.29 α	passed
+324	5ELVNWQP…	SCORED	2.81	1 / 3	seq · 5h ago	0.06 α	passed
+452	5Db5kX5Q…	SCORED	2.70	1 / 2	confirm · 4d ago	0	passed
+41	5DALvvvU…	SCORED	2.66	1 / 4	seq · 5h ago	0.06 α	passed
+98	5EBvZ1i6…	SCORED	2.45	2 / 2	gate · 2d ago	0.03 α	passed
+767	5CFQPCoB…	SCORED	2.39	1 / 2	gate · 2d ago	0.03 α	passed
+544	5GuqMne7…	KING #10	2.36	2 / 2	confirm · 4d ago	13.30 α	passed
+530	5CTBsZJ6…	KING #8	2.15	2 / 3	seq · 7h ago	13.35 α	passed
+269	5C4hrjEw…	SCORED	2.12	1 / 4	seq · 5h ago	0.03 α	passed
+704	5C4hrhse…	SCORED	2.11	2 / 3	confirm · 3d ago	0	passed
+392	5EfiEFbX…	SCORED	2.04	2 / 2	confirm · 4d ago	0	passed
+534	5D7wovw6…	SCORED	2.01	2 / 3	seq · 5h ago	0	passed
+869	5GFXZHLX…	SCORED	1.98	1 / 5	seq · 4h ago	0.03 α	passed
+401	5FdkTWXs…	SCORED	1.93	1 / 3	seq · 5h ago	0	passed
+331	5Gifdwpu…	KING #5	1.87	2 / 3	gate · 2d ago	13.30 α	passed
+195	5EeLYTB8…	SCORED	1.77	2 / 3	confirm · 2d ago	0.00 α	passed
+852	5EHLk8oB…	SCORED	1.77	2 / 3	seq · 8h ago	0	passed
+26	5C4hrhDG…	SCORED	1.62	2 / 4	seq · 5h ago	0.06 α	passed
+311	5Cb9MpBB…	SCORED	1.61	2 / 2	gate · 2d ago	0.00 α	passed
+61	5HRkyvkS…	SCORED	1.58	1 / 3	seq · 7h ago	0.00 α	passed
+944	5Cdqovkr…	KING #7	1.56	2 / 2	confirm · 4d ago	13.29 α	passed
+35	5FwsSVwT…	SCORED	1.51	2 / 2	confirm · 4d ago	0.06 α	passed
+906	5H3jFVoh…	SCORED	1.50	0 / 1	gate · 2d ago	0.06 α	passed
+90	5GmfdVs6…	SCORED	1.47	0 / 2	seq · 5h ago	0	passed
+345	5GKRtYcJ…	SCORED	1.44	0 / 1	gate · 4d ago	0.13 α	passed
+438	5H5FMEf1…	SCORED	1.39	0 / 1	gate · 4d ago	0	passed
+540	5CitYNDP…	SCORED	1.39	0 / 1	gate · 4d ago	0	passed
+52	5Ev2AJRc…	SCORED	1.35	0 / 1	gate · 4d ago	0	passed
+969	5ERxmRMz…	SCORED	1.28	0 / 1	gate · 2d ago	0.06 α	passed
+10	5DV7F7qJ…	SCORED	1.26	0 / 2	seq · 8h ago	0	passed
+914	5C4hrjGS…	SCORED	1.23	0 / 3	seq · 5h ago	0.03 α	passed
+937	5G72Gbx4…	SCORED	1.21	0 / 1	gate · 2d ago	0.03 α	passed
+
+Showing 50 of 167 miners. Load 100 more
+
+GPU
+LIVE IN-FLIGHT SEATS
+1 active
+
+Every miner seat currently executing on a validator GPU. Click any UID for its full dossier.
+
+UID	PHASE	HEAD	ELAPSED
+858	SEQ	1036878d	1h 46m
+ECO
+SLOT ECONOMICS
+11.34 τ/d
+
+Published payout share and entry costs from live subnet feeds.
+
+PAYOUT PER KING
+11.34 τ/d
+WINDOW SPLIT
+10 kings · 10% each
+REG BURN COST
+0.308 τ
+EVAL FEE (SN51)
+30 γ
+
+Registration burn equals ~0.7h of a single paid king slot's emission.

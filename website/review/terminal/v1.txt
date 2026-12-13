@@ -1,0 +1,16 @@
+V1 ARCHIVE
+2026-11-14 00:55 UTC
+
+Kings at the v1 cutover. This historical record does not change, and it is not the live rule.
+
+UID	EPOCH	Z	SHARE
+920	1211	1.102	10%
+918	1174	1.354	10%
+852	1170	2.034	10%
+822	1169	2.029	10%
+909	1167	2.078	10%
+851	1166	4.528	10%
+821	1165	4.271	10%
+942	1162	3.267	10%
+956	1122	2.413	10%
+955	1121	3.240	10%
