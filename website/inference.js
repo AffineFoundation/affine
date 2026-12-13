@@ -4,16 +4,13 @@
  const clients=[...$('clients').children]
  const root=location.protocol==='file:'?'http://127.0.0.1:52820':location.origin
  const base=root+'/v1',model='Affine-I-9B'
- const prompt="printf 'Paste API key: '; read -rs AFFINE_API_KEY; echo"
- const samples=[
-  `${prompt}
-ANTHROPIC_BASE_URL="${root}" \\
-ANTHROPIC_AUTH_TOKEN="$AFFINE_API_KEY" \\
+ const samples=key=>[
+  `ANTHROPIC_BASE_URL="${root}" \\
+ANTHROPIC_AUTH_TOKEN="${key}" \\
 ANTHROPIC_SMALL_FAST_MODEL=${model} \\
+CLAUDE_CODE_MAX_CONTEXT_TOKENS=131072 \\
 claude --model ${model}`,
-  `${prompt}
-export AFFINE_API_KEY
-codex -m ${model} -c 'model_provider="affine"' \\
+  `AFFINE_API_KEY="${key}" codex -m ${model} -c model_context_window=131072 -c 'model_provider="affine"' \\
   -c 'model_providers.affine.name="Affine"' \\
   -c 'model_providers.affine.base_url="${base}"' \\
   -c 'model_providers.affine.env_key="AFFINE_API_KEY"' \\
@@ -22,28 +19,61 @@ codex -m ${model} -c 'model_provider="affine"' \\
 OpenAI API Key        Paste your API key
 Override Base URL     ${base}
 Add custom model      ${model}`,
-  `${prompt}
-curl ${base}/chat/completions \\
-  -H "Authorization: Bearer $AFFINE_API_KEY" \\
+  `curl ${base}/chat/completions \\
+  -H "Authorization: Bearer ${key}" \\
   -H "Content-Type: application/json" \\
-  -d '{"model":"${model}","messages":[{"role":"user","content":"What is a gradient?"}]}'`
+  -d '{"model":"${model}","messages":[{"role":"user","content":"What is a gradient?"}]}'`,
+  `# pip install openai
+from openai import OpenAI
+client = OpenAI(base_url="${base}", api_key="${key}")
+r = client.chat.completions.create(model="Affine-I-9B", messages=[{"role": "user", "content": "What is a gradient?"}])
+print(r.choices[0].message.content)`
  ]
+ function snippet(revealed){
+  const key=revealed?(secret.value||'<API key>'):'af-••••••••'
+  return samples(key)[selected]
+ }
+ function render(){$('guest-code').textContent=snippet(secret.type==='text')}
  $('guest-url').textContent=base
  function select(i){
+  selected=i
   clients.forEach((b,k)=>b.setAttribute('aria-pressed',String(k===i)))
-  $('guest-code').textContent=samples[i]
+  render()
   const copy=$('copy-client')
   copy.title=i===2?'Copy settings':'Copy code'
   copy.textContent=''
   delete copy.dataset.selected
  }
+ const copy=$('copy-client')
+ let copyTimer,selected=0
+ copy.onclick=copySnippet
+ async function copySnippet(){
+  const el=$('guest-code'),masked=el.textContent
+  try{
+   await navigator.clipboard.writeText(snippet(true))
+   delete copy.dataset.selected
+   copy.textContent='Copied'
+  }catch{
+   el.textContent=snippet(true)
+   const range=document.createRange()
+   range.selectNodeContents(el)
+   const selection=window.getSelection()
+   selection.removeAllRanges();selection.addRange(range)
+   el.textContent=masked
+   copy.dataset.selected=''
+   copy.textContent='Selected for copying'
+  }
+  clearTimeout(copyTimer)
+  copyTimer=setTimeout(()=>{delete copy.dataset.selected;copy.textContent=''},2300)
+ }
  clients.forEach((b,i)=>b.onclick=()=>select(i))
- select(0)
  function reveal(show){
   secret.type=show?'text':'password'
   $('reveal-key').textContent=show?'Hide':'Show'
+  render()
  }
  $('reveal-key').onclick=()=>reveal(secret.type==='password')
+ select(0)
  $('copy-key').onclick=async()=>{
   try{
    await navigator.clipboard.writeText(secret.value)
@@ -61,6 +91,7 @@ curl ${base}/chat/completions \\
   expires=data.expires*1000
   $('copy-key').disabled=$('reveal-key').disabled=false
   state.textContent=''
+  render()
   if(data.limits&&note)note.textContent='Free, unlimited credits while in beta. Fair use: '+data.limits.requests_per_minute+' requests and '+Math.round(data.limits.tokens_per_minute/1000)+'k tokens per minute, '+data.limits.concurrent_requests+' at once.'
   clearTimeout(timer)
   // setTimeout fires immediately above 2^31 ms
@@ -71,6 +102,7 @@ curl ${base}/chat/completions \\
   pending=true
   reveal(false)
   secret.value=''
+  render()
   $('copy-key').disabled=$('reveal-key').disabled=true
   state.textContent='Requesting API key…'
   try{
