@@ -84,7 +84,7 @@
    const opacity=focus||won?1:live ? .65 : .35
    const path=[x(r.a)+','+y(0),...r.points.map(([n,v])=>at(r,n)+','+y(v))]
    svg+=`<g stroke="${color}" opacity="${opacity}" clip-path="url(#score-window)">
-   <polyline fill="none" stroke-width="${focus||won?2:1.3}" points="${path.join(' ')}"/>
+   <polyline fill="none" stroke="${color}" stroke-linejoin="round" stroke-width="${won?2.5:focus?2:1.3}" points="${path.join(' ')}"/>
    <circle cx="${at(r,last[0])}" cy="${y(last[1])}" r="${focus||won?4:2.5}" fill="${color}"/></g>`
   }
   scoresBox.innerHTML=`<svg width="100%" height="${h}" role="img" aria-label="Progress toward Crown or Drop in UTC">${svg}<circle r="5" fill="#161616" stroke="white" stroke-width="2" visibility="hidden"/></svg>`

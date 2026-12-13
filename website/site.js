@@ -1,12 +1,38 @@
 (()=>{
 const q=s=>document.querySelector(s),all=s=>[...document.querySelectorAll(s)]
-const film=q('#demos')
-q('#watch-demos').onclick=()=>{
- film.scrollIntoView({block:'center',behavior:reduce.matches?'instant':'smooth'})
- film.focus({preventScroll:true})
- film.play().catch(()=>{}) // Native controls remain available if playback is blocked.
-}
 const mobile=matchMedia('(max-width:1023px),(max-height:630px)'),reduce=matchMedia('(prefers-reduced-motion: reduce)')
+// The three recordings share one clock. Keep the typography in the page.
+const film=q('#demos video')
+const scenes=[
+ [0,'Calculator','42','Didn’t open','No result'],
+ [147,'Tetris','Playable','Didn’t open','Playable'],
+ [281,'Snake','Playable','Didn’t open','Frozen'],
+ [416,'Gameplay','Playable','No ground','No files']
+]
+let scene=0,visible=false
+function updateDemo(){
+ const next=scenes.findLastIndex(([frame])=>frame<=Math.round(film.currentTime*30))
+ if(next===scene)return
+ scene=next
+ const game=scene===3
+ const title=q('#demos h3')
+ title.firstChild.nodeValue=game?'Build a platformer ':'Build an operating system '
+ title.querySelector('span').textContent=game?'/ 45 min':'/ 30 min'
+ q('#demos .label').textContent=scenes[scene][1]
+ all('#demos .results span').forEach((el,i)=>el.textContent=scenes[scene][i+2])
+}
+film.addEventListener('timeupdate',updateDemo)
+function animateDemo(){
+ if(visible&&!reduce.matches){
+  film.muted=true
+  film.play().catch(()=>{}) // The static comparison remains visible if autoplay is blocked.
+ }else film.pause()
+}
+new IntersectionObserver(([entry])=>{
+ visible=entry.isIntersecting
+ animateDemo()
+}).observe(film)
+reduce.addEventListener('change',animateDemo)
 const story=q('#network'),panels=all('article')
 const chapterButtons=panels.map(p=>p.querySelector('h3 button'))
 const pictures=panels.map((section,i)=>{
@@ -79,79 +105,6 @@ for(let j=0;j<2;j++)for(const [name,value] of ribbon){
  item.append(delta)
  samples.append(item)
 }
-q('#current').textContent=fmt(scores.k);q('#baseline').textContent=fmt(scores.r);q('#initial').textContent=fmt(scores.g)
-const plot=q('#plot')
-function graph(){
- const W=plot.clientWidth,H=plot.clientHeight
- if(!W)return
- const prior=plot.querySelector('input')
- const selected=prior&&prior.value!==prior.max?Math.min(+prior.value,scores.x1):scores.x1
- const focused=prior&&document.activeElement===prior
- const x=v=>34+v/scores.x1*(W-50),y=v=>12+(85-v)/45*(H-50)
- let html=''
- for(let n=40;n<85;n+=10){
-  html+='<text x="0" y="'+(y(n)+4)+'">'+n+'</text><path stroke="#ddd" d="M34 '+y(n)+'H'+(W-16)+'"/>'
- }
- for(const n of [0,100,200,scores.x1]){
-  html+='<text text-anchor="middle" x="'+x(n)+'" y="'+(H-10)+'">'+n+'</text>'
- }
- let d='M'+x(0)+' '+y(scores.g)
- for(const [id,value] of scores.s)d+='H'+x(id)+'V'+y(value)
- d+='H'+x(scores.x1)
- plot.innerHTML='<svg aria-hidden="true" viewBox="0 0 '+W+' '+H+'">'+html+
- '<path d="M34 '+y(scores.r)+'H'+(W-16)+'" stroke="#858585" stroke-dasharray="4 4"/>'+
- '<path d="'+d+'" stroke="#171717" stroke-width="1.7"/>'+
- '<g transform="translate('+x(scores.x1)+' '+y(scores.s.at(-1)[1])+')"><circle class="beacon" r="4" fill="#171717"/><circle r="4" fill="#171717"/></g><g id="marker"><path stroke="#aaa" d="M0 0V'+(H-38)+'"/><circle r="4" fill="#171717"/></g></svg>'+
- '<input aria-label="Model score by round" type="range" min="0" max="'+scores.x1+'" value="'+scores.x1+'">'
- const selector=plot.querySelector('input')
- function inspect(round){
-  const point=scores.s.findLast(p=>p[0]<=round)
-  const label='Round '+round+' · '+(point[0]===round?'Affine ':'')+fmt(point[1])+(point[0]===round?'':' from round '+point[0])
-  q('#readout').textContent=label
-  selector.setAttribute('aria-valuetext',label)
-  q('#marker').setAttribute('transform','translate('+x(round)+' 0)')
-  q('#marker').style.opacity=round===scores.x1?'0':'1'
-  q('#marker circle').setAttribute('cy',y(point[1]))
- }
- selector.oninput=()=>inspect(+selector.value)
- selector.onpointermove=e=>{
-  if(e.pointerType==='mouse'&&!e.buttons){selector.value=Math.round((e.offsetX-8)/(W-50)*scores.x1);inspect(+selector.value)}
- }
- selector.value=selected
- inspect(selected)
- if(focused)selector.focus({preventScroll:true})
-}
-new ResizeObserver(graph).observe(plot)
-function trainingText(){
- const last=scores.s.at(-1)
- q('#current').textContent=fmt(last[1])
- q('#baseline').textContent=fmt(scores.r)
- q('#initial').textContent=fmt(scores.g)
-}
-trainingText()
-let checked='',loading=false
-async function refreshTraining(){
- if(document.hidden||loading||location.protocol==='file:')return
- loading=true
- try{
-  const response=await fetch('/training',{cache:'no-store',signal:AbortSignal.timeout(16000)})
-  if(!response.ok)throw Error()
-  const data=await response.json()
-  if(!data.s?.length||data.x1<scores.x1)throw Error()
-  const changed=data.x1!==scores.x1||JSON.stringify(data.s)!==JSON.stringify(scores.s)
-  Object.assign(scores,data)
-  if(changed){trainingText();graph()}
-  checked=new Date().toISOString().slice(11,16)+' UTC'
-  plot.classList.add('connected')
-  plot.title='Checked '+checked
- }catch{
-  plot.classList.remove('connected')
-  plot.title=checked?'Offline · last checked '+checked:'Snapshot · 12 Dec 2026'
- }finally{loading=false}
-}
-refreshTraining()
-setInterval(refreshTraining,60000)
-document.addEventListener('visibilitychange',refreshTraining)
 const compare=q('#compare')
 function results(){
  const data=scores[compare.value]
