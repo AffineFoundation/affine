@@ -209,7 +209,6 @@ article [aria-expanded="true"] i,article h3>i{color:var(--ink)}
  #plot.connected .beacon{animation:roundPulse 2.2s ease-out infinite}
 }
 @keyframes roundPulse{from{r:4px;opacity:.36}75%,to{r:14px;opacity:0}}
-#score-note{color:var(--caption);font-size:14px;line-height:1.5;max-width:72ch}
 .eval-grid{position:relative}
 .eval-grid svg{display:block}
 .eval-grid:before{content:'';position:absolute;top:33px;bottom:35px;left:var(--cursor,0);width:1px;background:#17171755;pointer-events:none;display:none}
@@ -247,7 +246,6 @@ article [aria-expanded="true"] i,article h3>i{color:var(--ink)}
 
 #score-plot svg{display:block;cursor:crosshair}
 #score-info,#score-plot text{font:var(--mono);color:var(--caption);fill:var(--caption)}
-#score-info{margin-top:12px}
 #durations svg:has([aria-pressed=true]) g[aria-pressed=false]{opacity:.35}
 #durations g[aria-pressed=true] path:first-child{stroke:#19734a}
 .activity-head,.activity-key{display:flex;align-items:center;gap:16px;flex-wrap:wrap}

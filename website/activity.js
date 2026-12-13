@@ -47,8 +47,6 @@
    })
    return {...r,points}
   })
-  $('#score-note').textContent=focus?'Crown at ln λ ≥ '+focus.crown.toFixed(3)+' · Drop at ln fut ≥ '+focus.drop.toFixed(3):
-   'Each line shows progress toward the closer cutoff for that run, up for Crown and down for Drop.'
   const info=$('#score-info')
   const identity=r=>'UID '+Number(r.uid)+' · '+day(r.a)+' '+utc(r.a)+'–'+utc(r.b)+' UTC'
   const overview=runs.length+' scored · UTC · Checkpoint times estimated from task counts'
@@ -89,7 +87,7 @@
    <polyline fill="none" stroke-width="${focus||won?2:1.3}" points="${path.join(' ')}"/>
    <circle cx="${at(r,last[0])}" cy="${y(last[1])}" r="${focus||won?4:2.5}" fill="${color}"/></g>`
   }
-  scoresBox.innerHTML=`<svg width="100%" height="${h}" role="img" aria-label="Progress toward Crown or Drop in UTC, ${$('#score-note').textContent}">${svg}<circle r="5" fill="#161616" stroke="white" stroke-width="2" visibility="hidden"/></svg>`
+  scoresBox.innerHTML=`<svg width="100%" height="${h}" role="img" aria-label="Progress toward Crown or Drop in UTC">${svg}<circle r="5" fill="#161616" stroke="white" stroke-width="2" visibility="hidden"/></svg>`
   const marker=scoresBox.querySelector('svg > circle:last-child')
   function show(r,[n,v,p]){
    marker.setAttribute('cx',at(r,n));marker.setAttribute('cy',y(v));marker.setAttribute('visibility','visible')
