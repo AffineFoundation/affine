@@ -92,9 +92,9 @@
    const won=r.status==='win'
    const color=won?'#19734a':focus||live?'#171717':'#808080'
    const opacity=focus||won?1:live ? .65 : .35
-   const path=[x(r.a)+','+y(0),...r.points.map(p=>at(r,p)+','+y(p.v))]
-   svg+=`<g stroke="${color}" opacity="${opacity}" clip-path="url(#score-window)">
-   <polyline fill="none" stroke-width="${focus||won?2:1.3}" points="${path.join(' ')}"/>`
+   const path=r.live?r.points.filter(p=>p.kind==='official'):[{time:r.a,v:0},...r.points]
+   svg+=`<g stroke="${color}" opacity="${opacity}" clip-path="url(#score-window)">`
+   if(path.length>1)svg+=`<polyline fill="none" stroke-width="${focus||won?2:1.3}" points="${path.map(p=>at(r,p)+','+y(p.v)).join(' ')}"/>`
    if(r.live?.estimate.length>1)svg+=`<polyline data-estimate="${r.id}" fill="none" stroke-width="1.5" stroke-dasharray="5 4" points="${r.live.estimate.map(p=>at(r,p)+','+y(p.v)).join(' ')}"/>`
    svg+=`<circle cx="${at(r,last)}" cy="${y(last.v)}" r="${focus||won?4:2.5}" fill="${last.kind==='estimate'?'white':color}"/></g>`
   }
@@ -146,30 +146,24 @@
     const time=t=>{const v=Date.parse(t);return Number.isFinite(v)?v:null}
     const latest=source.estimate?.latest
     const current=now
-    const latestN=Number.isFinite(latest?.n)?latest.n:null
     const official=(source.official?.points||[]).filter(p=>Array.isArray(p)&&Number.isFinite(p[1])&&
-     (latestN==null||p[1]<latestN)).map(p=>({
+     time(p[0])!=null).map(p=>({
      n:p[1],raw:[p[1],p[2],p[3]],time:time(p[0]),kind:'official'}))
-    r.lastN=Math.max(1,...official.map(p=>p.n).filter(Number.isFinite))
     const estimate=(source.estimate?.points||[]).filter(p=>Array.isArray(p)&&time(p[0])!=null&&
      Number.isFinite(p[1])&&p[1]>=16).map(p=>({
      n:p[1],raw:[p[1],p[2],p[3]],time:time(p[0]),kind:'estimate'}))
     const firstEstimate=estimate.length?Math.min(...estimate.map(p=>p.time)):now
-    // Publication can backfill several looks at once. Spread a shared timestamp
-    // proportionally through the run so their trajectory remains readable.
-    official.forEach(p=>{
-     if(p.time>=firstEstimate||official.filter(q=>q.time===p.time).length>1)p.time=null
-    })
+    const datedOfficial=official.filter(p=>p.time<firstEstimate)
     if(latest&&Number.isFinite(latest.n)&&latest.n>=16&&(Number.isFinite(latest.ln_lambda)||Number.isFinite(latest.ln_fut))){
      const p={n:latest.n,raw:[latest.n,latest.ln_lambda,latest.ln_fut],time:current,kind:'estimate'}
      if(estimate.at(-1)?.n===p.n)estimate[estimate.length-1]=p
      else estimate.push(p)
     }
     estimate.sort((p,q)=>p.time-q.time)
-    points=[...official,...estimate].filter(p=>Number.isFinite(p.n)&&
+    points=[...datedOfficial,...estimate].filter(p=>Number.isFinite(p.n)&&
      (Number.isFinite(p.raw[1])||Number.isFinite(p.raw[2]))).sort((p,q)=>(p.time??0)-(q.time??0))
     r.live={b:now,nScored:source.n_scored??latest?.n??'–',nTotal:source.n_total??'–',
-     officialN:official.at(-1)?.n,latest:latest?[latest.n,latest.ln_lambda,latest.ln_fut]:null,estimate:[]}
+     officialN:(source.official?.points||[]).at(-1)?.[1],latest:latest?[latest.n,latest.ln_lambda,latest.ln_fut]:null,estimate:[]}
     const mapped=points.map(p=>{
      const raw=p.raw,up=Number.isFinite(raw[1])?Math.max(0,raw[1]/r.crown):0
      const down=Number.isFinite(raw[2])?Math.max(0,raw[2]/r.drop):0
