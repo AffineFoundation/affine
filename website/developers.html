@@ -15,15 +15,15 @@
 <button class="toggle" aria-label="Menu" aria-controls="links" aria-expanded="false"><svg width="24" height="24" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path d="M4 5h16M4 12h16M4 19h16"/></svg></button></header><script src="navigation.js"></script><script defer src="inference.js"></script>
 <main>
 <section class="guide-head">
-<div class="page-meta"><span>Affine / Developers</span><span>2026-12-12 18:44 UTC</span></div>
+<div class="page-meta"><span>Affine / Developers</span><span>2026-12-13 18:17 UTC</span></div>
 <h1>Miner contract</h1>
 <p class="lead">Give your agent this URL and ask it how to get started.</p>
-<div class="actions"><a id="agent-guide" class="report-link" href="https://affine.io/llms.txt">https://affine.io/llms.txt</a><button class="btn" data-copy="agent-guide" aria-live="polite">Copy URL</button><a class="btn light" href="#start">Quickstart</a></div>
+<div class="actions"><a id="agent-guide" class="report-link" href="https://affine.io/llms.txt?raw=1">https://affine.io/llms.txt?raw=1</a><button class="btn" data-copy="agent-guide" aria-live="polite">Copy URL</button><a class="btn light" href="#start">Quickstart</a></div>
 </section>
 <aside aria-label="Developer sections"><div class="label">Contents</div><a href="#live">Live rules</a><a href="#start">Quickstart</a><a href="#network">Network and head</a><a href="#training">Training recipe</a><a href="#rounds">Rounds</a><a href="#fees">Queue and fees</a><a href="#batch">Batch format</a><a href="#judging">Judging</a><a href="#payout">Payout</a><a href="#irt">IRT snapshot</a><a href="#objects">Verify objects</a><a href="#local">Local testing</a><a href="#parameters">Parameters</a><a href="#changes">Rule changes</a><a href="#notes">Contract notes</a></aside>
 <div class="reader">
 <select aria-label="Jump to section"><option value="" disabled>Jump to section</option><option value="live">Live rules</option><option value="start">Quickstart</option><option value="network">Network and head</option><option value="training">Training recipe</option><option value="rounds">Rounds</option><option value="fees">Queue and fees</option><option value="batch">Batch format</option><option value="judging">Judging</option><option value="payout">Payout</option><option value="irt">IRT snapshot</option><option value="objects">Verify objects</option><option value="local">Local testing</option><option value="parameters">Parameters</option><option value="changes">Rule changes</option><option value="notes">Contract notes</option></select>
-<p class="notice">Before submitting, check the <a href="https://affine.io/llms.txt">latest contract ↗</a> for changes since this snapshot.</p>
+<p class="notice">Before submitting, check the <a href="https://affine.io/llms.txt?raw=1">latest contract ↗</a> for changes since this snapshot.</p>
 <section id="live"><h2>Live evaluation rules</h2><p>This section describes the network as it runs now. Where it differs from the round-based sections that follow, this section
 wins. All times are UTC.</p>
 <p><strong>No queue.</strong> When a valid batch is committed for a registered hotkey, a GPU starts its eval right away. There are no
@@ -33,19 +33,35 @@ with the published recipe, then scores it against the king on ONE draw of 4,000 
 in order, and judges it every 128 tasks starting at 256. At each look it uses the paired, IRT-weighted <code>delta</code>
 (your pass rate minus the king's) and its standard error <code>se</code>, with <code>I = 1/se^2</code> and <code>Z = delta/se</code>:</p>
 <ul>
-<li>Crown: <code>ln_lambda = ln(2*Phi(Z*sqrt(r))) - 0.5*ln(1+a) + 0.5*Z^2*r &gt;= 1.151</code>, where <code>a = 0.005^2 * I</code> and
+<li>Crown: <code>ln_lambda = ln(2*Phi(Z*sqrt(r))) - 0.5*ln(1+a) + 0.5*Z^2*r &gt;= 0.766</code>, where <code>a = 0.005^2 * I</code> and
 <code>r = a/(1+a)</code> (a half-normal mixture over gains above 0 with scale 0.5 pass-rate points). Crossing it crowns the
 LoRA at once: it is merged and becomes the new head. There is no confirmation round.</li>
-<li>Drop: <code>ln_fut = I * 0.03 * (0.015 - delta) &gt;= ln 10</code> (the evidence that your gain is 0 rather than +3 points is
+<li>Drop: <code>ln_fut = I * 0.015 * (0.0075 - delta) &gt;= ln 10</code> (the evidence that your gain is 0 rather than +1.5 points is
 10 to 1). The eval stops and the verdict is <code>lost</code>.</li>
 <li>If neither bound is crossed by task 4,000, the verdict is <code>lost</code>.</li>
 </ul>
-<p>The bounds are calibrated on real SN120 paired outcomes to a 2% false-crown rate for a LoRA with zero true gain.
-Roughly: a +3 point LoRA crowns about 92% of the time (median about 2,000 tasks); a copy of the king stops after a
-median of about 1,150 tasks. The z needed to crown at a look is about 3.7 at 1,024 tasks, 2.8 at 2,048 and 2.3 at
-4,000; nothing crowns before about 600 tasks. The KL, cap-hit and coverage gates still apply on the scored tasks.
+<p>The bounds (retuned 2026-12-13 UTC to crown threshold 0.766, i.e. 90% confidence / alpha 0.10, and futility alternative +1.5 points; earlier the same day 1.002 / alpha 0.05, originally 1.151 and +3 points) give about a 10% false-crown rate for a LoRA with zero true gain (was 5%, originally 2%); the stricter settings made modest real gains very hard to crown.
+Roughly (simulated at the paired sd of about 0.45): a +1 point LoRA crowns about 51% of the time, +1.5 points about 75%, +2 points about 91% and +3 points about 99.6%;
+a copy of the king is crowned about 10% of the time; a -0.5 point LoRA about 3% and a -1 point LoRA about 0.7%. The delta needed to crown at a look is about +3.6 points at 1,024 tasks, +1.98 at 2,048 and
++1.19 at 4,000 (z about 2.5, 2.0 and 1.7). The KL, cap-hit and coverage gates still apply on the scored tasks.
 If two LoRAs cross on the same head, the higher z wins. After a crown, only batches that are new or changed after
 the crown are evaluated; there is no bulk retest of old batches.</p>
+<p><strong>King bank depth: K=8 king samples per task (since 2026-12-13 UTC).</strong> Your LoRA is compared with a fixed king bank:
+K king rollouts per task on the same 4,000-task draw, shared by every eval on that head. Per task,
+<code>d_t = lora_t - mean of the K king samples</code>. With K=2 the bank's own average could land about 1 point high by chance
+(sd about 0.4-0.55 points), and every challenger on that head then looked about 1 point worse; head <code>1036878d</code> drew
+such a bank. Every new head now gets K=8 (sd about half), and <code>1036878d</code> itself is being rebuilt at K=8.</p>
+<ul>
+<li>Finite-K variance: the test's <code>se</code> is the spread of the realised <code>d_t</code> over tasks, so it already includes the king's
+<code>Var(king_t)/K</code> term at any K (checked by Monte Carlo at K=2, 8 and 16: the false-crown rate stays at the calibrated level). It is
+not added a second time. <code>head.king_bank.king_bank_se</code> in evals.json is the sd of the bank's shared bias, and each
+sequential eval's <code>sequential.king_bank_k</code> / <code>sequential.king_bank_se</code> show the bank it used.</li>
+<li>Deepening guard: if a head has 20 or more finished valid evals, 0 crowns and a median <code>delta</code> below -0.5 points, the
+validator runs an extra king pass once and raises that head's bank to K=16. <code>head.bank_guard</code> shows its state.</li>
+<li>To see which bank is live, poll <code>https://affine.io/public/evals.json</code>: <code>head.king_bank.k</code> (king samples per task,
+e.g. 8), <code>head.king_bank.rows</code> (k x 4,000 rollouts), <code>head.king_bank.bank</code> (name, e.g. <code>1036878d-s4000-k8</code>) and
+<code>head.king_bank.url</code> (its public rollouts). Evals already running finish on the bank they started with.</li>
+</ul>
 <p><strong>At a crown (since 2026-12-11 UTC).</strong> Every eval still running on the old head stops at once (stale-head abort): a
 result against a king that is no longer the head cannot crown. A batch whose eval was stopped, or that was prepared
 but had not started, gets one free eval on the new head. A LoRA that crossed the crown bar on the old head after
@@ -56,10 +72,10 @@ carried again. Each batch commit gets at most one eval per head plus that one fr
 confirmation on positions 2000-4000, z above 0.5).</p>
 <p><strong>Payout.</strong> Weights are an equal split over the 10 most recent kings (0.1 each). Each new crown enters the window and
 the oldest king drops out. The live split is in <code>evals.json</code> (<code>weights</code>).</p>
+<p>One exception, owner decision 2026-12-13 18:20 UTC: UID 724 (seat <code>724-5E34RKon-0c48a7b3</code>, hotkey <code>5E34RKonBuUVJYGBSdCwdU2oYdYL4b66roRhAuWuVXiuYJf2</code>, registration block 9706447) crossed the crown bar first on head <code>1036878d</code> (2026-12-13 17:22:08 UTC, ln lambda 1.016), but our own head-apply bug held its crown back until UID 543 crowned. UID 543 is the king and head. UID 724 is paid as a king, entered in the window just before 543, and ages out of it like any other king.</p>
 <p><strong>Your batch stays private.</strong> Submitted batch files are never published. Every eval result and every rollout is
 public, so miners can see their own scores and anyone can use the rollouts to train models.</p>
 <h3>SWE tasks (<code>swe_patch_v1</code>): in the reserve, not yet in the active pool</h3>
-<p>&lt;!-- sn120-swe:begin (AFF-71, 2026-12-11 UTC) --&gt;</p>
 <ul>
 <li>
 <p>263 real-repository bug-fix tasks (env <code>swe_patch_v1</code>, ids <code>swe:&lt;n&gt;</code>) are in the public reserve as shard
@@ -98,12 +114,10 @@ The task <code>answer</code> field is a content hash; reference fixes and test l
 </li>
 <li>
 <p>The sandbox credential stays on the validator. Eval nodes reach a validator-side grading relay over a private tunnel; no key is on a
-node.
-&lt;!-- sn120-swe:end --&gt;</p>
+node.</p>
 </li>
 </ul>
 <h3>Instruction-following tasks (<code>if_verify_v1</code>): in the reserve, not yet in the active pool</h3>
-<p>&lt;!-- sn120-ifv:begin (AFF-138, 2026-12-12 UTC) --&gt;</p>
 <ul>
 <li>266 verifiable instruction-following tasks (env <code>if_verify_v1</code>, ids <code>ifv:&lt;n&gt;</code>) are in the public reserve as shard
 <code>0418-sn120-if-verify-v1-aff138-seed138-fresh-decontamin.jsonl</code> (freshly generated, CC0-1.0; no 6-gram or 8-gram overlap
@@ -119,13 +133,13 @@ keywords, case, punctuation, start/end and similar). In a batch file the prompt 
 <li>Grading is deterministic code, no model judge. The graded reply is the text after the last <code>&lt;/think&gt;</code> (an unclosed
 <code>&lt;think&gt;</code> grades 0; control tokens are removed; outer whitespace is ignored). Reward 1 if every instruction's check passes,
 else 0. An empty reply or one over 40,000 characters grades 0; a cap-hit grades as a cap-hit, as for math. The task <code>answer</code>
-field is the machine-readable list of checks the verifier runs.
-&lt;!-- sn120-ifv:end --&gt;</li>
+field is the machine-readable list of checks the verifier runs.</li>
 </ul>
 <h3>Public files</h3>
 <ul>
-<li><code>https://affine.io/public/evals.json</code> (refreshed every 2 minutes). Keys: <code>generated_at</code>; <code>head.version_id</code> (the
-live head); <code>weights</code> (<code>block</code>, <code>computed_at</code>, <code>weights</code> as uid to share); <code>counts</code>; <code>in_flight</code> and <code>waiting</code>
+<li><code>https://affine.io/public/evals.json</code> (rebuilt every 2 minutes; the in-flight checkpoints and live rollout counters inside it are patched about every 45 seconds). Keys: <code>generated_at</code>; <code>head.version_id</code> (the
+live head); <code>head.king_bank</code> (<code>bank</code>, <code>k</code>, <code>rows</code>, <code>n_tasks</code>, <code>phase</code>, <code>king_bank_se</code>, <code>url</code>, <code>published_at</code>);
+<code>head.king_bank_url</code>; <code>head.bank_guard</code> (null until the deepening guard looks at the head); <code>weights</code> (<code>block</code>, <code>computed_at</code>, <code>weights</code> as uid to share); <code>counts</code>; <code>in_flight</code> and <code>waiting</code>
 (<code>seat</code>, <code>phase</code> sequential, or gate|confirm for legacy seats, <code>uid</code>, <code>hotkey</code>, <code>batch_sha256</code>, <code>head_version_id</code>, <code>prepared_at</code>, <code>started_at</code>);
 <code>evals</code>, newest first, one row per finished eval: <code>seat</code>, <code>phase</code>, <code>uid</code>, <code>hotkey</code>, <code>batch_sha256</code>,
 <code>head_version_id</code>, <code>started_at</code>, <code>finished_at</code>, <code>status</code> (win, lost, no_decision, invalid, infra, or interrupted
@@ -136,9 +150,25 @@ when the runner stopped before a verdict), <code>reason</code>, <code>z</code>, 
 <code>lora_hash</code>, <code>gpu_name</code>, <code>gpu_hours</code>, <code>wall_s</code>, and <code>rollouts</code> (<code>url</code>, <code>rows</code>) when that seat's rollouts were saved.
 A seat id is <code>&lt;uid&gt;-&lt;hotkey first 8&gt;-&lt;batch sha256 first 8&gt;</code>, with <code>-rN</code> for a rerun and a <code>c</code> prefix for a
 confirmation.</li>
+<li>Per-run SEQ parameters (every sequential eval, finished or running, since 2026-12-13 UTC): <code>seq_l</code> (the crown cutoff that run was judged
+with), <code>seq_ln_k</code> (ln 10, the futility/removal cutoff), <code>seq_theta_a</code>, <code>seq_alpha</code>, <code>seq_tau</code>, <code>seq_code</code> (the code
+version, <code>code-seq-20261211</code> L 1.151, <code>code-seqopta-20261213</code> L 1.002 from 13:13:43 UTC, <code>code-seq90-20261213</code> L 0.766 from
+14:44:17 UTC on 2026-12-13) and <code>seq_params_source</code> (<code>record</code> = written by the runner, <code>inferred_from_start_time</code>). Always compare a run to
+its own <code>seq_l</code>, never to today's line. <code>rules.sequential_params_history</code> lists the three settings. Legacy gate and confirm seats carry null <code>seq_*</code>.</li>
+<li>Live evals, in real time: each <code>in_flight</code> row of a sequential seat has <code>stage</code> (training or scoring), <code>checkpoints</code> (also as
+<code>sequential.trajectory</code>, the same shape as a finished run: one point per complete 128-task prefix scored so far with <code>n</code>, <code>delta</code>, <code>se</code>, <code>z</code>, <code>ln_lambda</code>, <code>ln_fut</code>, <code>status</code>, <code>pass_rate</code>, <code>king_pass_rate</code>),
+the latest point flat on the row (<code>n</code>, <code>delta</code>, <code>se</code>, <code>z</code>, <code>ln_lambda</code>, <code>ln_fut</code>), <code>n_scored</code> (tasks scored, in any order), <code>n_prefix</code> (the contiguous prefix,
+the only part the runner can judge), <code>live</code> (<code>latest</code> adds the current partial point, <code>scored_set</code> is the plain weighted pass rate on every task scored so far,
+<code>crossed</code> is the first look past a bound) and <code>live_rollouts</code> (url, rows). <code>https://affine.io/public/evals/live.json</code> carries just the in-flight rows,
+small enough to poll every 30 seconds. A checkpoint is recomputed from the rollouts against the king bank with the run's own cutoffs; a <code>status</code> of win or drop on a
+checkpoint means that bound was crossed at that look, the runner then stops that seat.</li>
+<li>Live rollouts: while a seat runs, its candidate rollouts are appended as they are scored to <code>rollouts/seats/&lt;seat&gt;.jsonl.gz</code> (append-only; a plain concatenation of gzip
+members, so <code>zcat</code> and Python's <code>gzip</code> read it; the index entry has <code>live: true</code> and the current <code>rows</code>, <code>bytes</code>, <code>sha256</code>). When the seat finishes, the final file replaces
+it. Candidate rollouts of the live head are public at once. The live head's king bank (all 4000 eval prompts) is still published only after the next crown.</li>
 <li><code>https://affine.io/public/evals/rollouts/index.json</code>. Lists every rollout file with <code>url</code>, <code>rows</code>, <code>bytes</code> and
 <code>sha256</code>, plus the row schema. <code>seats</code> are candidate (miner LoRA) rollouts; <code>kings</code> are king (head) rollouts, one
-file per king bank (<code>&lt;head first 8&gt;-s4000</code> for the single 4,000-task sequential draw; legacy banks are
+file per king bank (<code>&lt;head first 8&gt;-s4000</code> for the single 4,000-task sequential draw at K=2, <code>&lt;head first 8&gt;-s4000-k8</code> or
+<code>-k16</code> for deeper banks; legacy banks are
 <code>&lt;head first 8&gt;</code> for the gate draw and <code>&lt;head first 8&gt;-c2000</code> for the confirmation draw).</li>
 <li><code>https://affine.io/public/evals/rollouts/seats/&lt;seat&gt;.jsonl.gz</code>. One gzip JSON line per rollout: <code>seat</code>, <code>phase</code>,
 <code>uid</code>, <code>hotkey</code>, <code>head_version_id</code>, <code>role</code>, <code>model</code> (LoRA hash), <code>sample_index</code>, <code>task_pos</code>, <code>task_id</code>, <code>prompt</code>
@@ -153,8 +183,7 @@ output cap.</li>
 is <code>null</code> and <code>phase</code> is <code>IDLE</code> between legacy rounds; that is normal under liquid evals.</li>
 </ul>
 <p>Evals started before 2026-12-11 19:26 UTC did not keep their rollouts when they ended with a verdict. Their rows
-have the verdict and the per-task outcome letters, with <code>rollouts: null</code>. Evals started since then keep every rollout.
-&lt;!-- sn120-liquid-public-evals:end --&gt;</p>
+have the verdict and the per-task outcome letters, with <code>rollouts: null</code>. Evals started since then keep every rollout.</p>
 <a class="back" href="#top">Back to top ↑</a></section><section id="start"><h2>Prepare your first batch</h2><p>Check the <a href="#live">live evaluation rules</a> and <a href="#fees">fee</a> before uploading. A valid submission can start a paid evaluation immediately.</p>
 <ol>
 <li>
@@ -240,13 +269,13 @@ occurs at <code>p=0.5</code>; scores from <code>0.15</code> through <code>0.16</
 </ul>
 <a class="back" href="#top">Back to top ↑</a></section><section id="network"><h2>1. Network and head</h2><ul>
 <li>Network: Bittensor Finney, netuid 120. Environment: <code>math</code> (pin <code>none</code>).</li>
-<li>Head M <code>version_id</code>: <code>1036878dd497f466fff51732de37c6b8c93eb2b8c795043d8aab4941d2060199</code> (parent
-<code>2dc8ce4351bbf80ca18cc34ae59ca914c1bb3b8da22d8ce163b5bb5443b8eff8</code>)</li>
-<li><code>base_hash</code>: <code>0bce9de87aa0ee3f66829dc244d57c241a6c3aa46bc976f30b68927a5fd645dd</code>; fp32 master digest:
-<code>6a97098e6ab0e27d6b3bf97f31a8a6cb6189973c6152ab865110d54ba96458aa</code></li>
-<li>Made by round <code>r000293</code> at 2026-12-12 08:41:46 UTC.</li>
+<li>Head M <code>version_id</code>: <code>8af29056418a03110a25cddc590d06d156e5b09fd553e9f7f33dbf20e5b9fec9</code> (parent
+<code>20949bf0443ba86b5247341eccc00f3df3d8da29ebdc28945bf71bd6869d793b</code>)</li>
+<li><code>base_hash</code>: <code>fc3e2ec836f2c8ffb9b1d6d2894e61cad0bd2d828e09a5d827d74b4eb09fab81</code>; fp32 master digest:
+<code>8bdf849da6a28581588f5e4543706ec9b78a404eb5d09fb8ef86fcaf091dcd7e</code></li>
+<li>Made by round <code>r000295</code> at 2026-12-13 18:17:29 UTC.</li>
 <li>Head manifest (every file with its sha256):
-<code>public/heads/1036878dd497f466fff51732de37c6b8c93eb2b8c795043d8aab4941d2060199.json</code></li>
+<code>public/heads/8af29056418a03110a25cddc590d06d156e5b09fd553e9f7f33dbf20e5b9fec9.json</code></li>
 <li><code>params_hash</code>: <code>7f82d3aecbe3fa6f2f9427b2ce092f6b270d8e7d7c381298e3a11d9bc41c60af</code>; <code>recipe_id</code>:
 <code>71d983b46f0b84d537fb6415b91b9dee991127ef926d7f67916acd2e207372ac</code></li>
 <li>Public objects are served under: <a href="https://affine.io">https://affine.io</a>. Each key below is a path under it, except the weight
@@ -843,7 +872,7 @@ result.</li>
 <li><code>no_decision</code> as the status of an entry means: not charged, and the seat goes to the front of the queue
 (section 4).</li>
 </ul>
-<a class="back" href="#top">Back to top ↑</a></section><section id="fees"><h2>4. The queue</h2><p>Seats that wait: 210. The next seats, in order:</p>
+<a class="back" href="#top">Back to top ↑</a></section><section id="fees"><h2>4. The queue</h2><p>Seats that wait: 233. The next seats, in order:</p>
 <div class="scrollbox" tabindex="0" role="region" aria-label="Reference table"><table>
 <thead>
 <tr>
@@ -889,15 +918,15 @@ result.</li>
 <td>9657116</td>
 <td>yes</td>
 <td>valid</td>
-<td>a21b614a88c6c27f1ce2d66a60b28502c825d294a446466666b7af6744483adc</td>
-<td>1796700357</td>
+<td>75f723120bbdb8154d9350df4a7289574bb20d291d12ab679d18d445705a7a07</td>
+<td>1797177716</td>
 <td>yes</td>
 <td>no</td>
 <td>no</td>
 <td>1</td>
 <td>1</td>
 <td>5F7CYQMX2mkxvp3YNuqLFkZvPwKaNxh8apXMU8H6MFEgX1Dj</td>
-<td>exempt</td>
+<td>charged</td>
 </tr>
 <tr>
 <td>2</td>
@@ -1059,8 +1088,8 @@ result.</li>
 <td>9658392</td>
 <td>yes</td>
 <td>valid</td>
-<td>002ba78b8d7b619c5e03c3ad6bfcbf1bf2068b04f06d0ec2d7e825157f84776c</td>
-<td>1797099416</td>
+<td>9d834d1b273843072cd9e90667364a66d89c7c63cad3659103689751a39d6643</td>
+<td>1797142708</td>
 <td>no</td>
 <td>no</td>
 <td>no</td>
@@ -1093,8 +1122,8 @@ result.</li>
 <td>9659140</td>
 <td>yes</td>
 <td>valid</td>
-<td>97d3899052570175dd24abcdbbd32fd1146b4a4b5a57f0ecf8affefe21f8844e</td>
-<td>1797098981</td>
+<td>5d128a4728b99fb267d9ccef6309edf2ccc3d88cdb84c16e5c2872eec0bc790b</td>
+<td>1797177279</td>
 <td>no</td>
 <td>no</td>
 <td>no</td>
@@ -1195,8 +1224,8 @@ result.</li>
 <td>9660093</td>
 <td>yes</td>
 <td>valid</td>
-<td>918b224ea38f4e1b849365d3d2383870f3cd5996be870c79354fa96b1f85bc34</td>
-<td>1797086477</td>
+<td>c040b3b2eca78f485f795de74a2a7dcceaaafd63a250cd12ed644b7085bec4e9</td>
+<td>1797141231</td>
 <td>no</td>
 <td>no</td>
 <td>no</td>
@@ -1261,17 +1290,17 @@ result.</li>
 <td>681</td>
 <td>5C4hrijXFXDb5XbkAmUjCmtC6Mh7dUJ8ANgwoAgzvpCAXuLn</td>
 <td>9660638</td>
-<td>no</td>
-<td>not_valid</td>
-<td>b18a1cc8e8f70fa974e7f54145b49161a472e585e80fbc5c4f44a342eb3a8030</td>
-<td>1797096433</td>
+<td>yes</td>
+<td>valid</td>
+<td>63df0c5e18eb023d83cb8d54a7e142bc893299eba32a1b07a1d6fcefb5e31e75</td>
+<td>1797142722</td>
 <td>no</td>
 <td>no</td>
 <td>no</td>
 <td>22</td>
 <td>4</td>
 <td>5D4kJWQcMt8Khzp4i8Fy977KRihGZHLNWuRysm4i3VhkSb8h</td>
-<td>unpaid</td>
+<td>charged</td>
 </tr>
 <tr>
 <td>24</td>
@@ -1285,7 +1314,7 @@ result.</li>
 <td>no</td>
 <td>no</td>
 <td>no</td>
-<td>22</td>
+<td>23</td>
 <td>4</td>
 <td>5EWecN7LrG9anrAu6pJ1PWamJmJDGfgb2ms9UBFdYTdsa88C</td>
 <td>charged</td>
@@ -1302,7 +1331,7 @@ result.</li>
 <td>no</td>
 <td>no</td>
 <td>no</td>
-<td>23</td>
+<td>24</td>
 <td>4</td>
 <td>5HjDPCNdp91T8NQxQLJv7NoWmZhd3MQm3drstcp6t82hEM7C</td>
 <td>exempt</td>
@@ -1314,13 +1343,13 @@ result.</li>
 <td>9661239</td>
 <td>yes</td>
 <td>valid</td>
-<td>b21e831e29c8a4e3c1f9a0e0369b398416d2c7b2f105d05689db8b9176641172</td>
-<td>1797098996</td>
+<td>7d1453c66bd61da02067cc850c3c0aa512006d3702bc0ab7a7b70e729b6389cb</td>
+<td>1797175290</td>
 <td>no</td>
 <td>no</td>
 <td>no</td>
-<td>24</td>
-<td>4</td>
+<td>25</td>
+<td>5</td>
 <td>5D4kJWQcMt8Khzp4i8Fy977KRihGZHLNWuRysm4i3VhkSb8h</td>
 <td>charged</td>
 </tr>
@@ -1336,7 +1365,7 @@ result.</li>
 <td>no</td>
 <td>no</td>
 <td>no</td>
-<td>25</td>
+<td>26</td>
 <td>5</td>
 <td>5H3WTAGogfBsMsrKCGn4E38Vi18fMbZKSkS2sVdSLHDMn3sW</td>
 <td>exempt</td>
@@ -1348,12 +1377,12 @@ result.</li>
 <td>9661718</td>
 <td>yes</td>
 <td>valid</td>
-<td>85b96f681836c00c455508dfa76784ab1e6b1bf4021751c6d385ec1b16cb87ab</td>
-<td>1797099791</td>
+<td>065e1111a7cc00558395c533493ae92e5ce5c2378119db5b74b63dc6d9a4235b</td>
+<td>1797175301</td>
 <td>no</td>
 <td>no</td>
 <td>no</td>
-<td>26</td>
+<td>27</td>
 <td>5</td>
 <td>5D4kJWQcMt8Khzp4i8Fy977KRihGZHLNWuRysm4i3VhkSb8h</td>
 <td>charged</td>
@@ -1370,7 +1399,7 @@ result.</li>
 <td>no</td>
 <td>no</td>
 <td>no</td>
-<td>27</td>
+<td>28</td>
 <td>5</td>
 <td>5F24Nz7ove2xuGypfsxFqsVx685ae7TjXi9epC2CJJWLav9a</td>
 <td>charged</td>
@@ -1382,12 +1411,12 @@ result.</li>
 <td>9662019</td>
 <td>yes</td>
 <td>valid</td>
-<td>fe6ec4d0e2a719ce6254dda1f2d773850c78f8ec7a72863cff79bcf7fc8ee0e0</td>
-<td>1797099806</td>
+<td>ab57c3ef277f47048664884b2ea4d86a6fe48d47dd02ce2a1ad3d9cf882ff305</td>
+<td>1797177301</td>
 <td>no</td>
 <td>no</td>
 <td>no</td>
-<td>28</td>
+<td>29</td>
 <td>5</td>
 <td>5D4kJWQcMt8Khzp4i8Fy977KRihGZHLNWuRysm4i3VhkSb8h</td>
 <td>unpaid</td>
@@ -1404,7 +1433,7 @@ result.</li>
 <td>no</td>
 <td>no</td>
 <td>no</td>
-<td>29</td>
+<td>30</td>
 <td>5</td>
 <td>5HjDPCNdp91T8NQxQLJv7NoWmZhd3MQm3drstcp6t82hEM7C</td>
 <td>exempt</td>
@@ -1416,13 +1445,13 @@ result.</li>
 <td>9662359</td>
 <td>yes</td>
 <td>valid</td>
-<td>225b34c04adf0eb5980be7a5548fb4da90a48af04772cad00eb9a83bc087ec28</td>
-<td>1797086743</td>
+<td>53baca2bbba8476427e7460e7c39bdf385cb2a8b85282a7b3ff0adb9824ee08e</td>
+<td>1797170374</td>
 <td>no</td>
 <td>no</td>
 <td>no</td>
-<td>30</td>
-<td>5</td>
+<td>31</td>
+<td>6</td>
 <td>5D4kJWQcMt8Khzp4i8Fy977KRihGZHLNWuRysm4i3VhkSb8h</td>
 <td>charged</td>
 </tr>
@@ -1438,7 +1467,7 @@ result.</li>
 <td>no</td>
 <td>no</td>
 <td>no</td>
-<td>31</td>
+<td>32</td>
 <td>6</td>
 <td>5HjDPCNdp91T8NQxQLJv7NoWmZhd3MQm3drstcp6t82hEM7C</td>
 <td>exempt</td>
@@ -1455,7 +1484,7 @@ result.</li>
 <td>no</td>
 <td>no</td>
 <td>no</td>
-<td>32</td>
+<td>33</td>
 <td>6</td>
 <td>5EptCs66tyApbdLCRQziDa724H93udE32BX2b4HkP5NdhUnE</td>
 <td>charged</td>
@@ -1467,15 +1496,15 @@ result.</li>
 <td>9662776</td>
 <td>yes</td>
 <td>valid</td>
-<td>850631463544ac6c60c88ec1ff88042ba3eff8d1dbca49b9c97c4eb841c43a4e</td>
-<td>1797099821</td>
+<td>50f7b6da396dfb41066a5ba7bad5705afb34b3e5f9c994fea78b9129ee1d5e26</td>
+<td>1797170387</td>
 <td>no</td>
 <td>no</td>
 <td>no</td>
-<td>33</td>
+<td>34</td>
 <td>6</td>
 <td>5D4kJWQcMt8Khzp4i8Fy977KRihGZHLNWuRysm4i3VhkSb8h</td>
-<td>unpaid</td>
+<td>charged</td>
 </tr>
 <tr>
 <td>36</td>
@@ -1484,15 +1513,15 @@ result.</li>
 <td>9663103</td>
 <td>yes</td>
 <td>valid</td>
-<td>53259e24e8b4f1c05398a033d33fa174fd5e3ab9e5c4e2755449dee1a2a5f47a</td>
-<td>1797099834</td>
+<td>93be5ed921eab205b39280b9cb643cfcecff7096a12b7fe821a5a4b6a31d07e4</td>
+<td>1797157691</td>
 <td>no</td>
 <td>no</td>
 <td>no</td>
-<td>34</td>
+<td>35</td>
 <td>6</td>
 <td>5D4kJWQcMt8Khzp4i8Fy977KRihGZHLNWuRysm4i3VhkSb8h</td>
-<td>unpaid</td>
+<td>charged</td>
 </tr>
 <tr>
 <td>37</td>
@@ -1501,12 +1530,12 @@ result.</li>
 <td>9663436</td>
 <td>yes</td>
 <td>valid</td>
-<td>76720707907337689ecde182b2d96bd396b9d37984509106d2f5bf43fe374d0a</td>
-<td>1797086829</td>
+<td>59203469e567ff658d256b3abe625b48f05fddc7e9ce697b4bbb7cdede4efee2</td>
+<td>1797165604</td>
 <td>no</td>
 <td>no</td>
 <td>no</td>
-<td>35</td>
+<td>36</td>
 <td>6</td>
 <td>5D4kJWQcMt8Khzp4i8Fy977KRihGZHLNWuRysm4i3VhkSb8h</td>
 <td>charged</td>
@@ -1523,8 +1552,8 @@ result.</li>
 <td>no</td>
 <td>no</td>
 <td>no</td>
-<td>36</td>
-<td>6</td>
+<td>37</td>
+<td>7</td>
 <td>5EptCs66tyApbdLCRQziDa724H93udE32BX2b4HkP5NdhUnE</td>
 <td>charged</td>
 </tr>
@@ -1535,12 +1564,12 @@ result.</li>
 <td>9663897</td>
 <td>yes</td>
 <td>valid</td>
-<td>eb9eed1f4c1c59ed59f6ab5c9ad6965b5e22989015b63bd10b86a42c0acad90c</td>
-<td>1797086845</td>
+<td>d5bb04309028223e3ddfc5b3303759b25e52d76c84dab36614335732f6ee8cb0</td>
+<td>1797176878</td>
 <td>no</td>
 <td>no</td>
 <td>no</td>
-<td>37</td>
+<td>38</td>
 <td>7</td>
 <td>5D4kJWQcMt8Khzp4i8Fy977KRihGZHLNWuRysm4i3VhkSb8h</td>
 <td>charged</td>
@@ -1557,7 +1586,7 @@ result.</li>
 <td>no</td>
 <td>no</td>
 <td>no</td>
-<td>38</td>
+<td>39</td>
 <td>7</td>
 <td>5EPHCqjZPXM1D6XnBdevEBFQHry1YVeZn9bNUwUraA8XakBN</td>
 <td>charged</td>
@@ -1569,12 +1598,12 @@ result.</li>
 <td>9664224</td>
 <td>yes</td>
 <td>valid</td>
-<td>c7b1375f20b6ff780e3ca554a3305ee0c12844d75a5bea6f5f006236e32421fd</td>
-<td>1797086895</td>
+<td>f2d86beadb2384a51f7946380181d62226900d0839d23a3fb32178e179ad1e24</td>
+<td>1797170408</td>
 <td>no</td>
 <td>no</td>
 <td>no</td>
-<td>39</td>
+<td>40</td>
 <td>7</td>
 <td>5D4kJWQcMt8Khzp4i8Fy977KRihGZHLNWuRysm4i3VhkSb8h</td>
 <td>charged</td>
@@ -1591,7 +1620,7 @@ result.</li>
 <td>no</td>
 <td>no</td>
 <td>no</td>
-<td>40</td>
+<td>41</td>
 <td>7</td>
 <td>5Cr9vEnLAw5CBHSxo8XURKiFmEJZu6Rn9zLsSqAEC6M7DWQy</td>
 <td>charged</td>
@@ -1608,7 +1637,7 @@ result.</li>
 <td>no</td>
 <td>no</td>
 <td>no</td>
-<td>41</td>
+<td>42</td>
 <td>7</td>
 <td>5EWecN7LrG9anrAu6pJ1PWamJmJDGfgb2ms9UBFdYTdsa88C</td>
 <td>charged</td>
@@ -1625,8 +1654,8 @@ result.</li>
 <td>no</td>
 <td>no</td>
 <td>no</td>
-<td>42</td>
-<td>7</td>
+<td>43</td>
+<td>8</td>
 <td>5EWecN7LrG9anrAu6pJ1PWamJmJDGfgb2ms9UBFdYTdsa88C</td>
 <td>charged</td>
 </tr>
@@ -1637,15 +1666,15 @@ result.</li>
 <td>9664745</td>
 <td>yes</td>
 <td>valid</td>
-<td>3ec9a79ebaf3ea7fcf1ac574c7ab649b29a0a4fd42d23a443d98c560f8da56eb</td>
-<td>1797086958</td>
+<td>d7f643c165d5ea31b2082953e0b59e74df0d3be53d09f93239a309749b90595a</td>
+<td>1797176899</td>
 <td>no</td>
 <td>no</td>
 <td>no</td>
-<td>43</td>
+<td>44</td>
 <td>8</td>
 <td>5D4kJWQcMt8Khzp4i8Fy977KRihGZHLNWuRysm4i3VhkSb8h</td>
-<td>exempt</td>
+<td>charged</td>
 </tr>
 <tr>
 <td>46</td>
@@ -1659,7 +1688,7 @@ result.</li>
 <td>no</td>
 <td>no</td>
 <td>no</td>
-<td>44</td>
+<td>45</td>
 <td>8</td>
 <td>5EWecN7LrG9anrAu6pJ1PWamJmJDGfgb2ms9UBFdYTdsa88C</td>
 <td>charged</td>
@@ -1676,7 +1705,7 @@ result.</li>
 <td>no</td>
 <td>no</td>
 <td>no</td>
-<td>45</td>
+<td>46</td>
 <td>8</td>
 <td>5D4kJWQcMt8Khzp4i8Fy977KRihGZHLNWuRysm4i3VhkSb8h</td>
 <td>charged</td>
@@ -1693,7 +1722,7 @@ result.</li>
 <td>no</td>
 <td>no</td>
 <td>no</td>
-<td>46</td>
+<td>47</td>
 <td>8</td>
 <td>5EWecN7LrG9anrAu6pJ1PWamJmJDGfgb2ms9UBFdYTdsa88C</td>
 <td>charged</td>
@@ -1710,7 +1739,7 @@ result.</li>
 <td>no</td>
 <td>no</td>
 <td>no</td>
-<td>47</td>
+<td>48</td>
 <td>8</td>
 <td>5EFkx5kvmDZpU2ESgupnREUQM8Mn2fd4Kxhi4cV2JNdsPpaZ</td>
 <td>exempt</td>
@@ -1719,7 +1748,7 @@ result.</li>
 </table></div>
 <ul>
 <li><code>file_valid</code>: the validator's verdict on the file that was stored for the hotkey at its last check of the
-files: 2026-12-12 18:44:50 UTC (<code>queue.files_checked_at</code> in mining.json). The validator reads the waiting
+files: 2026-12-13 18:12:24 UTC (<code>queue.files_checked_at</code> in mining.json). The validator reads the waiting
 files when it picks the entries of a round, and again and again while no round runs. It does not read them
 while a round runs: a file that you store then shows the old verdict until the round ends. The validator never
 publishes waiting or losing batch content or their <code>train</code> values. To see the rule that a file breaks, run the
@@ -1816,63 +1845,6 @@ and it does not return to the queue. The rules and evidence are in <code>Duplica
 head does not change, no entry of the round is charged, and a seat that was scored goes to the front of the
 queue.</li>
 </ul>
-<h3>Eval fee (prepaid SN51 gamma)</h3>
-<ul>
-<li>2026-12-09 / <code>eval_fee</code> / no fee → every new batch must be prepaid with <code>eval_fee.gamma_per_batch=30</code> SN51
-gamma sent from its coldkey (GammaTransferred to the published deposit) before its turn; seats in the line at
-<code>eval_fee.start_block</code> are exempt; unpaid seats are skipped and keep their place.</li>
-</ul>
-<p>Evaluating a batch costs us GPU time, so from the end of the current queue drain (the exact block is announced
-in #120 and stated here as <code>eval_fee.start_block</code>) every new batch must be prepaid in SN51 gamma before it can
-take its turn. Gamma is Bittensor's on-chain USD credit: 1 gamma = 1 USD, minted by burning SN51 alpha or TAO.</p>
-<ul>
-<li><strong>Fee: 30 gamma per evaluated batch</strong> (<code>eval_fee.gamma_per_batch</code> in mining.json). That is our measured cost
-of one evaluation (one B300 GPU for about 2 h 20 min, a confirmation run for gate winners, the king box and
-infrastructure overhead) plus a safety margin. The fee is reviewed every two weeks and changes only with 48 h
-notice in #120 and in this file; a change never touches fees already charged.</li>
-<li><strong>Who pays: the coldkey that owns the batch's hotkey.</strong> Only gamma sent from that coldkey counts. Gamma sent
-by anyone else is not credited to you.</li>
-<li><strong>Where: coldkey <code>5G3ZsTZyuzLdH6idqJrK6ABcMf3S4uPRUrfTbNUQhygzQ7vU</code>, deposit hotkey
-<code>5DvSji33NApDCCufiV891shB1Npzb8bCHDbPTTAaaXg79BFv</code>, netuid 51.</strong> The destination hotkey must be set to exactly
-that hotkey. A transfer with no destination hotkey, a different hotkey, or another netuid is not credited and
-cannot be returned.</li>
-<li><strong>Prepaid credit per coldkey.</strong> Send any amount once; it becomes credit of your coldkey and is drawn down by
-30 gamma each time one of your hotkeys' batches is seated for evaluation, across all hotkeys your coldkey
-owns. A batch is valid for its turn only when (a) its file is valid and (b) its coldkey's credit is at least
-the fee at that moment. A seat without enough credit is skipped with <code>fee: unpaid</code> and keeps its place; it
-runs on the first turn after the credit arrives (credit shows within about 10 finalized blocks).</li>
-<li><strong>What is charged.</strong> Each evaluated batch is charged once, keyed by hotkey, registration block and batch
-sha256. A new batch file, a new registration, or any re-evaluation you trigger is a new evaluation and costs a
-new fee. A seat that we void for an infrastructure fault is re-run without a new charge; if it cannot be
-re-run, the fee is returned to your credit. Outcomes (lost, duplicate, null update, invalid at training) are
-charged. Credit is not refunded as gamma and is not transferable to another coldkey.</li>
-<li><strong>Exempt: every seat already in the line at the cutover</strong> (the line snapshot at <code>eval_fee.start_block</code>, listed
-in <code>public/fees/exempt.json</code>) runs once without a fee.</li>
-</ul>
-<p><strong>How to pay</strong> (both calls are signed by the batch's coldkey; <code>btcli call</code> submits a raw chain call; amounts are
-in units of 1e-9, so 30 gamma = <code>30000000000</code> and 0.1 gamma = <code>100000000</code>).</p>
-<ol>
-<li>If you have no gamma yet, mint it by burning SN51 alpha stake into a gamma deposit on a hotkey your coldkey
-owns (not owned by any other coldkey; at most 32 deposits per coldkey; leave the daily spend cap empty). The
-rate right now is about 15.8 gamma per SN51 alpha, so 30 gamma needs about 1.9 alpha. Quote the exact amount
-first with the runtime API <code>gammaRuntimeApi.simMintGammaWithStake(51, &lt;alpha_x_1e9&gt;)</code> and set <code>min_amount_out</code> a
-little below it. Burning is irreversible.</li>
-</ol>
-<pre tabindex="0"><code>   btcli call SubtensorModule.mint_gamma_with_stake -w &lt;batch_wallet&gt; --args '{&quot;origin_hotkey&quot;:&quot;&lt;hotkey_your_SN51_stake_is_on&gt;&quot;,&quot;destination_hotkey&quot;:&quot;&lt;your_deposit_hotkey&gt;&quot;,&quot;netuid&quot;:51,&quot;alpha_amount&quot;:&lt;alpha_x_1e9&gt;,&quot;min_amount_out&quot;:&lt;min_gamma_x_1e9&gt;,&quot;spender&quot;:null,&quot;daily_spend_cap&quot;:null}'
-</code></pre>
-<p>Minting from TAO with <code>SubtensorModule.mint_gamma</code> (<code>hotkey</code>, <code>netuid</code>, <code>amount</code> in TAO, <code>min_amount_out</code>,
-<code>spender</code>, <code>daily_spend_cap</code>) works too. 2. Transfer the gamma to our deposit:</p>
-<pre tabindex="0"><code>   btcli call SubtensorModule.transfer_gamma -w &lt;batch_wallet&gt; --args '{&quot;destination_coldkey&quot;:&quot;5G3ZsTZyuzLdH6idqJrK6ABcMf3S4uPRUrfTbNUQhygzQ7vU&quot;,&quot;origin_hotkey&quot;:&quot;&lt;your_deposit_hotkey&gt;&quot;,&quot;destination_hotkey&quot;:&quot;5DvSji33NApDCCufiV891shB1Npzb8bCHDbPTTAaaXg79BFv&quot;,&quot;netuid&quot;:51,&quot;amount&quot;:&lt;gamma_x_1e9&gt;}'
-</code></pre>
-<p>The minimum transfer is 0.1 gamma, and your deposit must be left with either 0 or at least 0.1 gamma. The chain
-records it as <code>SubtensorModule.GammaTransferred</code>; its <code>origin_coldkey</code> is the payer, also when you sign through
-a proxy or a batch call.</p>
-<p><strong>Check your balance:</strong> <code>https://affine.io/public/fees/credits.json</code> (refreshed about every 5 minutes) has one
-row per paying coldkey: <code>credited_gamma</code>, <code>charged_gamma</code>, <code>refunded_gamma</code>, <code>balance_gamma</code>, <code>batches_charged</code>,
-and the transfers (block, extrinsic, origin hotkey, amount) and charges (seat, hotkey, batch sha256) behind
-them. Each queue row in mining.json also shows <code>fee</code> (<code>exempt</code>, <code>paid</code>, <code>charged</code> or <code>unpaid</code>) and the coldkey
-that owns the hotkey. The ledger is computed only from finalized <code>GammaTransferred</code> events, never from our
-deposit balance, which is pooled and spent on compute.</p>
 <h3>Your place while you wait</h3>
 <ul>
 <li>A seat that has a valid file stored keeps its place and is never moved back. While your entry is not
@@ -3911,9 +3883,8 @@ time of the scoring: the times of a round are in section 3.</p>
 7).</p>
 </li>
 </ul>
-<p>&lt;!-- sn120-liquid-public-evals:begin --&gt;</p>
-<a class="back" href="#top">Back to top ↑</a></section><section id="notes"><h2>Contract notes</h2><p>Generated 2026-12-12 18:44:50 UTC from snapshot
-<code>d8f9ba411adfe7e84808bb6dbc017b27475af20f42adb11e13f6039bed296930</code>. The machine-readable companion is
+<a class="back" href="#top">Back to top ↑</a></section><section id="notes"><h2>Contract notes</h2><p>Generated 2026-12-13 18:17:31 UTC from snapshot
+<code>bd48ff931e40f61a4db00000df5b94818aff6367a4b46ad41b86b42d8955cc6b</code>. The machine-readable companion is
 mining.json. It has the same <code>snapshot_digest</code>. If the two digests differ, an update is in progress: fetch both
 files again. These two files are the whole miner contract. The document of the local tool (section 10) explains
 a tool; it sets no rule.</p>
@@ -3929,7 +3900,7 @@ paired confirmation passes. Only confirmed crowns are merged and paid.</p>
 <div><h3>Mining</h3><a href="developers.html#start">Quickstart</a><a href="developers.html#local">Local testing</a><a href="developers.html#live">Evaluation rules</a></div>
 <div><h3>Models</h3><button data-inference>Use the model</button><a href="index.html#comparison">Benchmark results</a><a href="developers.html#training">Training method</a></div>
 <div id="data"><h3>Public data</h3><a href="https://affine.io/public/evals.json">Evaluations ↗</a><a href="https://affine.io/public/evals/rollouts/index.json">Rollouts ↗</a><a href="https://affine.io/head.json">Current model ↗</a></div>
-<div><h3>Resources</h3><a href="https://github.com/AffineFoundation/affine">GitHub ↗</a><a href="https://affine.io/llms.txt">llms.txt ↗</a><a href="https://affine.io/mining.json">mining.json ↗</a></div>
+<div><h3>Resources</h3><a href="https://github.com/AffineFoundation/affine">GitHub ↗</a><a href="https://affine.io/llms.txt?raw=1">llms.txt ↗</a><a href="https://affine.io/mining.json">mining.json ↗</a></div>
 </div>
 <div class="bottom"><div><a href="mailto:hello@affine.io">Email Affine ↗</a><a href="https://t.me/share/url?url=https%3A%2F%2Faffine.io%2F">Share on Telegram</a><a href="https://discord.gg/bittensor" title="Bittensor community">Discord</a><a href="https://x.com/affine_io">X (Twitter)</a></div><span>© Affine 2026</span></div>
 </footer>
@@ -3937,6 +3908,7 @@ paired confirmation passes. Only confirmed crowns are merged and paid.</p>
 <form method="dialog"><button aria-label="Close">×</button></form>
 <h2 id="model-title">Use Affine-I-9B</h2>
 <p id="guest-state" role="status"></p>
+<p id="guest-note" class="note"></p>
 <div class="credential"><label for="guest-secret">API key</label>
 <div><input id="guest-secret" readonly type="password" autocomplete="off" spellcheck="false"><button id="reveal-key">Show</button><button id="copy-key">Copy</button></div></div>
 <div class="credential"><span>API base URL</span>

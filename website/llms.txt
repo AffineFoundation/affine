@@ -6,8 +6,8 @@
 > Rules and schemas: the section "Live system now" at the end of this file. It wins where the round-based text differs.
 <!-- sn120-liquid-public-evals:top-end -->
 
-Generated 2026-12-12 18:44:50 UTC from snapshot
-`d8f9ba411adfe7e84808bb6dbc017b27475af20f42adb11e13f6039bed296930`. The machine-readable companion is
+Generated 2026-12-13 18:17:31 UTC from snapshot
+`bd48ff931e40f61a4db00000df5b94818aff6367a4b46ad41b86b42d8955cc6b`. The machine-readable companion is
 mining.json. It has the same `snapshot_digest`. If the two digests differ, an update is in progress: fetch both
 files again. These two files are the whole miner contract. The document of the local tool (section 10) explains
 a tool; it sets no rule.
@@ -80,13 +80,13 @@ byte-identical root alias: `https://affine.io/winner-stats.json`.
 ## 1. Network and head
 
 - Network: Bittensor Finney, netuid 120. Environment: `math` (pin `none`).
-- Head M `version_id`: `1036878dd497f466fff51732de37c6b8c93eb2b8c795043d8aab4941d2060199` (parent
-  `2dc8ce4351bbf80ca18cc34ae59ca914c1bb3b8da22d8ce163b5bb5443b8eff8`)
-- `base_hash`: `0bce9de87aa0ee3f66829dc244d57c241a6c3aa46bc976f30b68927a5fd645dd`; fp32 master digest:
-  `6a97098e6ab0e27d6b3bf97f31a8a6cb6189973c6152ab865110d54ba96458aa`
-- Made by round `r000293` at 2026-12-12 08:41:46 UTC.
+- Head M `version_id`: `8af29056418a03110a25cddc590d06d156e5b09fd553e9f7f33dbf20e5b9fec9` (parent
+  `20949bf0443ba86b5247341eccc00f3df3d8da29ebdc28945bf71bd6869d793b`)
+- `base_hash`: `fc3e2ec836f2c8ffb9b1d6d2894e61cad0bd2d828e09a5d827d74b4eb09fab81`; fp32 master digest:
+  `8bdf849da6a28581588f5e4543706ec9b78a404eb5d09fb8ef86fcaf091dcd7e`
+- Made by round `r000295` at 2026-12-13 18:17:29 UTC.
 - Head manifest (every file with its sha256):
-  `public/heads/1036878dd497f466fff51732de37c6b8c93eb2b8c795043d8aab4941d2060199.json`
+  `public/heads/8af29056418a03110a25cddc590d06d156e5b09fd553e9f7f33dbf20e5b9fec9.json`
 - `params_hash`: `7f82d3aecbe3fa6f2f9427b2ce092f6b270d8e7d7c381298e3a11d9bc41c60af`; `recipe_id`:
   `71d983b46f0b84d537fb6415b91b9dee991127ef926d7f67916acd2e207372ac`
 - Public objects are served under: https://affine.io. Each key below is a path under it, except the weight
@@ -476,12 +476,12 @@ is dropped or decided.
 
 ## 4. The queue
 
-Seats that wait: 210. The next seats, in order:
+Seats that wait: 233. The next seats, in order:
 
 | position | uid | hotkey | registration_block | file_valid | file_verdict | batch_sha256 | checked_at | front | demoted | held | valid_ahead | eta_rounds | coldkey | fee |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 0 | 388 | 5Ey8Ffv3bpDK8NeEZJPJ9fjf8B4R1baDVzJP7j2qwtC7HBDU | 9656995 | yes | valid | c6fe2a4362611eeef007b881be6c6e78cfb5b957ee1a81ee9c46ad9856071a25 | 1797086071 | yes | no | no | 0 | 0 | 5EptCs66tyApbdLCRQziDa724H93udE32BX2b4HkP5NdhUnE | charged |
-| 1 | 392 | 5EfiEFbXyihnx518qkkZj458U6VYFekmxkL98VrohBMew1ZA | 9657116 | yes | valid | a21b614a88c6c27f1ce2d66a60b28502c825d294a446466666b7af6744483adc | 1796700357 | yes | no | no | 1 | 1 | 5F7CYQMX2mkxvp3YNuqLFkZvPwKaNxh8apXMU8H6MFEgX1Dj | exempt |
+| 1 | 392 | 5EfiEFbXyihnx518qkkZj458U6VYFekmxkL98VrohBMew1ZA | 9657116 | yes | valid | 75f723120bbdb8154d9350df4a7289574bb20d291d12ab679d18d445705a7a07 | 1797177716 | yes | no | no | 1 | 1 | 5F7CYQMX2mkxvp3YNuqLFkZvPwKaNxh8apXMU8H6MFEgX1Dj | charged |
 | 2 | 401 | 5FdkTWXsifsuAPEugcVTLm1yYeMRninUMTRzcSeyu22oXFho | 9657456 | yes | valid | 8003b1d52da2271301ccf1517d943e90a103d43f28dfc4a2b04efa13ccc6d389 | 1797086100 | yes | no | no | 2 | 1 | 5D9zGbfATiS2rRk1Cs1SZRWee7CdKkKK9Lh3veyDPfgoatSX | charged |
 | 3 | 424 | 5ED47892eCYcVPoVP892nbXwxXzAoinuJBoqxaVbGG7Vckey | 9657571 | yes | valid | a1c8ee0448972de0f2457533b80358ba79d9692d6abfb028847950d74df4729f | 1797086121 | yes | no | no | 3 | 1 | 5EptCs66tyApbdLCRQziDa724H93udE32BX2b4HkP5NdhUnE | charged |
 | 4 | 452 | 5Db5kX5QQ3KLRcBQkwQVJMbTwvW6FK3rNAGj2wXewiGhXM6b | 9657691 | yes | valid | 4a0b3e2543955b6092d0d7a3b9d9561a615ec2f502e26e813e29d8bf4b487772 | 1796746665 | yes | no | no | 4 | 1 | 5GNceAPUtMgckXpnXeZSHPUPny6E34zwUnf44mG9WWEzyfXm | exempt |
@@ -491,48 +491,48 @@ Seats that wait: 210. The next seats, in order:
 | 8 | 513 | 5EqcJ5dqPfXHPxw5n1DsiqnTkYF2tdUTGEjAnvwm1vz2J6Yy | 9657987 | yes | valid | 0113cc8c287e05286704ddf9ace09c4c7ea1f0f144230e2e4aa2a3e5f8c1a4a7 | 1797086261 | no | no | no | 7 | 2 | 5EUFoUY7imhp1ZNphf73EBKqbmcQdJsjzWbuqduZf3KsgbRy | charged |
 | 9 | 530 | 5CTBsZJ6trAQtRWr9o99cYPviiCufiryExoo5CaUPhq1ESX4 | 9658157 | yes | valid | 366e16ecf90dbbb61a5376b5118c4a5184b800bd4cf8a3d0be2f209cb5beaeac | 1797089206 | no | no | no | 8 | 2 | 5D9zGbfATiS2rRk1Cs1SZRWee7CdKkKK9Lh3veyDPfgoatSX | charged |
 | 10 | 785 | 5EQRLDUhWNEboCds24A7hnC4m89yh8KGp4K5HCWYASvxpcP6 | 9658274 | yes | valid | 7c95558a12e4ba6e057adfeb92f8169c8dc6f35dc12907345cca2e86bf3ab161 | 1796700396 | no | no | no | 9 | 2 | 5EptCs66tyApbdLCRQziDa724H93udE32BX2b4HkP5NdhUnE | exempt |
-| 11 | 789 | 5C4hriCP2HDjpngvpahoYWPLd3tXXM4ZruCeuJGPjhhePNUc | 9658392 | yes | valid | 002ba78b8d7b619c5e03c3ad6bfcbf1bf2068b04f06d0ec2d7e825157f84776c | 1797099416 | no | no | no | 10 | 2 | 5D4kJWQcMt8Khzp4i8Fy977KRihGZHLNWuRysm4i3VhkSb8h | charged |
+| 11 | 789 | 5C4hriCP2HDjpngvpahoYWPLd3tXXM4ZruCeuJGPjhhePNUc | 9658392 | yes | valid | 9d834d1b273843072cd9e90667364a66d89c7c63cad3659103689751a39d6643 | 1797142708 | no | no | no | 10 | 2 | 5D4kJWQcMt8Khzp4i8Fy977KRihGZHLNWuRysm4i3VhkSb8h | charged |
 | 12 | 38 | 5DybLLh15sFGkK3jPoKdKJSaKQ8qZF16XbnVSPpbmfaQ2TC7 | 9658829 | yes | valid | 017d49218e479dd7a4c6696c15befdd26f9b7f8c17df07825761c4515f8fe217 | 1797086353 | no | no | no | 11 | 2 | 5EPHCqjZPXM1D6XnBdevEBFQHry1YVeZn9bNUwUraA8XakBN | charged |
-| 13 | 929 | 5C4hri9jumVMMRfFK1endsk1TYZfys6dr5LatXtmySvrXGjp | 9659140 | yes | valid | 97d3899052570175dd24abcdbbd32fd1146b4a4b5a57f0ecf8affefe21f8844e | 1797098981 | no | no | no | 12 | 2 | 5D4kJWQcMt8Khzp4i8Fy977KRihGZHLNWuRysm4i3VhkSb8h | charged |
+| 13 | 929 | 5C4hri9jumVMMRfFK1endsk1TYZfys6dr5LatXtmySvrXGjp | 9659140 | yes | valid | 5d128a4728b99fb267d9ccef6309edf2ccc3d88cdb84c16e5c2872eec0bc790b | 1797177279 | no | no | no | 12 | 2 | 5D4kJWQcMt8Khzp4i8Fy977KRihGZHLNWuRysm4i3VhkSb8h | charged |
 | 14 | 438 | 5H5FMEf1bvTznRsvBTYckEKbwwoeWz8YgtDfWYajjsvoETn9 | 9659300 | yes | valid | 97e2f2d8f398f07540ddad1a97bcc26c334b7032f3d2a97af38542128880da95 | 1797086408 | no | no | no | 13 | 3 | 5GNceAPUtMgckXpnXeZSHPUPny6E34zwUnf44mG9WWEzyfXm | exempt |
 | 15 | 475 | 5F8z7oFL12yfigCpEb8b8yAyQv3QAaBMs6swFAmpWH692ogh | 9659387 | yes | valid | ed31f0a89c7ac13dc8521771be46deb545b770cf18816e7bec33ae89a812b085 | 1796700422 | no | no | no | 14 | 3 | 5EptCs66tyApbdLCRQziDa724H93udE32BX2b4HkP5NdhUnE | exempt |
 | 16 | 586 | 5CW5fBJGw9fKZRUgPYF6xMuZp4DkNXoYDUChtAWUqeBAwut2 | 9659547 | yes | valid | 5f39984e5d9360d4ab1f2f38f57bb152a9443a1f974ee6d9609799d958d19db9 | 1796700424 | no | no | no | 15 | 3 | 5EptCs66tyApbdLCRQziDa724H93udE32BX2b4HkP5NdhUnE | exempt |
 | 17 | 603 | 5DBryseuR8ffPbd1EvfcFq8ApUmpPRAh94pTjxpeKeA9ZfQW | 9659678 | yes | valid | 8f6efbe9a9fa00ac75492f9b8dd8c29c20ae2388ab1ffb877abac867b38f30f8 | 1797086453 | no | no | no | 16 | 3 | 5EWecN7LrG9anrAu6pJ1PWamJmJDGfgb2ms9UBFdYTdsa88C | charged |
 | 18 | 966 | 5FNwCLLMFfWCyqfxUebecB3HQwJpngxFVMkADDb2NhxG4CbD | 9659801 | yes | valid | 19ea0bce350a4df08307ce44fcf2b7622b5fa7e942e79898dd1005f4111754ce | 1796700435 | no | no | no | 17 | 3 | 5EptCs66tyApbdLCRQziDa724H93udE32BX2b4HkP5NdhUnE | exempt |
-| 19 | 45 | 5DD577FCP4aa5Dq3nVrZnuUHXHCDfSfb9JJT295XzTHiL89U | 9660093 | yes | valid | 918b224ea38f4e1b849365d3d2383870f3cd5996be870c79354fa96b1f85bc34 | 1797086477 | no | no | no | 18 | 3 | 5EWecN7LrG9anrAu6pJ1PWamJmJDGfgb2ms9UBFdYTdsa88C | charged |
+| 19 | 45 | 5DD577FCP4aa5Dq3nVrZnuUHXHCDfSfb9JJT295XzTHiL89U | 9660093 | yes | valid | c040b3b2eca78f485f795de74a2a7dcceaaafd63a250cd12ed644b7085bec4e9 | 1797141231 | no | no | no | 18 | 3 | 5EWecN7LrG9anrAu6pJ1PWamJmJDGfgb2ms9UBFdYTdsa88C | charged |
 | 20 | 41 | 5DALvvvUhPNYGauaNd1yroeqq7QAoqLCcwgEjgEtXFthv2ig | 9660234 | yes | valid | 88cc42268c404a942eeb9d86a7dff808504779507360203178ae71baa83fc556 | 1797100735 | no | no | no | 19 | 4 | 5EWecN7LrG9anrAu6pJ1PWamJmJDGfgb2ms9UBFdYTdsa88C | charged |
 | 21 | 83 | 5Hn3VhsdPdU4wsh4Ve4UPt1UJvFLJg7avoi6AqtPkhUQagML | 9660374 | yes | valid | 0f7eddf51e20996ab0898df9d1acabe6ccb1be068d8d2f7c4e7a737b5a6dd4fd | 1797086532 | no | no | no | 20 | 4 | 5EWecN7LrG9anrAu6pJ1PWamJmJDGfgb2ms9UBFdYTdsa88C | charged |
 | 22 | 69 | 5FMYW6bkfRMNVeVq9DkWN4Khjc2mFHESjrfLw2DykEqAAbnp | 9660498 | yes | valid | bbb2cd39c33708a441c9bea1d97529265337170c82d807451ae0820fc67869cb | 1797086594 | no | no | no | 21 | 4 | 5GNceAPUtMgckXpnXeZSHPUPny6E34zwUnf44mG9WWEzyfXm | exempt |
-| 23 | 681 | 5C4hrijXFXDb5XbkAmUjCmtC6Mh7dUJ8ANgwoAgzvpCAXuLn | 9660638 | no | not_valid | b18a1cc8e8f70fa974e7f54145b49161a472e585e80fbc5c4f44a342eb3a8030 | 1797096433 | no | no | no | 22 | 4 | 5D4kJWQcMt8Khzp4i8Fy977KRihGZHLNWuRysm4i3VhkSb8h | unpaid |
-| 24 | 258 | 5GvrhAjiYTnRrCSpayCB5aXBhqfctvbjwJJrARn5F3o6mQ8G | 9660795 | yes | valid | 705ebf03dc28d7f027d78f8e07b275f6b06b40d9f26c70b58143851b0bc5bd0e | 1797086610 | no | no | no | 22 | 4 | 5EWecN7LrG9anrAu6pJ1PWamJmJDGfgb2ms9UBFdYTdsa88C | charged |
-| 25 | 197 | 5Drvg5FVJCqWv5N3LHpLk4pzMs6bWKUBmM9o9SHnSJEvA5TA | 9661014 | yes | valid | beb5540a974ccbb352276bf4f48644e441fe729cfd6c70a7d951ad5b39891c20 | 1797086659 | no | no | no | 23 | 4 | 5HjDPCNdp91T8NQxQLJv7NoWmZhd3MQm3drstcp6t82hEM7C | exempt |
-| 26 | 157 | 5C4hrg3HQQshX4thGNU2Mf1Mv6zqGa18jec9WERjNyq5NN5P | 9661239 | yes | valid | b21e831e29c8a4e3c1f9a0e0369b398416d2c7b2f105d05689db8b9176641172 | 1797098996 | no | no | no | 24 | 4 | 5D4kJWQcMt8Khzp4i8Fy977KRihGZHLNWuRysm4i3VhkSb8h | charged |
-| 27 | 985 | 5FYCSmu6Dwev5S5uhqiHFcgCGcKjScNNtTUGBToUL8V7yffc | 9661253 | yes | valid | b9d2745ad3ab5ee4c602135c99886fc9b64e3de3013ff8e496a4c252b23fe331 | 1796700526 | no | no | no | 25 | 5 | 5H3WTAGogfBsMsrKCGn4E38Vi18fMbZKSkS2sVdSLHDMn3sW | exempt |
-| 28 | 140 | 5C4hrfxmXx9fD4LRmMS5KByt7s29iYUdBLvNqH4Szu1o2nEY | 9661718 | yes | valid | 85b96f681836c00c455508dfa76784ab1e6b1bf4021751c6d385ec1b16cb87ab | 1797099791 | no | no | no | 26 | 5 | 5D4kJWQcMt8Khzp4i8Fy977KRihGZHLNWuRysm4i3VhkSb8h | charged |
-| 29 | 53 | 5HauT4JTiqFgRu868bdizSaJZkBiNk9B7gGLjofjkHrD3XeF | 9661878 | yes | valid | 7b098df2bb5d204293c337e5eb31364fbef71246d14a6edff2417a4d3783d8b9 | 1797086680 | no | no | no | 27 | 5 | 5F24Nz7ove2xuGypfsxFqsVx685ae7TjXi9epC2CJJWLav9a | charged |
-| 30 | 26 | 5C4hrhDGyTrKN4cLSDRfuQSGEzShewpTnBxruRqFvmqr2W5L | 9662019 | yes | valid | fe6ec4d0e2a719ce6254dda1f2d773850c78f8ec7a72863cff79bcf7fc8ee0e0 | 1797099806 | no | no | no | 28 | 5 | 5D4kJWQcMt8Khzp4i8Fy977KRihGZHLNWuRysm4i3VhkSb8h | unpaid |
-| 31 | 370 | 5DX1P4YkNW7B8TUJ4gpf3hkak1k7ukSphJzUabr726DH4PMJ | 9662159 | yes | valid | 982159a27a21cca3ac93581ca239cbbf9b0e56fc06c9cf04ae251892f32ae165 | 1797086736 | no | no | no | 29 | 5 | 5HjDPCNdp91T8NQxQLJv7NoWmZhd3MQm3drstcp6t82hEM7C | exempt |
-| 32 | 635 | 5C4hri68QERVRGS4ynMCTN2oMNvuCEjuoVbVDHWX9dsi5Nrw | 9662359 | yes | valid | 225b34c04adf0eb5980be7a5548fb4da90a48af04772cad00eb9a83bc087ec28 | 1797086743 | no | no | no | 30 | 5 | 5D4kJWQcMt8Khzp4i8Fy977KRihGZHLNWuRysm4i3VhkSb8h | charged |
-| 33 | 540 | 5CitYNDPsqQKGHNoxqGPLydCxQC6KXQMJgS6CwbGrFBnWB7B | 9662662 | yes | valid | 8de579fc01bdb8ee9b23510303ae1c28c0302ed5fef533f44715d335faca5ac8 | 1797086797 | no | no | no | 31 | 6 | 5HjDPCNdp91T8NQxQLJv7NoWmZhd3MQm3drstcp6t82hEM7C | exempt |
-| 34 | 10 | 5DV7F7qJiPPRoQaXRFPRXUNbZzvBTMpAP5QiSCqUSM8wxA4p | 9662681 | yes | valid | 86f40f62efddfb177dfd77d2f8a40ab1d6cc86c9ec1fa415e48da40b403f7417 | 1797089225 | no | no | no | 32 | 6 | 5EptCs66tyApbdLCRQziDa724H93udE32BX2b4HkP5NdhUnE | charged |
-| 35 | 269 | 5C4hrjEw9jfPbuGcKdaUfsKT6QH9mWQDvEyjg4PPiopuEpqD | 9662776 | yes | valid | 850631463544ac6c60c88ec1ff88042ba3eff8d1dbca49b9c97c4eb841c43a4e | 1797099821 | no | no | no | 33 | 6 | 5D4kJWQcMt8Khzp4i8Fy977KRihGZHLNWuRysm4i3VhkSb8h | unpaid |
-| 36 | 480 | 5C4hriPWXjwmhNNBoFPvbuKwH4FPH6NMcdwWvvPQMKRwx7pL | 9663103 | yes | valid | 53259e24e8b4f1c05398a033d33fa174fd5e3ab9e5c4e2755449dee1a2a5f47a | 1797099834 | no | no | no | 34 | 6 | 5D4kJWQcMt8Khzp4i8Fy977KRihGZHLNWuRysm4i3VhkSb8h | unpaid |
-| 37 | 543 | 5C4hrhgiDqA6BrLMWrFeiA6FKneXibTZhTE1q4jsFfRFsdrs | 9663436 | yes | valid | 76720707907337689ecde182b2d96bd396b9d37984509106d2f5bf43fe374d0a | 1797086829 | no | no | no | 35 | 6 | 5D4kJWQcMt8Khzp4i8Fy977KRihGZHLNWuRysm4i3VhkSb8h | charged |
-| 38 | 852 | 5EHLk8oB7R1ZSji5tJJfSsWWTakNMSDoTkV2Yf5Eugf5iZjt | 9663691 | yes | valid | a5ecaaaf58f26d409062bbd538b68212ac78b3a64ca03faded44f6541a17c4fd | 1797086841 | no | no | no | 36 | 6 | 5EptCs66tyApbdLCRQziDa724H93udE32BX2b4HkP5NdhUnE | charged |
-| 39 | 914 | 5C4hrjGSP2DZj7ASPDcSyH2pAQnweQxxqCTsqUVRyLL9cRkM | 9663897 | yes | valid | eb9eed1f4c1c59ed59f6ab5c9ad6965b5e22989015b63bd10b86a42c0acad90c | 1797086845 | no | no | no | 37 | 7 | 5D4kJWQcMt8Khzp4i8Fy977KRihGZHLNWuRysm4i3VhkSb8h | charged |
-| 40 | 937 | 5G72Gbx45UGpJZDkfn15ocDa6kFi2VhgXoVzvj3Roau9RZ3R | 9663899 | yes | valid | a21b0096ee774e3bf1c066982d44737cc9d304d0f50a8b93d53163ab588f5ab1 | 1797086892 | no | no | no | 38 | 7 | 5EPHCqjZPXM1D6XnBdevEBFQHry1YVeZn9bNUwUraA8XakBN | charged |
-| 41 | 141 | 5C4hrgE75HoNw2wrnMQnBX8bAuj5jv1m6az5SxUpFvhN5RpC | 9664224 | yes | valid | c7b1375f20b6ff780e3ca554a3305ee0c12844d75a5bea6f5f006236e32421fd | 1797086895 | no | no | no | 39 | 7 | 5D4kJWQcMt8Khzp4i8Fy977KRihGZHLNWuRysm4i3VhkSb8h | charged |
-| 42 | 337 | 5F7d6vPLYuSrSdD4Sdzm3zab6aEsrox99y9iHexGmtoWMEqa | 9664227 | yes | valid | 206abc0bd74d5cde67d19e107d88fa7dd87d7a8d2a862b0b057d3455c070cf59 | 1797086915 | no | no | no | 40 | 7 | 5Cr9vEnLAw5CBHSxo8XURKiFmEJZu6Rn9zLsSqAEC6M7DWQy | charged |
-| 43 | 630 | 5E9SC2BE4oXH1oRBRyVrZkQcQ79hags2YP6njnzFEWWcVD1W | 9664511 | yes | valid | 6cfac4d00866f4c2045916d03a283fba1695474ca8a4b5dae6b81eabfd110836 | 1797086929 | no | no | no | 41 | 7 | 5EWecN7LrG9anrAu6pJ1PWamJmJDGfgb2ms9UBFdYTdsa88C | charged |
-| 44 | 716 | 5GCEQkh4pjUzAKLszWp1VUZzCENmnKoGgdSzgQF9f3FUEcEZ | 9664650 | yes | valid | 55834405f474d9133e5fcd8615fce7b506a7d126b7e8564e36a25dbe2b443136 | 1797086944 | no | no | no | 42 | 7 | 5EWecN7LrG9anrAu6pJ1PWamJmJDGfgb2ms9UBFdYTdsa88C | charged |
-| 45 | 704 | 5C4hrhseN2B2rcHsrQWL3tJZJsN4fRDU4sxx5RwL7Q2J9iJr | 9664745 | yes | valid | 3ec9a79ebaf3ea7fcf1ac574c7ab649b29a0a4fd42d23a443d98c560f8da56eb | 1797086958 | no | no | no | 43 | 8 | 5D4kJWQcMt8Khzp4i8Fy977KRihGZHLNWuRysm4i3VhkSb8h | exempt |
-| 46 | 330 | 5G4s7SomiWf64UyPTZyUdAHY5EsBzpLHiGtw3zaLTLVNCip5 | 9665071 | yes | valid | 8d257db367d69bf2e0a7082d6e08d03b304fc0755adfb3ac9ffb0d6e4aed238f | 1797099846 | no | no | no | 44 | 8 | 5EWecN7LrG9anrAu6pJ1PWamJmJDGfgb2ms9UBFdYTdsa88C | charged |
-| 47 | 934 | 5C4hriqpkrycyZFEkGkJfxwikzvaTUZdFSDNveyDSD29P5sZ | 9665166 | yes | valid | 4224a7ea0e6706ffef83ed04f713a68b4379f72e4b443842045750fcc59a1bbf | 1797086980 | no | no | no | 45 | 8 | 5D4kJWQcMt8Khzp4i8Fy977KRihGZHLNWuRysm4i3VhkSb8h | charged |
-| 48 | 500 | 5EuNGiZtE3RFwiyugYjBzJRycSUUm1TwvvAnVSmAoaBGTET3 | 9666194 | yes | valid | 1d3501e2d85fd3c5ff8fa236c22ca1bc7394d71a7de0343159ac87003d131cd9 | 1797087002 | no | no | no | 46 | 8 | 5EWecN7LrG9anrAu6pJ1PWamJmJDGfgb2ms9UBFdYTdsa88C | charged |
-| 49 | 129 | 5HCc1TkUm54d58stANHF8vbWqELE7grFPeo3p6dGekwB31vE | 9667006 | yes | valid | 4b5d9320dc56a04287caa146abbf698f7e83af47ed09bc7d6e0981e1201136c0 | 1796700784 | no | no | no | 47 | 8 | 5EFkx5kvmDZpU2ESgupnREUQM8Mn2fd4Kxhi4cV2JNdsPpaZ | exempt |
+| 23 | 681 | 5C4hrijXFXDb5XbkAmUjCmtC6Mh7dUJ8ANgwoAgzvpCAXuLn | 9660638 | yes | valid | 63df0c5e18eb023d83cb8d54a7e142bc893299eba32a1b07a1d6fcefb5e31e75 | 1797142722 | no | no | no | 22 | 4 | 5D4kJWQcMt8Khzp4i8Fy977KRihGZHLNWuRysm4i3VhkSb8h | charged |
+| 24 | 258 | 5GvrhAjiYTnRrCSpayCB5aXBhqfctvbjwJJrARn5F3o6mQ8G | 9660795 | yes | valid | 705ebf03dc28d7f027d78f8e07b275f6b06b40d9f26c70b58143851b0bc5bd0e | 1797086610 | no | no | no | 23 | 4 | 5EWecN7LrG9anrAu6pJ1PWamJmJDGfgb2ms9UBFdYTdsa88C | charged |
+| 25 | 197 | 5Drvg5FVJCqWv5N3LHpLk4pzMs6bWKUBmM9o9SHnSJEvA5TA | 9661014 | yes | valid | beb5540a974ccbb352276bf4f48644e441fe729cfd6c70a7d951ad5b39891c20 | 1797086659 | no | no | no | 24 | 4 | 5HjDPCNdp91T8NQxQLJv7NoWmZhd3MQm3drstcp6t82hEM7C | exempt |
+| 26 | 157 | 5C4hrg3HQQshX4thGNU2Mf1Mv6zqGa18jec9WERjNyq5NN5P | 9661239 | yes | valid | 7d1453c66bd61da02067cc850c3c0aa512006d3702bc0ab7a7b70e729b6389cb | 1797175290 | no | no | no | 25 | 5 | 5D4kJWQcMt8Khzp4i8Fy977KRihGZHLNWuRysm4i3VhkSb8h | charged |
+| 27 | 985 | 5FYCSmu6Dwev5S5uhqiHFcgCGcKjScNNtTUGBToUL8V7yffc | 9661253 | yes | valid | b9d2745ad3ab5ee4c602135c99886fc9b64e3de3013ff8e496a4c252b23fe331 | 1796700526 | no | no | no | 26 | 5 | 5H3WTAGogfBsMsrKCGn4E38Vi18fMbZKSkS2sVdSLHDMn3sW | exempt |
+| 28 | 140 | 5C4hrfxmXx9fD4LRmMS5KByt7s29iYUdBLvNqH4Szu1o2nEY | 9661718 | yes | valid | 065e1111a7cc00558395c533493ae92e5ce5c2378119db5b74b63dc6d9a4235b | 1797175301 | no | no | no | 27 | 5 | 5D4kJWQcMt8Khzp4i8Fy977KRihGZHLNWuRysm4i3VhkSb8h | charged |
+| 29 | 53 | 5HauT4JTiqFgRu868bdizSaJZkBiNk9B7gGLjofjkHrD3XeF | 9661878 | yes | valid | 7b098df2bb5d204293c337e5eb31364fbef71246d14a6edff2417a4d3783d8b9 | 1797086680 | no | no | no | 28 | 5 | 5F24Nz7ove2xuGypfsxFqsVx685ae7TjXi9epC2CJJWLav9a | charged |
+| 30 | 26 | 5C4hrhDGyTrKN4cLSDRfuQSGEzShewpTnBxruRqFvmqr2W5L | 9662019 | yes | valid | ab57c3ef277f47048664884b2ea4d86a6fe48d47dd02ce2a1ad3d9cf882ff305 | 1797177301 | no | no | no | 29 | 5 | 5D4kJWQcMt8Khzp4i8Fy977KRihGZHLNWuRysm4i3VhkSb8h | unpaid |
+| 31 | 370 | 5DX1P4YkNW7B8TUJ4gpf3hkak1k7ukSphJzUabr726DH4PMJ | 9662159 | yes | valid | 982159a27a21cca3ac93581ca239cbbf9b0e56fc06c9cf04ae251892f32ae165 | 1797086736 | no | no | no | 30 | 5 | 5HjDPCNdp91T8NQxQLJv7NoWmZhd3MQm3drstcp6t82hEM7C | exempt |
+| 32 | 635 | 5C4hri68QERVRGS4ynMCTN2oMNvuCEjuoVbVDHWX9dsi5Nrw | 9662359 | yes | valid | 53baca2bbba8476427e7460e7c39bdf385cb2a8b85282a7b3ff0adb9824ee08e | 1797170374 | no | no | no | 31 | 6 | 5D4kJWQcMt8Khzp4i8Fy977KRihGZHLNWuRysm4i3VhkSb8h | charged |
+| 33 | 540 | 5CitYNDPsqQKGHNoxqGPLydCxQC6KXQMJgS6CwbGrFBnWB7B | 9662662 | yes | valid | 8de579fc01bdb8ee9b23510303ae1c28c0302ed5fef533f44715d335faca5ac8 | 1797086797 | no | no | no | 32 | 6 | 5HjDPCNdp91T8NQxQLJv7NoWmZhd3MQm3drstcp6t82hEM7C | exempt |
+| 34 | 10 | 5DV7F7qJiPPRoQaXRFPRXUNbZzvBTMpAP5QiSCqUSM8wxA4p | 9662681 | yes | valid | 86f40f62efddfb177dfd77d2f8a40ab1d6cc86c9ec1fa415e48da40b403f7417 | 1797089225 | no | no | no | 33 | 6 | 5EptCs66tyApbdLCRQziDa724H93udE32BX2b4HkP5NdhUnE | charged |
+| 35 | 269 | 5C4hrjEw9jfPbuGcKdaUfsKT6QH9mWQDvEyjg4PPiopuEpqD | 9662776 | yes | valid | 50f7b6da396dfb41066a5ba7bad5705afb34b3e5f9c994fea78b9129ee1d5e26 | 1797170387 | no | no | no | 34 | 6 | 5D4kJWQcMt8Khzp4i8Fy977KRihGZHLNWuRysm4i3VhkSb8h | charged |
+| 36 | 480 | 5C4hriPWXjwmhNNBoFPvbuKwH4FPH6NMcdwWvvPQMKRwx7pL | 9663103 | yes | valid | 93be5ed921eab205b39280b9cb643cfcecff7096a12b7fe821a5a4b6a31d07e4 | 1797157691 | no | no | no | 35 | 6 | 5D4kJWQcMt8Khzp4i8Fy977KRihGZHLNWuRysm4i3VhkSb8h | charged |
+| 37 | 543 | 5C4hrhgiDqA6BrLMWrFeiA6FKneXibTZhTE1q4jsFfRFsdrs | 9663436 | yes | valid | 59203469e567ff658d256b3abe625b48f05fddc7e9ce697b4bbb7cdede4efee2 | 1797165604 | no | no | no | 36 | 6 | 5D4kJWQcMt8Khzp4i8Fy977KRihGZHLNWuRysm4i3VhkSb8h | charged |
+| 38 | 852 | 5EHLk8oB7R1ZSji5tJJfSsWWTakNMSDoTkV2Yf5Eugf5iZjt | 9663691 | yes | valid | a5ecaaaf58f26d409062bbd538b68212ac78b3a64ca03faded44f6541a17c4fd | 1797086841 | no | no | no | 37 | 7 | 5EptCs66tyApbdLCRQziDa724H93udE32BX2b4HkP5NdhUnE | charged |
+| 39 | 914 | 5C4hrjGSP2DZj7ASPDcSyH2pAQnweQxxqCTsqUVRyLL9cRkM | 9663897 | yes | valid | d5bb04309028223e3ddfc5b3303759b25e52d76c84dab36614335732f6ee8cb0 | 1797176878 | no | no | no | 38 | 7 | 5D4kJWQcMt8Khzp4i8Fy977KRihGZHLNWuRysm4i3VhkSb8h | charged |
+| 40 | 937 | 5G72Gbx45UGpJZDkfn15ocDa6kFi2VhgXoVzvj3Roau9RZ3R | 9663899 | yes | valid | a21b0096ee774e3bf1c066982d44737cc9d304d0f50a8b93d53163ab588f5ab1 | 1797086892 | no | no | no | 39 | 7 | 5EPHCqjZPXM1D6XnBdevEBFQHry1YVeZn9bNUwUraA8XakBN | charged |
+| 41 | 141 | 5C4hrgE75HoNw2wrnMQnBX8bAuj5jv1m6az5SxUpFvhN5RpC | 9664224 | yes | valid | f2d86beadb2384a51f7946380181d62226900d0839d23a3fb32178e179ad1e24 | 1797170408 | no | no | no | 40 | 7 | 5D4kJWQcMt8Khzp4i8Fy977KRihGZHLNWuRysm4i3VhkSb8h | charged |
+| 42 | 337 | 5F7d6vPLYuSrSdD4Sdzm3zab6aEsrox99y9iHexGmtoWMEqa | 9664227 | yes | valid | 206abc0bd74d5cde67d19e107d88fa7dd87d7a8d2a862b0b057d3455c070cf59 | 1797086915 | no | no | no | 41 | 7 | 5Cr9vEnLAw5CBHSxo8XURKiFmEJZu6Rn9zLsSqAEC6M7DWQy | charged |
+| 43 | 630 | 5E9SC2BE4oXH1oRBRyVrZkQcQ79hags2YP6njnzFEWWcVD1W | 9664511 | yes | valid | 6cfac4d00866f4c2045916d03a283fba1695474ca8a4b5dae6b81eabfd110836 | 1797086929 | no | no | no | 42 | 7 | 5EWecN7LrG9anrAu6pJ1PWamJmJDGfgb2ms9UBFdYTdsa88C | charged |
+| 44 | 716 | 5GCEQkh4pjUzAKLszWp1VUZzCENmnKoGgdSzgQF9f3FUEcEZ | 9664650 | yes | valid | 55834405f474d9133e5fcd8615fce7b506a7d126b7e8564e36a25dbe2b443136 | 1797086944 | no | no | no | 43 | 8 | 5EWecN7LrG9anrAu6pJ1PWamJmJDGfgb2ms9UBFdYTdsa88C | charged |
+| 45 | 704 | 5C4hrhseN2B2rcHsrQWL3tJZJsN4fRDU4sxx5RwL7Q2J9iJr | 9664745 | yes | valid | d7f643c165d5ea31b2082953e0b59e74df0d3be53d09f93239a309749b90595a | 1797176899 | no | no | no | 44 | 8 | 5D4kJWQcMt8Khzp4i8Fy977KRihGZHLNWuRysm4i3VhkSb8h | charged |
+| 46 | 330 | 5G4s7SomiWf64UyPTZyUdAHY5EsBzpLHiGtw3zaLTLVNCip5 | 9665071 | yes | valid | 8d257db367d69bf2e0a7082d6e08d03b304fc0755adfb3ac9ffb0d6e4aed238f | 1797099846 | no | no | no | 45 | 8 | 5EWecN7LrG9anrAu6pJ1PWamJmJDGfgb2ms9UBFdYTdsa88C | charged |
+| 47 | 934 | 5C4hriqpkrycyZFEkGkJfxwikzvaTUZdFSDNveyDSD29P5sZ | 9665166 | yes | valid | 4224a7ea0e6706ffef83ed04f713a68b4379f72e4b443842045750fcc59a1bbf | 1797086980 | no | no | no | 46 | 8 | 5D4kJWQcMt8Khzp4i8Fy977KRihGZHLNWuRysm4i3VhkSb8h | charged |
+| 48 | 500 | 5EuNGiZtE3RFwiyugYjBzJRycSUUm1TwvvAnVSmAoaBGTET3 | 9666194 | yes | valid | 1d3501e2d85fd3c5ff8fa236c22ca1bc7394d71a7de0343159ac87003d131cd9 | 1797087002 | no | no | no | 47 | 8 | 5EWecN7LrG9anrAu6pJ1PWamJmJDGfgb2ms9UBFdYTdsa88C | charged |
+| 49 | 129 | 5HCc1TkUm54d58stANHF8vbWqELE7grFPeo3p6dGekwB31vE | 9667006 | yes | valid | 4b5d9320dc56a04287caa146abbf698f7e83af47ed09bc7d6e0981e1201136c0 | 1796700784 | no | no | no | 48 | 8 | 5EFkx5kvmDZpU2ESgupnREUQM8Mn2fd4Kxhi4cV2JNdsPpaZ | exempt |
 
 - `file_valid`: the validator's verdict on the file that was stored for the hotkey at its last check of the
-  files: 2026-12-12 18:44:50 UTC (`queue.files_checked_at` in mining.json). The validator reads the waiting
+  files: 2026-12-13 18:12:24 UTC (`queue.files_checked_at` in mining.json). The validator reads the waiting
   files when it picks the entries of a round, and again and again while no round runs. It does not read them
   while a round runs: a file that you store then shows the old verdict until the round ends. The validator never
   publishes waiting or losing batch content or their `train` values. To see the rule that a file breaks, run the
@@ -628,68 +628,6 @@ Seats that wait: 210. The next seats, in order:
 - A round with the outcome `abandoned`: a winner was named, but its files could not be checked or applied. The
   head does not change, no entry of the round is charged, and a seat that was scored goes to the front of the
   queue.
-
-### Eval fee (prepaid SN51 gamma)
-
-- 2026-12-09 / `eval_fee` / no fee → every new batch must be prepaid with `eval_fee.gamma_per_batch=30` SN51
-  gamma sent from its coldkey (GammaTransferred to the published deposit) before its turn; seats in the line at
-  `eval_fee.start_block` are exempt; unpaid seats are skipped and keep their place.
-
-Evaluating a batch costs us GPU time, so from the end of the current queue drain (the exact block is announced
-in #120 and stated here as `eval_fee.start_block`) every new batch must be prepaid in SN51 gamma before it can
-take its turn. Gamma is Bittensor's on-chain USD credit: 1 gamma = 1 USD, minted by burning SN51 alpha or TAO.
-
-- **Fee: 30 gamma per evaluated batch** (`eval_fee.gamma_per_batch` in mining.json). That is our measured cost
-  of one evaluation (one B300 GPU for about 2 h 20 min, a confirmation run for gate winners, the king box and
-  infrastructure overhead) plus a safety margin. The fee is reviewed every two weeks and changes only with 48 h
-  notice in #120 and in this file; a change never touches fees already charged.
-- **Who pays: the coldkey that owns the batch's hotkey.** Only gamma sent from that coldkey counts. Gamma sent
-  by anyone else is not credited to you.
-- **Where: coldkey `5G3ZsTZyuzLdH6idqJrK6ABcMf3S4uPRUrfTbNUQhygzQ7vU`, deposit hotkey
-  `5DvSji33NApDCCufiV891shB1Npzb8bCHDbPTTAaaXg79BFv`, netuid 51.** The destination hotkey must be set to exactly
-  that hotkey. A transfer with no destination hotkey, a different hotkey, or another netuid is not credited and
-  cannot be returned.
-- **Prepaid credit per coldkey.** Send any amount once; it becomes credit of your coldkey and is drawn down by
-  30 gamma each time one of your hotkeys' batches is seated for evaluation, across all hotkeys your coldkey
-  owns. A batch is valid for its turn only when (a) its file is valid and (b) its coldkey's credit is at least
-  the fee at that moment. A seat without enough credit is skipped with `fee: unpaid` and keeps its place; it
-  runs on the first turn after the credit arrives (credit shows within about 10 finalized blocks).
-- **What is charged.** Each evaluated batch is charged once, keyed by hotkey, registration block and batch
-  sha256. A new batch file, a new registration, or any re-evaluation you trigger is a new evaluation and costs a
-  new fee. A seat that we void for an infrastructure fault is re-run without a new charge; if it cannot be
-  re-run, the fee is returned to your credit. Outcomes (lost, duplicate, null update, invalid at training) are
-  charged. Credit is not refunded as gamma and is not transferable to another coldkey.
-- **Exempt: every seat already in the line at the cutover** (the line snapshot at `eval_fee.start_block`, listed
-  in `public/fees/exempt.json`) runs once without a fee.
-
-**How to pay** (both calls are signed by the batch's coldkey; `btcli call` submits a raw chain call; amounts are
-in units of 1e-9, so 30 gamma = `30000000000` and 0.1 gamma = `100000000`).
-
-1. If you have no gamma yet, mint it by burning SN51 alpha stake into a gamma deposit on a hotkey your coldkey
-owns (not owned by any other coldkey; at most 32 deposits per coldkey; leave the daily spend cap empty). The
-rate right now is about 15.8 gamma per SN51 alpha, so 30 gamma needs about 1.9 alpha. Quote the exact amount
-first with the runtime API `gammaRuntimeApi.simMintGammaWithStake(51, <alpha_x_1e9>)` and set `min_amount_out` a
-little below it. Burning is irreversible.
-
-```
-   btcli call SubtensorModule.mint_gamma_with_stake -w <batch_wallet> --args '{"origin_hotkey":"<hotkey_your_SN51_stake_is_on>","destination_hotkey":"<your_deposit_hotkey>","netuid":51,"alpha_amount":<alpha_x_1e9>,"min_amount_out":<min_gamma_x_1e9>,"spender":null,"daily_spend_cap":null}'
-```
-Minting from TAO with `SubtensorModule.mint_gamma` (`hotkey`, `netuid`, `amount` in TAO, `min_amount_out`,
-`spender`, `daily_spend_cap`) works too. 2. Transfer the gamma to our deposit:
-
-```
-   btcli call SubtensorModule.transfer_gamma -w <batch_wallet> --args '{"destination_coldkey":"5G3ZsTZyuzLdH6idqJrK6ABcMf3S4uPRUrfTbNUQhygzQ7vU","origin_hotkey":"<your_deposit_hotkey>","destination_hotkey":"5DvSji33NApDCCufiV891shB1Npzb8bCHDbPTTAaaXg79BFv","netuid":51,"amount":<gamma_x_1e9>}'
-```
-The minimum transfer is 0.1 gamma, and your deposit must be left with either 0 or at least 0.1 gamma. The chain
-records it as `SubtensorModule.GammaTransferred`; its `origin_coldkey` is the payer, also when you sign through
-a proxy or a batch call.
-
-**Check your balance:** `https://affine.io/public/fees/credits.json` (refreshed about every 5 minutes) has one
-row per paying coldkey: `credited_gamma`, `charged_gamma`, `refunded_gamma`, `balance_gamma`, `batches_charged`,
-and the transfers (block, extrinsic, origin hotkey, amount) and charges (seat, hotkey, batch sha256) behind
-them. Each queue row in mining.json also shows `fee` (`exempt`, `paid`, `charged` or `unpaid`) and the coldkey
-that owns the hotkey. The ledger is computed only from finalized `GammaTransferred` events, never from our
-deposit balance, which is pooled and spent on compute.
 
 ### Your place while you wait
 
@@ -1814,19 +1752,34 @@ with the published recipe, then scores it against the king on ONE draw of 4,000 
 in order, and judges it every 128 tasks starting at 256. At each look it uses the paired, IRT-weighted `delta`
 (your pass rate minus the king's) and its standard error `se`, with `I = 1/se^2` and `Z = delta/se`:
 
-- Crown: `ln_lambda = ln(2*Phi(Z*sqrt(r))) - 0.5*ln(1+a) + 0.5*Z^2*r >= 1.151`, where `a = 0.005^2 * I` and
+- Crown: `ln_lambda = ln(2*Phi(Z*sqrt(r))) - 0.5*ln(1+a) + 0.5*Z^2*r >= 0.766`, where `a = 0.005^2 * I` and
   `r = a/(1+a)` (a half-normal mixture over gains above 0 with scale 0.5 pass-rate points). Crossing it crowns the
   LoRA at once: it is merged and becomes the new head. There is no confirmation round.
-- Drop: `ln_fut = I * 0.03 * (0.015 - delta) >= ln 10` (the evidence that your gain is 0 rather than +3 points is
+- Drop: `ln_fut = I * 0.015 * (0.0075 - delta) >= ln 10` (the evidence that your gain is 0 rather than +1.5 points is
   10 to 1). The eval stops and the verdict is `lost`.
 - If neither bound is crossed by task 4,000, the verdict is `lost`.
 
-The bounds are calibrated on real SN120 paired outcomes to a 2% false-crown rate for a LoRA with zero true gain.
-Roughly: a +3 point LoRA crowns about 92% of the time (median about 2,000 tasks); a copy of the king stops after a
-median of about 1,150 tasks. The z needed to crown at a look is about 3.7 at 1,024 tasks, 2.8 at 2,048 and 2.3 at
-4,000; nothing crowns before about 600 tasks. The KL, cap-hit and coverage gates still apply on the scored tasks.
+The bounds (retuned 2026-12-13 UTC to crown threshold 0.766, i.e. 90% confidence / alpha 0.10, and futility alternative +1.5 points; earlier the same day 1.002 / alpha 0.05, originally 1.151 and +3 points) give about a 10% false-crown rate for a LoRA with zero true gain (was 5%, originally 2%); the stricter settings made modest real gains very hard to crown.
+Roughly (simulated at the paired sd of about 0.45): a +1 point LoRA crowns about 51% of the time, +1.5 points about 75%, +2 points about 91% and +3 points about 99.6%;
+a copy of the king is crowned about 10% of the time; a -0.5 point LoRA about 3% and a -1 point LoRA about 0.7%. The delta needed to crown at a look is about +3.6 points at 1,024 tasks, +1.98 at 2,048 and
++1.19 at 4,000 (z about 2.5, 2.0 and 1.7). The KL, cap-hit and coverage gates still apply on the scored tasks.
 If two LoRAs cross on the same head, the higher z wins. After a crown, only batches that are new or changed after
 the crown are evaluated; there is no bulk retest of old batches.
+
+**King bank depth: K=8 king samples per task (since 2026-12-13 UTC).** Your LoRA is compared with a fixed king bank:
+K king rollouts per task on the same 4,000-task draw, shared by every eval on that head. Per task,
+`d_t = lora_t - mean of the K king samples`. With K=2 the bank's own average could land about 1 point high by chance
+(sd about 0.4-0.55 points), and every challenger on that head then looked about 1 point worse; head `1036878d` drew
+such a bank. Every new head now gets K=8 (sd about half), and `1036878d` itself is being rebuilt at K=8.
+- Finite-K variance: the test's `se` is the spread of the realised `d_t` over tasks, so it already includes the king's
+  `Var(king_t)/K` term at any K (checked by Monte Carlo at K=2, 8 and 16: the false-crown rate stays at the calibrated level). It is
+  not added a second time. `head.king_bank.king_bank_se` in evals.json is the sd of the bank's shared bias, and each
+  sequential eval's `sequential.king_bank_k` / `sequential.king_bank_se` show the bank it used.
+- Deepening guard: if a head has 20 or more finished valid evals, 0 crowns and a median `delta` below -0.5 points, the
+  validator runs an extra king pass once and raises that head's bank to K=16. `head.bank_guard` shows its state.
+- To see which bank is live, poll `https://affine.io/public/evals.json`: `head.king_bank.k` (king samples per task,
+  e.g. 8), `head.king_bank.rows` (k x 4,000 rollouts), `head.king_bank.bank` (name, e.g. `1036878d-s4000-k8`) and
+  `head.king_bank.url` (its public rollouts). Evals already running finish on the bank they started with.
 
 **At a crown (since 2026-12-11 UTC).** Every eval still running on the old head stops at once (stale-head abort): a
 result against a king that is no longer the head cannot crown. A batch whose eval was stopped, or that was prepared
@@ -1840,6 +1793,8 @@ confirmation on positions 2000-4000, z above 0.5).
 
 **Payout.** Weights are an equal split over the 10 most recent kings (0.1 each). Each new crown enters the window and
 the oldest king drops out. The live split is in `evals.json` (`weights`).
+
+One exception, owner decision 2026-12-13 18:20 UTC: UID 724 (seat `724-5E34RKon-0c48a7b3`, hotkey `5E34RKonBuUVJYGBSdCwdU2oYdYL4b66roRhAuWuVXiuYJf2`, registration block 9706447) crossed the crown bar first on head `1036878d` (2026-12-13 17:22:08 UTC, ln lambda 1.016), but our own head-apply bug held its crown back until UID 543 crowned. UID 543 is the king and head. UID 724 is paid as a king, entered in the window just before 543, and ages out of it like any other king.
 
 **Your batch stays private.** Submitted batch files are never published. Every eval result and every rollout is
 public, so miners can see their own scores and anyone can use the rollouts to train models.
@@ -1900,8 +1855,9 @@ public, so miners can see their own scores and anyone can use the rollouts to tr
 
 ### Public files
 
-- `https://affine.io/public/evals.json` (refreshed every 2 minutes). Keys: `generated_at`; `head.version_id` (the
-  live head); `weights` (`block`, `computed_at`, `weights` as uid to share); `counts`; `in_flight` and `waiting`
+- `https://affine.io/public/evals.json` (rebuilt every 2 minutes; the in-flight checkpoints and live rollout counters inside it are patched about every 45 seconds). Keys: `generated_at`; `head.version_id` (the
+  live head); `head.king_bank` (`bank`, `k`, `rows`, `n_tasks`, `phase`, `king_bank_se`, `url`, `published_at`);
+  `head.king_bank_url`; `head.bank_guard` (null until the deepening guard looks at the head); `weights` (`block`, `computed_at`, `weights` as uid to share); `counts`; `in_flight` and `waiting`
   (`seat`, `phase` sequential, or gate|confirm for legacy seats, `uid`, `hotkey`, `batch_sha256`, `head_version_id`, `prepared_at`, `started_at`);
   `evals`, newest first, one row per finished eval: `seat`, `phase`, `uid`, `hotkey`, `batch_sha256`,
   `head_version_id`, `started_at`, `finished_at`, `status` (win, lost, no_decision, invalid, infra, or interrupted
@@ -1912,9 +1868,25 @@ public, so miners can see their own scores and anyone can use the rollouts to tr
   `lora_hash`, `gpu_name`, `gpu_hours`, `wall_s`, and `rollouts` (`url`, `rows`) when that seat's rollouts were saved.
   A seat id is `<uid>-<hotkey first 8>-<batch sha256 first 8>`, with `-rN` for a rerun and a `c` prefix for a
   confirmation.
+- Per-run SEQ parameters (every sequential eval, finished or running, since 2026-12-13 UTC): `seq_l` (the crown cutoff that run was judged
+  with), `seq_ln_k` (ln 10, the futility/removal cutoff), `seq_theta_a`, `seq_alpha`, `seq_tau`, `seq_code` (the code
+  version, `code-seq-20261211` L 1.151, `code-seqopta-20261213` L 1.002 from 13:13:43 UTC, `code-seq90-20261213` L 0.766 from
+  14:44:17 UTC on 2026-12-13) and `seq_params_source` (`record` = written by the runner, `inferred_from_start_time`). Always compare a run to
+  its own `seq_l`, never to today's line. `rules.sequential_params_history` lists the three settings. Legacy gate and confirm seats carry null `seq_*`.
+- Live evals, in real time: each `in_flight` row of a sequential seat has `stage` (training or scoring), `checkpoints` (also as
+  `sequential.trajectory`, the same shape as a finished run: one point per complete 128-task prefix scored so far with `n`, `delta`, `se`, `z`, `ln_lambda`, `ln_fut`, `status`, `pass_rate`, `king_pass_rate`),
+  the latest point flat on the row (`n`, `delta`, `se`, `z`, `ln_lambda`, `ln_fut`), `n_scored` (tasks scored, in any order), `n_prefix` (the contiguous prefix,
+  the only part the runner can judge), `live` (`latest` adds the current partial point, `scored_set` is the plain weighted pass rate on every task scored so far,
+  `crossed` is the first look past a bound) and `live_rollouts` (url, rows). `https://affine.io/public/evals/live.json` carries just the in-flight rows,
+  small enough to poll every 30 seconds. A checkpoint is recomputed from the rollouts against the king bank with the run's own cutoffs; a `status` of win or drop on a
+  checkpoint means that bound was crossed at that look, the runner then stops that seat.
+- Live rollouts: while a seat runs, its candidate rollouts are appended as they are scored to `rollouts/seats/<seat>.jsonl.gz` (append-only; a plain concatenation of gzip
+  members, so `zcat` and Python's `gzip` read it; the index entry has `live: true` and the current `rows`, `bytes`, `sha256`). When the seat finishes, the final file replaces
+  it. Candidate rollouts of the live head are public at once. The live head's king bank (all 4000 eval prompts) is still published only after the next crown.
 - `https://affine.io/public/evals/rollouts/index.json`. Lists every rollout file with `url`, `rows`, `bytes` and
   `sha256`, plus the row schema. `seats` are candidate (miner LoRA) rollouts; `kings` are king (head) rollouts, one
-  file per king bank (`<head first 8>-s4000` for the single 4,000-task sequential draw; legacy banks are
+  file per king bank (`<head first 8>-s4000` for the single 4,000-task sequential draw at K=2, `<head first 8>-s4000-k8` or
+  `-k16` for deeper banks; legacy banks are
   `<head first 8>` for the gate draw and `<head first 8>-c2000` for the confirmation draw).
 - `https://affine.io/public/evals/rollouts/seats/<seat>.jsonl.gz`. One gzip JSON line per rollout: `seat`, `phase`,
   `uid`, `hotkey`, `head_version_id`, `role`, `model` (LoRA hash), `sample_index`, `task_pos`, `task_id`, `prompt`
