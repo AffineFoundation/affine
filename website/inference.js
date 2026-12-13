@@ -8,9 +8,9 @@
   `ANTHROPIC_BASE_URL="${root}" \\
 ANTHROPIC_AUTH_TOKEN="${key}" \\
 ANTHROPIC_SMALL_FAST_MODEL=${model} \\
-CLAUDE_CODE_MAX_CONTEXT_TOKENS=131072 \\
+CLAUDE_CODE_MAX_CONTEXT_TOKENS=960000 \\
 claude --model ${model}`,
-  `AFFINE_API_KEY="${key}" codex -m ${model} -c model_context_window=131072 -c 'model_provider="affine"' \\
+  `AFFINE_API_KEY="${key}" codex -m ${model} -c model_context_window=1000000 -c 'model_provider="affine"' \\
   -c 'model_providers.affine.name="Affine"' \\
   -c 'model_providers.affine.base_url="${base}"' \\
   -c 'model_providers.affine.env_key="AFFINE_API_KEY"' \\
@@ -92,7 +92,7 @@ print(r.choices[0].message.content)`
   $('copy-key').disabled=$('reveal-key').disabled=false
   state.textContent=''
   render()
-  if(data.limits&&note)note.textContent='Free, unlimited credits while in beta. Fair use: '+data.limits.requests_per_minute+' requests and '+Math.round(data.limits.tokens_per_minute/1000)+'k tokens per minute, '+data.limits.concurrent_requests+' at once.'
+  if(data.limits&&note)note.textContent=data.limits.tokens_per_minute>=10000000?'Free, unlimited credits while in beta. Fair use: '+data.limits.requests_per_minute+' requests per minute, '+data.limits.concurrent_requests+' at once. Up to 1M tokens of context.':'Free, unlimited credits while in beta. Fair use: '+data.limits.requests_per_minute+' requests and '+Math.round(data.limits.tokens_per_minute/1000)+'k tokens per minute, '+data.limits.concurrent_requests+' at once.'
   clearTimeout(timer)
   // setTimeout fires immediately above 2^31 ms
   timer=setTimeout(()=>{secret.value='';expires=0;if(dialog.open)issue()},Math.min(Math.max(1,expires-Date.now()),2**31-1))
