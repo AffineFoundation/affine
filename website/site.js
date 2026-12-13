@@ -1,12 +1,11 @@
 (()=>{
 const q=s=>document.querySelector(s),all=s=>[...document.querySelectorAll(s)]
-const demos=q('#demos'),film=demos.querySelector('video')
+const film=q('#demos')
 q('#watch-demos').onclick=()=>{
- demos.showModal()
- if(film.ended)film.currentTime=0
+ film.scrollIntoView({block:'center',behavior:reduce.matches?'instant':'smooth'})
+ film.focus({preventScroll:true})
  film.play().catch(()=>{}) // Native controls remain available if playback is blocked.
 }
-demos.onclose=()=>film.pause()
 const mobile=matchMedia('(max-width:1023px),(max-height:630px)'),reduce=matchMedia('(prefers-reduced-motion: reduce)')
 const story=q('#network'),panels=all('article')
 const chapterButtons=panels.map(p=>p.querySelector('h3 button'))

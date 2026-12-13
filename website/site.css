@@ -290,7 +290,4 @@ article [aria-expanded="true"] i,article h3>i{color:var(--ink)}
 #copy-client[data-selected]:before{content:"";display:block}
 #copy-client[data-selected]{font-size:12px;top:auto;bottom:100%}
 
-#demos{width:min(1440px,96vw);padding:0;max-width:none}
-#demos form{margin:0}
-#demos video{display:block;clear:both;width:100%;aspect-ratio:1920/900;max-height:calc(90dvh - 44px)}
-body:has(#demos[open]){overflow:hidden}
+#demos{display:block;width:100%;height:auto;margin:0 auto 24px;border-radius:4px;background:var(--paper);scroll-margin-top:80px}

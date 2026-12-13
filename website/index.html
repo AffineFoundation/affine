@@ -59,8 +59,12 @@ addEventListener('hashchange',legacyMine)
 <h2>Affine-I-9B<span> / At the 9B frontier.</span></h2>
 <div class="intro"><p>Miners around the world are training Affine-I-9B together. Our 9-billion-parameter model already outperforms Qwen3.5-9B on <a class="report-link" href="#comparison">26 of 36 benchmarks</a>, including a 22.1-point lead on SWE-bench Verified.</p>
 <div class="model-actions"><button data-inference class="btn">Use the model</button>
-<button class="btn light" id="watch-demos" aria-haspopup="dialog" aria-controls="demos">Watch demos</button>
+<button class="btn light" id="watch-demos" aria-controls="demos">Watch demos</button>
 <a class="btn light" href="#live">Watch it learn →</a></div></div>
+<video id="demos" width="1920" height="900" controls playsinline preload="none" poster="affine-demos.jpg" src="affine-demos.mp4" aria-label="Silent comparison of three models building an operating system and a platformer" aria-describedby="demo-summary">
+<a href="affine-demos.mp4">Download the video</a>
+</video>
+<p hidden id="demo-summary">Affine’s calculator produces 42 and its Tetris, Snake and platformer are playable. Qwen’s apps fail to open and its platformer lacks ground. MiMo’s Tetris works, its calculator gives no result, Snake freezes and it produces no platformer files.</p>
 <div id="engine">
 <canvas data-art="engine" role="img" aria-label="An illustration of independent experiments converging into the Affine mark"></canvas>
 </div>
@@ -109,13 +113,6 @@ addEventListener('hashchange',legacyMine)
 </div>
 <div class="bottom"><div><a href="mailto:hello@affine.io">Email Affine ↗</a><a href="https://t.me/share/url?url=https%3A%2F%2Faffine.io%2F">Share on Telegram</a><a href="https://discord.gg/bittensor" title="Bittensor community">Discord</a><a href="https://x.com/affine_io">X (Twitter)</a></div><span>© Affine 2026</span></div>
 </footer>
-<dialog id="demos" aria-label="Model demos">
-<form method="dialog"><button aria-label="Close demos">×</button></form>
-<video controls playsinline preload="none" poster="affine-demos.jpg" src="affine-demos.mp4" aria-label="Silent comparison of three models building an operating system and a platformer" aria-describedby="demo-summary">
-<a href="affine-demos.mp4">Download the video</a>
-</video>
-<p hidden id="demo-summary">Affine’s calculator produces 42 and its Tetris, Snake and platformer are playable. Qwen’s apps fail to open and its platformer lacks ground. MiMo’s Tetris works, its calculator gives no result, Snake freezes and it produces no platformer files.</p>
-</dialog>
 <dialog id="inference" aria-labelledby="model-title">
 <form method="dialog"><button aria-label="Close">×</button></form>
 <h2 id="model-title">Use Affine-I-9B</h2>
