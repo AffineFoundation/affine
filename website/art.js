@@ -8,10 +8,6 @@
  const ring=new Path2D(),triangle=new Path2D()
  ring.arc(0,0,100,0,T)
  triangle.moveTo(0,-100);triangle.lineTo(a,50);triangle.lineTo(-a,50);triangle.closePath()
- const seal=new Path2D(ring)
- seal.addPath(triangle)
- seal.moveTo(-b,50);seal.lineTo(-b,50-2*b);seal.lineTo(b,50-2*b);seal.lineTo(b,50)
- seal.moveTo(b,50-b);seal.arc(0,50-b,b,0,T)
  let phase=motion.matches ? .27 : 0,previous
  const square=new Path2D(),core=new Path2D()
  square.rect(-b,50-2*b,b*2,b*2)
@@ -46,31 +42,6 @@
    g.restore()
   }
   g.restore()
- }
- function model(t){
-  // A sequence of fine slices shares the same four contours. Angle, depth and
-  // spacing change independently so the stack periodically resolves into one mark.
-  const phase=t*.37,turn=.92*sin(phase),tip=.23*sin(phase*2)
-  const count=53,R=min(h*.326,w*.306)
-  const horizon=w*.5,offset=h*.505
-  const edge=R/100
-  const tower=min(.65*w,1.06*h)*.5
-  for(let i=0;i<count;i++){
-   const f=(i/(count-1))*2-1
-   const yaw=turn+.115*sin(phase*2+f*3)*abs(turn)
-   const z=f*tower,depth=cos(yaw)*z/h
-   const scale=edge*(1+depth*.165*abs(turn))
-   const radius=sin(turn)*z
-   const lift=-sin(tip)*cos(turn)*z
-   const density=exp(-((f-.8*sin(phase*1.64))**2)*70)
-   g.save()
-   g.translate(horizon+radius,offset+lift)
-   g.transform(cos(yaw)*scale,sin(yaw)*sin(tip)*scale,0,cos(tip)*scale,0,0)
-   g.globalAlpha=.04+.093*abs(turn)+density*.245
-   g.lineWidth=(.66+.32*density)/scale
-   g.stroke(seal)
-   g.restore()
-  }
  }
  function relay(t){
   const phase=.36*t,curves=[]
@@ -158,7 +129,6 @@
   g.fillStyle=g.strokeStyle='#171717'
   if(kind==='engine'){experiment(time,size);return}
   g.clearRect(0,0,w,h)
-  if(kind==='model'){model(time);return}
   base=min(w,h)/208
   if(kind==="0"||kind==="2")base*=.91
   g.translate(w/2,h/2);g.scale(base,base)

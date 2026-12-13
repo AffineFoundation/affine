@@ -4,39 +4,37 @@
  const clients=[...$('clients').children]
  const root=location.protocol==='file:'?'http://127.0.0.1:52820':location.origin
  const base=root+'/v1',model='Affine-I-9B'
- const prompt="printf 'Paste guest key: '; read -rs AFFINE_API_KEY; echo"
+ const prompt="printf 'Paste API key: '; read -rs AFFINE_API_KEY; echo"
  const samples=[
-  ['Run in Bash or Zsh. Requires a Messages-compatible server.',
-   `${prompt}
+  `${prompt}
 ANTHROPIC_BASE_URL="${root}" \\
 ANTHROPIC_AUTH_TOKEN="$AFFINE_API_KEY" \\
-claude --model ${model}`],
-  ['Run in Bash or Zsh. Requires the Responses API.',
-   `${prompt}
+claude --model ${model}`,
+  `${prompt}
 export AFFINE_API_KEY
 codex -m ${model} -c 'model_provider="affine"' \\
   -c 'model_providers.affine.name="Affine"' \\
   -c 'model_providers.affine.base_url="${base}"' \\
   -c 'model_providers.affine.env_key="AFFINE_API_KEY"' \\
-  -c 'model_providers.affine.wire_api="responses"'`],
-  ['Cursor needs a public URL. This local preview cannot connect through Cursor’s servers.',
-   `Settings → Models → API Keys
-OpenAI API Key        Paste your guest key
+  -c 'model_providers.affine.wire_api="responses"'`,
+  `Settings → Models → API Keys
+OpenAI API Key        Paste your API key
 Override Base URL     <public Affine URL>/v1
-Add custom model      ${model}`],
-  ['Run in Bash or Zsh to send a single chat request.',
-   `${prompt}
+Add custom model      ${model}`,
+  `${prompt}
 curl ${base}/chat/completions \\
   -H "Authorization: Bearer $AFFINE_API_KEY" \\
   -H "Content-Type: application/json" \\
-  -d '{"model":"${model}","messages":[{"role":"user","content":"What is a gradient?"}]}'`]
+  -d '{"model":"${model}","messages":[{"role":"user","content":"What is a gradient?"}]}'`
  ]
  $('guest-url').textContent=base
  function select(i){
   clients.forEach((b,k)=>b.setAttribute('aria-pressed',String(k===i)))
-  $('client-note').textContent=samples[i][0]
-  $('guest-code').textContent=samples[i][1]
-  $('copy-client').textContent=i===2?'Copy settings':'Copy code'
+  $('guest-code').textContent=samples[i]
+  const copy=$('copy-client')
+  copy.title=i===2?'Copy settings':'Copy code'
+  copy.textContent=''
+  delete copy.dataset.selected
  }
  clients.forEach((b,i)=>b.onclick=()=>select(i))
  select(0)
@@ -59,7 +57,7 @@ curl ${base}/chat/completions \\
   reveal(false)
   secret.value=''
   $('copy-key').disabled=$('reveal-key').disabled=true
-  state.textContent='Requesting a guest key…'
+  state.textContent='Requesting API key…'
   try{
    const r=await fetch(root+'/guest-key',{method:'POST',headers:{'X-Affine-Guest':'1'},signal:AbortSignal.timeout(6000)})
    if(!r.ok)throw Error()
@@ -68,12 +66,11 @@ curl ${base}/chat/completions \\
    secret.value=data.key
    expires=data.expires*1000
    $('copy-key').disabled=$('reveal-key').disabled=false
-   const until=new Date(expires).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})
-   state.textContent='Guest access until '+until+' · '+(data.configured?'No login required':'Local preview. Model server offline.')
+   state.textContent=''
    clearTimeout(timer)
    timer=setTimeout(()=>{secret.value='';if(dialog.open)issue()},Math.max(1,expires-Date.now()))
   }catch{
-   state.textContent='Guest keys unavailable. Open the local preview server and try again.'
+   state.textContent='API key unavailable. Open the local preview server and try again.'
   }finally{pending=false}
  }
  dialog.addEventListener('connectmodel',issue)

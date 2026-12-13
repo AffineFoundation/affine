@@ -1,7 +1,7 @@
 (()=>{
 'use strict'
 const $=s=>document.querySelector(s),$$=s=>Array.from(document.querySelectorAll(s))
-const pages={status:'Status',evals:'Evaluations',rollouts:'Rollouts',kings:'Kings',benchmarks:'Benchmarks',market:'Market',miner:'Miners',rules:'Rules',fees:'Fees',pool:'Pool',v1:'V1 archive'}
+const pages=dashboardPages
 const names={status:'Network activity',evals:'Evaluations',rollouts:'Rollout explorer',kings:'Payout window',benchmarks:'Model benchmarks',market:'Subnet market',miner:'Miner directory',rules:'Evaluation rules',fees:'Evaluation fees',pool:'Task pool',v1:'V1 archive'}
 const esc=v=>String(v??'—').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))
 const num=(v,d=0)=>v==null||!Number.isFinite(+v)?'—':Number(v).toLocaleString('en-US',{minimumFractionDigits:d,maximumFractionDigits:d})
@@ -19,8 +19,8 @@ const tab=(key,opts)=>map(Object.entries(opts),([v,t])=>'<button data-op="tab" d
 const table=(heads,body,cl='')=>'<div tabindex="0" class="scroll"><table class="'+cl+'"><thead><tr>'+map(heads,h=>'<th scope="col">'+h+'</th>')+'</tr></thead><tbody>'+(body||'<tr><td colspan="'+heads.length+'">No matching records.</td></tr>')+'</tbody></table></div>'
 const row=(cells,op='',v='',cl='')=>'<tr class="'+cl+'" '+(op?'tabindex="0" data-op="'+op+'" data-v="'+esc(v)+'"':'')+'>'+map(cells,c=>'<td>'+c+'</td>')+'</tr>'
 const uid=v=>btn('miner',v,'UID '+num(v),'link'),ev=(r,t)=>btn('inspect',r.seat,t,'bare')
-const S={period:'24',pass:'all',mode:'verdict',sort:'time',desc:true,filter:'',win:false,head:false,net:'all',seq:'order',ledger:'active',bench:'hmmt_feb_2025',metric:'avg',span:'7',ma:true,kind:'area',reg:'7',directory:'active',order:'best',miners:'',limit:50,files:'',fileLimit:14,limitRows:80}
-let D,R,J,M,F,N,K,L,now,gate,bar,page,selected,drawer=$('#drawer'),maxed='',closed=new Set(),picked=null,stopSphere=()=>{},syncing=false
+const S={period:'24',pass:'all',mode:'verdict',sort:'time',desc:true,filter:'',win:false,head:false,seq:'order',ledger:'active',bench:'hmmt_feb_2025',metric:'avg',span:'7',ma:true,kind:'area',reg:'7',directory:'active',order:'best',miners:'',limit:50,files:'',fileLimit:14,limitRows:80}
+let D,R,J,M,F,N,K,L,now,gate,bar,page,selected,drawer=$('#drawer'),maxed='',closed=new Set(),picked=null,syncing=false
 const scored=r=>['win','lost'].includes(r.status)&&r.z!=null
 const win=r=>r.status==='win',gpu=r=>r.gpu_name?.match(/H200|B300/)?.[0]||'—',kl=r=>r.kl_gate?.kl_tok
 const record=seat=>R.find(r=>r.seat===seat)
@@ -130,39 +130,6 @@ function swarm(cols){
  b+=map(points,([r,bin,i])=>dot(bin*10,h/2+(i-(bins[bin]-1)/2)*10,r.pass_rate>=base?'var(--good)':'var(--bad)',tip(r)+' · '+pct(r.pass_rate)+' vs '+pct(r.king_pass_rate),r,4))
  for(let i=0;i<5;i++)b+=label(x(lo+(hi-lo)*i/4),h-10,(!i&&q(0)<lo?'≤':'')+pct(lo+(hi-lo)*i/4,0),'middle')
  return panel('rates','Pass rates',cols,'Gate and sequential tests. The dashed line marks the mean king pass rate. Shading covers the middle 50%.',rail(tab('pass',{all:'All '+rows.length,win:'Wins '+rows.filter(win).length,H200:'H200',B300:'B300'}))+(a.length?svg(w,h,b,'Pass rates')+kv('King '+pct(base),'Best '+pct(q(1))):empty))
-}
-function sphere(cols=4){
- return panel('sphere','Subnet sphere',cols,'Each point is a registered neuron. Drag to rotate or select a miner.',rail(tab('net',{all:'All '+N.length,kings:'Kings '+K.length,live:'Live '+L.length}))+'<canvas id="sky" aria-label="Rotating subnet. All UIDs accessible in the miner directory."></canvas>'+go('miner','Miner directory →'))
-}
-function animate(){
- stopSphere()
- const el=$('#sky');if(!el)return
- const ctx=el.getContext('2d'),gold=new Set(K.map(k=>k.uid)),blue=new Set(L.map(k=>k.uid))
- const list=N.map((r,i)=>{const y=1-2*(i+.5)/N.length;return {y,r:Math.sqrt(1-y*y),a:i*2.399963,uid:r.uid}}).filter(p=>S.net==='all'||(S.net==='live'?blue:gold).has(p.uid))
- let a=0,last=0,raf,visible=false,start=null,points=[],drag=false
- function draw(t){
-  if(!visible)return
-  if(t-last>32||!t){
-   if(!start&&t&&!matchMedia('(prefers-reduced-motion:reduce)').matches)a+=.005
-   last=t;ctx.clearRect(0,0,700,500)
-   points=list.map(p=>({...p,x:350+221*p.r*Math.cos(a+p.a),cy:250+p.y*221,z:p.r*Math.sin(a+p.a)})).sort((a,b)=>a.z-b.z)
-   for(const p of points){
-    const king=gold.has(p.uid),live=blue.has(p.uid)
-    ctx.globalAlpha=king||live?1:.55+.42*p.z
-    ctx.fillStyle=king?'#12774c':live?'#376ed9':'#222'
-    ctx.beginPath();ctx.arc(p.x,p.cy,king||live?8:3.2+p.z,0,7);ctx.fill()
-   }
-  }
-  if(t&&!matchMedia('(prefers-reduced-motion:reduce)').matches)raf=requestAnimationFrame(draw)
- }
- el.width=700;el.height=500;visible=true;draw(0);visible=false
- const obs=new IntersectionObserver(([v])=>{visible=v.isIntersecting;cancelAnimationFrame(raf);if(visible){draw(0);raf=requestAnimationFrame(draw)}});obs.observe(el)
- function near(e){let b=el.getBoundingClientRect();return points.findLast(p=>Math.hypot(p.x-(e.clientX-b.x)*700/b.width,p.cy-(e.clientY-b.y)*500/b.height)<13)}
- el.onpointerdown=e=>{start=[e.clientX,a];drag=false;el.setPointerCapture(e.pointerId)}
- el.onpointermove=e=>{if(start){drag ||=Math.abs(e.clientX-start[0])>4;a=start[1]+(e.clientX-start[0])/85;draw(0)}else{let p=near(e);el.dataset.tip=p?'UID '+p.uid:''}}
- el.onpointercancel=()=>start=null
- el.onpointerup=e=>{start=null;let p=near(e);if(!drag&&p)location.hash='miner/'+p.uid}
- stopSphere=()=>{obs.disconnect();cancelAnimationFrame(raf)}
 }
 function divergence(){
  const a=J.filter(r=>kl(r)>0),l=D.params.min_kl_tok,h=D.params.max_kl_tok,vs=a.map(kl),w=width(),x=n=>22+(w-52)*(Math.log(n/l)+1)/(Math.log(h/l)+2),n=vs.filter(v=>v>=l&&v<=h).length
@@ -275,7 +242,7 @@ function inspect(r,second){
  heat.forEach((s,i)=>paint('#heat'+i,s))
  if(second)paint('#diff',heat[0].slice(0,heat[1].length),true)
 }
-function status(){return grid(race(),scatter(),timeline(7),funnel(),sphere(6),swarm(6),ledger(true))}
+function status(){return grid(race(),scatter(),timeline(7),funnel(),swarm(12),ledger(true))}
 function evals(){return grid(timeline(7),scatter(J,'scatter','Z-score distribution',5),divergence(),swarm(6),ledger())}
 function kings(){
  const first=K[0],last=K.at(-1)
@@ -576,15 +543,6 @@ let syncState='Saved snapshot'
 function render(){
  const focus=document.activeElement,field=focus?.dataset.field,caret=focus?.selectionStart
  $('.mast h1').textContent=selected!=null?'Miner '+selected:names[page]
- const sections=$('#sections')
- if(!sections.childElementCount)sections.innerHTML=map(Object.keys(pages),k=>'<a href="#'+k+'">'+pages[k]+'</a>')
- const active=sections.querySelector('a[href="#'+page+'"]')
- if(!active.hasAttribute('aria-current')){
-  sections.querySelector('[aria-current]')?.removeAttribute('aria-current')
-  active.setAttribute('aria-current','page')
-  const box=sections.getBoundingClientRect(),tab=active.getBoundingClientRect()
-  if(tab.left<box.left||tab.right>box.right-14)sections.scrollLeft+=tab.left-box.left-20
- }
  $('#stamp').textContent=syncState+' · '+time(D.asof)+' UTC'
  $('#pulse').innerHTML=map([['α',num(M.alphaTao,5)+' τ '+tint(M.changeDay,signed(M.changeDay)+'%')],['TAO','$'+num(M.taoUsd,2)],['Pool',num(M.poolTao)+' τ'],['Miners',num(M.minersTaoPerDay,1)+' τ/d'],['Registration',num(M.regTao,4)+' τ'],['King',K[0].uid+' · '+age(K[0].at)],['Running',D.running.length+' · '+D.waiting.length+' waiting'],['Last crown',date(K[0].at)+' UTC'],['Block',num(M.block)]],([k,v])=>'<span><em>'+k+'</em> '+v+'</span>')
  const top=K[0],headScores=J.filter(r=>r.head_version_id===D.head.version_id)
@@ -597,7 +555,6 @@ function render(){
  if(picked&&page!=='evals'&&page!=='status')$('#view').insertAdjacentHTML('afterbegin',rail('<small>Comparing '+esc(picked)+' · Select another record</small>',btn('pick','','Cancel')))
  const solo=$('.panel.solo');if(solo)$('#view').replaceChildren(solo)
  $('#provenance').innerHTML='<details><summary>'+syncState+' · '+time(D.asof)+' UTC · Data sources</summary><p>Public Affine records with supplemental market data, neuron activity and crown annotations from AFN Terminal ('+time(D.auxAt/1000)+' UTC). Source updates may differ.</p>'+rail(...Object.entries(D.sources).map(([k,url])=>external(url,k)))+'</details>'
- animate()
  const next=field?$('[data-field="'+field+'"]'):focus?.dataset.op?$$('#desk [data-op]').find(b=>b.dataset.op===focus.dataset.op&&b.dataset.v===focus.dataset.v):null
  if(next){next.focus({preventScroll:true});if(caret!=null)next.setSelectionRange(caret,caret)}
 }

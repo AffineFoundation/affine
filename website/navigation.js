@@ -1,6 +1,13 @@
+const dashboardPages={status:'Status',evals:'Evaluations',rollouts:'Rollouts',kings:'Kings',benchmarks:'Benchmarks',market:'Market',miner:'Miners',rules:'Rules',fees:'Fees',pool:'Pool',v1:'V1 archive'};
 (()=>{
 const q=s=>document.querySelector(s)
-const menu=q('details'),header=q('header'),toggle=q('.toggle')
+const menu=q('#links details'),header=q('header'),toggle=q('.toggle')
+for(const [key,label] of Object.entries(dashboardPages)){
+ const link=document.createElement('a')
+ link.href='dashboard.html#'+key
+ link.textContent=label
+ q('#dashboard-links').append(link)
+}
 function expand(open){
  header.classList.toggle('open',open)
  toggle.setAttribute('aria-expanded',String(open))
@@ -70,25 +77,29 @@ document.addEventListener('DOMContentLoaded',()=>{
    const el=document.getElementById(button.dataset.copy)
    try{
     await navigator.clipboard.writeText(el.textContent)
+    delete button.dataset.selected
     button.textContent='Copied'
    }catch{
     const range=document.createRange()
     range.selectNodeContents(el)
     const selection=window.getSelection()
     selection.removeAllRanges();selection.addRange(range)
+    button.dataset.selected=''
     button.textContent='Selected for copying'
    }
    clearTimeout(timer)
-   timer=setTimeout(()=>button.textContent=original,2300)
+   timer=setTimeout(()=>{delete button.dataset.selected;button.textContent=original},2300)
   }
  })
 })
 const page=location.pathname.split('/').pop()
 function highlight(){
  const section=['#comparison','#starting-model'].includes(location.hash)?'#benchmarks':location.hash
+ const key=location.hash.slice(1).split('/')[0]
+ const current=Object.hasOwn(dashboardPages,key)?key:key==='activity'?'evals':key==='rewards'?'kings':'status'
  for(const link of header.querySelectorAll('a')){
   const href=link.getAttribute('href')
-  if(href===page)link.setAttribute('aria-current','page')
+  if(href===page||href===page+'#'+current)link.setAttribute('aria-current','page')
   else if(href.startsWith('#')&&href===section)link.setAttribute('aria-current','location')
   else link.removeAttribute('aria-current')
  }

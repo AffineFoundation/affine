@@ -50,8 +50,8 @@ Path('developers.html').write_text(f'''<!doctype html>
 <section class="guide-head">
 <div class="page-meta"><span>Affine / Developers</span><span>{date[:16]} UTC</span></div>
 <h1>Miner contract</h1>
-<p class="lead">Prepare a training batch, test it locally and submit it for evaluation on Bittensor subnet 120.</p>
-<div class="actions"><a class="btn" href="#start">Quickstart</a><a class="btn light" href="llms.txt">Plain text</a></div>
+<p class="lead">Give your agent this URL and ask it how to get started.</p>
+<div class="actions"><a id="agent-guide" class="report-link" href="https://affine.io/llms.txt">https://affine.io/llms.txt</a><button class="btn" data-copy="agent-guide" aria-live="polite">Copy URL</button><a class="btn light" href="#start">Quickstart</a></div>
 </section>
 <aside aria-label="Developer sections"><div class="label">Contents</div>{nav}</aside>
 <div class="reader">

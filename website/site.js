@@ -137,35 +137,29 @@ async function refreshTraining(){
   if(changed){trainingText();graph()}
   checked=new Date().toISOString().slice(11,16)+' UTC'
   plot.classList.add('connected')
-  q('#training-state').textContent='Checked '+checked
+  plot.title='Checked '+checked
  }catch{
   plot.classList.remove('connected')
-  q('#training-state').textContent=checked?'Offline · last checked '+checked:'Snapshot · 12 Dec 2026'
+  plot.title=checked?'Offline · last checked '+checked:'Snapshot · 12 Dec 2026'
  }finally{loading=false}
 }
 refreshTraining()
 setInterval(refreshTraining,60000)
 document.addEventListener('visibilitychange',refreshTraining)
-const compare=q('#compare'),flip=q('#flip')
+const compare=q('#compare')
 function results(){
- const data=scores[compare.value],ref=compare.selectedOptions[0].text
- const wins=data.filter(r=>r[1]>0).length,supported=data.filter(r=>r[2]>0).length
- const reversed=flip.getAttribute('aria-pressed')==='true'
- const x=v=>50+(reversed?-1:1)*v*1.25
- q('#description').innerHTML='<strong>Affine-I-9B led on '+wins+' of '+data.length+' benchmarks</strong> against '+(compare.value==='start'?'its starting model':ref)+'. On '+supported+', the full 95% paired bootstrap interval was above zero.'
- q('#direction').textContent=reversed?'← Affine leads':'Affine leads →'
+ const data=scores[compare.value]
+ const wins=data.filter(r=>r[1]>0).length
+ const x=v=>50+v*1.25
+ q('#description strong').textContent=`Affine-I-9B leads on ${wins} of ${data.length} benchmarks`
  const axis='<div class="ticks">'+Array.from({length:9},(_,i)=>{
   const v=i*10-40
   return '<span style="left:'+x(v)+'%">'+(v>0?'+':'')+v+'</span>'
  }).join('')+'</div>'
  q('#results').innerHTML=axis+data.map(([name,v,l,h])=>{
-  const style='--low:'+Math.min(x(l),x(h))+'%;--range:'+((h-l)*1.25)+'%;--estimate:'+x(v)+'%'
+  const style='--low:'+x(l)+'%;--range:'+((h-l)*1.25)+'%;--estimate:'+x(v)+'%'
   return '<div class="result"><span>'+name+'</span><div class="interval '+(l>0?'lead':v>0?'soft':'loss')+'" aria-hidden="true" style="'+style+'"></div><b>'+diff(v)+' ['+diff(l)+', '+diff(h)+']</b></div>'
  }).join('')+axis
-}
-flip.onclick=()=>{
- flip.setAttribute('aria-pressed',String(flip.getAttribute('aria-pressed')!=='true'))
- results()
 }
 compare.onchange=()=>{
  history.replaceState(null,'',compare.value==='start'?'#starting-model':'#comparison')
