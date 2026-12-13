@@ -34,17 +34,24 @@
   if(!focus)selected=null
   reset.hidden=!focus
   const tests=[
-   {name:'Crown',color:'#19734a',key:'crown',limit:focus?.crown??data.threshold,index:1},
-   {name:'Drop',color:'#a53d30',key:'drop',limit:focus?.drop??Math.log(data.dropK),index:2}
+   {name:'Crown',color:'#19734a',key:'crown',index:1},
+   {name:'Drop',color:'#a53d30',key:'drop',index:2}
   ]
-  const scored=(focus?[focus]:rows).filter(r=>r.points.length)
-  const runs=scored.flatMap(r=>tests.map(test=>({
-   ...r,test,points:r.points.filter(p=>Number.isFinite(p[test.index])).map(p=>[p[0],p[test.index],p])
-  })).filter(run=>run.points.length))
-  $('#score-note').textContent=(focus?'Selected run':'Current rules')+' · Crown at ln λ ≥ '+tests[0].limit.toFixed(3)+' · Drop at ln fut ≥ '+tests[1].limit.toFixed(3)
+  // Display the larger positive fraction of each run's two decision cutoffs.
+  // This is a visual scale only. Keep the published evidence for inspection.
+  const runs=(focus?[focus]:rows).filter(r=>r.points.length).map(r=>{
+   const points=r.points.map(p=>{
+    const up=Number.isFinite(p[1])?Math.max(0,p[1]/r.crown):0
+    const down=Number.isFinite(p[2])?Math.max(0,p[2]/r.drop):0
+    return [p[0],up>=down?Math.min(1,up):-Math.min(1,down),p]
+   })
+   return {...r,points}
+  })
+  $('#score-note').textContent=focus?'Crown at ln λ ≥ '+focus.crown.toFixed(3)+' · Drop at ln fut ≥ '+focus.drop.toFixed(3):
+   'Each line shows progress toward the closer cutoff for that run, up for Crown and down for Drop.'
   const info=$('#score-info')
   const identity=r=>'UID '+Number(r.uid)+' · '+day(r.a)+' '+utc(r.a)+'–'+utc(r.b)+' UTC'
-  const overview=scored.length+' scored · UTC · Checkpoint times estimated from task counts'
+  const overview=runs.length+' scored · UTC · Checkpoint times estimated from task counts'
   const state=focus?identity(focus)+' · '+focus.status.replaceAll('_',' '):overview
   const stamp=offline?' · Snapshot '+day(Date.parse(data.asof))+' '+utc(Date.parse(data.asof))+' UTC':''
   info.textContent=state+stamp
@@ -53,50 +60,37 @@
    info.textContent=(focus?state+' · ':'')+pending+stamp
   }
   const h=310
-  const points=runs.flatMap(r=>r.points)
-  // The feed reports task counts, not wall-clock timestamps for each look.
-  // Map the first and last observations to the run bounds before clipping.
-  function at(r,n){
-   const first=r.points[0][0],last=r.points.at(-1)[0]
-   return x(last===first?r.b:r.a+(r.b-r.a)*(n-first)/(last-first))
-  }
-  const lo=Math.min(-.5,Math.floor(Math.min(...points.map(p=>p[1]))*2)/2)
-  const hi=Math.max(...tests.map(t=>t.limit),...points.map(p=>p[1]))+.25
-  const y=v=>18+(hi-v)/(hi-lo)*(h-60)
+  // Task zero starts at neutral. Only published checkpoints are inspectable.
+  const at=(r,n)=>x(r.a+(r.b-r.a)*n/r.points.at(-1)[0])
+  const y=v=>24+(1-v)*(h-80)/2
   let svg=grid(0,h)
   if(focus){
    const a=Math.max(left,x(focus.a)),b=Math.min(right,x(focus.b))
    svg+=`<rect x="${a}" y="18" width="${b-a}" height="${h-53}" fill="#171717" opacity=".035"/>`
   }
-  const step=Math.max(.5,Math.ceil((hi-lo)/3)/2)
-  for(let v=0;v<hi;v+=step)tick(v)
-  for(let v=-step;v>=lo;v-=step)tick(v)
-  function tick(v){
-   svg+=`<path d="M${left} ${y(v)}H${right}" stroke="${v===0?'#bbb':'#ddd'}"/>`+text(left-9,y(v)+4,v.toFixed(1),'end')
+  for(const v of [-.5,0,.5]){
+   svg+=`<path d="M${left} ${y(v)}H${right}" stroke="${v===0?'#aaa':'#ddd'}"/>`+text(left-8,y(v)+4,v===0?'0':'50%','end')
   }
   for(const t of tests){
-   const pos=y(t.limit)
-   svg+=`<path class="threshold" d="M${left} ${pos}H${right}" stroke="${t.color}" stroke-dasharray="5 4"/>`
+   const pos=y(t.key==='drop'?-1:1)
+   svg+=`<path class="threshold" d="M${left} ${pos}H${right}" stroke="${t.color}" stroke-dasharray="5 4"/>`+
+    `<text x="${left-5}" y="${pos+4}" text-anchor="end" style="fill:${t.color}">${t.name}</text>`
   }
-  svg+=`<clipPath id="score-window"><rect x="${left}" width="${right-left}" height="${h}"/></clipPath>`
+  svg+=`<clipPath id="score-window"><rect x="${left}" width="${right-left+6}" height="${h}"/></clipPath>`
   for(const r of runs){
-   const last=r.points.at(-1),color=r.test.color
-   const won=r.status===(r.test.key==='drop'?'lost':'win')&&last[1]>=r[r.test.key]
-   const highlight=focus||won&&r.test.key==='crown'
-   svg+=`<g stroke="${color}" opacity="${highlight?1:won ? .42:Math.max(.16,1/Math.sqrt(runs.length))}">
-   <polyline clip-path="url(#score-window)" fill="none" stroke-width="${highlight?2:1.3}" points="${r.points.map(([n,v])=>at(r,n)+','+y(v)).join(' ')}"/>
-   <circle cx="${at(r,last[0])}" cy="${y(last[1])}" r="${highlight?5:3}" fill="${color}"/></g>`
-   if(won&&highlight)svg+=`<circle cx="${at(r,last[0])}" cy="${y(last[1])}" r="9" fill="none" stroke="${color}"/>`
+   const last=r.points.at(-1)
+   const live=r.status==='running'
+   const color=focus||live?'#171717':'#808080'
+   const opacity=focus?1:live ? .65 : .35
+   const path=[x(r.a)+','+y(0),...r.points.map(([n,v])=>at(r,n)+','+y(v))]
+   svg+=`<g stroke="${color}" opacity="${opacity}" clip-path="url(#score-window)">
+   <polyline fill="none" stroke-width="${focus?2:1.3}" points="${path.join(' ')}"/>
+   <circle cx="${at(r,last[0])}" cy="${y(last[1])}" r="${focus?4:2.5}" fill="${color}"/></g>`
   }
-  for(const t of tests){
-   const isDrop=t.key==='drop'
-   svg+=`<text x="${isDrop?right-4:left+4}" y="${y(t.limit)-6}" text-anchor="${isDrop?'end':'start'}" style="fill:${t.color};paint-order:stroke;stroke:#f5f5f5;stroke-width:4px">${t.name} ${t.limit.toFixed(3)}</text>`
-  }
-  scoresBox.innerHTML=`<svg width="100%" height="${h}" role="img" aria-label="Log evidence over time in UTC, ${$('#score-note').textContent}">${svg}<circle r="5" fill="#161616" stroke="white" stroke-width="2" visibility="hidden"/></svg>`
+  scoresBox.innerHTML=`<svg width="100%" height="${h}" role="img" aria-label="Progress toward Crown or Drop in UTC, ${$('#score-note').textContent}">${svg}<circle r="5" fill="#161616" stroke="white" stroke-width="2" visibility="hidden"/></svg>`
   const marker=scoresBox.querySelector('svg > circle:last-child')
   function show(r,[n,v,p]){
    marker.setAttribute('cx',at(r,n));marker.setAttribute('cy',y(v));marker.setAttribute('visibility','visible')
-   marker.setAttribute('fill',r.test.color)
    const values=tests.filter(t=>Number.isFinite(p[t.index])).map(t=>t.name+' '+p[t.index].toFixed(3)+' / '+r[t.key].toFixed(3))
    info.textContent=identity(r)+' · '+n+' tasks · '+values.join(' · ')+' · '+r.status.replaceAll('_',' ')+' · Estimated timing'+stamp
   }
