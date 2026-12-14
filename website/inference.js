@@ -16,7 +16,7 @@ claude --model ${model}`,
   -c 'model_providers.affine.env_key="AFFINE_API_KEY"' \\
   -c 'model_providers.affine.wire_api="responses"'`,
   `Settings → Models → API Keys
-OpenAI API Key        Paste your API key
+OpenAI API Key        ${key}
 Override Base URL     ${base}
 Add custom model      ${model}`,
   `curl ${base}/chat/completions \\
@@ -29,8 +29,9 @@ client = OpenAI(base_url="${base}", api_key="${key}")
 r = client.chat.completions.create(model="Affine-I-9B", messages=[{"role": "user", "content": "What is a gradient?"}])
 print(r.choices[0].message.content)`
  ]
+ const mask='af-••••••••'
  function snippet(revealed){
-  const key=revealed?(secret.value||'<API key>'):'af-••••••••'
+  const key=revealed?(secret.value||'<API key>'):mask
   return samples(key)[selected]
  }
  function render(){$('guest-code').textContent=snippet(secret.type==='text')}
@@ -44,24 +45,31 @@ print(r.choices[0].message.content)`
   copy.textContent=''
   delete copy.dataset.selected
  }
- const copy=$('copy-client')
+ const copy=$('copy-client'),code=$('guest-code')
+ // Only expand the masked token when the selection is inside this snippet.
+ code.addEventListener('copy',event=>{
+  const selection=window.getSelection()
+  if(!event.clipboardData||!selection||!code.contains(selection.anchorNode)||!code.contains(selection.focusNode))return
+  const text=selection.toString()
+  if(secret.type==='text'||!text.includes(mask))return
+  event.preventDefault()
+  if(secret.value)event.clipboardData.setData('text/plain',text.replace(mask,()=>secret.value))
+ })
  let copyTimer,selected=0
  copy.onclick=copySnippet
  async function copySnippet(){
-  const el=$('guest-code'),masked=el.textContent
+  if(!secret.value)return
   try{
    await navigator.clipboard.writeText(snippet(true))
    delete copy.dataset.selected
    copy.textContent='Copied'
   }catch{
-   el.textContent=snippet(true)
    const range=document.createRange()
-   range.selectNodeContents(el)
+   range.selectNodeContents(code)
    const selection=window.getSelection()
    selection.removeAllRanges();selection.addRange(range)
-   el.textContent=masked
    copy.dataset.selected=''
-   copy.textContent='Selected for copying'
+   copy.textContent='Copy selected text'
   }
   clearTimeout(copyTimer)
   copyTimer=setTimeout(()=>{delete copy.dataset.selected;copy.textContent=''},2300)
@@ -89,7 +97,7 @@ print(r.choices[0].message.content)`
  function show(data){
   secret.value=data.key
   expires=data.expires*1000
-  $('copy-key').disabled=$('reveal-key').disabled=false
+  copy.disabled=$('copy-key').disabled=$('reveal-key').disabled=false
   state.textContent=''
   render()
   if(data.limits&&note)note.textContent=data.limits.tokens_per_minute>=10000000?'Free, unlimited credits while in beta. Fair use: '+data.limits.requests_per_minute+' requests per minute, '+data.limits.concurrent_requests+' at once. Up to 1M tokens of context.':'Free, unlimited credits while in beta. Fair use: '+data.limits.requests_per_minute+' requests and '+Math.round(data.limits.tokens_per_minute/1000)+'k tokens per minute, '+data.limits.concurrent_requests+' at once.'
@@ -103,7 +111,7 @@ print(r.choices[0].message.content)`
   reveal(false)
   secret.value=''
   render()
-  $('copy-key').disabled=$('reveal-key').disabled=true
+  copy.disabled=$('copy-key').disabled=$('reveal-key').disabled=true
   state.textContent='Requesting API key…'
   try{
    const old=saved()
