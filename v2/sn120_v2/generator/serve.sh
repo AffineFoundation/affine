@@ -65,6 +65,8 @@ case $ACTION in
 esac
 
 export HF_HUB_OFFLINE=1
+# Avoid a network probe that silently downgrades attention to an fp8-incompatible backend.
+export VLLM_HAS_FLASHINFER_CUBIN=1
 export VLLM_NO_USAGE_STATS=1
 export DO_NOT_TRACK=1
 export PYTHONUNBUFFERED=1

@@ -218,6 +218,8 @@ def server_env(gpu: int, work_dir: Path) -> dict[str, str]:
     env = gpu_env([gpu])
     env.update({key: str(cache / name) for key, name in names.items()})
     env.update(HF_HUB_OFFLINE="1", VLLM_NO_USAGE_STATS="1", DO_NOT_TRACK="1")
+    # Avoid a network probe that silently downgrades attention to an fp8-incompatible backend.
+    env["VLLM_HAS_FLASHINFER_CUBIN"] = "1"
     env["VLLM_ALLOW_RUNTIME_LORA_UPDATING"] = "1"
     return env
 

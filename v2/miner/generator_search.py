@@ -252,6 +252,8 @@ def local_server(
     env["CUDA_VISIBLE_DEVICES"] = str(gpu)
     env.setdefault("HF_HUB_OFFLINE", "1")
     env.setdefault("VLLM_NO_USAGE_STATS", "1")
+    # Avoid a network probe that silently downgrades attention to an fp8-incompatible backend.
+    env["VLLM_HAS_FLASHINFER_CUBIN"] = "1"
     command = [
         sys.executable,
         "-m",

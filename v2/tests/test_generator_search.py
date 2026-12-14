@@ -221,6 +221,7 @@ def test_complete_cli_resume_does_not_fetch_or_start_vllm(tmp_path, monkeypatch,
 
 def test_local_server_disables_vl_media_inputs(monkeypatch):
     command = []
+    environment = {}
 
     class Process:
         returncode = 0
@@ -234,12 +235,13 @@ def test_local_server_disables_vl_media_inputs(monkeypatch):
         def wait(self, timeout=None):
             return 0
 
-    monkeypatch.setattr(search.subprocess, "Popen", lambda argv, env: command.extend(argv) or Process())
+    monkeypatch.setattr(search.subprocess, "Popen", lambda argv, env: environment.update(env) or command.extend(argv) or Process())
     monkeypatch.setattr(search, "wait_http", lambda *args: None)
     with search.local_server(Path("/model"), "auto", 0, 131072, 1, ()):
         pass
     index = command.index("--limit-mm-per-prompt")
     assert command[index + 1] == '{"image":0,"video":0}'
+    assert environment["VLLM_HAS_FLASHINFER_CUBIN"] == "1"
 
 
 def test_write_outputs_produces_ids_file_and_jsonl_not_header(tmp_path):

@@ -14,6 +14,8 @@ M=$1; RP=${2:-qwen3}; ML=${3:-69632}; CT=${4:-}; HO=${5:-}
 # VLLM_ALLOW_LONG_MAX_MODEL_LEN: kept for models whose config.json max_position_embeddings is below the requested window.
 # bench-v2 clamps max_model_len to native_context, so hf_overrides are normally empty; leave the escape hatch for one-offs.
 export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
+# Avoid a network probe that silently downgrades attention to an fp8-incompatible backend.
+export VLLM_HAS_FLASHINFER_CUBIN=1
 W=/data/bench/serve; mkdir -p $W
 NG=$(nvidia-smi -L | wc -l)
 if [ -f $W/serve.pid ] && kill -0 "$(cat $W/serve.pid)" 2>/dev/null; then echo "already serving pid $(cat $W/serve.pid): stop first"; exit 2; fi
