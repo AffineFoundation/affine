@@ -1,0 +1,22 @@
+[Unit]
+Description=SSH tunnel: 127.0.0.1:8001 -> sn120-king-inference 127.0.0.1:8000 (vLLM, never public)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=const
+Group=const
+ExecStart=/usr/bin/ssh -N -T -p $SSH_PORT -i /home/operator/.ssh/inference/king_tunnel \
+  -o IdentitiesOnly=yes -o BatchMode=yes -o ExitOnForwardFailure=yes \
+  -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=15 \
+  -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/home/operator/.ssh/inference/known_hosts \
+  -L 127.0.0.1:8001:127.0.0.1:8000 -L 127.0.0.1:8002:127.0.0.1:8002 root@NODE_IP_REDACTED
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+
+[Install]
+WantedBy=multi-user.target

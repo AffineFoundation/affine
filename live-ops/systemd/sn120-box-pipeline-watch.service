@@ -1,0 +1,14 @@
+[Unit]
+Description=SN120 box generator-pipeline heartbeat check
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=const
+ExecStart=/home/operator/sn120-generator/ops/box-pipeline-watch.sh
+TimeoutStartSec=60
+Restart=no
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0022

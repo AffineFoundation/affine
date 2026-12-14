@@ -1,0 +1,8 @@
+[Unit]
+Description=affine.io: check GitHub main for website changes every 60 s
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=60s
+AccuracySec=5s
+[Install]
+WantedBy=timers.target

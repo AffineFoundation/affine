@@ -1,0 +1,16 @@
+# Appends the live Slots king's rolling window score to the public history JSON.
+# Does not talk to the slot server process; it only GETs the public state.json.
+
+[Unit]
+Description=SN120 Slots king performance history (one snapshot)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=const
+ExecStart=/usr/bin/python3 /home/operator/sn120-slots-king-history/build_history.py --poll --out /home/operator/subnet120/affine/website/slots-king-history.json --state https://affine.io/slots-api/state.json
+Restart=no
+TimeoutStartSec=60
+UMask=0022
+NoNewPrivileges=true

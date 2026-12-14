@@ -1,0 +1,13 @@
+[Unit]
+Description=SN120 public queue refresh (moved from prod pod b2e6e40c, 2026-12-09 UTC)
+After=network-online.target
+[Service]
+User=const
+WorkingDirectory=/home/operator/sn120-liquid/current-code/v2
+EnvironmentFile=/home/operator/sn120-liquid/env
+ExecStart=/home/operator/sn120-liquid/venv/bin/python -u -m sn120_v2 refresh-public-queue --state-dir /home/operator/sn120-liquid/state --stack sn120_v2.assembly:stack --loop --interval 300
+Restart=always
+RestartSec=60
+Nice=10
+[Install]
+WantedBy=multi-user.target

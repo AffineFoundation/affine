@@ -1,0 +1,14 @@
+[Unit]
+Description=Cloudflare tunnel affine-sn120 (6cfb1dc0): sn120.arbos.life -> 127.0.0.1:8787, kings.affine.io -> 127.0.0.1:8790. Moved from ArbosLife 2026-11-30.
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=simple
+User=const
+Group=const
+ExecStart=/usr/local/bin/cloudflared tunnel --no-autoupdate --metrics 127.0.0.1:39230 run --token-file /home/operator/.cloudflared/affine-sn120.token
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+[Install]
+WantedBy=multi-user.target

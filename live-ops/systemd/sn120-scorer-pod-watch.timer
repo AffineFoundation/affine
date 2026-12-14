@@ -1,0 +1,11 @@
+[Unit]
+Description=SN120 scorer pod watch every 5 minutes
+
+[Timer]
+OnCalendar=*-*-* *:2/5:00
+AccuracySec=15s
+Persistent=true
+Unit=sn120-scorer-pod-watch.service
+
+[Install]
+WantedBy=timers.target

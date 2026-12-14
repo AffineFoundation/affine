@@ -1,0 +1,14 @@
+# Snapshot the live king score into slots-king-history.json every two minutes.
+
+[Unit]
+Description=SN120 Slots king performance history (every two minutes)
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=120s
+AccuracySec=10s
+Persistent=true
+Unit=sn120-slots-king-history.service
+
+[Install]
+WantedBy=timers.target

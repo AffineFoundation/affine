@@ -1,0 +1,32 @@
+[Unit]
+Description=affine.io inference gateway: /guest-key and /v1/* (127.0.0.1:8794) -> vLLM via tunnel
+After=network-online.target affine-inference-tunnel.service
+Wants=affine-inference-tunnel.service
+
+[Service]
+User=const
+Group=const
+WorkingDirectory=/home/operator/affine-inference
+EnvironmentFile=/home/operator/affine-inference/gateway.env
+ExecStart=/home/operator/affine-inference/venv/bin/uvicorn gateway:app --host 127.0.0.1 --port 8794 --workers 1 --no-access-log --proxy-headers --forwarded-allow-ips=127.0.0.1
+Environment=PYTHONUNBUFFERED=1
+Restart=always
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/operator/affine-inference/data
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+MemoryMax=2G
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

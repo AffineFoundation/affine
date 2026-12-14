@@ -1,0 +1,32 @@
+[Unit]
+Description=affine.io new site: live feeds /training /activity /data /trace (read-only public data, 127.0.0.1:8793)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=const
+Group=const
+WorkingDirectory=/home/operator/affine-site-feeds
+ExecStart=/usr/bin/python3 /home/operator/affine-site-feeds/feeds_api.py
+Environment=PYTHONUNBUFFERED=1 FEEDS_PORT=8793
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/operator/affine-site-feeds/cache
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+MemoryMax=2G
+CPUQuota=200%
+TasksMax=256
+
+[Install]
+WantedBy=multi-user.target

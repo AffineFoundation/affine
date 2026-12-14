@@ -1,0 +1,33 @@
+# SN120 v2 public pull: one run copies the public files of the store into the website directory,
+# writes the signed read links for the weight files, builds the status site, then exits.
+#
+# Each word in capitals that starts with SN120_ is a blank for the operator. Fill all of them before the install:
+#   const        the Linux user that owns the website directory
+#   /home/operator/sn120-v2/secrets/r2-public-pull.env    a file on the host, mode 600, with a read-only store token. It holds SN120_R2_ENDPOINT,
+#                     SN120_R2_BUCKET, SN120_R2_ACCESS_KEY_ID, SN120_R2_SECRET_ACCESS_KEY, or the same four with
+#                     no "SN120_" (R2_ENDPOINT can be a URL or a host name; without it, R2_ACCOUNT_ID is used).
+#                     Use the file as it is: no copy and no second file.
+#   /home/operator/affine/v2/.venv/bin/python      the python of the virtual environment where sn120_v2 is installed, as a full path
+#   /home/operator/affine/v2      the directory v2/ of the checkout on this host, as a full path
+#   /home/operator/subnet120/affine/website    the directory that the web server serves; it must exist
+#   https://affine.io  the address under which a browser reaches that directory
+#   /home/operator/sn120-v1-archive/v1-history.json  the file that v1_archive.py wrote: the frozen v1 history
+#
+# The token stays on the host. This file holds no secret. A signed read link is never written to the journal.
+
+[Unit]
+Description=SN120 v2 public pull and status site (one run)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=const
+EnvironmentFile=/home/operator/sn120-v2/secrets/r2-public-pull.env
+ExecStart=/home/operator/affine/v2/.venv/bin/python /home/operator/affine/v2/site/pull.py --site-dir /home/operator/subnet120/affine/website --public-url https://affine.io --v1-history /home/operator/sn120-v1-archive/v1-history.json
+# A run that fails keeps the last good files. The next run is the timer's next minute. Do not add Restart= here.
+Restart=no
+TimeoutStartSec=300
+# The web server reads these files as another user: they must be readable by all.
+UMask=0022
+NoNewPrivileges=true

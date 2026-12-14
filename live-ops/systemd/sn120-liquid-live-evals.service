@@ -1,0 +1,17 @@
+[Unit]
+Description=SN120 liquid LIVE eval publisher: in-progress checkpoint scores + live rollouts to affine.io/public (Jacob 2026-12-13 17:46 UTC)
+After=network-online.target
+
+[Service]
+Type=simple
+User=const
+UMask=0022
+Nice=10
+Environment=PYTHONPATH=/home/operator/sn120-liquid/current-code/v2
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/operator/sn120-liquid/venv/bin/python -B /home/operator/sn120-liquid-publish/live_evals.py
+Restart=always
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target

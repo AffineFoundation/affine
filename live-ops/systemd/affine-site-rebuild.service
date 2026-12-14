@@ -1,0 +1,6 @@
+[Unit]
+Description=affine.io new site: rebuild static pages from live public files
+[Service]
+Type=oneshot
+User=const
+ExecStart=/home/operator/subnet120/affine/website-new-src/rebuild.sh

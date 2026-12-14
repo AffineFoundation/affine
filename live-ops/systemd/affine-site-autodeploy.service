@@ -1,0 +1,8 @@
+[Unit]
+Description=affine.io: deploy website/ from GitHub main (AffineFoundation/affine)
+After=network-online.target
+[Service]
+Type=oneshot
+User=const
+ExecStart=/home/operator/affine-site-autodeploy/deploy.sh
+TimeoutStartSec=300

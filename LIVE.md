@@ -10,7 +10,7 @@ production validator and scrubbed of secrets and private data. It is the canonic
 | Control plane, liquid runner, graders, publisher, miner tools | `sn120-liquid/current-code -> code-epoch-20261214` = git `56f0b7504341f40cc6136bdbf0831a96393ee948` **plus** an uncommitted working-tree diff (50 modified and ~90 new source files) | repository tree (this branch) |
 | Epoch controls (open, cohort, dispatch gate, score, close, publish) | `sn120-liquid/epoch/pkg/sn120_epoch` | `v2/ops/epoch/sn120_epoch`, `v2/ops/epoch/tests` |
 | Epoch eligibility hook (the close's `eligibility_cmd`) and epoch helpers | `sn120-liquid/epoch/*.py` | `v2/ops/epoch/av/` |
-| External checkers called by eligibility (copy scan, decontamination, pin), king-bank grading, crown freeze, operator scripts | `sn120-liquid/*.py, *.sh` | `v2/ops/av/` |
+| External checkers called by eligibility (decontamination and king-copy scan), pin helpers, king-bank grading, crown freeze, operator scripts | `sn120-liquid/*.py, *.sh` | `v2/ops/av/` |
 | Live epoch configuration (paths generalized) | `sn120-liquid/epoch/epoch_config.json` | `v2/ops/epoch/epoch_config.live-example.json` |
 
 The branch is based on `validator/epoch-20261214` (bb14757) so history stays linear; the commit on top makes the tree match production.
@@ -21,7 +21,8 @@ Files from bb14757 that never reached production (the bb-only king-box sampler m
 1. `v2/ops/epoch/sn120_epoch/close_epoch.py` scores every cohort seat (`score.py`) once the epoch is complete.
 2. For every complete batch it runs `eligibility_cmd` = `v2/ops/epoch/av/eligibility.py --seat S --epoch N`:
    * **pin**: the seat's batch still hashes to the batch frozen in the cohort at epoch open;
-   * **copy scan** and **decontamination** (`v2/ops/av/cw_scan.py` -> `v2/ops/av/decontam.py` v3, `scan_seat`): copies of published king completions or eval-task overlap;
+   * **disqualification**: the seat is not on the owner's disqualified list;
+   * **copies and contamination** (`v2/ops/av/decontam.py` v3, `scan_seat`): 3 or more copies of published king completions, or eval-task overlap concentrated in the draw prefix (binomial z >= 5). `cw_scan.py` is the crown-watch scanner, not part of the epoch eligibility hook;
    * **duplicates**: a batch byte-identical to an earlier-queued cohort batch apart from the hotkey is ineligible (`--duplicates reject`); the earliest-queued copy competes.
    Exit 0 eligible, 1 ineligible, anything else aborts the close (it never guesses).
 3. `score.decide` runs with `crown_bar = "none"` and `tie_break = "earliest_queue_pos"`: one crown per completed epoch, to the highest final eligible score.
@@ -42,6 +43,12 @@ Files from bb14757 that never reached production (the bb-only king-box sampler m
 * Epoch seeds, round_seed/block hash, the epoch-1 head refjob (epoch 1's seed is the head's round_seed and is never revealed), task indexes.
 * Task data: generator reserve shards added after the last public shard, reserve guard/retired lists and manifest updates, king bank rows.
 * Backup copies (`*.bak*`, `*.pre-*`) that are not live code.
+
+## Other live pieces
+
+Systemd units, the public feed publisher and llms.txt augmenter, the affine.io deploy scripts, the inference gateway, eval fee
+accounting, the node teardown service, the king-bank scripts and the second live checkout that runs payout and the weights writer
+are in `live-ops/` (see `live-ops/README.md`).
 
 ## Not live
 

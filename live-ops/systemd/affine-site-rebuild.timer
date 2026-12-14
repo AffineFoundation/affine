@@ -1,0 +1,7 @@
+[Unit]
+Description=affine.io new site: rebuild every 15 minutes
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=15min
+[Install]
+WantedBy=timers.target

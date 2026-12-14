@@ -1,0 +1,14 @@
+[Unit]
+Description=SN120 generator scorer pod watch and self-heal
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=const
+ExecStart=/usr/bin/python3 /home/operator/sn120-generator/ops/scorer-pod-watch.py
+TimeoutStartSec=1500
+Restart=no
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0022

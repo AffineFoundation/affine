@@ -1,0 +1,10 @@
+[Unit]
+Description=Watch affine.io llms.txt copies for the v2 site pull rewrite
+
+[Path]
+PathChanged=/home/operator/subnet120/affine/website/llms.txt
+PathChanged=/home/operator/subnet120/affine/website/public/llms.txt
+Unit=sn120-liquid-llms-augment.service
+
+[Install]
+WantedBy=paths.target

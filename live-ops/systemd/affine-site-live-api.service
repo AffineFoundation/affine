@@ -1,0 +1,10 @@
+[Unit]
+Description=affine.io new site: same-origin /api/live (sanitized public dashboard data, every 30 s)
+After=network.target
+[Service]
+User=const
+ExecStart=/home/operator/subnet120/affine/website-new-src/.venv/bin/python /home/operator/subnet120/affine/website-new-src/server/live_api.py /home/operator/subnet120/affine/website /var/www/affine-site/live
+Restart=always
+RestartSec=5
+[Install]
+WantedBy=multi-user.target

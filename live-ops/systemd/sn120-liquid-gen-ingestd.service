@@ -1,0 +1,17 @@
+[Unit]
+Description=SN120 liquid: Generator ingest into the live reserve (moved from prod pod b2e6e40c, 2026-12-08)
+After=network-online.target
+[Service]
+User=const
+WorkingDirectory=/home/operator/sn120-liquid/code/v2
+Environment=PYTHONPATH=/home/operator/sn120-liquid/code/v2
+Environment=SN120_RESERVE_PATH_FILE=/home/operator/sn120-liquid/reserve-live.path
+Environment=SN120_GENERATOR_INBOX=/home/operator/sn120-liquid/gen/inbox
+Environment=SN120_GENERATOR_LOG=/home/operator/sn120-liquid/gen/ingestd.log
+Environment=SN120_GENERATOR_LOCK=/home/operator/sn120-liquid/gen/ingestd.lock
+Environment=SN120_PUBLIC_URL=https://affine.io
+ExecStart=/bin/bash /home/operator/sn120-liquid/code/v2/systemd/generator-ingestd.sh /home/operator/sn120-liquid/venv/bin/python /home/operator/sn120-liquid/gen/prior-index.json
+Restart=always
+RestartSec=30
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,19 @@
+# SN120 liquid: publish every eval result and every rollout to affine.io/public/evals.json and
+# affine.io/public/evals/rollouts/ (Jacob pt1079u, 2026-12-11 19:19 UTC). Miner batch files are never published.
+# Incremental: rollout files are written once; evals.json and rollouts/index.json are refreshed each run.
+[Unit]
+Description=SN120 liquid public eval results + rollouts (one run)
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=const
+UMask=0022
+Nice=10
+IOSchedulingClass=idle
+Environment=PYTHONPATH=/home/operator/sn120-liquid/current-code/v2
+ExecStart=/home/operator/sn120-liquid/venv/bin/python -B /home/operator/sn120-liquid-publish/publish_evals.py /home/operator/subnet120/affine/website
+ExecStartPost=/usr/bin/python3 -B /home/operator/sn120-liquid-publish/llms_augment.py /home/operator/subnet120/affine/website
+TimeoutStartSec=3600
+NoNewPrivileges=true
+Restart=no

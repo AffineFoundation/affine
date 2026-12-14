@@ -1,0 +1,11 @@
+[Unit]
+Description=SN120 liquid interim seat refill loop
+After=network-online.target
+[Service]
+User=const
+WorkingDirectory=/home/operator/sn120-liquid
+ExecStart=/usr/bin/python3 /home/operator/sn120-liquid/refill.py
+Restart=always
+RestartSec=10
+[Install]
+WantedBy=multi-user.target

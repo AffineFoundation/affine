@@ -1,0 +1,14 @@
+[Unit]
+Description=Affine /tmp runtime aliases (AffineValidator bind mounts; replaces machine-pinned affine-runtime-durable-aliases)
+DefaultDependencies=no
+RequiresMountsFor=/home/operator/subnet120-rewrite/state/deployments
+After=local-fs.target systemd-tmpfiles-setup.service
+Before=user@1001.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/affine-tmp-aliases.sh
+
+[Install]
+WantedBy=multi-user.target

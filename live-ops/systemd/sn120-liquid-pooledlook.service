@@ -1,0 +1,10 @@
+[Unit]
+Description=SN120 liquid interim pooled-king looks (advisory, AV private)
+[Service]
+User=const
+WorkingDirectory=/home/operator/sn120-liquid
+ExecStart=/bin/bash -c 'while true; do /home/operator/sn120-liquid/venv/bin/python pooledlook.py > /home/operator/sn120-liquid/results/pooled-looks.latest.json 2> /home/operator/sn120-liquid/results/pooled-looks.err; sleep 300; done'
+Restart=always
+RestartSec=30
+[Install]
+WantedBy=multi-user.target

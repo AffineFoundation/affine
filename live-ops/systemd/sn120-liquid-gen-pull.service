@@ -1,0 +1,11 @@
+[Unit]
+Description=SN120 liquid: Generator public feed pull into the ingest inbox (moved from prod pod b2e6e40c, 2026-12-08)
+After=network-online.target
+[Service]
+User=const
+WorkingDirectory=/home/operator/sn120-liquid/gen/pull
+ExecStart=/bin/bash /home/operator/sn120-liquid/gen/pull/generator-pull.sh
+Restart=always
+RestartSec=30
+[Install]
+WantedBy=multi-user.target

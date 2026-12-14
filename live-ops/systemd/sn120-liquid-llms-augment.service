@@ -1,0 +1,10 @@
+# Re-adds the liquid public-evals section to affine.io llms.txt right after the v2 site pull rewrites it.
+[Unit]
+Description=SN120 llms.txt liquid public-evals section (idempotent)
+
+[Service]
+Type=oneshot
+User=const
+UMask=0022
+ExecStart=/usr/bin/python3 -B /home/operator/sn120-liquid-publish/llms_augment.py /home/operator/subnet120/affine/website
+NoNewPrivileges=true

@@ -1,0 +1,12 @@
+[Unit]
+Description=SN120 eval fee watcher (READ-ONLY chain reader: GammaTransferred -> evalfee/state/credits.jsonl)
+After=network-online.target
+[Service]
+User=const
+WorkingDirectory=/home/operator/sn120-liquid/evalfee
+ExecStart=/home/operator/sn120-liquid/venv/bin/python -u /home/operator/sn120-liquid/evalfee/feewatch.py --from-block 9683980
+Restart=always
+RestartSec=30
+Nice=10
+[Install]
+WantedBy=multi-user.target

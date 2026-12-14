@@ -1,0 +1,11 @@
+[Unit]
+Description=SN120 liquid public eval results + rollouts every 2 minutes
+
+[Timer]
+OnCalendar=*-*-* *:00/2:45
+AccuracySec=5s
+Persistent=false
+Unit=sn120-liquid-public-evals.service
+
+[Install]
+WantedBy=timers.target
