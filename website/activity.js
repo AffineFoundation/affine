@@ -4,7 +4,7 @@
  const controls=[...document.querySelectorAll('[data-hours]')]
  const utc=t=>new Date(t).toISOString().slice(11,16)
  const day=t=>new Date(t).toISOString().slice(5,10)
- let data=activitySnapshot,liveSeries=null,hours=6,busy=false,liveBusy=false
+ let data=activitySnapshot,liveSeries=null,hours=72,busy=false,liveBusy=false
  let selected=null,offline=true
  const plane=$('.eval-grid')
  plane.onpointermove=e=>{

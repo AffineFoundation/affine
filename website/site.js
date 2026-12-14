@@ -17,7 +17,7 @@ function updateDemo(){
  const game=scene===3
  const title=q('#demos h3')
  title.firstChild.nodeValue=game?'Build a platformer ':'Build an operating system '
- title.querySelector('span').textContent=game?'/ 45 min':'/ 30 min'
+ title.querySelector('span').textContent=game?'in 45 mins':'in 30 mins'
  q('#demos .label').textContent=scenes[scene][1]
  all('#demos .results span').forEach((el,i)=>el.textContent=scenes[scene][i+2])
 }
