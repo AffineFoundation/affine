@@ -7,13 +7,13 @@ does that; where any remaining text above still mentions rounds, z gates, confir
 All times are UTC. Everything below was checked against the live source.
 
 **Source, exactly as it runs in production:** branch `live/code-epoch-20261214`, commit
-[6d4b71d2](https://github.com/AffineFoundation/affine/commit/6d4b71d2f7b0302c102c2be7d959aad0cd793e98) (`LIVE.md` there says what each file is).
-Scoring: [`v2/ops/epoch/sn120_epoch/score.py`](https://github.com/AffineFoundation/affine/blob/6d4b71d2f7b0302c102c2be7d959aad0cd793e98/v2/ops/epoch/sn120_epoch/score.py). Close and carryover:
-[`close_epoch.py`](https://github.com/AffineFoundation/affine/blob/6d4b71d2f7b0302c102c2be7d959aad0cd793e98/v2/ops/epoch/sn120_epoch/close_epoch.py). Cohort: [`cohort.py`](https://github.com/AffineFoundation/affine/blob/6d4b71d2f7b0302c102c2be7d959aad0cd793e98/v2/ops/epoch/sn120_epoch/cohort.py).
-Draw and seed: [`open_epoch.py`](https://github.com/AffineFoundation/affine/blob/6d4b71d2f7b0302c102c2be7d959aad0cd793e98/v2/ops/epoch/sn120_epoch/open_epoch.py). Eligibility:
-[`v2/ops/epoch/av/eligibility.py`](https://github.com/AffineFoundation/affine/blob/6d4b71d2f7b0302c102c2be7d959aad0cd793e98/v2/ops/epoch/av/eligibility.py) and [`v2/ops/av/decontam.py`](https://github.com/AffineFoundation/affine/blob/6d4b71d2f7b0302c102c2be7d959aad0cd793e98/v2/ops/av/decontam.py).
-Tests: [`v2/ops/epoch/tests`](https://github.com/AffineFoundation/affine/blob/6d4b71d2f7b0302c102c2be7d959aad0cd793e98/v2/ops/epoch/tests) (run `cd v2/ops/epoch && pytest -q tests`).
-Payout: `sn120_v2/payout.py` and `sn120_v2/weights_writer.py`. Live epoch state is in `https://affine.io/public/evals.json`
+[8b512a35](https://github.com/AffineFoundation/affine/commit/8b512a35da85163fa48c34693b2aa833adb104a2) (`LIVE.md` there says what each file is).
+Scoring: [`v2/ops/epoch/sn120_epoch/score.py`](https://github.com/AffineFoundation/affine/blob/8b512a35da85163fa48c34693b2aa833adb104a2/v2/ops/epoch/sn120_epoch/score.py). Close and carryover:
+[`close_epoch.py`](https://github.com/AffineFoundation/affine/blob/8b512a35da85163fa48c34693b2aa833adb104a2/v2/ops/epoch/sn120_epoch/close_epoch.py). Cohort: [`cohort.py`](https://github.com/AffineFoundation/affine/blob/8b512a35da85163fa48c34693b2aa833adb104a2/v2/ops/epoch/sn120_epoch/cohort.py).
+Draw and seed: [`open_epoch.py`](https://github.com/AffineFoundation/affine/blob/8b512a35da85163fa48c34693b2aa833adb104a2/v2/ops/epoch/sn120_epoch/open_epoch.py). Eligibility:
+[`v2/ops/epoch/av/eligibility.py`](https://github.com/AffineFoundation/affine/blob/8b512a35da85163fa48c34693b2aa833adb104a2/v2/ops/epoch/av/eligibility.py) and [`v2/ops/av/decontam.py`](https://github.com/AffineFoundation/affine/blob/8b512a35da85163fa48c34693b2aa833adb104a2/v2/ops/av/decontam.py).
+Tests: [`v2/ops/epoch/tests`](https://github.com/AffineFoundation/affine/blob/8b512a35da85163fa48c34693b2aa833adb104a2/v2/ops/epoch/tests) (run `cd v2/ops/epoch && pytest -q tests`).
+Payout: [`payout.py`](https://github.com/AffineFoundation/affine/blob/8b512a35da85163fa48c34693b2aa833adb104a2/live-ops/affine-checkout/v2/sn120_v2/payout.py) and [`weights_writer.py`](https://github.com/AffineFoundation/affine/blob/8b512a35da85163fa48c34693b2aa833adb104a2/live-ops/affine-checkout/v2/sn120_v2/weights_writer.py). Live epoch state is in `https://affine.io/public/evals.json`
 under `epoch`, and the rules the code prints are under `rules.epoch`.
 
 ### 1. The cohort: who is in an epoch
