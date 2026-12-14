@@ -27,7 +27,7 @@ COMMAND = re.compile(r"`(python [^`]+)`")
 
 def llms(tmp_path: Path) -> str:
     """llms.txt of a new world, on one line."""
-    params = sim.sim_params()
+    params = sim.sim_params(confirm_next_round=True)
     snap = public.snapshot(sim.SimWorld(tmp_path / "world", params).controller.state, params, 1_800_000_000)
     return " ".join(publisher.render(snap, SITE, LINKS)[1].decode().split())
 
@@ -74,6 +74,9 @@ def test_the_tool_that_llms_txt_names_is_in_the_code(tmp_path):
         "A confirmation round needs an extra draw step", "excluded_training_prompts", "irt.draw_from_masses",
         "only 54 of the first 300 and 355 of 2000 tasks overlap", "draw.anchor_ids", "same_draw` is not anchor-aware",
         'sha256("<round_seed>|train")', "screen-disjoint", "disjoint from training prompts", "next-round confirmation",
+        "through every pool the draw can sample (the base math pool, every reserve pool and archived reserve tasks)",
+        "The pending crown's winner-batch prompts are mapped, by exact problem text with or without the mandate prefix (task.batch_prompt()), to task ids in the base pool and in every reserve pool, including archived reserve tasks, and those task ids are excluded before the shared draw.",
+        "Confirmations resolved in r000225 and later exclude every mapped pool; earlier ones (including r000221, 7 ids, and r000224) used the base pool only, and `confirmation.excluded_training_prompts` shows which.",
     ):
         assert warning in text
     check = next(argv for argv in commands(text) if argv[1:3] == ["v2/miner/affine_miner.py", "check"] and "--tokenizer" in argv)

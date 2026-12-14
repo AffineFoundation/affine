@@ -891,6 +891,16 @@ def test_the_document_names_every_command_option_and_difference(world):
         "pooled z of at least **2.0**", "Count your screens per round and in total", "disjoint from training prompts",
     ):
         assert warning in text
+    for exclusion_guidance in (
+        "**r000225 and later:** map through the public catalog—the base math pool plus every reserve pool, including archived reserve tasks.",
+        "sn120_v2.pool_catalog.public_catalog(contract, work, round_file, base)",
+        'pool, active = public_catalog(contract, Path("work"), round_file, base)',
+        'assert len(excluded) == round_file["confirmation"]["excluded_training_prompts"]',
+        "**r000224 and earlier:** map the prompts with the **base math pool only**.",
+        'assert round_file["round_id"] != "r000221" or len(excluded) == 7',
+        "43 ids** (7 dapo, 26 gen, 8 nmv2, 1 polaris, 1 dmath)",
+    ):
+        assert exclusion_guidance in text
     assert "no-master" not in text and "this tool never folds" not in text
     documented_check = "python v2/miner/affine_miner.py check --mining-json https://affine.io/mining.json --hotkey <ss58> --tokenizer /data/affine/cache --grade batch.json"
     assert documented_check in text

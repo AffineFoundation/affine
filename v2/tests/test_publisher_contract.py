@@ -42,6 +42,12 @@ def published(snap, store=None) -> tuple[dict, str, MemStore]:
     return json.loads(store[layout.MINING_JSON]), store[layout.LLMS_TXT].decode(), store
 
 
+def test_confirmation_exclusion_maps_every_pool(tmp_path):
+    text = published(world(tmp_path, confirm_next_round=True).publisher.snapshots[-1])[1]
+    flat = " ".join(text.split())
+    assert "The pending crown's winner-batch prompts are mapped, by exact problem text with or without the mandate prefix (task.batch_prompt()), to task ids in the base pool and in every reserve pool, including archived reserve tasks, and those task ids are excluded before the shared draw." in flat
+
+
 def test_the_controller_publishes_through_the_real_store(tmp_path):
     made = world(tmp_path)
     made.controller.publisher = publisher.StorePublisher(made.store, "https://files.example/")
