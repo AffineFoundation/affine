@@ -1,0 +1,278 @@
+"""Open the next epoch: snapshot the cohort, reserve credits, prepare seats, unfreeze dispatch.
+
+Dry-run by default. --apply needs --i-have-owner-decision. Re-running resumes a
+draft epoch from its last completed step (recorded in the events file).
+"""
+from __future__ import annotations
+
+if not __package__:  # run as a plain script
+    import pathlib as _p, sys as _s
+    _s.path.insert(0, str(_p.Path(__file__).resolve().parents[1]))
+    __package__ = "sn120_epoch"
+
+import argparse
+import dataclasses
+import hashlib
+import json
+import secrets
+import subprocess
+import sys
+from pathlib import Path
+from typing import Callable
+
+from . import config as cfgmod
+from . import restart_check
+from . import state as st
+from .cohort import build_cohort
+from .util import append_jsonl, atomic_write_json, atomic_write_text, read_json, read_jsonl, utcnow
+
+V2 = Path(__file__).resolve().parents[3]
+STEPS = ("created", "cohort", "credits", "prepared", "patched", "opened", "markers")
+
+
+def production_draw(seed: str, cfg: dict) -> tuple[list[float], str]:
+    """sn120_v2.irt draw over the head's IRT snapshot (from head_refjob); imported lazily."""
+    if str(V2) not in sys.path:
+        sys.path.insert(0, str(V2))
+    from sn120_v2.canonical import digest  # the same function sn120_v2.liquid.runner.digest
+    from sn120_v2.irt import draw_from_snapshot
+    template_path = Path(cfg["head_refjob"])
+    template = read_json(template_path)
+    snapshot = template.get("irt_snapshot")
+    if snapshot is None:
+        snap_path = Path(template["irt_snapshot_path"])
+        snapshot = read_json(snap_path if snap_path.is_absolute() else template_path.parent / snap_path)
+    draw = draw_from_snapshot(snapshot, seed, cfg["n_tasks"])
+    return list(draw.weights), digest(draw.to_dict())
+
+
+@dataclasses.dataclass
+class Hooks:
+    draw: Callable[[str, dict], tuple[list[float], str]] = production_draw
+    new_seed: Callable[[], str] = lambda: secrets.token_hex(32)
+    run: Callable = subprocess.run
+    check: Callable = restart_check.run
+    now: Callable[[], str] = utcnow
+
+
+def seed_commit(seed: str) -> str:
+    return hashlib.sha256(seed.encode("ascii")).hexdigest()
+
+
+def find_bank(cfg: dict, digest: str, head8: str) -> dict:
+    """The king bank for this draw: bank.json with the same draw_digest (and head)."""
+    base = cfgmod.bank_dir(cfg)
+    names = [cfg["king_bank_name"]] if cfg["king_bank_name"] else sorted(p.parent.name for p in base.glob("*/bank.json"))
+    for name in names:
+        bank = read_json(base / name / "bank.json")
+        if not bank or bank.get("draw_digest") != digest:
+            continue
+        if str(bank.get("head_version_id", ""))[:8] not in ("", head8):
+            continue
+        return {"name": name, "K": len(bank.get("null_outcomes") or []), "ready": True}
+    return {"name": cfg["king_bank_name"], "K": None, "ready": False}
+
+
+def load_inputs(root: Path, head8: str, epoch_id: int) -> dict:
+    aborted = []
+    if epoch_id == 1:
+        for seat in read_json(root / "state" / f"aborted-at-freeze-{head8}.json", []) or []:
+            data = read_json(root / "seats" / seat / "seat.json")
+            if data:
+                aborted.append(data)
+    previous = st.latest(root)
+    return {
+        "queue": read_json(root / "state" / "public-queue-refresh.json", {}) or {},
+        "debits": read_jsonl(root / "evalfee" / "state" / "debits.jsonl"),
+        "credits": read_jsonl(root / "evalfee" / "state" / "credits.jsonl"),
+        "ledger": read_jsonl(st.ledger_path(root)),
+        "disqualified": read_json(root / "disqualified_seats.json", {}) or {},
+        "aborted": aborted,
+        "carry": (previous or {}).get("carry", []) if previous and previous["status"] in ("closed", "aborted") else [],
+    }
+
+
+def frozen_config(cfg: dict) -> dict:
+    keys = ("crown_bar", "fwer", "participant_cap", "n_tasks", "tie_break", "capacity", "decided_by", "seat_minutes")
+    return {k: cfg[k] for k in keys}
+
+
+def plan(cfg: dict, hooks: Hooks, *, skip_check: bool = False) -> dict:
+    root = cfgmod.root(cfg)
+    problems: list[str] = []
+    latest = st.latest(root)
+    if latest and latest["status"] in st.ACTIVE:
+        return {"epoch_id": latest["epoch_id"], "problems": [f"epoch {latest['epoch_id']} is {latest['status']}"]}
+    resume = latest if latest and latest["status"] == "draft" else None
+    epoch_id = resume["epoch_id"] if resume else (latest["epoch_id"] + 1 if latest else 1)
+    for key in cfgmod.undecided(cfg):
+        problems.append(f"owner decision not recorded: decided_by.{key}")
+    check = None
+    if not skip_check:
+        check = hooks.check(cfg["paths"], cfg["inference_status_cmd"], crown_block=cfg["crown_block"],
+                            pre_open=True, journal_kinds=cfg["journal_head_kinds"])
+        if not check["ok"]:
+            problems.append("restart_check failed: " + ", ".join(c["name"] for c in check["checks"] if not c["ok"]))
+    head = restart_check.site_head(cfgmod.site(cfg))
+    head_version = str(head.get("version_id") or "")
+    if not head_version:
+        problems.append("no head version in site head.json")
+    head8 = head_version[:8]
+    if resume:
+        seed = (st.seed_path(root, epoch_id).read_text().strip() if st.seed_path(root, epoch_id).exists() else None)
+        source = resume["draw"]["source"]
+    elif epoch_id == 1 and cfg["epoch1_seed_source"] == "head_refjob":
+        seed, source = str((read_json(cfg["head_refjob"]) or {}).get("round_seed") or ""), "head_refjob"
+    else:
+        seed, source = hooks.new_seed(), "fresh"
+    if not seed:
+        problems.append("no epoch seed (head_refjob round_seed missing?)")
+        return {"epoch_id": epoch_id, "problems": problems, "check": check}
+    weights, digest = hooks.draw(seed, cfg)
+    if len(weights) != cfg["n_tasks"]:
+        problems.append(f"draw has {len(weights)} tasks, expected {cfg['n_tasks']}")
+    bank = find_bank(cfg, digest, head8)
+    if not bank["ready"] and not cfg["bank_building"]:
+        problems.append("no king bank matches the epoch draw digest (set bank_building=true to open anyway)")
+    if not bank["ready"] and not bank["name"]:
+        problems.append("bank_building needs king_bank_name")
+    inputs = load_inputs(root, head8, epoch_id)
+    cohort, overflow, exclusions = (resume["cohort"], resume["overflow"], resume["exclusions"]) \
+        if resume and resume["cohort"] else build_cohort(
+            inputs["queue"], inputs["debits"], inputs["credits"], inputs["ledger"], epoch_id=epoch_id,
+            aborted=inputs["aborted"], carry=inputs["carry"], disqualified=inputs["disqualified"],
+            cap=cfg["participant_cap"])
+    king = {"uid": restart_check.king_uid(head), "hotkey": (head.get("king") or {}).get("hotkey", head.get("hotkey"))}
+    return {"epoch_id": epoch_id, "resume": bool(resume), "problems": problems, "check": check, "seed": seed,
+            "draw": {"seed_commit": seed_commit(seed), "seed": None, "digest": digest,
+                     "n_tasks": cfg["n_tasks"], "source": source},
+            "head_version_id": head_version, "king": king, "king_bank": bank,
+            "cohort": cohort, "overflow": overflow, "exclusions": exclusions}
+
+
+def public_plan(p: dict) -> dict:
+    """Printable plan: never the seed, coldkeys or credit ids."""
+    keep = ("queue_pos", "seat", "uid", "source", "carry_count", "swapped_from", "credited_rollouts")
+    return {"epoch_id": p["epoch_id"], "resume": p.get("resume"), "problems": p["problems"],
+            "check": p.get("check"), "draw": p.get("draw"), "head_version_id": p.get("head_version_id"),
+            "king_bank": p.get("king_bank"),
+            "cohort": [{k: e.get(k) for k in keep} for e in p.get("cohort", [])],
+            "overflow": len(p.get("overflow", [])), "exclusions": p.get("exclusions", [])}
+
+
+def _step(root, epoch_id, name):
+    st.event(root, epoch_id, "step", step=name)
+
+
+def apply(cfg: dict, p: dict, hooks: Hooks, out=print) -> dict:
+    root, epoch_id = cfgmod.root(cfg), p["epoch_id"]
+    with st.lock(root):
+        done = st.steps_done(root, epoch_id)
+        if "created" not in done:
+            atomic_write_text(st.seed_path(root, epoch_id), p["seed"] + "\n", mode=0o600)
+            state = st.new_state(epoch_id, head_version_id=p["head_version_id"], king=p["king"], draw=p["draw"],
+                                 king_bank=p["king_bank"], config=frozen_config(cfg), now=hooks.now())
+            st.save(root, state)
+            _step(root, epoch_id, "created")
+        state = st.load(root, epoch_id)
+        if "cohort" not in done:
+            state.update(cohort=p["cohort"], overflow=p["overflow"], exclusions=p["exclusions"])
+            st.save(root, state)
+            _step(root, epoch_id, "cohort")
+        if "credits" not in done:
+            reserve_credits(root, state)
+            _step(root, epoch_id, "credits")
+        if "prepared" not in done:
+            for item in state["cohort"]:
+                seat_dir = root / "seats" / item["seat"]
+                if (seat_dir / "job.template.json").exists():
+                    continue
+                argv = cfgmod.fill(cfg["prepare_cmd"], uid=item["uid"], hotkey=item["hotkey"],
+                                   batch=item["batch_sha256"], seat=item["seat"])
+                if not argv:
+                    raise RuntimeError("prepare_cmd is not configured")
+                result = hooks.run(argv)
+                if result.returncode != 0 or not (seat_dir / "job.template.json").exists():
+                    raise RuntimeError(f"prepare_cmd failed for {item['seat']} (rc={result.returncode}); re-run resumes")
+            _step(root, epoch_id, "prepared")
+        if "patched" not in done:
+            for item in state["cohort"]:
+                patch_seat(root / "seats" / item["seat"], state, cfg)
+            _step(root, epoch_id, "patched")
+        if "opened" not in done:
+            state = st.transition(st.load(root, epoch_id), "open", hooks.now())
+            st.save(root, state)
+            _step(root, epoch_id, "opened")
+        if "markers" not in done:
+            atomic_write_text(root / "EPOCH_OPEN", f"{epoch_id}\n")
+            out(f"wrote {root / 'EPOCH_OPEN'}")
+            for name in ("EPOCH_PAUSED", "DISPATCH_FROZEN"):
+                path = root / name
+                if path.exists():
+                    path.unlink()
+                    out(f"removed {path}")
+                else:
+                    out(f"absent {path}")
+            _step(root, epoch_id, "markers")
+        return st.load(root, epoch_id)
+
+
+def reserve_credits(root: Path, state: dict) -> None:
+    """credit_reserved once per (credit, epoch); credit_swapped once per credit."""
+    ledger = read_jsonl(st.ledger_path(root))
+    reserved = {(r["credit"], r.get("epoch")) for r in ledger if r.get("kind") == "credit_reserved"}
+    swapped = {r["credit"] for r in ledger if r.get("kind") == "credit_swapped"}
+    for item in state["cohort"]:
+        if (item["credit"], state["epoch_id"]) not in reserved:
+            append_jsonl(st.ledger_path(root), {"kind": "credit_reserved", "credit": item["credit"],
+                                                "epoch": state["epoch_id"], "seat": item["seat"], "at": utcnow()})
+        if item.get("swapped_from") and item["credit"] not in swapped:
+            append_jsonl(st.ledger_path(root), {"kind": "credit_swapped", "credit": item["credit"],
+                                                "epoch": state["epoch_id"], "from_batch": item["swapped_from"],
+                                                "to_batch": item["batch_sha256"], "at": utcnow()})
+
+
+def patch_seat(seat_dir: Path, state: dict, cfg: dict) -> None:
+    seed = (st.seed_path(cfgmod.root(cfg), state["epoch_id"])).read_text().strip()
+    template = read_json(seat_dir / "job.template.json")
+    template["round_seed"] = seed
+    template["king_bank_path"] = f"{cfg['pod_king_bank_dir'].rstrip('/')}/{state['king_bank']['name']}.json"
+    atomic_write_json(seat_dir / "job.template.json", template, mode=0o600)
+    seat = read_json(seat_dir / "seat.json", {}) or {}
+    seat.update(epoch=state["epoch_id"], no_early_stop=True, task_range=[0, state["draw"]["n_tasks"]])
+    atomic_write_json(seat_dir / "seat.json", seat)
+
+
+def main(argv=None, hooks: Hooks | None = None, out=print) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--root", help="override paths.liquid_root")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", default=True)
+    mode.add_argument("--apply", action="store_true")
+    parser.add_argument("--i-have-owner-decision", action="store_true")
+    parser.add_argument("--skip-check", action="store_true", help="dry-run only")
+    args = parser.parse_args(argv)
+    hooks = hooks or Hooks()
+    cfg = cfgmod.load(args.config, {"paths": {"liquid_root": args.root}} if args.root else None)
+    if args.apply and args.skip_check:
+        out("refusing: --skip-check is allowed only with --dry-run")
+        return 2
+    if args.apply and not args.i_have_owner_decision:
+        out("refusing: --apply needs --i-have-owner-decision")
+        return 2
+    p = plan(cfg, hooks, skip_check=args.skip_check)
+    out(json.dumps(public_plan(p), indent=2, default=str))
+    if p["problems"]:
+        out("preconditions failed; nothing written")
+        return 1
+    if not args.apply:
+        out("dry-run: nothing written")
+        return 0
+    state = apply(cfg, p, hooks, out)
+    out(f"epoch {state['epoch_id']} {state['status']}: {len(state['cohort'])} seats")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
+import os
 from random import Random
 from statistics import NormalDist
 from typing import Mapping, Sequence
@@ -21,6 +22,12 @@ NETWORK_LOOK_TASKS = 250
 NETWORK_N_TOTAL = 2000
 NETWORK_Z_CROWN = 1.5
 NETWORK_FUTILITY_GAMMA = 0.01
+NO_EARLY_STOP_ENV = "SN120_SEQ_NO_EARLY_STOP"
+
+
+def no_early_stop(environ: Mapping[str, str] | None = None) -> bool:
+    """Epoch mode: every batch runs the whole draw; no win/drop before the horizon."""
+    return (os.environ if environ is None else environ).get(NO_EARLY_STOP_ENV, "") == "1"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -187,6 +194,8 @@ def network_decision(score, *, n_total: int = NETWORK_N_TOTAL) -> PrefixDecision
     if score.n_tasks % NETWORK_LOOK_TASKS or not NETWORK_LOOK_TASKS <= score.n_tasks <= n_total or n_total != NETWORK_N_TOTAL:
         raise ConfigError("network decisions require 250-task looks through exactly 2000 tasks")
     common = dict(z=score.z, delta=score.delta, se=score.se, n=score.n_tasks, t=score.n_tasks / n_total)
+    if score.n_tasks < n_total and no_early_stop():
+        return PrefixDecision("continue", "epoch no-early-stop: full draw", **common, conditional_power=1.0)
     if score.n_tasks == n_total:
         if score.se > 0 and score.z > NETWORK_Z_CROWN:
             return PrefixDecision("win", "final network crown: positive se and z > 1.5", **common, conditional_power=1.0)
@@ -215,6 +224,8 @@ def prefix_decision(
     common = dict(z=score.z, delta=score.delta, se=score.se, n=score.n_tasks, t=t)
     if final:
         return PrefixDecision("continue", "full draw: use prod judging.decide", **common)
+    if no_early_stop():
+        return PrefixDecision("continue", "epoch no-early-stop: full draw", **common)
     if settings.preset in ("prod", "pooled"):
         # Prod and the pooled public-rule experiment have drop-only early looks.
         # Sequential efficacy is confined to the separate experimental preset.
@@ -237,6 +248,12 @@ def prefix_decision(
     if futile:
         return PrefixDecision("drop", "conditional power or futility bound", **common, conditional_power=power, efficacy_bound=bound)
     return PrefixDecision("continue", "neither sequential boundary crossed", **common, conditional_power=power, efficacy_bound=bound)
+
+
+def seq_decision(score, params, n_total: int, settings: DecisionSettings = DecisionSettings(), *,
+                 ts: Sequence[float] | None = None) -> PrefixDecision:
+    """The sequential look decision; with SN120_SEQ_NO_EARLY_STOP=1 it only continues before the horizon."""
+    return prefix_decision(score, params, n_total, settings, ts=ts)
 
 
 def simulate_false_crown(ts: Sequence[float], z_crown: float, c: float, *, simulations: int = 20000, seed: int = 120) -> dict[str, float | int]:

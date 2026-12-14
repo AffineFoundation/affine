@@ -36,7 +36,7 @@ from ..replicate import GRADE_TIMEOUT_S, GRADE_WORKERS, NO_ROUND_LIMIT_S, BaseOn
 from ..store import LocalStore
 from ..types import CAP, FAIL, NULL_MODEL, OUTCOME_CODES, TIMED_OUT, Entry, FrozenBatch, HeadManifest, LoRAArtifact, Registration, RoundTicket
 from ..anchors import gate_draw, gate_outcomes
-from .decide import PrefixDecision, look_fractions, prefix_decision
+from .decide import PrefixDecision, look_fractions, no_early_stop, prefix_decision
 from .schema import Job, ResultRecord, write_result
 
 
@@ -229,6 +229,8 @@ class LiquidSoloScheduler(SoloScheduler):
         return claim
 
     def judge(self, pos: int, look: int) -> None:
+        if no_early_stop():
+            return  # Epoch mode: early looks never stop; the horizon rule is unchanged.
         if self.job.decision.preset == "prod":
             return super().judge(pos, look)
         with self.changed:
