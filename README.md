@@ -1,3 +1,11 @@
+> **Current live version (2026-12-14 UTC).** SN120 runs the epoch system: one crown per completed epoch, highest final eligible
+> score wins. The exact production code is on branch [`live/code-epoch-20261214`](https://github.com/AffineFoundation/affine/tree/live/code-epoch-20261214),
+> commit [`8b512a35`](https://github.com/AffineFoundation/affine/commit/8b512a35da85163fa48c34693b2aa833adb104a2) = the production code directory
+> `code-epoch-20261214` (git `56f0b750` plus its uncommitted live changes), the epoch controls, the eligibility checks, and the
+> remaining live services in `live-ops/`. See [`LIVE.md`](https://github.com/AffineFoundation/affine/blob/8b512a35da85163fa48c34693b2aa833adb104a2/LIVE.md) for what each
+> component is, what was withheld and how to replicate. Live miner rules: <https://affine.io/llms.txt> (section "Live system now").
+> Everything below on this branch (`main`) that describes SPRT, the is-better test, z gates or confirmation rounds is outdated.
+
 > **OUTDATED: this describes the v1 protocol.** The live subnet 120 miner guide is [`v2/REPLICATE.md`](https://github.com/AffineFoundation/affine/blob/v2/v2/REPLICATE.md) (https://github.com/AffineFoundation/affine/blob/v2/v2/REPLICATE.md) and the live rules are in <https://affine.io/llms.txt> and <https://affine.io/mining.json> (SPRT running score, paid at the crown, no confirm round).
 >
 > **SN120 is now v2. Miners must follow the [`v2` branch](https://github.com/AffineFoundation/affine/tree/v2), not this branch's v1 mining tools.**
