@@ -10,7 +10,7 @@ from ..canonical import Record, is_sha256
 from ..errors import ConfigError
 from .decide import DecisionSettings
 
-KING_MODES = ("own", "own1", "pooled", "box", "bank", "kingbox")
+KING_MODES = ("own", "own1", "pooled", "bank")
 SERVE_MODES = ("merged", "lora")
 
 
@@ -19,9 +19,7 @@ class VGpuLayout(Record):
     slots: int = 2
     train_slot: int = 0
     king_slot: int = 1
-    # Own-king seats give the longer challenger stream the larger share.
-    # Network pooled jobs replace this layout with their dedicated placement.
-    shares: tuple[float, ...] = (0.55, 0.35)
+    shares: tuple[float, ...] = (0.45, 0.45)
     device: int = 0
     free_timeout_s: float = 120.0
 
@@ -79,46 +77,8 @@ class Job(Record):
     smoke_overrides: dict[str, Any] = dataclasses.field(default_factory=dict)
     # Optional single-worker affinity for the eight-seat public smoke.
     worker_affinity: str = ""
-    # Journal-derived execution capability. A timed-out one-GPU attempt must
-    # never be charged or retried in the same one-GPU process.
-    training_gpus: int = 1
-    # Coordinator-assigned execution role. Challenger seats consume pooled
-    # evidence; only dedicated king jobs produce it.
-    execution_role: str = "gate"
-    king_task_ids: tuple[str, ...] = ()
-    king_samples_per_task: int = 8
-    # Coordinator-reserved global king seed range [start, start + K). Local
-    # result bookkeeping still uses 0..K-1 for this seat's own paired record.
-    king_sample_start: int = 0
-    king_execution_lease_s: int = 3600
-    king_max_depth: int = 32
-    # Hand-run confirmations may retain their exact adapter even without a win.
-    keep_lora: bool = False
 
     def __post_init__(self) -> None:
-        if self.execution_role not in ("gate", "challenger", "king"):
-            raise ConfigError("unknown liquid execution role")
-        if self.execution_role == "king":
-            if (self.king_mode not in ("own", "box") or self.decision.preset != "pooled"
-                    or self.vgpu != VGpuLayout(slots=1, king_slot=0, shares=(0.90,))
-                    or not self.king_task_ids or len(set(self.king_task_ids)) != len(self.king_task_ids)):
-                raise ConfigError("a dedicated king job needs one full engine and a unique assigned task prefix")
-        elif self.execution_role == "challenger" and (
-                self.king_mode not in ("pooled", "box", "kingbox")
-                or self.vgpu != VGpuLayout(slots=1, king_slot=0, shares=(0.90,))):
-            raise ConfigError("a network challenger needs one full engine and pooled king evidence")
-        elif self.king_task_ids:
-            raise ConfigError("only a dedicated king job has an assigned king prefix")
-        if type(self.keep_lora) is not bool:
-            raise ConfigError("liquid keep_lora must be an explicit boolean")
-        if self.king_max_depth < self.king_samples_per_task:
-            raise ConfigError("king deepening must include the initial coverage target")
-        if self.king_samples_per_task != 8 or (self.execution_role != "king" and self.king_samples_per_task != self.king_pool_target):
-            raise ConfigError("network king sampling must provide the complete eight-row coverage target")
-        if self.king_sample_start < 0:
-            raise ConfigError("king sample allocation must be nonnegative")
-        if self.training_gpus not in (1, 2):
-            raise ConfigError("liquid training capacity is one GPU or the two-GPU whole-node retry")
         if self.smoke_overrides:
             if set(self.smoke_overrides) - {"n_tasks", "train_time_budget_s", "train_steps"}:
                 raise ConfigError("unknown liquid smoke override")
@@ -139,17 +99,15 @@ class Job(Record):
             raise ConfigError("liquid job needs exactly one inline IRT snapshot or snapshot path")
         if self.king_mode not in KING_MODES or self.serve_mode not in SERVE_MODES:
             raise ConfigError("unknown liquid king or serve mode")
-        if (self.king_mode in ("bank", "kingbox")) != bool(self.king_bank_path):
+        if (self.king_mode == "bank") != bool(self.king_bank_path):
             raise ConfigError("bank king mode needs a bank file; other modes must not have one")
         if self.decision.preset == "pooled":
-            if self.king_pool_target < 1 or self.king_pool_min_pods < (1 if self.king_mode == "kingbox" else 2):
+            if self.king_pool_target < 1 or self.king_pool_min_pods < 2:
                 raise ConfigError("pooled king coverage needs positive rows and at least two pods")
             if not self.task_schedule or self.schedule_salt_mode not in ("none", "secret"):
                 raise ConfigError("pooled jobs need a common schedule and salt mode")
             if self.king_mode == "bank" or self.king_pool_estimator not in ("bernoulli", "cluster"):
                 raise ConfigError("pooled jobs sample their own king and use a supported estimator")
-            if self.execution_role not in ("king", "challenger") and self.king_mode not in ("own", "own1", "pooled", "bank"):
-                raise ConfigError("only a dedicated king can execute central box sampling")
             if not self.pod_id or not self.vllm_version or self.vllm_version == "unspecified":
                 raise ConfigError("pooled jobs need explicit pod and vLLM version identities")
             if bool(self.king_pool_path) != bool(self.king_pool_sha256):
@@ -186,8 +144,6 @@ class Job(Record):
 
 @dataclasses.dataclass(frozen=True)
 class ResultRecord(Record):
-    LEFT_OUT_AT_DEFAULT = ("lora_kept",)
-
     schema: str
     runner_id: str
     batch_sha256: str
@@ -232,8 +188,6 @@ class ResultRecord(Record):
     null_outcomes: tuple[str, ...] = ()
     king_pool_sha256: str = ""
     king_pool_n_king: tuple[int, ...] = ()
-    # Digest-only progress; no task text, prompts, answers or batch contents.
-    challenger_frontier: int = 0
     king_pool_excluded_pods: tuple[str, ...] = ()
     king_pool_metadata: dict[str, Any] = dataclasses.field(default_factory=dict)
     king_pool_rerun: bool = False
@@ -245,12 +199,16 @@ class ResultRecord(Record):
     king_pool_bernoulli_z: float = 0.0
     merged_weights_sha256: str = ""
     challenger_outcomes: tuple[str, ...] = ()
-    # Digest-only location marker; adapter bytes never enter canonical JSON.
-    lora_kept: str = ""
+    # SEQ-Balanced single sequential test (Jacob 2026-12-11 21:49 UTC). Omitted/None on older records.
+    ln_lambda: float | None = None
+    ln_fut: float | None = None
+    sequential: dict[str, Any] = dataclasses.field(default_factory=dict)
+
+    # New fields stay out of the JSON (and the digest) of every record that does not use them.
+    LEFT_OUT_AT_DEFAULT = ("ln_lambda", "ln_fut", "sequential")
+    OMIT_EMPTY_FACTORY_DEFAULTS = ("sequential",)
 
     def __post_init__(self) -> None:
-        if self.lora_kept not in ("", "keep/lora"):
-            raise ConfigError("liquid retained LoRA marker is invalid")
         if self.schema != "sn120-liquid-result-v1" or self.status not in ("win", "lost", "invalid", "infra", "no_decision"):
             raise ConfigError("not a sn120 liquid result record")
         if self.runner_id == "" or not is_sha256(self.batch_sha256) or not is_sha256(self.block_hash):

@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-import dataclasses
 import json
-import sys
-import time
 
 import pytest
 
@@ -16,7 +13,7 @@ pytest.importorskip("sn120_v2.gpu.trainer")
 
 from sn120_v2 import assembly, controller, headchain, headfold, layout, smoke  # noqa: E402
 from sn120_v2.gpu.batch import MANDATE  # noqa: E402
-from sn120_v2.admission import STREAMS_ENV, GraderFault, StoreAdmission  # noqa: E402
+from sn120_v2.admission import STREAMS_ENV, StoreAdmission  # noqa: E402
 from sn120_v2.afterking import ORDER_ENV  # noqa: E402
 from sn120_v2.canonical import manifest_digest, sha256_hex  # noqa: E402
 from sn120_v2.cli import main  # noqa: E402
@@ -33,8 +30,7 @@ from sn120_v2.journal import JOURNAL_FILE, read_journal  # noqa: E402
 from sn120_v2.params import GenesisSpec, Params, Recipe  # noqa: E402
 from sn120_v2.state import load  # noqa: E402
 from sn120_v2.store import LocalStore  # noqa: E402
-from sn120_v2.types import ChainSnapshot, Registration, Verdict  # noqa: E402
-from sn120_v2.canonical import to_jsonable  # noqa: E402
+from sn120_v2.types import ChainSnapshot, Registration  # noqa: E402
 from sn120_v2.worker import LocalRunner  # noqa: E402
 
 IMAGE = "sha256:" + "ab" * 32
@@ -55,13 +51,9 @@ def box(tmp_path, monkeypatch):
     """The environment of a box, with a local directory in the place of the R2 bucket."""
     store = LocalStore(tmp_path / "bucket")
     monkeypatch.setattr(assembly.R2Store, "from_env", classmethod(lambda cls: store))
-    monkeypatch.setattr(assembly, "_admission_grade_pool", lambda: "grade-pool")  # no worker processes on the CPU test host
-    from sn120_v2.envs import math_grader
-    monkeypatch.setattr(math_grader, "GradePool", lambda: "grade-pool")
+    monkeypatch.setattr(assembly, "GradePool", lambda: "grade-pool")  # the real one starts 8 worker processes at first grade
     loaded = []
-    monkeypatch.setattr(assembly, "_AutoTokenizer", lambda: type("Tokens", (), {
-        "from_pretrained": staticmethod(lambda path, **options: loaded.append(path) or FakeTokenizer())
-    }))
+    monkeypatch.setattr(assembly.AutoTokenizer, "from_pretrained", lambda path, **options: loaded.append(path) or FakeTokenizer())
     for name, value in (("SN120_PUBLIC_URL", "none"), ("SN120_V2_CHAIN_NETWORK", "none"), ("SN120_WORK_DIR", str(tmp_path / "work")), ("SN120_IMAGE_DIGEST", IMAGE)):
         monkeypatch.setenv(name, value)
     store.loaded = loaded
@@ -150,101 +142,6 @@ def test_the_run_command_gets_the_gpu_parts_and_needs_the_box_settings(tmp_path,
     monkeypatch.delenv("SN120_IMAGE_DIGEST")
     with pytest.raises(ConfigError):
         assembly.stack(StackContext(tmp_path / "state", Params(), "run"))
-
-
-def test_refresh_public_queue_runs_through_the_real_assembly_without_gpu_grader_or_chain_write(tmp_path, box, monkeypatch, capsys):
-    common = start(tmp_path, box)
-    capsys.readouterr()
-    monkeypatch.setenv(headchain.MODE_ENV, headchain.CHAIN)
-    from sn120_v2.headchain import SCHEMA
-    box.put(layout.HEAD_CHAIN, json.dumps({"schema": SCHEMA, "head_version_id": load(tmp_path / "state" / JOURNAL_FILE).head.version_id,
-        "start": {"version_id": load(tmp_path / "state" / JOURNAL_FILE).head.version_id, "steps_to_head": 0},
-        "steps": [], "stacked": None}).encode())
-    for name in ("sn120_v2.gpu.evaluator", "sn120_v2.gpu.folder", "sn120_v2.gpu.trainer",
-                 "sn120_v2.headfold", "vllm", "torch"):
-        monkeypatch.setitem(sys.modules, name, None)
-    def forbidden(*args, **kwargs):
-        raise AssertionError("CPU-only queue refresh constructed a forbidden component")
-    for name in ("_admission_grade_pool", "ChainWriter"):
-        monkeypatch.setattr(assembly, name, forbidden)
-    monkeypatch.setattr(assembly, "_AutoTokenizer", forbidden)
-    journal_before = (tmp_path / "state" / JOURNAL_FILE).read_bytes()
-    chain_before = box.get(layout.HEAD_CHAIN)
-    started = time.monotonic()
-    assert main(["refresh-public-queue", *common]) == 0
-    elapsed = time.monotonic() - started
-    shown = capsys.readouterr()
-    assert "building CPU-only stack" in shown.err
-    assert "loading journal" in shown.err
-    assert "checking waiting files" in shown.err
-    assert "publishing mining.json and llms.txt" in shown.err
-    assert "complete" in shown.err
-    assert json.loads(shown.out)["published"] == "pair"
-    assert elapsed < 2.0, f"CPU-only one-shot took {elapsed:.3f}s"
-    assert (tmp_path / "state" / JOURNAL_FILE).read_bytes() == journal_before
-    assert box.get(layout.HEAD_CHAIN) == chain_before, "a queue refresh is never a head-chain writer"
-
-
-def test_refresh_seeds_same_byte_run_verdicts_and_checks_only_changed_files(tmp_path, box, monkeypatch, capsys):
-    common = start(tmp_path, box)
-    raw = json.dumps({"version": "affine-batch-v3", "hotkey": "hk1", "groups": []}).encode()
-    box.put(layout.miner_object("hk1"), raw)
-    trusted = Verdict("hk1", False, "already judged", batch_sha256=sha256_hex(raw), checked_at=123, rule="json")
-    (tmp_path / "state" / "run-verdicts.json").write_text(json.dumps({
-        "checked_at": 123, "verdicts": {"hk1": to_jsonable(trusted)}
-    }))
-    monkeypatch.setattr(assembly, "_admission_grade_pool", lambda: (_ for _ in ()).throw(
-        AssertionError("same-byte run verdict unexpectedly started a grader")))
-    monkeypatch.setattr(assembly, "_AutoTokenizer", lambda: (_ for _ in ()).throw(
-        AssertionError("same-byte run verdict unexpectedly loaded a tokenizer")))
-    capsys.readouterr()
-    assert main(["refresh-public-queue", *common]) == 0
-    report = json.loads(capsys.readouterr().out)
-    assert report["valid_files"] == 0
-
-
-def test_refresh_reuses_its_sidecar_until_the_file_or_params_change(tmp_path, box, monkeypatch, capsys):
-    common = start(tmp_path, box)
-    raw = json.dumps({"version": "affine-batch-v3", "hotkey": "hk1", "groups": []}).encode()
-    box.put(layout.miner_object("hk1"), raw)
-    capsys.readouterr()
-    assert main(["refresh-public-queue", *common]) == 0
-    assert json.loads((tmp_path / "state" / "public-queue-refresh.json").read_text())["admission"]["verdicts"]["hk1"]["rule"] == "groups"
-    auto, grades = assembly._AutoTokenizer, assembly._admission_grade_pool
-    def forbidden(*args, **kwargs):
-        raise AssertionError("unchanged cached bytes were checked again")
-    monkeypatch.setattr(assembly, "_AutoTokenizer", forbidden)
-    monkeypatch.setattr(assembly, "_admission_grade_pool", forbidden)
-    assert main(["refresh-public-queue", *common]) == 0
-    monkeypatch.setattr(assembly, "_AutoTokenizer", auto)
-    monkeypatch.setattr(assembly, "_admission_grade_pool", grades)
-    long_raw = json.dumps({"version": "affine-batch-v3", "hotkey": "hk1", "groups": [{"prompt": "x", "rollouts": [{"output": "word " * 65537, "reward": 1}]}]}).encode()
-    box.put(layout.miner_object("hk1"), long_raw)
-    assert main(["refresh-public-queue", *common]) == 0
-    assert json.loads((tmp_path / "state" / "public-queue-refresh.json").read_text())["admission"]["verdicts"]["hk1"]["rule"] == "output_tokens"
-    box.put(layout.miner_object("hk1"), raw)
-    assert main(["refresh-public-queue", *common]) == 0
-    original = assembly.StackContext.load
-    def changed(self, store=None):
-        state = original(self, store)
-        self.params = dataclasses.replace(self.params, max_batch_bytes=12345)
-        return state
-    monkeypatch.setattr(assembly.StackContext, "load", changed)
-    assert main(["refresh-public-queue", *common]) == 0
-
-
-def test_an_assertion_from_a_grader_dependency_becomes_a_classified_admission_fault(build):
-    from sn120_v2.admission import EnvGrader
-    from sn120_v2.envs.math_pool import load_pool
-
-    pool = load_pool()
-    task = pool.task(pool.task_ids[0])
-    class BrokenPool:
-        def grade_many(self, jobs):
-            raise AssertionError("grader dependency assertion")
-    grader = EnvGrader(pool, BrokenPool().grade_many, 1)
-    with pytest.raises(GraderFault):
-        grader(task.batch_prompt(), task.answer, False)
 
 
 def test_with_the_chain_setting_the_box_commands_get_the_parts_that_keep_the_folded_head_on_the_box(tmp_path, box, monkeypatch, capsys):
@@ -365,7 +262,7 @@ def test_the_pin_check_of_the_box_is_the_one_of_the_trainer_and_names_each_diges
     assembly.box_pins(IMAGE, Params(recipe=Recipe(image_digests=(IMAGE,))))  # no code digest is pinned: as check_pins, only the image counts
     with pytest.raises(InfraError, match=f"^image digest: pinned {IMAGE} or sha256:second, this box has sha256:other \\(the value of SN120_IMAGE_DIGEST\\)$"):
         assembly.box_pins("sha256:other", params)
-    monkeypatch.setattr(assembly, "code_digest", lambda: "the-code-after-a-fix", raising=False)
+    monkeypatch.setattr(assembly, "code_digest", lambda: "the-code-after-a-fix")
     monkeypatch.setattr(plan, "code_digest", lambda: "the-code-after-a-fix")
     with pytest.raises(InfraError, match=f"^code digest: pinned {code}, this box has the-code-after-a-fix$"):
         assembly.box_pins(IMAGE, params)

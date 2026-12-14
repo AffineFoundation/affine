@@ -1,0 +1,1 @@
+code-seq90-20261213: copy of code-seqopta-20261213 + SEQ-Balanced seq90 retune (decide.py SEQ_L 1.002->0.766, alpha_target 0.05->0.10; theta_a 0.015/tau 0.005/K10/n_min256/max_n4000/chunk128 unchanged; runner.py note text; test_seq_decide.py pins). Jacob t1200u. Rollback: ln -sfn code-seqopta-20261213 current-code and deploycode.sh code-seqopta-20261213 to both endpoints.

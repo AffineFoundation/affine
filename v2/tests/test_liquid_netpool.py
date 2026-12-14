@@ -32,23 +32,23 @@ def rows_for(runner, pod, reward=0.5, *, identity=IDENTITY):
 def pooled_rows(tasks=TASKS, *, identity=IDENTITY):
     return [row(task, reward, sample_idx=sample, runner=runner, pod=pod, identity=identity)
             for task, reward in zip(tasks, (0.5,) * len(tasks))
-            for pod, offset in (("pod-a", 0), ("pod-b", 4))
-            for sample in range(offset, offset + 4) for runner in (f"{pod}-{sample}",)]
+            for pod in ("pod-a", "pod-b")
+            for sample in range(4) for runner in (f"{pod}-{sample}",)]
 
 
 def complete_pool(pool, tasks=TASKS, *, identity=IDENTITY):
-    for pod, offset in (("pod-a", 0), ("pod-b", 4)):
-        for replica, runner in enumerate((f"{pod}-a", f"{pod}-b")):
+    for pod in ("pod-a", "pod-b"):
+        for runner in (f"{pod}-a", f"{pod}-b"):
             for sample in range(2):
                 name = f"{runner}-{sample}"
-                measurements = [row(task, sample_idx=sample + offset + 2 * replica, runner=name, pod=pod, identity=identity)
+                measurements = [row(task, sample_idx=sample, runner=name, pod=pod, identity=identity)
                                 for task in tasks]
                 pool.publish(measurements, pod_id=pod, runner_id=name)
 
 
 def test_confirmed_head_change_drops_old_rows_and_requires_new_head_samples(tmp_path):
     pool = NetworkKingPool(tmp_path, IDENTITY)
-    snapshot = pool.publish(rows_for("runner-a", "pod-c"), pod_id="pod-c", runner_id="runner-a")
+    snapshot = pool.publish(rows_for("runner-a", "pod-a"), pod_id="pod-a", runner_id="runner-a")
     assert snapshot.rows
     with pytest.raises(ConfigError, match="pooled king"):
         pool.evidence(TASKS, ("runner-a",))
@@ -79,8 +79,8 @@ def test_confirmed_head_change_drops_old_rows_and_requires_new_head_samples(tmp_
 
 def test_same_head_publication_preserves_existing_samples(tmp_path):
     pool = NetworkKingPool(tmp_path, IDENTITY)
-    pool.publish([row(TASKS[0], pod="pod-c")], pod_id="pod-c", runner_id="runner-a")
-    snapshot = pool.publish([row(TASKS[1], pod="pod-c")], pod_id="pod-c", runner_id="runner-a")
+    pool.publish([row(TASKS[0])], pod_id="pod-a", runner_id="runner-a")
+    snapshot = pool.publish([row(TASKS[1])], pod_id="pod-a", runner_id="runner-a")
     assert {item.task_id for item in snapshot.rows} == set(TASKS)
     complete_pool(pool)
     snapshot, _ = pool.load()
@@ -94,7 +94,7 @@ def test_fresh_head_reseed_requires_confirmation_and_applies_winner_curse_correc
     old = NetworkKingPool(tmp_path, IDENTITY)
     old.publish(rows_for("runner-a", "pod-a"), pod_id="pod-a", runner_id="runner-a")
     new_identity = dataclasses.replace(IDENTITY, head_hash=NEW_HEAD)
-    crown = [row(task, reward, source="crown", identity=new_identity, sample_idx=1)
+    crown = [row(task, reward, source="crown", identity=new_identity)
              for task, reward in zip(TASKS, (0.78, 0.92))]
     confirmation = [row(task, reward, source="confirmation", identity=new_identity)
                     for task, reward in zip(TASKS, (0.60, 0.70))]
@@ -122,18 +122,18 @@ def test_fresh_head_reseed_requires_confirmation_and_applies_winner_curse_correc
 def test_three_se_exclusion_applies_to_snapshot_and_evidence(tmp_path):
     pool = NetworkKingPool(tmp_path, IDENTITY)
     tasks = tuple(f"synthetic-{index}" for index in range(8))
-    for pod, offset in (("good-a", 0), ("good-b", 1)):
-        measurements = [row(task, 0.45 if index % 2 else 0.55, pod=pod, runner=pod, sample_idx=offset)
+    for pod in ("good-a", "good-b"):
+        measurements = [row(task, 0.45 if index % 2 else 0.55, pod=pod, runner=pod)
                         for index, task in enumerate(tasks)]
         pool.publish(measurements, pod_id=pod, runner_id=pod)
-    bad = [row(task, 0.0 if index % 2 else 0.05, pod="bad", runner="bad", sample_idx=2)
+    bad = [row(task, 0.0 if index % 2 else 0.05, pod="bad", runner="bad")
            for index, task in enumerate(tasks)]
     snapshot = pool.publish(bad, pod_id="bad", runner_id="bad")
     assert snapshot.excluded_pods == ("bad",)
     assert snapshot.metadata["excluded_pod_details"]["bad"]["sigma"] == 3.0
     assert {item.pod_id for item in snapshot.rows} == {"good-a", "good-b"}
-    for pod, offset in (("good-a", 0), ("good-b", 1)):
-        for sample in range(offset + 2, offset + 7):
+    for pod in ("good-a", "good-b"):
+        for sample in range(1, 4):
             measurements = [row(task, 0.45 if index % 2 else 0.55, sample_idx=sample,
                                 pod=pod, runner=f"{pod}-{sample}")
                             for index, task in enumerate(tasks)]

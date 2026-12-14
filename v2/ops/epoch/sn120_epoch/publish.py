@@ -55,7 +55,9 @@ def public_block(state: dict, now: float | None = None) -> dict:
                   "z_needed": bar.get("z_needed"), "n_tasks": cfg["n_tasks"],
                   "participant_cap": cfg["participant_cap"], "tie_break": cfg["tie_break"],
                   "seed_commit": state["draw"]["seed_commit"],
-                  "seed": state["draw"].get("seed") if closed else None},
+                  "seed_policy": "private (reuses the head's draw)" if state["draw"].get("seed_private", state["draw"].get("source") == "head_refjob")
+                  else "revealed at close",
+                  "seed": None if state["draw"].get("seed_private", state["draw"].get("source") == "head_refjob") else (state["draw"].get("seed") if closed else None)},
         "cohort": cohort,
         "overflow": len(state.get("overflow") or []),
         "result": None if not closed else {
@@ -75,13 +77,18 @@ def rules_markdown(cfg: dict) -> str:
     return f"""## Epochs: one crown per completed epoch
 
 - An epoch opens with a snapshot of the eligible queue ({cap}); later arrivals join the next epoch.
-- At open the validator fixes the head, one task draw ({cfg["n_tasks"]} tasks, fresh each epoch) shared by every batch,
-  and each batch's credited rollouts. The draw seed is committed (sha256) at open and revealed at close.
+- At open the validator fixes the head, one task draw ({cfg["n_tasks"]} tasks) shared by every batch, and each
+  batch's credited rollouts. Each epoch's draw seed is committed (sha256) at open. Epochs after the first use their own
+  fresh seed and reveal it at close. Epoch 1's seed stays private: it reuses the head's own draw, so its seed is never
+  revealed.
 - Every batch runs all {cfg['n_tasks']} tasks; there is no early stop.
 - Score = draw-weighted pass rate: per task, the share of credited rollouts that pass (length cap and errors
   count as fail), weighted by the draw weight. A batch counts only if every task has an outcome.
 - When the whole cohort is finished, the highest-scoring complete eligible batch becomes the head.
-  {bar} Exact ties go to the earliest queue position. The copy/eligibility checks still apply.
+  {bar} Exact ties go to the earliest queue position.
+- Eligibility is checked before a batch can win: copies of published king completions, eval-task contamination, and a batch
+  that is byte-identical (apart from the hotkey) to an earlier-queued batch are ineligible. If a check cannot run, the
+  epoch does not close until it can; it never crowns an unchecked batch.
 - Infrastructure failure: the batch moves to the next epoch once at no extra charge; a second
   infrastructure failure ends it without a crown and the credit is kept. Invalid batches are removed.
 """

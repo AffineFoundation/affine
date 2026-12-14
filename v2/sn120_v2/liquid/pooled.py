@@ -134,11 +134,7 @@ class PoolIdentity:
 
 
 def eligibility_reason(row: PoolSample, identity: PoolIdentity) -> str:
-    # A king_pool shard also holds challengers' merged-weight rows. The head's
-    # king weights identity is an explicit admission condition at every merge.
-    if row.weights_sha256 != identity.weights_sha256:
-        return "weights_sha256"
-    for field in ("head_hash", "sampling_params_digest", "vllm_version", "image_digest"):
+    for field in ("head_hash", "sampling_params_digest", "vllm_version", "image_digest", "weights_sha256"):
         if getattr(row, field) != getattr(identity, field):
             return field
     if row.serve_mode != "merged":
@@ -153,39 +149,22 @@ def eligible_rows(rows: Iterable[PoolSample], identity: PoolIdentity) -> tuple[P
 
 
 def covered_tasks(rows: Iterable[PoolSample], *, target: int = 8, min_pods: int = 2) -> set[str]:
-    """Globally distinct king measurements from enough independent pods."""
+    """Tasks with enough eligible measurements from enough independent pods."""
     if target < 1 or min_pods < 1:
         raise ConfigError("pooled king coverage needs positive row and pod targets")
-    grouped: dict[str, dict[int, set[str]]] = {}
+    grouped: dict[str, set[tuple[str, ...]]] = {}
     for row in rows:
-        grouped.setdefault(row.task_id, {}).setdefault(row.sample_idx, set()).add(row.pod_id)
+        grouped.setdefault(row.task_id, set()).add(row_key(row))
     return {task for task, values in grouped.items()
-            if len(values) >= target and len({pod for pods in values.values() for pod in pods}) >= min_pods}
+            if len(values) >= target and len({key[0] for key in values}) >= min_pods}
 
 
 def row_key(row: PoolSample) -> tuple[str, ...]:
     return row.pod_id, row.runner_id, row.task_id, str(row.sample_idx), row.source
 
 
-def dedupe_samples(rows: Iterable[PoolSample]) -> tuple[PoolSample, ...]:
-    """Keep one canonical measurement for each global (task, sample) seed.
-
-    Conflicting claims at one seed never create additional statistical
-    precision. Source rank and canonical row bytes make the winner independent
-    of file traversal or input order.
-    """
-    unique: dict[tuple[str, int], tuple[tuple[int, bytes], PoolSample]] = {}
-    for row in rows:
-        key = row.task_id, row.sample_idx
-        candidate = (("confirmation", "crown", "local").index(row.source), canonical_json(row.to_dict()))
-        previous = unique.get(key)
-        if previous is None or candidate < previous[0]:
-            unique[key] = candidate, row
-    return tuple(unique[key][1] for key in sorted(unique))
-
-
 def merge_jsonl(paths: Iterable[Path], identity: PoolIdentity, *, excluded_pods: Iterable[str] = ()) -> tuple[PoolSample, ...]:
-    """Keep one deterministic measurement for each global (task, sample) seed."""
+    """Deduplicate exact (pod, runner, task, sample, source) claims."""
     excluded, unique = set(excluded_pods), {}
     rejected: dict[str, int] = {}
     for path in paths:
@@ -208,7 +187,7 @@ def merge_jsonl(paths: Iterable[Path], identity: PoolIdentity, *, excluded_pods:
                 rejected["conflicting_duplicate"] = rejected.get("conflicting_duplicate", 0) + 1
                 continue
             unique[key] = row
-    return dedupe_samples(unique.values())
+    return tuple(unique[key] for key in sorted(unique))
 
 
 def append_rows(directory: Path, head_hash: str, runner_id: str, rows: Sequence[PoolSample]) -> Path:
@@ -318,7 +297,7 @@ def pooled_score_tasks(task_ids: Sequence[str], challenger: Sequence[float], kin
         raise ConfigError("pooled task weights must match the schedule and have positive mass")
     weights = tuple(task_weights or (1.0,) * len(task_ids))
     by_task: dict[str, list[PoolSample]] = {}
-    for row in dedupe_samples(king):
+    for row in king:
         by_task.setdefault(row.task_id, []).append(row)
     differences, variances, counts, effective, sampled_weights = [], [], [], [], []
     for index, task in enumerate(task_ids):

@@ -38,23 +38,31 @@ from __future__ import annotations
 
 import dataclasses
 import functools
-import json
 import logging
 import os
 import time
 from pathlib import Path
 from typing import Callable
 
+from transformers import AutoTokenizer
+
 from . import layout
-from .admission import SERIAL_STREAMS, STREAMS_ENV, HFTokens, LazyPool, StoreAdmission, ThreadedJudge, check_batch, check_streams, pool_grader
+from .admission import SERIAL_STREAMS, STREAMS_ENV, HFTokens, LazyPool, StoreAdmission, check_batch, check_streams, pool_grader
 from .afterking import ORDER_ENV, OVERLAP, after_king
 from .canonical import file_sha256
 from .catalog_view import LiveCatalog
 from .chain import Feed, SubtensorClient
 from .controller import HeadPublish, Stack, StackContext, check_env_pin, stored_irt_snapshot
+from .envs.math_grader import GradePool
 from .envs.math_pool import load_pool
 from .errors import ConfigError, InfraError, VerifyError
+from .gpu.evaluator import VllmEvaluator
+from .gpu.fold_input import FoldInputs
+from .gpu.folder import LoraFolder
+from .gpu.plan import BoxConfig, check_pins, code_digest
+from .gpu.trainer import LoraTrainer
 from .headchain import CHAIN, MODE_ENV, ChainWriter, checkpoint_every, mode, promote_fold
+from .headfold import ChainFolder, FoldSettings, HeadKeeper
 from .irt import IRTSampler
 from .params import Params, require_env
 from .publisher import StorePublisher
@@ -73,20 +81,6 @@ ADMISSION_GRADE_WORKERS = min(8, os.cpu_count() or 1)
 ADMISSION_GRADE_TIMEOUT_S = 20.0
 WEIGHT_SUFFIX = ".safetensors"
 BOX_COMMANDS = ("run", "checkpoint")  # the commands that work on the local head of the box
-
-
-def _admission_grade_pool():
-    """The separate admission grader; never constructed while loading the stack."""
-    from .envs.math_grader import GradePool
-
-    return GradePool(workers=ADMISSION_GRADE_WORKERS, timeout_s=ADMISSION_GRADE_TIMEOUT_S)
-
-
-def _AutoTokenizer():
-    """Load transformers only when admission actually needs tokenizer files."""
-    from transformers import AutoTokenizer
-
-    return AutoTokenizer
 
 
 class HeadTokens:
@@ -121,7 +115,7 @@ class HeadTokens:
                 if file_sha256(path) != sha:
                     path.unlink()
                     raise VerifyError(f"{name} of base {base_hash[:16]} does not match the head manifest")
-            self._tokens = HFTokens(_AutoTokenizer().from_pretrained(str(directory), local_files_only=True))
+            self._tokens = HFTokens(AutoTokenizer.from_pretrained(str(directory), local_files_only=True))
         return self._tokens
 
     def prompt_tokens(self, prompt: str) -> int:
@@ -150,14 +144,9 @@ def box_pins(image_digest: str, params: Params) -> None:
     No command shows the pinned digests, so the refusal of ``run`` must show them.
     """
     try:
-        from .gpu.plan import check_pins
-
         check_pins(image_digest, params)
     except InfraError as exc:
-        from .gpu import plan
-
-        code = globals().get("code_digest", plan.code_digest)()
-        recipe, differs = params.recipe, []
+        recipe, code, differs = params.recipe, code_digest(), []
         if image_digest not in recipe.image_digests:
             differs.append(f"image digest: pinned {' or '.join(recipe.image_digests)}, this box has {image_digest} (the value of SN120_IMAGE_DIGEST)")
         if recipe.code_digest and recipe.code_digest != code:
@@ -192,7 +181,7 @@ def stack(context: StackContext) -> Stack:
     if context.command != "set-params":
         check_env_pin(params)
     tokens = HeadTokens(store, context.state_dir / "tokenizer", state.manifest)
-    grades = LazyPool(_admission_grade_pool)  # starts at the first file that was not already judged by the run loop
+    grades = LazyPool(lambda: GradePool(workers=ADMISSION_GRADE_WORKERS, timeout_s=ADMISSION_GRADE_TIMEOUT_S))  # starts at the first file
     # The public queue refresh judges files against the loop's catalog (base pool plus reserve), read-only and lock-free:
     # a PoolRuntime would take the reserve ingest lock, and the base pool alone shows reserve-task files as valid.
     admission_pool = pool_runtime if pool_runtime else pool
@@ -201,8 +190,6 @@ def stack(context: StackContext) -> Stack:
     # One chunk is one row for each worker: a file whose rows all hang costs one time limit, not several.
     streams = check_streams()
     admission = StoreAdmission(store, params, tokens=tokens, grader=pool_grader(admission_pool, grades, chunk=ADMISSION_GRADE_WORKERS), streams=streams)
-    if context.command in LOCK_FREE_COMMANDS:
-        admission.judge = ThreadedJudge(admission, max(streams, ADMISSION_GRADE_WORKERS))
     order = after_king()
     if order == OVERLAP and mode() != CHAIN:
         raise ConfigError(f"{ORDER_ENV}={OVERLAP} needs {MODE_ENV}={CHAIN}: in the mode {mode()!r} the upload of the folded head is the wait, and this order does not move it")
@@ -223,13 +210,6 @@ def stack(context: StackContext) -> Stack:
     entropy_now: Callable[[], str] | None = feed.entropy_now if feed else None
     runner = folder = pins = rollout_publisher = None
     if context.command == "run":
-        from .gpu.evaluator import VllmEvaluator
-        from .gpu.fold_input import FoldInputs
-        from .gpu.folder import LoraFolder
-        from .gpu.plan import BoxConfig
-        from .gpu.trainer import LoraTrainer
-        from .envs.math_grader import GradePool
-
         box = BoxConfig.from_env()
         evaluator_pool = pool_runtime if pool_runtime else pool
         fold_input = FoldInputs(box.work_dir, state.genesis)
@@ -243,31 +223,18 @@ def stack(context: StackContext) -> Stack:
         folder = LoraFolder(store, box, fold_input=fold_input)
         pins = functools.partial(box_pins, box.image_digest)  # the check of the trainer, made before any work starts
     head = HeadPublish()
-    if context.command in LOCK_FREE_COMMANDS and state.heads:
-        # Read the already published chain only. This sidecar must never write
-        # the head chain or reconstruct it with ChainWriter.
-        from .headchain import tail
-
-        doc = json.loads(store.get(layout.HEAD_CHAIN)) if mode() == CHAIN and store.exists(layout.HEAD_CHAIN) else None
-        if doc is not None:
-            shown_chain = tail(doc)
-            head = HeadPublish(chain=lambda state: shown_chain)
-    if mode() == CHAIN and context.command not in LOCK_FREE_COMMANDS:
+    if mode() == CHAIN:
         writer = ChainWriter(store)
         head = HeadPublish(promote=promote_fold, chain=writer)
-    if mode() == CHAIN and context.command in (*BOX_COMMANDS, "liquid-run"):
-        from .gpu.fold_input import FoldInputs
-        from .gpu.plan import BoxConfig
-        from .headfold import ChainFolder, FoldSettings, HeadKeeper
-
-        box, settings = BoxConfig.from_env(), FoldSettings.from_env()
-        if context.command == "liquid-run":
-            folder = ChainFolder(store, box, settings, fold_input=FoldInputs(box.work_dir, state.genesis))
-            head = dataclasses.replace(head, proven=folder.proven)
-        elif folder is not None:
-            folder = ChainFolder(store, box, settings, fold_input=fold_input)
-            head = dataclasses.replace(head, proven=folder.proven)
-        keeper = HeadKeeper(store, box.work_dir, writer, checkpoint_every(), settings, proven=head.proven)
-        head = dataclasses.replace(head, prepare=keeper.prepare, after_round=keeper.after_round, checkpoint=keeper.checkpoint)
+        if context.command in (*BOX_COMMANDS, "liquid-run"):
+            box, settings = BoxConfig.from_env(), FoldSettings.from_env()
+            if context.command == "liquid-run":
+                folder = ChainFolder(store, box, settings, fold_input=FoldInputs(box.work_dir, state.genesis))
+                head = dataclasses.replace(head, proven=folder.proven)
+            elif folder is not None:
+                folder = ChainFolder(store, box, settings, fold_input=fold_input)
+                head = dataclasses.replace(head, proven=folder.proven)
+            keeper = HeadKeeper(store, box.work_dir, writer, checkpoint_every(), settings, proven=head.proven)
+            head = dataclasses.replace(head, prepare=keeper.prepare, after_round=keeper.after_round, checkpoint=keeper.checkpoint)
     overlap = order == OVERLAP and context.command == "run"
     return Stack(store, admission, sampler, runner, folder, publisher, entropy=entropy, chain=chain, pins=pins, mirror=True, head=head, rollout_publisher=rollout_publisher, settings=shown, overlap=overlap, entropy_now=entropy_now, pool=pool_runtime, prompt_pool=pool_runtime if pool_runtime else pool)

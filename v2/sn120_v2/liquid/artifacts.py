@@ -8,15 +8,12 @@ access. Nothing reaches ``public/`` before confirmation passes.
 from __future__ import annotations
 
 import dataclasses
-import os
-import shutil
-from pathlib import Path
 from typing import Callable
 
 from .. import layout
-from ..canonical import Record, file_sha256, is_sha256, sha256_hex
+from ..canonical import Record, is_sha256, sha256_hex
 from ..controller import HeadPublish
-from ..errors import ConfigError, ContractError, InfraError, VerifyError
+from ..errors import ConfigError, ContractError, VerifyError
 from ..headlog import apply_lora, fold_head, lora_ref
 from ..seams import ObjectStore
 from ..state import State
@@ -26,48 +23,6 @@ from ..types import Entry, FoldArtifact, HeadManifest, HeadVersion, LoRAArtifact
 # (seat id, relative file name) -> bytes. The production callback implements
 # this over its pod transport; no transport or credentials belong here.
 PullCandidate = Callable[[str, str], bytes]
-
-
-def collect_kept_lora(seat_id: str, record, destination: str | Path, *, pull: PullCandidate | None = None,
-                      work: str | Path | None = None) -> Path:
-    """Copy a win's verified keep/lora files to AV loras/<seat_id>/.
-
-    ``pull`` is the existing authenticated SSH byte callback. A local ``work``
-    is a convenience for refill-style collectors; neither mode needs a pod key.
-    The exact artifact file set is checked again after writing on AV.
-    """
-    if record.status != "win" or record.lora_kept != "keep/lora":
-        raise InfraError("liquid LoRA collection needs a win with a kept artifact")
-    artifact = LoRAArtifact.from_dict(record.lora_artifact)
-    required = {"adapter_config.json", "adapter_model.safetensors", "train_report.json"}
-    if set(artifact.files) != required or set(artifact.sizes) != required:
-        raise InfraError("liquid collected LoRA has an unexpected file set")
-    if artifact.lora_hash != record.lora_hash:
-        raise InfraError("liquid kept LoRA does not match the result lora_hash")
-    if (pull is None) == (work is None):
-        raise ConfigError("liquid LoRA collection needs exactly one SSH pull or local work path")
-    layout.liquid_seat_batch(seat_id)
-    root = Path(destination)
-    destination = root / seat_id
-    if destination.exists():
-        raise InfraError("liquid AV LoRA destination already exists")
-    temporary = root / f".{seat_id}.partial"
-    shutil.rmtree(temporary, ignore_errors=True)
-    temporary.mkdir(parents=True)
-    try:
-        for name, expected in sorted(artifact.files.items()):
-            data = pull(seat_id, name) if pull is not None else (Path(work) / "keep/lora" / name).read_bytes()
-            if not isinstance(data, bytes) or len(data) != artifact.sizes[name] or sha256_hex(data) != expected:
-                raise InfraError("liquid collected LoRA does not match its result artifact")
-            path = temporary / name
-            path.write_bytes(data)
-            if file_sha256(path) != expected:
-                raise InfraError("liquid AV LoRA copy does not match its result artifact")
-        os.replace(temporary, destination)
-    except BaseException:
-        shutil.rmtree(temporary, ignore_errors=True)
-        raise
-    return destination
 
 
 @dataclasses.dataclass(frozen=True)

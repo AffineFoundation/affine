@@ -21,6 +21,7 @@ from typing import Any, Sequence
 
 from ...canonical import canonical_json, sha256_hex
 from ...errors import V2Error
+from ..registry import make_task, max_problem_chars
 from ..math_pool import MANDATE, POOL_V2_0_FILE, POOL_V2_0_SHA256, Task, load_pool
 from . import (
     ID, MANIFEST, MIN_ANSWER_CHARS, MAX_ANSWER_CHARS, MAX_PROBLEM_CHARS, WITHDRAWN, atomic_write, empty_manifest, ingest_lock, load_reserve, normalise, read_raw,
@@ -125,7 +126,7 @@ def _ingest_locked(args: argparse.Namespace, root: Path) -> dict[str, Any]:
             reason = "duplicate_input"
         if not reason and ("prior_p" in row and (type(row["prior_p"]) not in (int, float) or not 0.0 <= row["prior_p"] <= 1.0)):
             reason = "prior_p"
-        if not reason and (not problem.strip() or len(problem) > MAX_PROBLEM_CHARS):
+        if not reason and (not problem.strip() or len(problem) > max_problem_chars(args.env, MAX_PROBLEM_CHARS)):
             reason = "problem_length"
         if not reason and (not MIN_ANSWER_CHARS <= len(answer.strip()) <= MAX_ANSWER_CHARS or any(c in answer for c in "\r\n\x00")):
             reason = "answer_format"
@@ -146,7 +147,7 @@ def _ingest_locked(args: argparse.Namespace, root: Path) -> dict[str, Any]:
             audit = {"verdict": "keep", "method": args.audit_method, "ref": args.audit_ref}
             if old_id in readmit:
                 audit["readmit_of"] = retired_rows[old_id]["round_id"]
-            kept.append(task_row(Task(task_id, args.env, problem, answer), source=f"{args.source}:{old_id or number}",
+            kept.append(task_row(make_task(task_id, args.env, problem, answer), source=f"{args.source}:{old_id or number}",
                                  license=args.license, added_at=utc_now(), audit=audit,
                                  **({"prior_p": row["prior_p"]} if "prior_p" in row else {})))
             ids.add(task_id)

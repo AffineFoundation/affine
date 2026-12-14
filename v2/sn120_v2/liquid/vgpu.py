@@ -5,41 +5,15 @@ import dataclasses
 import functools
 import os
 import subprocess
-import threading
 import time
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
 from ..errors import ConfigError, InfraError
 from ..gpu import evaluator as prod_evaluator
-from ..gpu.resident import resident_head
 from ..gpu.procs import nvidia_smi
 from ..params import Params
 from .schema import VGpuLayout
-
-CHALLENGER_MEMORY_UTILIZATION = 0.92
-CHALLENGER_MAX_NUM_SEQS = 1024
-
-
-def replace_argv(argv: Sequence[str], flag: str, value: str) -> list[str]:
-    """Replace one separated vLLM option, or append it when absent."""
-    args = list(argv)
-    if flag in args:
-        index = args.index(flag)
-        if index + 1 >= len(args):
-            raise ConfigError(f"vLLM {flag} has no value")
-        args[index + 1] = value
-    else:
-        args.extend((flag, value))
-    return args
-
-
-def challenger_server_argv(argv: Sequence[str]) -> list[str]:
-    """Execution-only one-engine challenger tuning; prod and king argv stay separate."""
-    args = replace_argv(argv, "--gpu-memory-utilization", str(CHALLENGER_MEMORY_UTILIZATION))
-    args = replace_argv(args, "--max-num-seqs", str(CHALLENGER_MAX_NUM_SEQS))
-    args = replace_argv(args, "--compilation-config", '{"max_cudagraph_capture_size":1024}')
-    return [*args, "--no-enable-prefix-caching", "--scheduling-policy=priority"]
 
 
 def physical_gpu(environ: Mapping[str, str] | None = None) -> int:
@@ -51,12 +25,10 @@ def physical_gpu(environ: Mapping[str, str] | None = None) -> int:
     return int(value)
 
 
-def physical_env(env: Mapping[str, str] | None = None, *, environ: Mapping[str, str] | None = None,
-                 devices: Sequence[int] | None = None) -> dict[str, str]:
-    """Prod helpers set logical device zero; restore the host-visible indices last."""
+def physical_env(env: Mapping[str, str] | None = None, *, environ: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Prod helpers set logical device zero; restore the host-visible index last."""
     result = dict(os.environ if env is None else env)
-    selected = (physical_gpu(environ),) if devices is None else devices
-    result["CUDA_VISIBLE_DEVICES"] = ",".join(map(str, selected))
+    result["CUDA_VISIBLE_DEVICES"] = str(physical_gpu(environ))
     return result
 
 
@@ -72,6 +44,20 @@ def serve_settings(settings, physical: int, *, port_stride: int = 16):
     return clone
 
 
+def speed_argv(argv):
+    """SN120HOTFIX M (speed study 02:42Z Dec 9): one challenger engine per B300, KV-bound tuning.
+    Execution-only: params_hash and sampling are unchanged."""
+    out, skip = [], False
+    for i, a in enumerate(argv):
+        if skip: skip = False; continue
+        if a in ("--enable-prefix-caching", "--no-enable-prefix-caching"): continue
+        if a in ("--max-num-seqs", "--compilation-config", "--scheduling-policy"): skip = True; continue
+        if a.startswith(("--max-num-seqs=", "--compilation-config=", "--scheduling-policy=")): continue
+        out.append(a)
+    return out + ["--max-num-seqs", "1024", "--no-enable-prefix-caching", "--compilation-config",
+                  '{"max_cudagraph_capture_size":1024}', "--scheduling-policy", "priority"]
+
+
 def with_memory_share(argv: Sequence[str], share: float) -> list[str]:
     if not 0 < share <= 1:
         raise ConfigError("vGPU memory share must be in (0,1]")
@@ -85,37 +71,6 @@ def with_memory_share(argv: Sequence[str], share: float) -> list[str]:
     else:
         args.extend((flag, str(share)))
     return args
-
-
-def model_architecture(base_dir: str | Path) -> str:
-    """Read only the public model architecture, never an evaluation payload."""
-    import json
-    config = json.loads((Path(base_dir) / "config.json").read_text(encoding="utf-8"))
-    architectures = config.get("architectures")
-    if (not isinstance(architectures, list) or len(architectures) != 1
-            or not isinstance(architectures[0], str) or not architectures[0]
-            or not architectures[0].replace("_", "").replace("-", "").isalnum()):
-        raise ConfigError("liquid model config needs one safe architecture name")
-    return architectures[0]
-
-
-def liquid_engine_env(env: Mapping[str, str], shared: str | Path | None = None, *,
-                      model_dir: str | Path, vllm_version: str = "") -> dict[str, str]:
-    """One node-wide cache per vLLM version and public model architecture."""
-    root = os.environ.get("SN120_LIQUID_SHARED", "") if shared is None else str(shared)
-    if not root:
-        raise ConfigError("liquid engines need a node-wide compilation cache root")
-    import importlib.metadata
-    version = vllm_version or importlib.metadata.version("vllm")
-    if not version or "/" in version:
-        raise ConfigError("liquid vLLM version must be a safe cache path component")
-    cache = Path(root) / "compile-cache" / version / model_architecture(model_dir)
-    result = dict(env)
-    names = {"VLLM_CACHE_ROOT": "vllm", "TRITON_CACHE_DIR": "triton", "TORCHINDUCTOR_CACHE_DIR": "inductor"}
-    for key, name in names.items():
-        (cache / name).mkdir(parents=True, exist_ok=True)
-        result[key] = str(cache / name)
-    return result
 
 
 def gpu_name(device: int | None = None, *, run=None) -> str:
@@ -176,7 +131,6 @@ class VGpuEvaluator(prod_evaluator.VllmEvaluator):
         self.physical = physical_gpu()
         self.settings = serve_settings(self.settings, self.physical)
         self.memory_reader = memory_reader
-        self.visible_gpus = [self.physical]
         if vgpu.slots == 1:
             # Ordinary replicate behavior: prod's all-free wait, not a slot check.
             self.gpus_free = functools.partial(prod_evaluator.wait_gpus_free, report=functools.partial(self._gpu_report, 1))
@@ -209,7 +163,7 @@ class VGpuEvaluator(prod_evaluator.VllmEvaluator):
     def build_merged(self, round_id, head, lora, params, gpu):
         # candidate_in_child spawns a new interpreter and inherits this mapping.
         previous = os.environ.get("CUDA_VISIBLE_DEVICES")
-        os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(map(str, getattr(self, "visible_gpus", [self.physical])))
+        os.environ["CUDA_VISIBLE_DEVICES"] = str(self.physical)
         try:
             return super().build_merged(round_id, head, lora, params, 0)
         finally:
@@ -218,52 +172,19 @@ class VGpuEvaluator(prod_evaluator.VllmEvaluator):
             else:
                 os.environ["CUDA_VISIBLE_DEVICES"] = previous
 
-    def _rollout(self, request, url, job, written):
-        # Position in the secret schedule is execution metadata only. Lower
-        # vLLM priority values run first; no prompt, seed or parameter changes.
-        priorities = getattr(self, "_liquid_priorities", None)
-        if priorities is None:
-            return super()._rollout(request, url, job, written)
-        original_body = prod_evaluator.chat_body
-        def body(model, messages, seed, params):
-            result = original_body(model, messages, seed, params)
-            result["priority"] = priorities[job[2]]
-            return result
-        prod_evaluator.chat_body = body
-        try:
-            with self._liquid_priority_lock:
-                return super()._rollout(request, url, job, written)
-        finally:
-            prod_evaluator.chat_body = original_body
-
     def _start_one(self, head, params, table, gpu, model=prod_evaluator.NULL_MODEL, base_dir=None):
         """Thin wrapper: prod owns startup, reuse, health and model switching."""
         self._liquid_params = params
-        self._liquid_priority_lock = threading.Lock()
         slot = gpu  # always explicit from SoloWorker; no thread-shared slot mode
         if slot >= self.vgpu.slots:
             raise ConfigError(f"liquid slot {slot} is outside its layout")
-        job = getattr(self, "_liquid_job", None)
-        challenger = (getattr(job, "execution_role", "gate") == "challenger"
-                      and self.vgpu == VGpuLayout(slots=1, king_slot=0, shares=(0.90,)))
         original_spawn = self.spawn
-        original_clients = self._solo_clients
-        if challenger:
-            self._solo_clients = CHALLENGER_MAX_NUM_SEQS
         try:
-            if challenger:
-                argv_for = challenger_server_argv
-            else:
-                argv_for = lambda argv: [*with_memory_share(argv, self.vgpu.shares[slot]),
-                                         "--no-enable-prefix-caching", "--scheduling-policy=priority"]
-            verified_base = base_dir or resident_head(self.resident, head)
             self.spawn = lambda argv, env, log: original_spawn(
-                argv_for(argv),
-                liquid_engine_env(physical_env(prod_evaluator.server_env(slot, self.config.work_dir / f"slot{slot}")),
-                                  model_dir=verified_base),
+                speed_argv(with_memory_share(argv, self.vgpu.shares[slot])),  # SN120HOTFIX M
+                physical_env(prod_evaluator.server_env(slot, self.config.work_dir / f"slot{slot}")),
                 log.with_name(f"vllm-slot{slot}.log"),
             )
             return super()._start_one(head, params, table, slot, model=model, base_dir=base_dir)
         finally:
-            self._solo_clients = original_clients
             self.spawn = original_spawn

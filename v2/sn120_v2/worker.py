@@ -209,10 +209,14 @@ class LocalRunner:
         """One chunk of tasks, or None when it failed after the deadline: an unfinished chunk is never used."""
         models = {NULL_MODEL} | {lora.lora_hash for lora in request.loras}
         reason = ""
+        from .gpu.evaluator import RolloutTimeout
+
         for _ in range(self.attempts):
             try:
                 chunk = self.evaluator.evaluate(request)
             except InfraError as exc:
+                if isinstance(exc, RolloutTimeout):
+                    raise
                 if self.clock() >= request.deadline:
                     return None
                 reason = str(exc)
@@ -280,6 +284,8 @@ class LocalRunner:
 
             request = EvalRequest(ticket.round_id, ticket.head, tuple(trained[pos] for pos in sorted(trained)), draw.task_ids, draw.round_seed, 0, params, deadline, len(ticket.entries))
             reason = ""
+            from .gpu.evaluator import RolloutTimeout
+
             for attempt in range(self.attempts):
                 try:
                     if attempt:
@@ -300,6 +306,8 @@ class LocalRunner:
                     stopped = self.clock() >= deadline and completed < n
                     break
                 except InfraError as exc:
+                    if isinstance(exc, RolloutTimeout):
+                        raise
                     if self.clock() >= deadline:
                         stopped = True
                         break

@@ -18,6 +18,7 @@ from typing import Any, Iterator
 from ...canonical import canonical_json, file_sha256, sha256_hex
 from ...errors import ConfigError, VerifyError
 from ...rotation import EMPTY_GUARD, GuardLedger, Reserve, ReserveShard, parse_guard_ledger
+from ..registry import make_task
 from ..math_pool import MathPool, POOL_V2_0_FILE, POOL_V2_0_SHA256, Task, load_pool
 
 RESERVE_ENV = "SN120_RESERVE_DIR"
@@ -245,7 +246,7 @@ def _load_reserve(root: str | Path | None = None, *, with_catalog: bool = False,
     high_retired = {row["id"] for row in retired_rows if row.get("reason") == "high"}
     low_retired = {row["id"] for row in retired_rows if row.get("reason") == "low"}
     retired_path = root / "retired_tasks.json"
-    retired_tasks = {row["id"]: Task(row["id"], row["env"], row["problem"], row["answer"])
+    retired_tasks = {row["id"]: make_task(row["id"], row["env"], row["problem"], row["answer"])
                      for row in json.loads(retired_path.read_bytes())} if retired_path.exists() else {}
     for task_id in high_retired & retired_tasks.keys() - seen_withdrawn:
         if not allow_retired:
@@ -301,7 +302,7 @@ def _load_reserve(root: str | Path | None = None, *, with_catalog: bool = False,
                     raise VerifyError(f"reserve task {row['id']} repeats a task or problem")
             if canonical_json(row) + b"\n" != raw.splitlines(keepends=True)[len(ordered)] or not raw.endswith(b"\n"):
                 raise VerifyError("reserve rows must be canonical JSONL, one newline-terminated row each")
-            task = Task(row["id"], row["env"], row["problem"], row["answer"])
+            task = make_task(row["id"], row["env"], row["problem"], row["answer"])
             if not (allow_retired and task.task_id in retired_ids):
                 extra[task.task_id], normalised[task.problem and normalise(task.problem)] = task, task.task_id
                 by_id[task.task_id] = task

@@ -21,6 +21,22 @@ from .cohort import base_seat
 from .util import append_jsonl, atomic_write_json, read_json, read_jsonl
 
 
+class EligibilityError(RuntimeError):
+    """The eligibility command failed to run to a verdict (exit code other than 0/1): the close must not guess."""
+
+
+def next_epoch_ready(cfg: dict, hooks: open_epoch.Hooks, epoch_id: int) -> bool:
+    """True when epoch N+1 could open right now: no crown pending, restart checks pass, a cohort and a bank exist."""
+    # A fresh draw has no bank until one is built for it, so only a pre-drawn seed (epoch/state seed file) can be ready.
+    if not st.seed_path(cfgmod.root(cfg), epoch_id + 1).exists():
+        return False
+    try:
+        plan = open_epoch.plan(cfg, hooks)
+    except Exception:  # noqa: BLE001 - readiness is advisory
+        return False
+    return not plan.get("problems") and bool(plan.get("cohort"))
+
+
 def _outcomes(record: dict) -> list[str]:
     value = record.get("challenger_outcomes") or []
     return [value] if isinstance(value, str) else list(value)
@@ -53,20 +69,42 @@ def evaluate(cfg: dict, state: dict, hooks: open_epoch.Hooks, out=print) -> tupl
         if item["status"] != "done":
             continue
         record = read_record(root / "results" / item["seat"] / "seat.tgz")
+        # Pin: the scored record must be for the batch, hotkey, head and draw frozen at open (a later commit by the same
+        # UID never changes a running epoch seat). Fields a record lacks are not checked.
+        want = {"batch_sha256": item["batch_sha256"], "hotkey": item["hotkey"],
+                "head_version_id": state["head_version_id"], "draw_digest": state["draw"]["digest"]}
+        wrong = [k for k, v in want.items() if record.get(k) not in (None, v)]
+        if wrong:
+            problems.append(f"{item['seat']}: record does not match the epoch pin ({', '.join(wrong)})")
+            continue
         entries.append({**item, "outcomes": _outcomes(record),
                         "eligible": item["seat"] not in disq
                         and base_seat(item["uid"], item["hotkey"], item["batch_sha256"]) not in disq_bases})
 
+    if problems:
+        return None, problems, bank
+    verdicts: dict[str, bool] = {}
+
     def hook(row: dict) -> bool:
+        """exit 0 eligible, 1 ineligible, anything else aborts the close (never guess, never crown unscreened)."""
+        if row["seat"] in verdicts:
+            return verdicts[row["seat"]]
         argv = cfgmod.fill(cfg["eligibility_cmd"], seat=row["seat"], epoch=state["epoch_id"])
         if not argv:
-            return True
-        ok = hooks.run(argv).returncode == 0
-        out(f"eligibility {row['seat']}: {'pass' if ok else 'FAIL'}")
-        return ok
+            raise EligibilityError("eligibility_cmd is not configured")
+        code = hooks.run(argv).returncode
+        if code not in (0, 1):
+            raise EligibilityError(f"eligibility check for {row['seat']} exited {code}")
+        verdicts[row["seat"]] = code == 0
+        out(f"eligibility {row['seat']}: {'pass' if code == 0 else 'FAIL'}")
+        return verdicts[row["seat"]]
 
+    for row in entries:  # audit every complete, otherwise eligible batch, not only the ones that reach the top
+        if row["eligible"] and score.is_complete(row["outcomes"], len(weights)):
+            hook(row)
     cfg_frozen = state["config"]
     result = score.decide(entries, weights, king, rule=cfg_frozen["crown_bar"], fwer=cfg_frozen["fwer"], eligible=hook)
+    result["eligibility"] = {"checked": len(verdicts), "failed": sorted(s for s, ok in verdicts.items() if not ok)}
     return result, [], bank
 
 
@@ -127,7 +165,11 @@ def main(argv=None, hooks: open_epoch.Hooks | None = None, out=print) -> int:
     if state is None:
         out("refusing: no open/running/scoring epoch")
         return 1
-    result, problems, bank = evaluate(cfg, state, hooks, out)
+    try:
+        result, problems, bank = evaluate(cfg, state, hooks, out)
+    except EligibilityError as exc:
+        out(json.dumps({"epoch": state["epoch_id"], "problems": [f"eligibility: {exc}"]}, indent=2))
+        return 1
     if problems:
         out(json.dumps({"epoch": state["epoch_id"], "problems": problems}, indent=2))
         return 1
@@ -146,17 +188,29 @@ def main(argv=None, hooks: open_epoch.Hooks | None = None, out=print) -> int:
             st.entry(state, row["seat"]).update(score=row["score"], tasks_done=row["tasks_done"])
         state = carry_and_ledger(root, state)
         seed = st.seed_path(root, state["epoch_id"]).read_text().strip()
-        state["draw"]["seed"] = seed
+        private = bool(state["draw"].get("seed_private", state["draw"].get("source") == "head_refjob"))
+        if not private:
+            state["draw"]["seed"] = seed
         state = st.transition(state, "closed", hooks.now())
-        atomic_write_json(st.epochs_dir(root) / f"epoch-{state['epoch_id']:04d}.seed-reveal.json",
-                          {"epoch": state["epoch_id"], "seed": seed, "seed_commit": state["draw"]["seed_commit"],
-                           "revealed_at": state["closed_at"]})
+        if not private:
+            atomic_write_json(st.epochs_dir(root) / f"epoch-{state['epoch_id']:04d}.seed-reveal.json",
+                              {"epoch": state["epoch_id"], "seed": seed, "seed_commit": state["draw"]["seed_commit"],
+                               "revealed_at": state["closed_at"]})
         st.save(root, state)
         plan = crown_plan(state)
         atomic_write_json(st.epochs_dir(root) / f"epoch-{state['epoch_id']:04d}.crown-plan.json", plan)
         st.event(root, state["epoch_id"], "closed", crown=result["crown"], winner=plan["seat"])
         (root / "EPOCH_OPEN").unlink(missing_ok=True)
-    out(f"epoch {state['epoch_id']} closed; crown plan written")
+        # Between epochs nothing dispatches (refill/dispatch.sh honour EPOCH_PAUSED); the open step removes it again.
+        (root / "EPOCH_PAUSED").write_text(f"epoch {state['epoch_id']} closed {state['closed_at']}\n")
+        (root / "EPOCH_NEXT_READY").unlink(missing_ok=True)
+    out(f"epoch {state['epoch_id']} closed; crown plan written; seed {'kept private' if private else 'revealed'}")
+    # Teardown (box nodeteardown via epoch/hold_status.py) holds nodes only while batches are unfinished or EPOCH_NEXT_READY is fresh.
+    if not result["crown"] and not cfg["auto_next"] and next_epoch_ready(cfg, hooks, state["epoch_id"]):
+        (root / "EPOCH_NEXT_READY").write_text(f"{hooks.now()}\n")
+        out("next epoch is ready to open: EPOCH_NEXT_READY written (nodes are kept for a short window)")
+    elif not cfg["auto_next"]:
+        out("next epoch is not ready (crown pending, or no cohort/bank): nodes are released by teardown once idle")
     if result["crown"] and cfg["auto_crown"]:
         argv = cfgmod.fill(cfg["crown_cmd"], seat=plan["seat"], epoch=state["epoch_id"])
         rc = hooks.run(argv).returncode

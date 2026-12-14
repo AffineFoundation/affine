@@ -1,0 +1,52 @@
+{
+  "schema": "sn120-epoch-config-v1",
+  "crown_bar": "none",
+  "fwer": 0.1,
+  "participant_cap": null,
+  "capacity": {
+    "target_gpus": 32,
+    "max_nodes": 4
+  },
+  "decided_by": {
+    "crown_bar": "Jacob Steeves 2026-12-14 16:03 UTC",
+    "participant_cap": "Jacob Steeves 2026-12-14 16:03 UTC"
+  },
+  "n_tasks": 4000,
+  "draw": "fresh_per_epoch",
+  "epoch1_seed_source": "head_refjob",
+  "head_refjob": "/home/operator/sn120-liquid/epoch/refjob-e0001.json",
+  "tie_break": "earliest_queue_pos",
+  "auto_crown": false,
+  "auto_next": false,
+  "crown_cmd": [],
+  "eligibility_cmd": [
+    "/home/operator/sn120-liquid/venv/bin/python",
+    "/home/operator/sn120-liquid/epoch/eligibility.py",
+    "--seat",
+    "{seat}",
+    "--epoch",
+    "{epoch}"
+  ],
+  "prepare_cmd": [
+    "/home/operator/sn120-liquid/epoch/adopt_seat.sh",
+    "{uid}",
+    "{hotkey}",
+    "{batch}",
+    "{seat}"
+  ],
+  "inference_status_cmd": [
+    "cat",
+    "/home/operator/sn120-liquid/epoch/inference_status.json"
+  ],
+  "king_bank_dir": "/home/operator/sn120-liquid/kingbank",
+  "king_bank_name": "51f86a13-s4000-k8",
+  "bank_building": true,
+  "pod_king_bank_dir": "/root/liq/kingbank",
+  "seat_minutes": 200,
+  "crown_block": 9721497,
+  "paths": {
+    "liquid_root": "/home/operator/sn120-liquid",
+    "site": "/home/operator/subnet120/affine/website/public",
+    "weights_state": "/home/operator/sn120-v2-weights/weights_state.json"
+  }
+}

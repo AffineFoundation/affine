@@ -31,16 +31,19 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import fcntl
 import itertools
 import json
 import math
 import os
 import sys
+import tempfile
 import threading
 import time
 from collections import Counter
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, Protocol, Sequence
 
 from . import layout
@@ -105,6 +108,10 @@ _AGAIN = f"checked again at a try to open a round, at most once each {FAULT_HOLD
 # The env's Grade.machine_cause for an expired time limit (envs.math_grader.TIME_LIMIT). This module cannot
 # import the env, which needs extra packages. If the env renames the value, a time-out becomes a grader fault.
 ENV_TIME_LIMIT = "time-limit"
+# This namespace is per machine, shared by runner processes. Tests and other installations may relocate it.
+GRADE_LOCK_ENV = "SN120_GRADE_LOCK_DIR"
+DEFAULT_GRADE_LOCK_DIR = Path("/root/liq")
+GRADE_CONCURRENCY = 2
 PROBE_TEXT = "What is 1 + 1?"  # the tokenizer works when it counts at least one token in this text, as a prompt and as an output
 PROBE_TASKS = 4  # the grader works when it gives reward 1 to one of the first pool tasks answered with its own answer
 PROBE_HOTKEY = "known-good"  # the owner named in the known-good file of the checker
@@ -115,6 +122,62 @@ STREAMS_ENV, SERIAL_STREAMS, MAX_STREAMS = "SN120_CHECK_STREAMS", 1, 32
 # to ``int()``: ``str.isdigit()`` is true for characters that ``int()`` cannot read (a superscript two), and for
 # digits of other scripts that it reads (a full-width eight).
 STREAM_COUNTS = {str(count): count for count in range(SERIAL_STREAMS, MAX_STREAMS + 1)}
+
+def _grade_lock_dir(configured: Path | str | None = None) -> Path:
+    """Use the configured directory; an inaccessible root default falls back to this user's temp directory."""
+    if configured is not None:
+        return Path(configured)
+    explicit = os.environ.get(GRADE_LOCK_ENV)
+    if explicit is not None:
+        return Path(explicit)
+    if os.access(DEFAULT_GRADE_LOCK_DIR, os.W_OK | os.X_OK):
+        return DEFAULT_GRADE_LOCK_DIR
+    return Path(tempfile.gettempdir()) / f"sn120-grade-locks-{os.getuid()}"
+
+
+@contextlib.contextmanager
+def _grade_slots(directory: Path, limit: int = GRADE_CONCURRENCY, wait: Callable[[float], None] = time.sleep) -> Iterator[None]:
+    """At most ``limit`` processes grade admission files on this node; waiting is outside every row's timer.
+
+    Each slot is an flock. Ticket locks prevent one entrant holding two slots and serialize new entrants behind
+    existing waiters. All locks belong to the process's open-file descriptions, so exit (including SIGKILL) drops
+    them. Nothing persistent records ownership: a crashed seat cannot leave a semaphore permanently exhausted.
+    ``wait`` is injectable for tests; production uses ``time.sleep``.
+    """
+    if limit < 1:
+        raise ConfigError("the admission grading concurrency must be at least 1")
+    owners: list[Any] = []
+    tickets: list[Any] = []
+    try:
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        paths = [(directory / f"admission-grade-{slot}.lock", directory / f"admission-grade-{slot}.ticket") for slot in range(limit)]
+        owners = [owner.open("a+b") for owner, _ in paths]
+        tickets = [ticket.open("a+b") for _, ticket in paths]
+    except OSError as exc:
+        for handle in owners + tickets:
+            handle.close()
+        raise InfraError(f"cannot open the node-local admission grading locks: {type(exc).__name__}") from exc
+    acquired = -1
+    try:
+        while acquired < 0:
+            for slot, (owner, ticket) in enumerate(zip(owners, tickets)):
+                fcntl.flock(ticket.fileno(), fcntl.LOCK_EX)
+                try:
+                    fcntl.flock(owner.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = slot
+                except BlockingIOError:
+                    pass
+                finally:
+                    fcntl.flock(ticket.fileno(), fcntl.LOCK_UN)
+                if acquired >= 0:
+                    break
+            if acquired < 0:
+                wait(0.25)
+        yield
+    finally:
+        # Kernel releases are the last-resort cleanup on process death. Explicit close covers normal exceptions.
+        for handle in owners + tickets:
+            handle.close()
 
 
 def check_streams(environ: Mapping[str, str] = os.environ) -> int:
@@ -197,7 +260,7 @@ class EnvGrader:
 
     def __call__(self, prompt: str, output: str, capped: bool) -> float | None:
         outcome = next(self.many([(prompt, output, capped)]))
-        if isinstance(outcome, BaseException) and not isinstance(outcome, (KeyboardInterrupt, SystemExit)):
+        if isinstance(outcome, Exception):
             raise outcome
         return outcome
 
@@ -207,12 +270,10 @@ class EnvGrader:
             known = [job for job in jobs if job[0] is not None]
             try:
                 grades = list(self.grade_many(known)) if known else []
-            except (InfraError, KeyboardInterrupt, SystemExit):
+            except InfraError:
                 raise
-            except BaseException as exc:  # a library may raise AssertionError; never let it escape admission
-                # The whole call failed: every row has no grade. The probe
-                # distinguishes a bad row from a broken grader/runtime.
-                grades = [GraderFault(type(exc).__name__)] * len(known)
+            except Exception as exc:  # the whole call failed: every row of it has no grade, and the probe says whose fault it is
+                grades = [exc] * len(known)
             if len(grades) != len(known):
                 raise InfraError(f"the official grader returned {len(grades)} grades for {len(known)} rows")
             answers = iter(grades)
@@ -221,7 +282,7 @@ class EnvGrader:
 
     @staticmethod
     def _outcome(grade: Any) -> float | Exception:
-        if isinstance(grade, BaseException) and not isinstance(grade, (KeyboardInterrupt, SystemExit)):
+        if isinstance(grade, Exception):
             return grade
         if grade.machine_cause == ENV_TIME_LIMIT:
             return GraderTimeLimit()
@@ -320,53 +381,6 @@ class HFTokens:
 
     def output_tokens(self, text: str) -> int:
         return len(self._tokenizer.encode(text, add_special_tokens=False))
-
-
-class ThreadedJudge:
-    """Refresh-only parallel file checks; normal admission grades on its caller thread."""
-
-    def __init__(self, admission: "StoreAdmission", workers: int) -> None:
-        self.admission, self.workers = admission, max(1, workers)
-        self.admission.judge = self
-        self.todo: Iterator[str] = iter(())
-        self.fetches: collections.deque[tuple[str, _Fetched, Future[tuple[bytes, Batch | Invalid] | None], BaseException | None]] = collections.deque()
-        self.pool: ThreadPoolExecutor | None = None
-
-    def _fill(self) -> None:
-        if self.pool is None:
-            self.pool = ThreadPoolExecutor(self.workers, thread_name_prefix="file-check")
-        while len(self.fetches) < self.workers:
-            hotkey = next(self.todo, None)
-            if hotkey is None:
-                return
-            try:
-                fetched = self.admission._fetch(hotkey)
-            except Exception as exc:
-                failed = Future()
-                failed.set_exception(exc)
-                self.fetches.append((hotkey, _Fetched(None, error=exc), failed, exc))
-                self.todo = iter(())
-                return
-            if fetched.read and fetched.error is None and fetched.raw is not None:
-                pending = self.pool.submit(self.admission._judged, hotkey, fetched.raw)
-            else:
-                pending = Future()
-                pending.set_result(None)
-            self.fetches.append((hotkey, fetched, pending, None))
-
-    def next(self) -> tuple[str, Callable[[], _Fetched], tuple[_Fetched, Future[tuple[bytes, Batch | Invalid] | None]]] | None:
-        self._fill()
-        if not self.fetches:
-            return None
-        hotkey, fetched, pending, failure = self.fetches.popleft()
-        if failure is not None:
-            return hotkey, lambda: (_ for _ in ()).throw(failure), (fetched, pending)
-        return hotkey, lambda: fetched, (fetched, pending)
-
-    def close(self) -> None:
-        if self.pool is not None:
-            self.pool.shutdown(wait=True, cancel_futures=True)
-            self.pool = None
 
 
 class Invalid(ValueError):
@@ -920,18 +934,26 @@ def _graded(groups: Sequence[Group], params: Params, grader: Grader, capped: set
     return known
 
 
-def check_batch(raw: bytes, hotkey: str, params: Params, *, tokens: Tokens | None = None, grader: Grader | None = None) -> Batch:
+def check_batch(
+    raw: bytes, hotkey: str, params: Params, *, tokens: Tokens | None = None, grader: Grader | None = None,
+    grade_lock_dir: Path | str | None = None, grade_concurrency: int = GRADE_CONCURRENCY,
+    grade_lock_wait: Callable[[float], None] = time.sleep,
+) -> Batch:
     """Check one file against every rule. Return the ``Batch`` or raise ``Invalid``.
 
     Without ``tokens`` the token caps and the reasoning rules do not run, and
     no output counts as capped. Without ``grader`` the grader match does not
     run. ``Batch.checked`` says what ran. The validator always passes ``tokens``.
+    Official grading holds a shared node-local slot; lock waiting is outside the row time limits.
+    ``grade_lock_wait`` is injectable so tests need not sleep while competing for a slot.
 
     A file that makes the checker fail with an exception of any other kind is invalid with rule ``check_fault``,
     when the checker still passes a known-good file. If it does not, the failure is ours: ``InfraError``.
     """
+    lock_dir = _grade_lock_dir(grade_lock_dir)
     try:
-        return _check(raw, hotkey, params, tokens, grader)
+        with _grade_slots(lock_dir, grade_concurrency, grade_lock_wait) if grader is not None else contextlib.nullcontext():
+            return _check(raw, hotkey, params, tokens, grader)
     except (Invalid, InfraError, KeyboardInterrupt, SystemExit):
         raise
     except BaseException as cause:
@@ -1122,9 +1144,6 @@ class StoreAdmission:
         streams: int = SERIAL_STREAMS, timer: Callable[[], float] = time.monotonic,
     ) -> None:
         self.store, self.params, self.tokens, self.grader, self.clock = store, params, tokens, grader, clock
-        self.judge: ThreadedJudge | None = None  # opt-in only for the read-only public queue refresh
-        self.judged: collections.deque[tuple[_Fetched, Future[tuple[bytes, Batch | Invalid] | None]]] = collections.deque()
-        self.judge_fetched: tuple[_Fetched, Future[tuple[bytes, Batch | Invalid] | None]] | None = None
         self.streams = max(SERIAL_STREAMS, int(streams))
         self.timer = timer  # seconds that only go forward: the time that a second try of the freeze takes
         self._second_used = 0.0  # seconds that the second tries of the freeze have used since the last call of ``verdicts``
@@ -1134,22 +1153,6 @@ class StoreAdmission:
         # What the last call of ``verdicts`` found beside its verdicts, for the squat rule of the queue:
         self.missing_hotkeys: frozenset[str] = frozenset()  # the store said there is no object for the hotkey: no verdict
         self.final_hotkeys: frozenset[str] = frozenset()  # the verdict given is final: not a held TRANSIENT one, not short of FAULT_TRIES
-
-    def seed_verdicts(self, verdicts: Mapping[str, Verdict]) -> None:
-        """Seed the same-byte verdict cache from the run loop's public sidecar.
-
-        The sidecar is written only by the loop's full admission check. A seed
-        without a batch hash or current params cannot skip a check. The normal
-        sha256 lookup below still authenticates the stored object before the
-        cached verdict is used; changed bytes are checked afresh.
-        """
-        params_hash = self.params.params_hash
-        for hotkey, verdict in verdicts.items():
-            if isinstance(verdict.batch_sha256, str) and verdict.batch_sha256:
-                tag = verdict.batch_sha256, params_hash
-                self._seen[hotkey] = tag, verdict
-                self._tries.pop(hotkey, None)
-                self._held.pop(hotkey, None)
 
     def _raw(self, key: str) -> bytes | Invalid | None:
         """The object's bytes; the verdict of an oversized object, which is never downloaded; None when there is no object."""
@@ -1210,16 +1213,6 @@ class StoreAdmission:
         After an error, or when the consumer stops, the call waits for the store calls that are in flight, so
         that no thread of it lives on. The timeouts of the store client are the bound of that wait.
         """
-        if self.judge is not None:
-            self.judge.todo = iter(hotkeys)
-            self.judged.clear()
-            try:
-                while (item := self.judge.next()) is not None:
-                    self.judged.append(item[2])
-                    yield item[0], item[1]
-            finally:
-                self.judge.close()
-            return
         if self.streams <= SERIAL_STREAMS or len(hotkeys) <= 1:
             for hotkey in hotkeys:
                 yield hotkey, lambda hotkey=hotkey: self._fetch(hotkey)
@@ -1271,12 +1264,7 @@ class StoreAdmission:
             for hotkey, fetch in fetches:
                 fetched = fetch()
                 tag = fetched.tag
-                if self.judge is not None:
-                    self.judge_fetched = self.judged.popleft()
-                    assert self.judge_fetched[0] == fetched
                 if tag is None:
-                    if self.judge is not None and fetched.error is not None:
-                        raise fetched.error
                     for memory in (self._seen, self._tries, self._held):
                         memory.pop(hotkey, None)
                     missing.add(hotkey)
@@ -1290,11 +1278,7 @@ class StoreAdmission:
                     if fetched.error is not None:
                         raise fetched.error
                     raw = fetched.raw if fetched.read else self._raw(layout.miner_object(hotkey))
-                    if self.judge is not None:
-                        assert self.judge_fetched is not None
-                        found = self.judge_fetched[1].result() if fetched.read and isinstance(fetched.raw, bytes) else self._judged(hotkey, raw)
-                    else:
-                        found = self._judged(hotkey, raw)
+                    found = self._judged(hotkey, raw)
                     if found is None:
                         missing.add(hotkey)  # the object went away between the hash and the download
                         continue

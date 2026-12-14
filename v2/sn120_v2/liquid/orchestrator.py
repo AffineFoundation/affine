@@ -589,7 +589,7 @@ class Orchestrator:
             expected_draw = reorder_draw(expected_draw, expected.task_schedule)
         if record.draw_digest != digest(expected_draw.to_dict()):
             raise InfraError("liquid record draw differs from the dispatched job")
-        if expected.decision.preset == "pooled" and not (record.status == "infra" and record.reason == "training_capacity: one-GPU training exhausted the production budget" and not record.king_pool_sha256):
+        if expected.decision.preset == "pooled":
             from .pooled import PoolIdentity, eligible_rows, pooled_score_tasks, read_snapshot, row_key, sampling_params_digest
             identity = PoolIdentity(**record.king_pool_identity)
             evidence_head = HeadManifest.from_dict(expected.evidence_contract["head"]).head if expected.evidence_contract else Contract(

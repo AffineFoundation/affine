@@ -136,9 +136,8 @@ def test_full_epoch(tmp_path, hooks_factory, crown_bar):
     assert st.latest(tmp_path)["status"] == "running"
     assert close_epoch.main(["--config", str(cfg), "--apply"], hooks, out.append) == 0
     state = st.latest(tmp_path)
-    assert state["status"] == "closed" and state["draw"]["seed"] == "refseed1"
-    reveal = json.loads((st.epochs_dir(tmp_path) / "epoch-0001.seed-reveal.json").read_text())
-    assert reveal["seed"] == "refseed1" and reveal["seed_commit"] == state["draw"]["seed_commit"]
+    assert state["status"] == "closed" and state["draw"]["seed"] is None and state["draw"]["seed_private"]
+    assert not (st.epochs_dir(tmp_path) / "epoch-0001.seed-reveal.json").exists()  # head draw: seed never revealed
     plan = json.loads((st.epochs_dir(tmp_path) / "epoch-0001.crown-plan.json").read_text())
     result = state["result"]
     assert result["winner"]["uid"] == 12 and result["bar"]["M"] == 3

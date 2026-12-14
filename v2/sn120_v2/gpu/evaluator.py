@@ -7,14 +7,22 @@ servers without a block barrier and reports graded rollouts in draw order.
 
 from __future__ import annotations
 
+import contextlib
+import http.client
 import json
+import math
+import os
 import queue
+import re
 import resource
+import socket
 import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -86,7 +94,7 @@ class CancellableHttp:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._cancelled: set[str] = set()
-        self._active: dict[str, set[Any]] = {}
+        self._active: dict[str, set[http.client.HTTPConnection]] = {}
 
     def reset(self, *, stale_ok: bool = False) -> None:
         """Start an evaluation with no cancellations left by an earlier one.
@@ -106,40 +114,235 @@ class CancellableHttp:
             self._cancelled.add(model)
             replies = tuple(self._active.get(model, ()))
         for reply in replies:
+            sock = reply.sock
+            if sock is None:
+                sock = getattr(reply, "_cancel_sock", None)
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
             reply.close()
 
     def __call__(self, url: str, body: dict | None, timeout_s: float) -> dict:
         model = body.get("model", "") if body and url.endswith("/v1/chat/completions") else ""
-        with self._lock:
-            if model in self._cancelled:
-                raise _Cancelled(model)
+        parsed_url = urllib.parse.urlsplit(url)
+        if parsed_url.scheme != "http":
+            raise ContractError("the cancellable vLLM transport requires http")
         data = None if body is None else json.dumps(body).encode("utf-8")
-        request = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
-        reply = None
+        connection = http.client.HTTPConnection(parsed_url.netloc, timeout=timeout_s)
+        connection._cancel_sock = None
+        target = urllib.parse.urlunsplit(("", "", parsed_url.path, parsed_url.query, ""))
         try:
-            reply = urllib.request.urlopen(request, timeout=timeout_s)  # noqa: S310 - a local http server
             with self._lock:
-                cancelled = model in self._cancelled
-                if model and not cancelled:
-                    self._active.setdefault(model, set()).add(reply)
-            if cancelled:
-                raise _Cancelled(model)
-            try:
-                raw = reply.read()
-            finally:
-                with self._lock:
-                    if model:
-                        self._active.get(model, set()).discard(reply)
+                if model in self._cancelled:
+                    raise _Cancelled(model)
+                if model:
+                    self._active.setdefault(model, set()).add(connection)
+            connection.request("POST" if body is not None else "GET", target, body=data, headers={"Content-Type": "application/json"})
+            # getresponse() clears connection.sock while its response retains a
+            # buffered reader. Keep the socket so cancel can also abort that read.
+            connection._cancel_sock = connection.sock
+            reply = connection.getresponse()
+            raw = reply.read()
+            if reply.status >= 400:
+                raise HttpError(reply.status)
             try:
                 parsed = json.loads(raw)
             except ValueError:
-                return {}
+                return {"text": raw.decode("utf-8", errors="replace")}
             return parsed if isinstance(parsed, dict) else {}
-        except urllib.error.HTTPError as exc:
-            raise HttpError(exc.code) from exc
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            with self._lock:
+                cancelled = model in self._cancelled
+            if cancelled:
+                raise _Cancelled(model) from exc
+            raise
         finally:
-            if reply is not None:
-                reply.close()
+            # Close on header/read timeouts too: vLLM aborts on disconnect.
+            with self._lock:
+                if model:
+                    self._active.get(model, set()).discard(connection)
+            connection.close()
+
+
+def vllm_metrics(raw: str) -> dict[str, float | dict[str, float]]:
+    """Read samples, not Prometheus help text. Labels select cache config."""
+    samples: dict[str, float | dict[str, float]] = {}
+    for line in raw.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        match = re.match(r"(vllm:[\w:]+)(?:\{([^}]*)\})?\s+(\S+)", line)
+        if match is None:
+            continue
+        try:
+            value = float(match[3])
+        except ValueError:
+            continue
+        if not math.isfinite(value):
+            continue
+        name, raw_labels = match[1], match[2]
+        if name == "vllm:cache_config_info" and raw_labels is not None:
+            labels = dict(re.findall(r'(\w+)="([^"]*)"', raw_labels))
+            config = {}
+            for key in ("kv_cache_size_tokens", "kv_cache_max_concurrency", "num_gpu_blocks", "block_size"):
+                try:
+                    config[key] = float(labels[key])
+                except (KeyError, ValueError):
+                    pass
+            samples[name] = config
+        else:
+            # vLLM labels every gauge (engine, model_name): sum across engines.
+            previous = samples.get(name, 0.0)
+            samples[name] = (previous if isinstance(previous, float) else 0.0) + value
+    return samples
+
+
+class AdaptiveInFlight:
+    """Keep vLLM busy without over-committing its KV cache.
+
+    Dec 11 2026 (kvcap2, anti-runaway): the first version grew the limit by
+    1/16 every poll whenever vLLM's waiting queue was momentarily empty, and
+    only looked at metrics while a caller was blocked. Rollouts admitted while
+    sequences were short later grew past the KV cache, vLLM preempted them and
+    800-900 requests per engine sat in waiting until the per-try clock ran out.
+    Now: metrics are read on every poll (fetch outside the lock); the limit
+    tracks the engine's real concurrent capacity (running + a small margin)
+    whenever waiting > 0 or KV usage > 95%; it grows additively by 1 per poll
+    (1 per 10 s above the last saturated capacity) only while waiting == 0,
+    KV usage < 90% and no back-off happened in the last 30 s; preemptions cut it to 90% of running at most every 10 s. A transient
+    metrics failure holds the current limit; only metrics that never parsed
+    restore configured-client admission. Requests wait here without a timeout
+    budget. Nothing here changes a score.
+    """
+
+    def __init__(self, url: str, configured: int, read_metrics: Callable[[], dict], *, poll_s: float = 2.0, waiting_threshold: int = 4, clock: Callable[[], float] = time.monotonic, kv_high: float = 0.95, kv_grow: float = 0.90, cooldown_s: float = 30.0, preempt_cut_s: float = 10.0, log_s: float = 60.0):
+        if configured < 1:
+            raise ContractError("a rollout client limit must be positive")
+        self.url, self.configured = url, configured
+        self.read_metrics, self.poll_s, self.waiting_threshold, self.clock = read_metrics, poll_s, waiting_threshold, clock
+        self.kv_high, self.kv_grow, self.cooldown_s, self.preempt_cut_s, self.log_s = kv_high, kv_grow, cooldown_s, preempt_cut_s, log_s
+        self._condition = threading.Condition()
+        self._active = self._next_refresh = 0
+        self._refreshing = False
+        self._preemptions: float | None = None
+        self._estimate_seen = False
+        self._last_backoff = self._last_cut = self._last_grow = -math.inf
+        self.saturated_at: int | None = None
+        self._next_log = 0.0
+        self.peak_active = 0
+        self.backoffs = 0
+        self.metric_failures = 0
+        self.last_sample: dict[str, float] = {}
+        self.limit = configured
+
+    @property
+    def active(self) -> int:
+        with self._condition:
+            return self._active
+
+    def _fetch(self):
+        """Read and parse /metrics; returns a tuple or the exception. No lock held."""
+        try:
+            raw = self.read_metrics().get("text", "")
+            samples = vllm_metrics(raw)
+            running, waiting = samples["vllm:num_requests_running"], samples["vllm:num_requests_waiting"]
+            config = samples["vllm:cache_config_info"]
+            preemptions = samples["vllm:num_preemptions_total"]
+            if not isinstance(running, (int, float)) or not isinstance(waiting, (int, float)) or not isinstance(config, dict) or not isinstance(preemptions, (int, float)):
+                raise ValueError("queue metrics are incomplete")
+            kv = samples.get("vllm:kv_cache_usage_perc", samples.get("vllm:gpu_cache_usage_perc"))
+            kv = float(kv) if isinstance(kv, (int, float)) else None
+            floor = math.ceil(config.get("kv_cache_max_concurrency", 0.0))
+            if floor < 1:
+                # Older builds can report only the raw cache token count.
+                tokens = config.get("kv_cache_size_tokens")
+                if tokens is None and "num_gpu_blocks" in config and "block_size" in config:
+                    tokens = config["num_gpu_blocks"] * config["block_size"]
+                if tokens is None:
+                    raise ValueError("cache concurrency is absent")
+                # A modest 4K-token floor estimate, not a worst-case cap.
+                floor = max(1, math.ceil(tokens / 4096))
+            if running < 0 or waiting < 0:
+                raise ValueError("negative queue depth")
+            return (float(running), float(waiting), kv, float(preemptions), int(floor))
+        except Exception as exc:  # noqa: BLE001 - metrics never fail a seat
+            return exc
+
+    def _apply(self, sample) -> None:
+        """Update the limit from one sample. Caller holds the condition."""
+        if isinstance(sample, Exception):
+            self.metric_failures += 1
+            if not self._estimate_seen:
+                self.limit = self.configured  # metrics never worked: configured clients, as before
+            return  # transient failure: hold the current limit (never jump to configured)
+        running, waiting, kv, preemptions, floor = sample
+        now = self.clock()
+        self.last_sample = {"running": running, "waiting": waiting, "kv": -1.0 if kv is None else kv}
+        preempted = self._preemptions is not None and preemptions > self._preemptions
+        self._preemptions = preemptions
+        base = min(self.configured, floor)
+        if not self._estimate_seen:
+            self.limit = base
+            self._estimate_seen = True
+        capacity = max(base, int(running) + self.waiting_threshold)
+        kv_hot = kv is not None and kv > self.kv_high
+        if preempted and now - self._last_cut >= self.preempt_cut_s:
+            self.limit = max(base, min(self.limit, capacity, int(running * 0.9)))
+            self._last_cut = self._last_backoff = now
+            self.backoffs += 1
+            self.saturated_at = capacity
+        elif waiting > 0 or kv_hot or preempted:
+            # The engine's real concurrency is what it schedules: never queue work behind it.
+            if self.limit > capacity:
+                self.backoffs += 1
+            self.limit = max(base, min(self.limit, capacity))
+            self._last_backoff = now
+            self.saturated_at = capacity
+        elif (kv is None or kv < self.kv_grow) and now - self._last_backoff >= self.cooldown_s:
+            # Additive, slow growth (+1 per poll, about 30 a minute): KV usage lags
+            # admission by minutes as sequences lengthen, so multiplicative growth
+            # overshoots. Above the last capacity seen at saturation: +1 per 10 s.
+            if self.saturated_at is None or self.limit < self.saturated_at or now - self._last_grow >= 10.0:
+                self.limit = min(self.configured, self.limit + 1)
+                self._last_grow = now
+        if now >= self._next_log:
+            self._next_log = now + self.log_s
+            print(f"kvadapt {self.url}: limit {self.limit} active {self._active} peak {self.peak_active} running {int(running)} waiting {int(waiting)} kv {'na' if kv is None else round(kv, 3)} backoffs {self.backoffs}", file=sys.stderr, flush=True)
+
+    def _refresh(self) -> None:
+        sample = self._fetch()
+        with self._condition:
+            self._apply(sample)
+            self._condition.notify_all()
+
+    def __enter__(self):
+        with self._condition:
+            while True:
+                now = self.clock()
+                if now >= self._next_refresh and not self._refreshing:
+                    self._next_refresh = now + self.poll_s
+                    self._refreshing = True
+                    self._condition.release()
+                    try:
+                        sample = self._fetch()
+                    finally:
+                        self._condition.acquire()
+                        self._refreshing = False
+                    self._apply(sample)
+                    self._condition.notify_all()
+                if self._active < self.limit:
+                    break
+                self._condition.wait(timeout=max(0.001, min(self.poll_s, self._next_refresh - self.clock())))
+            self._active += 1
+            if self._active > self.peak_active:
+                self.peak_active = self._active
+            return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        with self._condition:
+            self._active -= 1
+            self._condition.notify()
 
 
 RolloutResult = tuple[str, int, int, tuple[str, bool] | None]
@@ -174,6 +377,31 @@ class ServeSettings:
     free_limit_mib: int = 1024
     free_timeout_s: float = 120.0
     grade_tries: int = 3
+    rollout_timeout_s: float | None = None
+
+
+def rollout_timeout(settings: ServeSettings, params: Params) -> float:
+    """Execution-only: params_hash and sampling are unchanged (AFF-145).
+
+    Four hours admits a full 65,536-token reply on the slower admitted GPUs.
+    The explicit settings value takes precedence over the process environment;
+    neither is ever below the published request budget.
+    """
+    if getattr(settings, "rollout_timeout_s", None) is not None:
+        configured = settings.rollout_timeout_s
+    else:
+        raw = os.environ.get("SN120_ROLLOUT_TIMEOUT_S", "14400")
+        try:
+            configured = float(raw)
+        except ValueError as exc:
+            raise InfraError("SN120_ROLLOUT_TIMEOUT_S must be a positive finite number of seconds") from exc
+    if not math.isfinite(configured) or configured <= 0:
+        raise InfraError("the rollout timeout must be a positive finite number of seconds")
+    return max(float(params.eval_time_budget_s), float(configured))
+
+
+class RolloutTimeout(InfraError):
+    """An incomplete sample is an infrastructure failure, never a failed rollout."""
 
 
 def lora_table(params: Params, batches: int = 0) -> int:
@@ -259,6 +487,16 @@ def written_facts(written: Sequence[tuple[int, float]]) -> dict[str, Any]:
     return {"output_tokens": sum(tokens), "longest_rollout_s": longest[1], "longest_rollout_tokens": longest[0], "most_output_tokens": max(tokens, default=0)}
 
 
+def execution_facts(request: EvalRequest, settings: ServeSettings) -> dict[str, float]:
+    """Runtime-only execution facts; deliberately not part of the contract."""
+    return {"rollout_timeout_s": rollout_timeout(settings, request.params)}
+
+
+def rollout_facts(settings, params: Params) -> dict[str, float]:
+    """The same fact for runners whose small test doubles have partial settings."""
+    return {"rollout_timeout_s": rollout_timeout(ServeSettings(rollout_timeout_s=getattr(settings, "rollout_timeout_s", None)), params)}
+
+
 class VllmEvaluator:
     def __init__(
         self,
@@ -278,6 +516,7 @@ class VllmEvaluator:
         self.store, self.config, self.pool, self.grader, self.fold_input = store, config, pool, grader, fold_input
         self.spawn, self.gpus_free, self.settings, self.sleep, self.room = spawn, gpus_free, settings, sleep, room
         self.http = CancellableHttp() if http is None else http
+        self._inflight: dict[str, AdaptiveInFlight] = {}
         self.resident = Resident(store, config.work_dir)
         self._servers: list[Process] = []
         self._urls: list[str] = []
@@ -295,6 +534,7 @@ class VllmEvaluator:
         self._merged_reserved: dict[str, int] = {}
         self._solo_start_locks: dict[int, threading.Lock] = {}
         self._solo_lock = threading.RLock()
+        self._rollout_failures: dict[tuple[str, int, int], Counter[str]] = {}
         self._solo_clients: int | None = None
         self._grader_lock = threading.Lock()
         self._grader_failure = False
@@ -306,6 +546,7 @@ class VllmEvaluator:
 
     def begin_round(self, ticket: RoundTicket) -> None:
         """Retain the new head and one old parent through this round's confirming settlement."""
+        self._rollout_failures.clear()
         self._round_head = ticket.head
         self._confirming_parent = ticket.parent.manifest.head if ticket.parent is not None and ticket.parent.manifest is not None else None
 
@@ -387,6 +628,7 @@ class VllmEvaluator:
                     total=len(jobs), finished=sum(reply is not None for reply in replies),
                     wall_s=time.monotonic() - started, serve_s=served - started,
                     deadline_left_s=deadline - time.time() if deadline else None, error=error,
+                    rollout_timeout_s=rollout_timeout(self.settings, ticket.params),
                 )
             except Exception:  # noqa: BLE001 - an operator log cannot change the outcome
                 pass
@@ -472,17 +714,30 @@ class VllmEvaluator:
 
     def _rollout(self, request: EvalRequest, url: str, job: tuple[str, int, int], written: list[tuple[int, float]]) -> tuple[str, bool] | None:
         model, sample, index = job
+        failures = getattr(self, "_rollout_failures", None)
+        if failures is None:
+            self._rollout_failures = failures = {}
         task = request.task_ids[index]
         body = chat_body(model, self.pool.task(task).messages(), rollout_seed(request.round_seed, task, sample), request.params)
-        for _ in range(self.settings.retries + 1):
-            budget = float(request.params.eval_time_budget_s)
+        for attempt in range(self.settings.retries + 1):
+            if attempt:  # Dec 11 2026: short backoff between the published tries so a briefly saturated engine can recover
+                pause = min(30.0, 5.0 * (2 ** (attempt - 1)))
+                if request.deadline:
+                    pause = min(pause, max(0.0, request.deadline - time.time() - 1.0))
+                time.sleep(pause)
+            budget = rollout_timeout(self.settings, request.params)
             if request.deadline:
                 budget = min(budget, request.deadline - time.time())
                 if budget <= 0:
                     raise _Deadline()
             try:
-                sent = time.monotonic()
-                reply = self.http(url + "/v1/chat/completions", body, budget)
+                with (getattr(self, "_inflight", {}).get(url) or contextlib.nullcontext()):
+                    sent = time.monotonic()
+                    if request.deadline:
+                        budget = min(budget, request.deadline - time.time())
+                        if budget <= 0:
+                            raise _Deadline()
+                    reply = self.http(url + "/v1/chat/completions", body, budget)
                 result = read_reply(reply)
                 usage = reply.get("usage")
                 reason = "length" if result[1] else "stop"  # read_reply already validated the finish reason
@@ -498,19 +753,36 @@ class VllmEvaluator:
             except _Deadline:
                 raise
             except HttpError as exc:
+                with self._solo_lock:
+                    self._rollout_failures.setdefault(job, Counter())["http"] += 1
+                print(f"rollout try {attempt + 1} failed: model {model[:12]}, sample {sample}, task index {index}: HTTP {exc.status}", file=sys.stderr, flush=True)
                 if exc.status < 500:
                     return None
             except _Cancelled:
                 return None
-            except (OSError, KeyError, IndexError, TypeError, ValueError):
-                pass
+            except TimeoutError as exc:
+                # Check the wall clock first: a request whose socket timeout and
+                # the round deadline race still follows the existing _Deadline path.
+                if self.clock_expired(request.deadline):
+                    raise _Deadline() from exc
+                with self._solo_lock:
+                    self._rollout_failures.setdefault(job, Counter())["timeout"] += 1
+                error = RolloutTimeout(f"rollout timed out without a complete sample: model {model[:12]}, sample {sample}, task index {index}; retrying would substitute a different sample")
+                print(f"rollout infrastructure failure: {error}: {type(exc).__name__}: {str(exc)[:160]}", file=sys.stderr, flush=True)
+                raise error from exc
+            except (OSError, KeyError, IndexError, TypeError, ValueError) as exc:
+                if model in getattr(self.http, "_cancelled", set()):
+                    return None
+                with self._solo_lock:
+                    self._rollout_failures.setdefault(job, Counter())["http"] += 1
+                print(f"rollout try {attempt + 1} failed: model {model[:12]}, sample {sample}, task index {index}: {type(exc).__name__}: {str(exc)[:160]}", file=sys.stderr, flush=True)
         return None
 
     def _cut(self, request: EvalRequest, started: float, served: float, models: list[str], table: int, written: list[tuple[int, float]], jobs: int, finished: int) -> InfraError:
         cut = {"serve_s": served - started, "generate_s": time.monotonic() - served, "wall_s": time.monotonic() - started}
         cut.update(models=len(models), tasks=len(request.task_ids), rollouts=jobs, finished=finished, reply_cap=request.params.max_output_tokens, max_loras=table, open_files_limit=resource.getrlimit(resource.RLIMIT_NOFILE)[0])
         try:
-            log_phase(self.config.work_dir, "eval_cut", round_id=request.round_id, look=request.look, n_gpus=len(self._urls), **cut, **written_facts(written))
+            log_phase(self.config.work_dir, "eval_cut", round_id=request.round_id, look=request.look, n_gpus=len(self._urls), **cut, **execution_facts(request, self.settings), **written_facts(written))
         except Exception:  # noqa: BLE001 - an operator log cannot change the outcome
             pass
         return InfraError("the round's time limit passed during this chunk; an unfinished chunk is not scored")
@@ -544,7 +816,7 @@ class VllmEvaluator:
         outcomes = {model: tuple("".join(codes[model, sample, index] for index in range(len(tasks))) for sample in range(samples_for_model(params, model))) for model in models}
         times = {"serve_s": served - started, "generate_s": generated - served, "grade_s": time.monotonic() - generated, "wall_s": time.monotonic() - started}
         counts = {"models": len(models), "tasks": len(tasks), "rollouts": len(jobs), "capped": sum(code == CAP for code in codes.values()), "n_gpus": len(self._urls), "max_loras": table, "open_files_limit": resource.getrlimit(resource.RLIMIT_NOFILE)[0]}
-        log_phase(self.config.work_dir, "eval", round_id=request.round_id, look=request.look, **times, **counts, **written_facts(written))
+        log_phase(self.config.work_dir, "eval", round_id=request.round_id, look=request.look, **times, **counts, **execution_facts(request, self.settings), **written_facts(written))
         return EvalChunk(look=request.look, task_ids=tasks, outcomes=outcomes, image_digest=self.config.image_digest)
 
     def solo_worker(self, ticket, trained, deadline, gpu):
@@ -680,9 +952,9 @@ class VllmEvaluator:
                         cut.set()
                         return
                     except Exception as exc:  # noqa: BLE001 - a request thread may never silently lose a job
+                        failures.append(exc)
                         stop.set()
                         replies.put(("reply", (gpu, (model, sample, index, None))))
-                        failures.append(exc)
                         return
                     if eliminated(model):
                         cancel(model)
@@ -721,6 +993,10 @@ class VllmEvaluator:
             kind, item = replies.get()
             if kind == "exit":
                 completed_workers += 1
+                continue
+            if failures:
+                # Drain worker exits, but never grade the None placeholder of
+                # a failed request (especially a non-retryable rollout timeout).
                 continue
             gpu, result = item
             model, sample, index, reply = result
@@ -783,7 +1059,7 @@ class VllmEvaluator:
                     if (model, sample, index) not in codes:
                         raise InfraError("the stream ended with a gap in a live model's completed prefix")
         counts = {"models": len(models), "tasks": len(tasks), "rollouts": len(jobs), "finished": finished, "completed_prefix": common, "cancelled": len(cancelled), "n_gpus": len(self._urls), "max_loras": table, "open_files_limit": resource.getrlimit(resource.RLIMIT_NOFILE)[0]}
-        log_phase(self.config.work_dir, "eval_stream", round_id=request.round_id, wall_s=time.monotonic() - started, generate_s=time.monotonic() - served, serve_s=served - started, **counts, **written_facts(written))
+        log_phase(self.config.work_dir, "eval_stream", round_id=request.round_id, wall_s=time.monotonic() - started, generate_s=time.monotonic() - served, serve_s=served - started, **counts, **execution_facts(request, self.settings), **written_facts(written))
         return common
 
     @staticmethod
@@ -809,6 +1085,13 @@ class VllmEvaluator:
 
         wait_gpus_free(self.settings.free_limit_mib, self.settings.free_timeout_s, report=report, sleep=self.sleep)
 
+    def _limit_rollouts(self, url: str, configured: int) -> None:
+        """Admission follows the live engine; bad metrics fail open."""
+        if not hasattr(self, "_inflight"):
+            self._inflight = {}
+        self._inflight[url] = AdaptiveInFlight(url, configured, lambda: self.http(url + "/metrics", None, 5.0))
+        self._inflight[url]._refresh()
+
     def _serve_one(self, head: HeadVersion, params: Params, table: int, gpu: int, model: str = NULL_MODEL, base_dir: Path | None = None) -> str:
         """Start or reuse exactly one GPU's server for one model, independent of its peers."""
         if model != NULL_MODEL and not params.eval_merged:
@@ -822,6 +1105,7 @@ class VllmEvaluator:
 
     def _start_one(self, head: HeadVersion, params: Params, table: int, gpu: int, model: str = NULL_MODEL, base_dir: Path | None = None) -> str:
         """One GPU startup, without blocking startup or loading on its peers."""
+        print(f"rollout timeout: {rollout_facts(self.settings, params)['rollout_timeout_s']} s (execution-only)", file=sys.stderr, flush=True)
         clients = self._solo_clients if self._solo_clients is not None else self.clients_for(params)
         with self._solo_lock:
             base_dir = base_dir or resident_head(self.resident, head)
@@ -875,6 +1159,7 @@ class VllmEvaluator:
         while True:
             try:
                 self.http(url + "/health", None, 10.0)
+                self._limit_rollouts(url, clients)
                 return url
             except (OSError, HttpError):
                 if not server.alive() or waited >= self.settings.start_timeout_s:
@@ -894,6 +1179,9 @@ class VllmEvaluator:
     def close_one(self, gpu: int) -> None:
         with self._solo_lock:
             server = self._solo_servers.pop(gpu, None)
+            url = self._solo_urls.pop(gpu, None)
+            if url is not None:
+                getattr(self, "_inflight", {}).pop(url, None)
             self._solo_server_clients.pop(gpu, None)
             self._solo_urls.pop(gpu, None)
             self._solo_base_dirs.pop(gpu, None)
@@ -904,6 +1192,7 @@ class VllmEvaluator:
 
     def close(self) -> None:
         servers, self._servers, self._urls, self._loaded = self._servers, [], [], set()
+        getattr(self, "_inflight", {}).clear()
         head, self._head = self._head, None
         keep = {
             identity
@@ -996,6 +1285,7 @@ class VllmEvaluator:
             while True:
                 try:
                     self.http(url + "/health", None, 10.0)
+                    self._limit_rollouts(url, self.clients_for(params))
                     break
                 except (OSError, HttpError):
                     if not server.alive() or waited >= self.settings.start_timeout_s:

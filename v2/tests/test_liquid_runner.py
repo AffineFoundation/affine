@@ -12,7 +12,7 @@ from sn120_v2.canonical import canonical_json, digest, sha256_hex
 from sn120_v2.irt import IRTSampler
 from sn120_v2.liquid.pooled import PoolIdentity, PoolSnapshot, pooled_score_tasks
 from sn120_v2.liquid.runner import (BankSoloWorker, LiquidRunner, LiquidSoloRunner, PooledSoloScheduler,
-                                    PodKingPool, PooledSoloWorker, contract_for, draw_for_job, failure_record, king_bank)
+                                    PodKingPool, contract_for, draw_for_job, failure_record, king_bank)
 from sn120_v2.liquid.pooled import reorder_draw
 from sn120_v2.liquid import runner as runner_module
 from sn120_v2.liquid.schema import DecisionSettings, Job, VGpuLayout
@@ -20,43 +20,6 @@ from sn120_v2.liquid.schema import DecisionSettings, Job, VGpuLayout
 runner_module.gpu_name = lambda device=None: "synthetic"
 from sn120_v2.replicate import Contract
 from sn120_v2.types import Entry, FrozenBatch, HeadManifest, Registration, RoundTicket, NULL_MODEL
-
-
-def test_pooled_worker_records_challenger_and_king_results_without_worker_job(build, tmp_path):
-    """The worker has no .job: both result branches use its scheduler's job."""
-    ticket = build.ticket(n_entries=1, n_tasks=1, params=build.params(
-        n_tasks=1, n_gpus=1, looks=(1.0,), eval_chunk_tasks=1, null_samples_per_task=1, anchor_n=0))
-    batch_path = tmp_path / "batch.json"
-    batch_path.write_bytes(b"synthetic")
-    job = dataclasses.replace(make_job(build, batch_path), decision=DecisionSettings(preset="pooled"),
-                              king_mode="pooled", task_schedule=ticket.draw.task_ids,
-                              pod_id="pod-a", vllm_version="v")
-    identity = PoolIdentity("a" * 64, "b" * 64, "v", "image", "c" * 64)
-    pool = PodKingPool(job, tmp_path / "work", identity, exchange=None)
-    pool.gpu_name = "synthetic"
-    scheduler = SimpleNamespace(job=job, pool_store=pool)
-    released = []
-
-    class Evaluator:
-        _solo_scheduler = scheduler
-
-        def clients_for(self, params):
-            return 1
-
-        _rollout = lambda self, request, url, job, written: None
-
-    worker = PooledSoloWorker(Evaluator(), ticket, {}, 1000, 0)
-    with pytest.MonkeyPatch.context() as monkeypatch:
-        monkeypatch.setattr(runner_module.SoloWorker, "run", lambda self, **callbacks: (
-            callbacks["result"]("challenger", 0, 0, "P"),
-            callbacks["result"](NULL_MODEL, 0, 0, "P"),
-        ))
-        worker.run(steal=lambda *args: None, result=lambda *args: released.append(args),
-                   judge=lambda *args: None, alive=lambda: True, deadline=lambda: 1000)
-    assert not hasattr(worker, "job")
-    assert released == [("challenger", 0, 0, "P"), (NULL_MODEL, 0, 0, "P")]
-    assert {(row.task_id, row.source) for row in pool.rows.values()} == {
-        (ticket.draw.task_ids[0], "crown"), (ticket.draw.task_ids[0], "local")}
 
 
 def test_pooled_record_has_no_fabricated_null_or_cap_pass(build, tmp_path):
@@ -278,8 +241,7 @@ def test_pooled_final_waits_for_k_two_pod_coverage(build, tmp_path):
     with pytest.raises(InfraError, match="pooled scoring reached the time limit"):
         scheduler.finish()
     scheduler.cut = False
-    peers.extend(dataclasses.replace(row, sample_idx=row.sample_idx + 8, pod_id="pod-c",
-                                     runner_id=f"pod-c-{row.sample_idx}") for row in list(peers))
+    peers.extend(dataclasses.replace(row, pod_id="pod-c", runner_id=f"pod-c-{row.sample_idx}") for row in list(peers))
     scheduler.judge(0, 0)
     assert (0, 8) in scheduler.judged
     assert scheduler.pool_score.n == 8 and scheduler.pool_score.n_king == (16,) * 8
@@ -336,7 +298,7 @@ def test_pooled_claims_skip_covered_tasks_without_local_king_samples(build, tmp_
     rows = [PoolSample(task, sample, 1.0, 10, False, identity.head_hash, identity.sampling_params_digest,
                        identity.vllm_version, identity.image_digest, f"pod-{pod}", f"runner-{pod}-{sample}",
                        identity.weights_sha256, "merged")
-            for pod, offset in (("b", 0), ("c", 4)) for sample in range(offset, offset + 4)]
+            for pod in ("b", "c") for sample in range(4)]
     pool.rows.update({(item.task_id, item.sample_idx, item.pod_id): item for item in rows})
     claim = scheduler.steal(0, NULL_MODEL, NULL_MODEL)
     assert claim == (NULL_MODEL, 2, 3)
@@ -394,7 +356,7 @@ def test_pooled_pair_score_uses_peers_when_this_seat_has_no_king(build, tmp_path
                                  identity.sampling_params_digest, identity.vllm_version, identity.image_digest,
                                  pod, f"{pod}-{sample}", identity.weights_sha256)
                       for index, task in enumerate(ticket.draw.task_ids)
-                      for pod, offset in (("pod-b", 0), ("pod-c", 4)) for sample in range(offset, offset + 4))
+                      for pod in ("pod-b", "pod-c") for sample in range(4))
     pool = PodKingPool(job, tmp_path, identity, exchange=lambda rows: PoolSnapshot(identity.head_hash, peer_rows))
     pool.gpu_name = "synthetic"
     pool.stripe = 0
@@ -413,17 +375,13 @@ def test_pooled_pair_score_uses_peers_when_this_seat_has_no_king(build, tmp_path
 def test_pooled_runner_does_not_prewarm_king(monkeypatch):
     from sn120_v2.gpu.solo import SoloRunner, SoloSettings
     runner = LiquidSoloRunner.__new__(LiquidSoloRunner)
-    runner._liquid_job = SimpleNamespace(king_mode="pooled", execution_role="gate")
-    runner.draw = SimpleNamespace(task_ids=tuple(f"t{i}" for i in range(2000)))
+    runner._liquid_job = SimpleNamespace(king_mode="pooled")
     runner.settings = SoloSettings()
     calls = []
     monkeypatch.setattr(SoloRunner, "run", lambda self, ticket: (self.settings, calls.append(ticket)))
     settings, _ = runner.run("ticket")
     assert not settings.prewarm and settings.steal_block_tasks == 1
-    runner._liquid_job = SimpleNamespace(king_mode="pooled", execution_role="challenger")
-    settings, _ = runner.run("ticket")
-    assert settings.steal_block_tasks == 2000
-    assert calls == ["ticket", "ticket"]
+    assert calls == ["ticket"]
 def make_job(build, batch: Path, *, mode="own", bank="", vgpu=None):
     ticket = build.ticket(n_entries=1, n_tasks=8, params=build.params(n_tasks=8, n_gpus=2, looks=(1.0,), eval_chunk_tasks=4))
     manifest = build.parent(ticket.head).manifest
@@ -530,8 +488,7 @@ def test_pooled_lifecycle_finishes_without_own_king_and_paired_scores(build, tmp
     peers = tuple(PoolSample(task, sample, 1.0, 10, False, identity.head_hash,
                              identity.sampling_params_digest, identity.vllm_version, identity.image_digest,
                              pod, f"{pod}-{sample}", identity.weights_sha256)
-                  for task in ticket.draw.task_ids for pod, offset in (("pod-b", 0), ("pod-c", 4))
-                  for sample in range(offset, offset + 4))
+                  for task in ticket.draw.task_ids for pod in ("pod-b", "pod-c") for sample in range(4))
 
     class Pool:
         sha256 = "synthetic-snapshot"
@@ -661,7 +618,7 @@ def test_prepare_disables_round_clock_but_preserves_prod_training_budget(build, 
         return SimpleNamespace(sha256=job.batch_sha256, format="affine-batch-v4", n_prompts=1,
                                n_rollouts=1, train={}, stage_recipes=stages)
     monkeypatch.setattr(runner_module, "check_batch", batch)
-    monkeypatch.setattr(runner_module, "LiveCatalog", lambda **kwargs: None)
+    monkeypatch.setattr(runner_module, "pool_for_draw", lambda tasks: None)
     image, code = runner.prepare()
     assert runner.local.round_time_limit_s == 10**9
     assert runner.local.lease_timeout_s == 10**9
@@ -677,50 +634,6 @@ def test_prepare_disables_round_clock_but_preserves_prod_training_budget(build, 
     assert recipes == [runner.local.recipe]
     assert recipes[0] != runner.params.recipe
     assert graders == [("evaluator-pool", admission, runner_module.GRADE_WORKERS)]
-
-
-def test_reserve_schedule_builds_and_evaluates_through_live_catalog(build, tmp_path, monkeypatch):
-    """A reserve-only liquid schedule uses the production prompt lookup path."""
-    from test_generator_feed import reserve
-    from sn120_v2.envs.math_pool import load_pool
-    from sn120_v2.gpu.evaluator import VllmEvaluator
-    from sn120_v2.types import EvalRequest
-
-    reserve_root = tmp_path / "reserve"
-    reserve(reserve_root, 2, "gen", 8817)
-    monkeypatch.setenv("SN120_RESERVE_DIR", str(reserve_root))
-    batch = tmp_path / "batch.json"
-    batch.write_bytes(b"synthetic")
-    job = make_job(build, batch)
-    job = dataclasses.replace(job, irt_snapshot=IRTSampler(
-        ["gen:8817", "gen:8818"], build.params()).public_snapshot())
-    runner = LiquidRunner(job, tmp_path / "work")
-    parts = []
-    monkeypatch.setattr(runner_module.BaseOnly, "tree",
-                        lambda self, prefix, digest: tmp_path / "staged-head")
-    monkeypatch.setattr(runner_module, "liquid_parts",
-                        lambda work, **kwargs: parts.append(kwargs) or SimpleNamespace(
-                            trainer=SimpleNamespace(), evaluator=SimpleNamespace()))
-    with pytest.raises(OSError):
-        # The staged head has no tokenizer in this CPU test. Reaching that
-        # boundary proves the evaluator and reserve catalog were constructed.
-        runner.prepare()
-    assert len(parts) == 1
-    pool = parts[0]["pool"]
-    assert not load_pool().task_for_prompt("Unique reserve problem gen 8817")
-    evaluator = VllmEvaluator.__new__(VllmEvaluator)
-    evaluator.pool = pool
-    evaluator.http = lambda url, body, timeout: {
-        "choices": [{"message": {"content": "synthetic reply"}, "finish_reason": "stop"}],
-        "usage": {"completion_tokens": 1}, "request": body}
-    evaluator.capture = None
-    evaluator.settings = SimpleNamespace(retries=0)
-    request = EvalRequest("liquid", runner.contract.head, (), ("gen:8817",),
-                          runner.draw.round_seed, 0, build.params(), 0, 0)
-    written = []
-    assert VllmEvaluator._rollout(evaluator, request, "http://synthetic",
-                                  (NULL_MODEL, 0, 0), written) is not None
-    assert evaluator.pool.task("gen:8817").task_id == "gen:8817"
 
 
 def test_run_passes_local_null_sample_count_to_king_bank(build, tmp_path, monkeypatch):
@@ -747,96 +660,7 @@ def test_run_passes_local_null_sample_count_to_king_bank(build, tmp_path, monkey
     monkeypatch.setattr(runner_module, "LiquidSoloRunner", Solo)
     with pytest.raises(AssertionError, match="before the runner starts"):
         runner.run()
-    assert banks == []
-
-
-def test_lazy_bank_waits_at_first_king_claim_and_caches_validation(build, tmp_path, monkeypatch):
-    import json
-    from sn120_v2.errors import InfraError
-    from sn120_v2.liquid.runner import LazyKingBank, LiquidSoloScheduler
-    from sn120_v2.types import NULL_MODEL
-    ticket = build.ticket(n_entries=1, n_tasks=8, params=build.params(
-        n_tasks=8, n_gpus=1, looks=(1.0,), eval_chunk_tasks=8, null_samples_per_task=2))
-    batch = tmp_path / "batch.json"
-    batch.write_bytes(b"synthetic")
-    path = tmp_path / "missing-bank.json"
-    job = make_job(build, batch, mode="bank", bank=str(path))
-    waits, calls = [], []
-    def sleep(seconds):
-        waits.append(seconds)
-        path.write_text(json.dumps(king_bank(job, ticket.draw, ("P" * 8, "F" * 8))))
-    monkeypatch.setattr(runner_module, "read_king_bank",
-                        lambda *args: calls.append(args) or ("P" * 8, "F" * 8))
-    lazy = LazyKingBank(path, job, ticket.draw, 2, sleep=sleep)
-    scheduler = LiquidSoloScheduler(SimpleNamespace(settings=SimpleNamespace(poll_s=0, steal_block_tasks=8),
-                                                     evaluator=SimpleNamespace(http=None)),
-                                    ticket, 1000, job=job, bank=lazy)
-    scheduler.add_lora(0, SimpleNamespace(lora_hash="candidate"), tested=SimpleNamespace(path=tmp_path))
-    scheduler.training_finished()
-    scheduler.scored[0][:] = ["P" * 8]
-    scheduler.remaining["candidate"] = 8
-    assert scheduler.steal(0, NULL_MODEL, NULL_MODEL) is None
-    assert waits == [5.0] and len(calls) == 1
-    assert scheduler.null == ["P" * 8, "F" * 8]
-    assert lazy() == lazy() and len(calls) == 1
-    monkeypatch.undo()
-    path.unlink()
-    clock_values = iter((0.0, 1.0, 4.0))
-    expired = LazyKingBank(path, job, ticket.draw, 2, timeout_s=3,
-                           clock=lambda: next(clock_values), sleep=lambda seconds: None)
-    with pytest.raises(InfraError, match="timed out"):
-        expired()
-    path.write_text("not a valid bank")
-    with pytest.raises(Exception):
-        LazyKingBank(path, job, ticket.draw, 2)()
-
-
-def test_one_gpu_training_timeout_is_capacity_infrastructure(build, tmp_path, monkeypatch):
-    from sn120_v2.errors import InfraError
-    from sn120_v2.types import EntryResult, TIMED_OUT
-    from sn120_v2.liquid.runner import TRAIN_CAPACITY_REASON
-
-    batch_path = tmp_path / "batch.json"
-    batch_path.write_bytes(b"synthetic")
-    job = make_job(build, batch_path)
-    runner = LiquidRunner.__new__(LiquidRunner)
-    runner.job, runner.work, runner.pool = job, tmp_path, None
-    runner.ticket = runner.draw = None
-    runner.local = SimpleNamespace(null_samples_per_task=2)
-    runner.smoke_overrides = {}
-    runner.gpu_name = "NVIDIA B300"
-    runner.clock = lambda: 1000
-    runner.built = SimpleNamespace(trainer=SimpleNamespace(), evaluator=SimpleNamespace())
-    runner.prepare = lambda: ("image", "code")
-
-    class Solo:
-        def __init__(self, *args):
-            pass
-
-        def run(self, ticket):
-            return SimpleNamespace(entries=(EntryResult(0, TIMED_OUT, reason="whole one-GPU budget"),))
-
-    monkeypatch.setattr(runner_module, "LiquidSoloRunner", Solo)
-    with pytest.raises(InfraError, match=TRAIN_CAPACITY_REASON):
-        runner.run()
-    assert failure_record(job, TRAIN_CAPACITY_REASON, "infra").status == "infra"
-
-
-def test_retry_trainer_exposes_both_physical_gpus(build, tmp_path, monkeypatch):
-    from sn120_v2.liquid.runner import training_gpus
-    from sn120_v2.liquid.vgpu import physical_env
-
-    batch_path = tmp_path / "batch.json"
-    batch_path.write_bytes(b"synthetic")
-    one = make_job(build, batch_path)
-    monkeypatch.setenv("SN120_LIQUID_TRAINING_GPUS", "0,1")
-    assert training_gpus(one) == (0,)  # an inherited capability cannot upgrade a normal lease
-    retry = dataclasses.replace(one, training_gpus=2)
-    assert training_gpus(retry) == (0, 1)
-    assert physical_env({}, devices=training_gpus(retry))["CUDA_VISIBLE_DEVICES"] == "0,1"
-    monkeypatch.delenv("SN120_LIQUID_TRAINING_GPUS")
-    with pytest.raises(Exception, match="explicitly launched"):
-        training_gpus(retry)
+    assert banks == [("bank", "draw", 1)]
 
 
 def test_smoke_shortens_draw_before_prepare(build, tmp_path, monkeypatch):

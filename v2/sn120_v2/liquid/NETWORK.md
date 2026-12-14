@@ -50,13 +50,7 @@ client slots as individual rollouts finish rather than waiting for a whole
 enters that prefix's statistic. The round deadline and cap-hit checks are the
 production paths. At the training deadline production stops all training jobs;
 a first full-budget batch is `TIMED_OUT`, while a later/interrupted batch is
-`NOT_TRAINED`. Liquid does not extend either deadline. If a one-GPU liquid
-attempt reaches the production training timeout, the liquid adapter returns
-infrastructure rather than judging the miner. Its journal retry carries a
-two-GPU capability and a new lease ID. Only an idle node's explicitly launched
-capacity worker can receive it: ordinary workers are quiesced before dispatch,
-and the trainer receives both physical devices. Ambient visibility alone never
-grants this capability. Production's charged `TIMED_OUT` behavior is unchanged.
+`NOT_TRAINED`. Liquid does not extend either deadline.
 
 For scored tasks, `d_t = challenger_mean_t - pooled_king_mean_t`; production's
 design-based paired estimator in `pooled.py` supplies `delta_n`, `se_n` and
@@ -181,8 +175,8 @@ prefetches the published shared head, and starts eight PID-guarded foreground
 workers with `setsid`. Pods have no signer, R2/chain credentials, journal access
 or inbound service. V1 explicitly permits the reserve catalog on untrusted
 pods. Rental and DevOps JSONL records default to
-`/home/const/sn120-liquid/rentals.jsonl` and
-`/home/const/sn120-liquid/devops_events.jsonl`.
+`/home/operator/sn120-liquid/rentals.jsonl` and
+`/home/operator/sn120-liquid/devops_events.jsonl`.
 
 This is build/cutover preparation, not live qualification. The persistent
 runtime is covered by offline synthetic stores, journals and in-memory SSH;
@@ -195,7 +189,7 @@ implemented here. The hourly writer is not started by this service and remains
 the sole chain-weight writer.
 
 Atomic current alerts, breach history and per-loop heartbeat live under
-`/home/const/sn120-liquid/alerts`. Alerts cover no runner for ten minutes,
+`/home/operator/sn120-liquid/alerts`. Alerts cover no runner for ten minutes,
 nonempty queue without settlement for two hours, three consecutive rental
 failures, stuck leases beyond four expected durations, and coordinator
 heartbeat. Public outputs contain only crowned batches, signed head links and

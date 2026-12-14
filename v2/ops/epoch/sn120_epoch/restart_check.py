@@ -50,9 +50,23 @@ def site_head(site: Path) -> dict:
     return data.get("head", data) if isinstance(data, dict) else {}
 
 
-def king_uid(head: dict):
+def king_uid(head: dict, root=None):
     king = head.get("king") if isinstance(head.get("king"), dict) else {}
-    return king.get("uid", head.get("uid"))
+    uid = king.get("uid", head.get("uid"))
+    if uid is None and root is not None:  # ops 2026-12-14: liquid head.json has no king fields; sidecar epoch/head_king.json
+        side = read_json(Path(root) / "epoch" / "head_king.json", {}) or {}
+        if side.get("version_id") and side["version_id"] == head.get("version_id"):
+            uid = side.get("uid")
+    return uid
+
+
+def king_hotkey(head: dict, root=None):
+    hk = (head.get("king") or {}).get("hotkey", head.get("hotkey"))
+    if hk is None and root is not None:
+        side = read_json(Path(root) / "epoch" / "head_king.json", {}) or {}
+        if side.get("version_id") == head.get("version_id"):
+            hk = side.get("hotkey")
+    return hk
 
 
 def roster(weights) -> dict[int, float]:
@@ -81,7 +95,10 @@ def run(paths: dict, inference_status_cmd: list[str], *, crown_block: int | None
     current = (root / "kingbank" / "CURRENT")
     bank = head8(current.read_text().strip()) if current.exists() else ""
     journal = head8(journal_head(root / "state" / "journal.jsonl", set(journal_kinds)))
-    checks.append(_check("head", version and version == bank == journal,
+    # ops 2026-12-14: liquid mode no longer writes head changes to the round journal; when it holds no head
+    # record at all, agreement is site head.json == kingbank/CURRENT (journal reported as "n/a").
+    journal = journal or "n/a"
+    checks.append(_check("head", version and version == bank and journal in (version, "n/a"),
                          {"site": version, "kingbank_current": bank, "journal": journal}))
 
     if inference_status_cmd:
@@ -98,7 +115,7 @@ def run(paths: dict, inference_status_cmd: list[str], *, crown_block: int | None
     ws = read_json(paths["weights_state"], {}) or {}
     weights = roster((ws.get("last_valid") or {}).get("weights"))
     receipt = ws.get("last_receipt") or {}
-    uid = king_uid(head)
+    uid = king_uid(head, root)
     block_ok = crown_block is None or int(receipt.get("block") or 0) > int(crown_block)
     shape_ok = len(weights) == 10 and all(abs(w - 0.1) < 1e-6 for w in weights.values())
     ok = uid is not None and int(uid) in weights and receipt.get("status") == "set" and block_ok and shape_ok
@@ -128,7 +145,7 @@ def run(paths: dict, inference_status_cmd: list[str], *, crown_block: int | None
 
 
 def _ts(row: dict) -> float:
-    value = row.get("started_at", row.get("assigned_at", row.get("at", row.get("ts"))))
+    value = row.get("started_utc", row.get("started_at", row.get("assigned_at", row.get("at", row.get("ts")))))  # ops 2026-12-14: assignments.jsonl uses started_utc
     if isinstance(value, (int, float)):
         return float(value)
     try:

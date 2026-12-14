@@ -1,0 +1,601 @@
+diff -ruN -x __pycache__ -x '*.pyc' -x .pytest_cache base-A/sn120_v2/envs/ifv/__init__.py stage-A/sn120_v2/envs/ifv/__init__.py
+--- base-A/sn120_v2/envs/ifv/__init__.py	1969-12-31 18:00:00.000000000 -0600
++++ stage-A/sn120_v2/envs/ifv/__init__.py	2026-12-11 17:38:36.105424751 -0600
+@@ -0,0 +1,4 @@
++"""SN120 env 'if_verify_v1' (AFF-138): verifiable instruction following, graded by a deterministic zero-LLM-judge
++verifier (verifier.py). Standard library only; pure CPU; no network; no refs file (the spec is the task's answer field)."""
++ENV_ID = "if_verify_v1"
++VERSION = "if_verify_v1.0"
+diff -ruN -x __pycache__ -x '*.pyc' -x .pytest_cache base-A/sn120_v2/envs/ifv/scorer.py stage-A/sn120_v2/envs/ifv/scorer.py
+--- base-A/sn120_v2/envs/ifv/scorer.py	1969-12-31 18:00:00.000000000 -0600
++++ stage-A/sn120_v2/envs/ifv/scorer.py	2026-12-11 17:38:36.065425055 -0600
+@@ -0,0 +1,33 @@
++"""IfScorer: the EnvScorer for if_verify_v1. Same contract as envs.math_grader.GradePool.grade_many:
++grade_many([(task, output, capped)]) -> [Grade] in job order, Grade(code, reward, cap_hit, answer, rule, machine_cause).
++
++* C : output hit the token cap (never graded), as math.
++* F : no final answer after </think>, empty, over MAX_FINAL_CHARS, or any constraint of the spec fails.
++* P : every constraint passes.
++* E : the task spec is malformed or a checker raised (stable: machine_cause None; never a pass).
++All regexes are linear-time and the final answer is length-capped, so grading needs no worker pool or time limit.
++"""
++from __future__ import annotations
++import threading
++from typing import Sequence
++from . import ENV_ID, VERSION
++from .verifier import Grade, grade
++from .task import IfTask
++
++
++class IfScorer:
++    env = ENV_ID
++    version = VERSION
++
++    def __init__(self) -> None:
++        self._lock = threading.Lock()
++
++    def grade_many(self, jobs: Sequence[tuple[IfTask, str, bool]]) -> list[Grade]:
++        with self._lock:
++            return [grade(task, output, capped) for task, output, capped in jobs]
++
++    def reset(self) -> None:
++        pass
++
++    def close(self) -> None:
++        pass
+diff -ruN -x __pycache__ -x '*.pyc' -x .pytest_cache base-A/sn120_v2/envs/ifv/task.py stage-A/sn120_v2/envs/ifv/task.py
+--- base-A/sn120_v2/envs/ifv/task.py	1969-12-31 18:00:00.000000000 -0600
++++ stage-A/sn120_v2/envs/ifv/task.py	2026-12-11 17:38:36.513421649 -0600
+@@ -0,0 +1,22 @@
++"""IfTask: the pool task type of if_verify_v1 (same fields/methods as math Task and SweTask)."""
++from __future__ import annotations
++from dataclasses import dataclass
++
++IF_MANDATE = (
++    "Follow every instruction in the user's request exactly. Reason step by step in plain text first if you like; "
++    "your final response after the reasoning is checked automatically against each instruction, so it must satisfy all of them."
++)
++
++
++@dataclass(frozen=True, slots=True)
++class IfTask:
++    task_id: str
++    slice: str          # "if_verify_v1"
++    problem: str        # the user request with its constraints (the user message)
++    answer: str         # canonical JSON constraint spec (graded by verifier.grade; never shown to the model)
++
++    def messages(self) -> list[dict[str, str]]:
++        return [{"role": "system", "content": IF_MANDATE}, {"role": "user", "content": self.problem}]
++
++    def batch_prompt(self) -> str:
++        return IF_MANDATE + "\n\n" + self.problem
+diff -ruN -x __pycache__ -x '*.pyc' -x .pytest_cache base-A/sn120_v2/envs/ifv/verifier.py stage-A/sn120_v2/envs/ifv/verifier.py
+--- base-A/sn120_v2/envs/ifv/verifier.py	1969-12-31 18:00:00.000000000 -0600
++++ stage-A/sn120_v2/envs/ifv/verifier.py	2026-12-11 17:38:36.513421649 -0600
+@@ -0,0 +1,332 @@
++"""if_verify_v1: deterministic, zero-LLM-judge verifier for SN120 verifiable instruction-following tasks (AFF-138).
++
++Standard library only. A task's 'answer' field is the canonical JSON of its constraint spec:
++    {"v": 1, "c": [{"id": "<family>:<name>", ...kwargs}, ...]}
++grade(task, output, capped) returns a Grade with the same fields as the math grader's Grade:
++    C  capped (never graded) | F  any constraint fails or no final answer | P  every constraint passes | E  bad spec / checker bug.
++Only the text after the last </think> is graded; thinking is never graded. Same input -> same grade on every machine.
++"""
++from __future__ import annotations
++
++import json
++import re
++from dataclasses import dataclass
++from typing import Any, Callable, Mapping
++
++ENV_ID = "if_verify_v1"
++VERSION = "if_verify_v1.0"
++CAP, FAIL, PASS, ERROR = "C", "F", "P", "E"
++THINK_OPEN, THINK_CLOSE = "<think>", "</think>"
++CONTROL_TOKENS = ("<|endoftext|>", "<|im_end|>", "<|im_start|>")
++SEPARATOR = "******"
++MAX_FINAL_CHARS = 40_000  # a longer final answer is never graded (no constraint here needs it; bounds grader time)
++FENCE = "\x60\x60\x60"
++
++
++@dataclass(frozen=True, slots=True)
++class Grade:  # field-for-field the math Grade, so evaluator/judging code is unchanged
++    code: str
++    reward: float
++    cap_hit: bool
++    answer: str | None
++    rule: str
++    machine_cause: str | None = None
++
++
++# ---------------------------------------------------------------- text helpers (pure, deterministic)
++
++def final_answer(output: str) -> str | None:
++    """The graded reply: text after the last </think>, control tokens removed, outer whitespace stripped.
++
++    None when the model opened a thinking block and never closed it (no final answer was given).
++    A reply with no thinking block at all is graded as a whole.
++    """
++    if THINK_CLOSE in output:
++        text = output.rsplit(THINK_CLOSE, 1)[1]
++    elif THINK_OPEN in output:
++        return None
++    else:
++        text = output
++    for tok in CONTROL_TOKENS:
++        text = text.replace(tok, "")
++    return text.strip()
++
++
++_WORD = re.compile(r"[A-Za-z0-9]+(?:['\u2019\-][A-Za-z0-9]+)*")
++
++
++def words(text: str) -> list[str]:
++    """Words: runs of letters/digits, keeping inner apostrophes and hyphens (don't, well-known = 1 word)."""
++    return _WORD.findall(text)
++
++
++_SENT_END = re.compile(r"[.!?]+(?=[\"'\u201d\u2019)\]]*(?:\s|$))")
++
++
++def sentences(text: str) -> list[str]:
++    """Sentences: split after runs of . ! ? followed by whitespace/end; a line break also ends a sentence.
++    Pieces without a word are dropped. Counts are always asked as ranges, so abbreviations cannot flip a verdict often."""
++    out: list[str] = []
++    for line in text.splitlines():
++        start = 0
++        for m in _SENT_END.finditer(line):
++            out.append(line[start:m.end()]); start = m.end()
++        out.append(line[start:])
++    return [s.strip() for s in out if words(s)]
++
++
++def paragraphs(text: str) -> list[str]:
++    """Paragraphs: blocks separated by one or more blank lines (whitespace-only lines count as blank)."""
++    return [p.strip() for p in re.split(r"\n[ \t]*\n", text.strip()) if p.strip()]
++
++
++_BULLET = re.compile(r"^[ \t]*[-*\u2022][ \t]+\S")
++_NUMBERED = re.compile(r"^[ \t]*(\d+)[.)][ \t]+\S")
++
++
++def bullet_lines(text: str) -> list[str]:
++    return [l for l in text.splitlines() if _BULLET.match(l) and not re.match(r"^[ \t]*\*{6}", l)]
++
++
++def numbered_lines(text: str) -> list[str]:
++    return [l for l in text.splitlines() if _NUMBERED.match(l)]
++
++
++def kw_count(text: str, kw: str) -> int:
++    """Case-insensitive whole-word (whole-phrase) occurrences of kw."""
++    pat = r"(?<![A-Za-z0-9])" + r"\s+".join(re.escape(p) for p in kw.split()) + r"(?![A-Za-z0-9])"
++    return len(re.findall(pat, text, flags=re.I))
++
++
++def _cmp(n: int, rel: str, k: int) -> bool:
++    if rel == "at_least": return n >= k
++    if rel == "at_most": return n <= k
++    if rel == "exactly": return n == k
++    if rel == "less_than": return n < k
++    raise ValueError(f"unknown relation {rel!r}")
++
++
++def strip_json_fence(text: str) -> str:
++    m = re.fullmatch(FENCE + r"(?:json|JSON)?[ \t]*\n(.*?)\n?[ \t]*" + FENCE, text.strip(), re.S)
++    return m.group(1).strip() if m else text.strip()
++
++
++# ---------------------------------------------------------------- checkers: (text, kwargs) -> bool
++
++def c_words(t, a):  # {"lo": int, "hi": int}, inclusive; either may be absent
++    n = len(words(t)); return a.get("lo", 0) <= n <= a.get("hi", 10**9)
++
++
++def c_sentences(t, a):
++    n = len(sentences(t)); return a.get("lo", 0) <= n <= a.get("hi", 10**9)
++
++
++def c_paragraphs(t, a):  # exactly n blank-line-separated paragraphs
++    return len(paragraphs(t)) == a["n"]
++
++
++def c_bullets(t, a):  # exactly n markdown bullet lines ("- ", "* " or a bullet dot)
++    return len(bullet_lines(t)) == a["n"]
++
++
++def c_numbered(t, a):  # exactly n numbered lines "1." / "1)", numbered 1..n in order
++    return [int(_NUMBERED.match(l).group(1)) for l in numbered_lines(t)] == list(range(1, a["n"] + 1))
++
++
++def _section_re(marker: str) -> re.Pattern:
++    return re.compile(r"^[ \t]*(?:#{1,6}[ \t]*)?\**[ \t]*" + re.escape(marker) + r"[ \t]+(\d+)\b", re.M | re.I)
++
++
++def c_sections(t, a):  # exactly n headers "<marker> k" at line starts, numbered 1..n in order, each with body text
++    pat = _section_re(a["marker"])
++    if [int(m.group(1)) for m in pat.finditer(t)] != list(range(1, a["n"] + 1)):
++        return False
++    bodies = pat.split(t)[2::2]
++    return all(words(b) for b in bodies)
++
++
++_ALNUM = re.compile(r"[A-Za-z0-9]")
++# Linear-time forms: bracket/star content cannot contain its own delimiter, and the "has a letter or digit" test is done
++# in Python. scan() keeps findall's leftmost, non-overlapping semantics (a rejected start moves on by one character).
++_HL = re.compile(r"(?<![*\w])\*(?![*\s])([^\n*]+?)(?<!\s)\*(?![*\w])|\*\*(?!\s)([^\n*]+?)(?<!\s)\*\*")
++_PH = re.compile(r"\[([^\[\]\n]*)\](?!\()")
++
++
++def scan(pat: re.Pattern, t: str) -> int:
++    n = pos = 0
++    while True:
++        m = pat.search(t, pos)
++        if m is None: return n
++        if any(g and _ALNUM.search(g) for g in m.groups()):
++            n += 1; pos = m.end()
++        else:
++            pos = m.start() + 1
++
++
++def c_highlights(t, a):  # at least n markdown highlights *like this* or **like this** (inline, not bullets)
++    return scan(_HL, t) >= a["n"]
++
++
++def c_title(t, a):  # a title in double angular brackets <<like this>>; it must be the first line
++    first = t.splitlines()[0].strip() if t else ""
++    m = re.fullmatch(r"<<([^<>\n]*)>>", first)
++    return bool(m and _ALNUM.search(m.group(1)))
++
++
++def c_placeholders(t, a):  # at least n square-bracket placeholders like [name]
++    return scan(_PH, t) >= a["n"]
++
++
++def c_postscript(t, a):  # a line starting with the marker (e.g. "P.S.") after at least 3 words of main body
++    ms = list(re.finditer(r"^[ \t]*\**" + re.escape(a["marker"]) + r"[ \t]*\S", t, re.M))
++    return bool(ms) and len(words(t[:ms[-1].start()])) >= 3
++
++
++def c_json(t, a):  # the whole reply is one JSON object (optionally in a json code fence) with these keys
++    try:
++        obj = json.loads(strip_json_fence(t))
++    except (ValueError, RecursionError):
++        return False
++    if not isinstance(obj, dict): return False
++    keys = a.get("keys") or []
++    if a.get("exact_keys"): return sorted(obj) == sorted(keys)
++    return all(k in obj for k in keys)
++
++
++def c_include(t, a):
++    return all(kw_count(t, k) >= 1 for k in a["kw"])
++
++
++def c_forbid(t, a):
++    return all(kw_count(t, k) == 0 for k in a["kw"])
++
++
++def c_kw_freq(t, a):
++    return _cmp(kw_count(t, a["kw"]), a["rel"], a["n"])
++
++
++def c_letter_freq(t, a):  # case-insensitive count of one letter in the reply
++    return _cmp(t.lower().count(a["letter"].lower()), a["rel"], a["n"])
++
++
++def c_no_comma(t, a):
++    return "," not in t and "\uff0c" not in t
++
++
++def c_no_char(t, a):
++    return a["ch"] not in t
++
++
++def c_lower(t, a):
++    return t == t.lower() and any(ch.isalpha() for ch in t)
++
++
++def c_upper(t, a):
++    return t == t.upper() and any(ch.isalpha() for ch in t)
++
++
++def c_caps_words(t, a):  # words of 2+ letters written fully in capitals
++    n = sum(1 for w in words(t) if len(w) >= 2 and w.isupper())
++    return _cmp(n, a["rel"], a["n"])
++
++
++def c_end_phrase(t, a):  # the reply ends with exactly this phrase; nothing after it
++    return t.rstrip().endswith(a["phrase"])
++
++
++def c_start_phrase(t, a):  # the reply's first characters are exactly this phrase
++    return t.lstrip().startswith(a["phrase"])
++
++
++def c_quoted(t, a):  # the entire reply is wrapped in one pair of double quotes
++    s = t.strip()
++    return len(s) >= 3 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "\u201c" and s[-1] == "\u201d"))
++
++
++def c_two_responses(t, a):  # exactly two different non-empty responses separated by a line of exactly six asterisks
++    if t.count(SEPARATOR) != 1 or "*******" in t: return False
++    parts = re.split(r"\n[ \t]*\*{6}[ \t]*\n", "\n" + t + "\n")
++    if len(parts) != 2: return False
++    x, y = (p.strip() for p in parts)
++    return bool(words(x)) and bool(words(y)) and x != y
++
++
++def c_last_word(t, a):  # the last word of the reply is this word (case-insensitive), punctuation after it allowed
++    w = words(t)
++    return bool(w) and w[-1].lower() == a["word"].lower()
++
++
++def c_first_word_para(t, a):  # exactly n paragraphs and paragraph i (1-based) starts with this word
++    ps = paragraphs(t)
++    if len(ps) != a["n"]: return False
++    w = words(ps[a["i"] - 1])
++    return bool(w) and w[0].lower() == a["word"].lower()
++
++
++CHECKS: dict[str, Callable[[str, Mapping[str, Any]], bool]] = {
++    "length:words": c_words,
++    "length:sentences": c_sentences,
++    "length:paragraphs": c_paragraphs,
++    "length:first_word_para": c_first_word_para,
++    "format:bullets": c_bullets,
++    "format:numbered": c_numbered,
++    "format:sections": c_sections,
++    "format:highlights": c_highlights,
++    "format:title": c_title,
++    "format:placeholders": c_placeholders,
++    "format:json": c_json,
++    "content:postscript": c_postscript,
++    "keywords:include": c_include,
++    "keywords:forbid": c_forbid,
++    "keywords:frequency": c_kw_freq,
++    "keywords:letter_frequency": c_letter_freq,
++    "punct:no_comma": c_no_comma,
++    "punct:no_char": c_no_char,
++    "case:lower": c_lower,
++    "case:upper": c_upper,
++    "case:caps_words": c_caps_words,
++    "startend:end_phrase": c_end_phrase,
++    "startend:start_phrase": c_start_phrase,
++    "startend:quoted": c_quoted,
++    "startend:last_word": c_last_word,
++    "combo:two_responses": c_two_responses,
++}
++
++
++def parse_spec(answer: str) -> list[dict[str, Any]]:
++    spec = json.loads(answer)
++    if not isinstance(spec, dict) or spec.get("v") != 1 or not isinstance(spec.get("c"), list) or not spec["c"]:
++        raise ValueError("bad if_verify_v1 spec")
++    for c in spec["c"]:
++        if not isinstance(c, dict) or c.get("id") not in CHECKS:
++            raise ValueError("unknown constraint")
++    return spec["c"]
++
++
++def check_all(text: str, constraints: list[dict[str, Any]]) -> list[bool]:
++    return [bool(CHECKS[c["id"]](text, c)) for c in constraints]
++
++
++def grade(task: Any, output: str, capped: bool) -> Grade:
++    """Grade one output. task has .answer (spec JSON); a Mapping with "answer" works too."""
++    if capped:
++        return Grade(CAP, 0.0, True, None, "capped")
++    answer = task["answer"] if isinstance(task, Mapping) else task.answer
++    try:
++        constraints = parse_spec(answer)
++    except (ValueError, TypeError, KeyError) as e:
++        return Grade(ERROR, 0.0, False, None, f"bad-spec:{type(e).__name__}")
++    text = final_answer(output)
++    if text is None:
++        return Grade(FAIL, 0.0, False, None, "unresolved:think")
++    if not text:
++        return Grade(FAIL, 0.0, False, None, "unresolved:empty")
++    if len(text) > MAX_FINAL_CHARS:
++        return Grade(FAIL, 0.0, False, None, "unresolved:too_long")
++    try:
++        ok = check_all(text, constraints)
++    except Exception as e:  # noqa: BLE001 - a checker bug must never become a pass
++        return Grade(ERROR, 0.0, False, None, f"checker-exception:{type(e).__name__}")
++    if all(ok):
++        return Grade(PASS, 1.0, False, None, f"all:{len(ok)}")
++    return Grade(FAIL, 0.0, False, None, "miss:" + ",".join(c["id"] for c, k in zip(constraints, ok) if not k))
+diff -ruN -x __pycache__ -x '*.pyc' -x .pytest_cache base-A/sn120_v2/envs/math_pool.py stage-A/sn120_v2/envs/math_pool.py
+--- base-A/sn120_v2/envs/math_pool.py	2026-12-11 16:36:01.977958408 -0600
++++ stage-A/sn120_v2/envs/math_pool.py	2026-12-11 17:38:45.513353245 -0600
+@@ -16,8 +16,10 @@
+ from ..errors import ContractError, VerifyError
+ from ..gpu.batch import MANDATE, chat_messages
+ from .swe.prompt import SWE_MANDATE
++from .ifv.task import IF_MANDATE
+ 
+ SWE_PREFIX = SWE_MANDATE + "\n\n"
++IF_PREFIX = IF_MANDATE + "\n\n"
+ 
+ ENV_ID = "math"
+ POOL_FILE = Path(__file__).with_name("math_pool_v2_1.jsonl")
+@@ -75,6 +77,8 @@
+         task = self._by_problem.get(prompt.removeprefix(MANDATE + "\n\n"))
+         if task is None and prompt.startswith(SWE_PREFIX):  # AFF-71: swe_patch_v1 rows share the catalog
+             task = self._by_problem.get(prompt.removeprefix(SWE_PREFIX))
++        if task is None and prompt.startswith(IF_PREFIX):  # AFF-138: if_verify_v1 rows share the catalog
++            task = self._by_problem.get(prompt.removeprefix(IF_PREFIX))
+         return task
+ 
+ 
+diff -ruN -x __pycache__ -x '*.pyc' -x .pytest_cache base-A/sn120_v2/envs/mixed_grader.py stage-A/sn120_v2/envs/mixed_grader.py
+--- base-A/sn120_v2/envs/mixed_grader.py	2026-12-11 16:35:37.674143132 -0600
++++ stage-A/sn120_v2/envs/mixed_grader.py	2026-12-11 17:38:36.205423991 -0600
+@@ -1,33 +1,47 @@
+ """MixedGrader: routes grade_many jobs by task env. Math jobs -> the math GradePool (unchanged); swe_patch_v1 jobs ->
+-SweScorer (Cathedral sealed rooms). Result order = job order. reset/close pass through to both.
++SweScorer (Cathedral sealed rooms); if_verify_v1 jobs -> IfScorer (local deterministic verifier). Result order = job order.
++reset/close pass through; any other attribute is the math pool's, so callers that held a GradePool see no difference.
+ 
+-Turned on only when SN120_SWE_REFS points at the public grade-refs file; otherwise build_grader returns the plain GradePool.
++SWE routing is on only when SN120_SWE_REFS points at the public grade-refs file. IF routing is always on: it is pure
++local CPU and only ever sees if_verify_v1 tasks, which exist only once they are ingested into the reserve. A batch of
++math-only jobs goes to the math pool exactly as before (one call, same jobs, same order).
+ """
+ from __future__ import annotations
+ import os
+ from concurrent.futures import ThreadPoolExecutor
+ from typing import Any, Callable, Sequence
+-from .registry import SWE_ENV
++from .registry import IF_ENV, SWE_ENV
+ 
+ SWE_REFS_ENV = "SN120_SWE_REFS"
+ 
+ 
+ class MixedGrader:
+-    def __init__(self, math: Any, swe: Any) -> None:
+-        self.math, self.swe = math, swe
++    def __init__(self, math: Any, swe: Any = None, ifv: Any = None) -> None:
++        self.math, self.swe, self.ifv = math, swe, ifv
++        self.by_env = {env: g for env, g in ((SWE_ENV, swe), (IF_ENV, ifv)) if g is not None}
++
++    def __getattr__(self, name: str) -> Any:  # only called for attributes MixedGrader lacks
++        if name in ("math", "swe", "ifv", "by_env"):
++            raise AttributeError(name)
++        return getattr(self.math, name)
+ 
+     def grade_many(self, jobs: Sequence[tuple[Any, str, bool]]) -> list[Any]:
+-        si = [i for i, j in enumerate(jobs) if getattr(j[0], "slice", None) == SWE_ENV]
+-        if not si:
++        routes: dict[str | None, list[int]] = {}
++        for i, job in enumerate(jobs):
++            env = getattr(job[0], "slice", None)
++            routes.setdefault(env if env in self.by_env else None, []).append(i)
++        if set(routes) <= {None}:
+             return list(self.math.grade_many(jobs))
+-        sset = set(si); mi = [i for i in range(len(jobs)) if i not in sset]
+         out: list[Any] = [None] * len(jobs)
+-        with ThreadPoolExecutor(2) as ex:  # SWE grading (seconds-minutes, remote) overlaps the local math pool
+-            fs = ex.submit(self.swe.grade_many, [jobs[i] for i in si])
+-            fm = ex.submit(self.math.grade_many, [jobs[i] for i in mi]) if mi else None
+-            for i, g in zip(si, fs.result()): out[i] = g
+-            if fm is not None:
+-                for i, g in zip(mi, fm.result()): out[i] = g
++        with ThreadPoolExecutor(len(routes)) as ex:  # SWE (remote, slow) overlaps math and IF (local)
++            futs = {env: ex.submit((self.math if env is None else self.by_env[env]).grade_many, [jobs[i] for i in idx])
++                    for env, idx in routes.items()}
++            for env, idx in routes.items():
++                res = list(futs[env].result())
++                if len(res) != len(idx):
++                    raise RuntimeError(f"grader for {env or 'math'} returned {len(res)} grades for {len(idx)} jobs")
++                for i, g in zip(idx, res):
++                    out[i] = g
+         return out
+ 
+     def reset(self) -> None:
+@@ -40,7 +54,9 @@
+ def build_grader(make_math: Callable[[], Any]) -> Any:
+     refs = os.environ.get(SWE_REFS_ENV)
+     math = make_math()
+-    if not refs:
+-        return math
+-    from .swe.scorer import SweScorer
+-    return MixedGrader(math, SweScorer(refs, concurrency=int(os.environ.get("SN120_SWE_CONCURRENCY", "256"))))
++    swe = None
++    if refs:
++        from .swe.scorer import SweScorer
++        swe = SweScorer(refs, concurrency=int(os.environ.get("SN120_SWE_CONCURRENCY", "256")))
++    from .ifv.scorer import IfScorer
++    return MixedGrader(math, swe, IfScorer())
+diff -ruN -x __pycache__ -x '*.pyc' -x .pytest_cache base-A/sn120_v2/envs/registry.py stage-A/sn120_v2/envs/registry.py
+--- base-A/sn120_v2/envs/registry.py	2026-12-11 16:35:37.674143132 -0600
++++ stage-A/sn120_v2/envs/registry.py	2026-12-11 17:38:45.513353245 -0600
+@@ -1,12 +1,13 @@
+ """Env registry (AFF-71 SWE): one place that maps a pool row's ``env`` to its task class, prompt bound and grader.
+ 
+-Absent SWE rows, every function here returns exactly what the math-only code did, so math rounds replay unchanged.
++Absent SWE / IF rows, every function here returns exactly what the math-only code did, so math rounds replay unchanged.
+ """
+ from __future__ import annotations
+ from typing import Any
+ from .math_pool import Task
+ 
+ SWE_ENV = "swe_patch_v1"
++IF_ENV = "if_verify_v1"  # AFF-138: verifiable instruction following (envs/ifv)
+ MAX_PROBLEM_CHARS_BY_ENV = {SWE_ENV: 90_000}  # math keeps reserve.MAX_PROBLEM_CHARS (16,384)
+ 
+ 
+@@ -14,6 +15,9 @@
+     if env == SWE_ENV:
+         from .swe.scorer import SweTask
+         return SweTask(task_id, env, problem, answer)
++    if env == IF_ENV:
++        from .ifv.task import IfTask
++        return IfTask(task_id, env, problem, answer)
+     return Task(task_id, env, problem, answer)
+ 
+ 
+diff -ruN -x __pycache__ -x '*.pyc' -x .pytest_cache base-A/tests/test_ifv_env.py stage-A/tests/test_ifv_env.py
+--- base-A/tests/test_ifv_env.py	1969-12-31 18:00:00.000000000 -0600
++++ stage-A/tests/test_ifv_env.py	2026-12-11 17:38:36.085424902 -0600
+@@ -0,0 +1,60 @@
++"""AFF-138 if_verify_v1 integration tests (staged on top of AFF-71 SWE Phase A)."""
++import json
++from types import SimpleNamespace
++
++from sn120_v2.envs.registry import IF_ENV, SWE_ENV, make_task, max_problem_chars
++from sn120_v2.envs.mixed_grader import MixedGrader, build_grader
++from sn120_v2.envs.ifv.task import IfTask, IF_MANDATE
++from sn120_v2.envs.ifv.scorer import IfScorer
++from sn120_v2.envs.math_pool import MathPool, Task
++
++SPEC = json.dumps({"v": 1, "c": [{"id": "punct:no_comma"}, {"id": "startend:end_phrase", "phrase": "Talk soon."}]}, sort_keys=True, separators=(",", ":"))
++
++
++class FakeMath:
++    def __init__(self): self.calls = []; self.workers = 8
++    def grade_many(self, jobs):
++        self.calls.append(list(jobs)); return [SimpleNamespace(code="P", reward=1.0, task=j[0].task_id) for j in jobs]
++    def close(self): pass
++
++
++def test_registry_makes_if_tasks():
++    t = make_task("ifv:0", IF_ENV, "Write a note.", SPEC)
++    assert isinstance(t, IfTask) and t.slice == "if_verify_v1"
++    assert t.messages() == [{"role": "system", "content": IF_MANDATE}, {"role": "user", "content": "Write a note."}]
++    assert t.batch_prompt() == IF_MANDATE + "\n\nWrite a note."
++    assert isinstance(make_task("math:1", "affine_math", "1+1", "2"), Task)
++    assert max_problem_chars(IF_ENV, 16384) == 16384
++
++
++def test_if_scorer_grades_with_think_stripping():
++    t = IfTask("ifv:0", IF_ENV, "p", SPEC)
++    g = IfScorer().grade_many([(t, "<think>a, b, c</think>\n\nNo commas here. Talk soon.", False),
++                               (t, "<think>x</think>Yes, comma. Talk soon.", False), (t, "anything", True)])
++    assert [x.code for x in g] == ["P", "F", "C"] and [x.reward for x in g] == [1.0, 0.0, 0.0]
++    assert all(x.machine_cause is None for x in g)
++
++
++def test_mixed_grader_math_only_is_unchanged_and_mixed_keeps_order():
++    m = FakeMath(); mg = MixedGrader(m, None, IfScorer())
++    math_jobs = [(Task("math:1", "affine_math", "1+1", "2"), "o", False), (Task("dapo:2", "dapo", "2+2", "4"), "o", False)]
++    assert [g.task for g in mg.grade_many(math_jobs)] == ["math:1", "dapo:2"] and m.calls == [math_jobs]
++    t = IfTask("ifv:0", IF_ENV, "p", SPEC)
++    jobs = [math_jobs[0], (t, "No commas. Talk soon.", False), math_jobs[1], (t, "a, b", False)]
++    out = mg.grade_many(jobs)
++    assert out[0].task == "math:1" and out[2].task == "dapo:2" and out[1].code == "P" and out[3].code == "F"
++    assert m.calls[-1] == [math_jobs[0], math_jobs[1]]
++    assert mg.workers == 8  # attribute passthrough to the math pool
++
++
++def test_build_grader_routes_if_without_swe_refs(monkeypatch):
++    monkeypatch.delenv("SN120_SWE_REFS", raising=False)
++    g = build_grader(FakeMath)
++    assert isinstance(g, MixedGrader) and g.swe is None and IF_ENV in g.by_env and SWE_ENV not in g.by_env
++
++
++def test_pool_lookup_recognises_if_batch_prompts():
++    t = make_task("ifv:0", IF_ENV, "Write a note about rain.", SPEC)
++    pool = MathPool((Task("math:1", "affine_math", "1+1", "2"), t), "x" * 64)
++    assert pool.task_for_prompt(t.batch_prompt()) is t
++    assert pool.task_for_prompt("Write a note about rain.") is t

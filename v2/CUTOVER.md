@@ -29,8 +29,8 @@ This file names no machine address. Jacob has them.
 | Job on AffineValidator | Credentials file | Directory |
 | --- | --- | --- |
 | Weights writer | Its own env file with a read-only R2 token. The unit never reads another credentials file. | Its own, for example `$HOME/sn120-v2-weights` |
-| Upload links job | v1's file `/home/const/subnet120-rewrite/state/private/r2-direct.env`, read in place (`--credentials-file`). It can sign an upload; v1's `affine-ff.service` signs with it. | Its own, for example `$HOME/sn120-v2-links` |
-| Public pull | Its own file, which exists already: `/home/const/sn120-v2/secrets/r2-public-pull.env`, mode 600. Its token can only read, and only this one bucket (Jacob verified: list and get work, a PUT is denied). It is not the credentials file of the upload links job. | None: it reads no journal. It writes only in the site directory. |
+| Upload links job | v1's file `/home/operator/subnet120-rewrite/state/private/r2-direct.env`, read in place (`--credentials-file`). It can sign an upload; v1's `affine-ff.service` signs with it. | Its own, for example `$HOME/sn120-v2-links` |
+| Public pull | Its own file, which exists already: `/home/operator/sn120-v2/secrets/r2-public-pull.env`, mode 600. Its token can only read, and only this one bucket (Jacob verified: list and get work, a PUT is denied). It is not the credentials file of the upload links job. | None: it reads no journal. It writes only in the site directory. |
 
 ## Production values (Jacob, 13 Nov 2026)
 
@@ -42,7 +42,7 @@ This file names no machine address. Jacob has them.
 | `SN120_R2_ACCESS_KEY_ID`, `SN120_R2_SECRET_ACCESS_KEY` | From the secret store. Never in the repository. |
 | `SN120_PUBLIC_URL` | `https://affine.io` |
 | `SN120_LINKS_URL` (GPU box only) | `https://affine.io/ff/links`. The publisher puts it into `llms.txt` and `mining.json`. |
-| Site directory on AffineValidator | `/home/const/subnet120/affine/website` |
+| Site directory on AffineValidator | `/home/operator/subnet120/affine/website` |
 | Address of the link files (`--links-url`) | `https://affine.io/ff/links` |
 | Address of `llms.txt` | `https://affine.io/llms.txt`, as in v1 |
 | Validator hotkey (sets weights from v2, as in v1) | `5HmYnmUYT6qe3yFMg1Ad8WLLqDvnwtjYakXBpDvoRW1Qqzb8` |
@@ -105,7 +105,7 @@ The first copies are in this repo: `tests/data/cutover/k1.json` and `tests/data/
 
 At the start, v2 builds its queue from the chain: each registration that is not in the served lists waits, in order of registration block, then UID. Thus each paid registration gets one turn, and no registration gets two. The kings are v2's first kings, oldest first, so the first v2 weights pay the same 10 miners that v1 pays. A registration that is made after the import joins the queue when `run` reads the chain.
 
-A queued miner file is not in the import. v2 reads it in place, at the same key as v1: `private/ff/v1/miners/<hotkey>/batch.json`. Nothing is copied. A v1 file with train keys that only v1 had is invalid in v2: the hotkey keeps its place and is not charged until the miner uploads a new file.
+A queued miner file is not in the import. v2 reads it in place, at the same key as v1: `private/ff/v1/miners/<hotkey>/batch.json`. Nothing is copied. A v1 file with train keys that only v1 had is invalid in v2. While `queue_drop_at_turn=false`, the hotkey keeps its place and is not charged until the miner uploads a new file. With `queue_drop_at_turn=true`, a seat with definitive missing, invalid or current-rule-refusal evidence is permanently dropped at its turn, uncharged and without a turn; the first successful round open after activation cleans up every such unheld waiting seat once. The dropped registration and hotkey cannot re-enter. Unknown/transient evidence, held/carried/same-hotkey cases, unreadable ledgers and infrastructure failures are still passed over. This mode stops squat-trim demotions but still restores valid back seats.
 
 ## Before the mainnet bootstrap: run these again on the box
 
@@ -471,12 +471,12 @@ WENV=$HOME/sn120-v2-weights.env            # the weights writer's own credential
 WALLETS=$HOME/.bittensor/wallets           # the directory that holds the wallet NAME
 WALLET=NAME/HOTKEY                         # the wallet name and the hotkey name of the validator hotkey
 LSTATE=$HOME/sn120-v2-links                # the links job's own directory
-CRED=/home/const/subnet120-rewrite/state/private/r2-direct.env     # v1's credentials file, read in place
-SITE=/home/const/subnet120/affine/website
+CRED=/home/operator/subnet120-rewrite/state/private/r2-direct.env     # v1's credentials file, read in place
+SITE=/home/operator/subnet120/affine/website
 LINKS_URL=https://affine.io/ff/links
 ENDPOINT=https://00523074f51300584834607253cae0fa.r2.cloudflarestorage.com
 BUCKET=affine-verification-mock-20260930
-PENV=/home/const/sn120-v2/secrets/r2-public-pull.env     # the pull's own credentials file; it exists already
+PENV=/home/operator/sn120-v2/secrets/r2-public-pull.env     # the pull's own credentials file; it exists already
 KEEP=$HOME/sn120-v1-archive                # where files of v1 are kept, outside the site directory
 BACKUP=$KEEP/website-v1                    # the copy of v1's whole site directory
 V1FILE=$KEEP/v1-history.json               # the frozen v1 history. You set this path.
@@ -501,7 +501,7 @@ The other commands of this list do not need the helper. Steps 5, 6 and 9 load th
 
 1. **Install.** **Can be done now**, with the newest commit of `v2`. At the cutover: the same commit as the GPU box.
 
-   `$REPO` is a checkout for v2 alone. v1 runs from `/home/const/subnet120` and `/home/const/subnet120-rewrite`: never check out another commit there, and never install into v1's environment. If `$REPO` does not exist yet: `git clone https://github.com/AffineFoundation/affine "$REPO"`.
+   `$REPO` is a checkout for v2 alone. v1 runs from `/home/operator/subnet120` and `/home/operator/subnet120-rewrite`: never check out another commit there, and never install into v1's environment. If `$REPO` does not exist yet: `git clone https://github.com/AffineFoundation/affine "$REPO"`.
 
    ```
    cd "$REPO" && git fetch origin && git checkout <commit that the coordinator names>
@@ -961,11 +961,11 @@ The other commands of this list do not need the helper. Steps 5, 6 and 9 load th
 
        ```
        User=const
-       EnvironmentFile=/home/const/sn120-v2/secrets/r2-public-pull.env
-       ExecStart=/home/const/affine/v2/.venv/bin/python /home/const/affine/v2/site/pull.py --site-dir /home/const/subnet120/affine/website --public-url https://affine.io --v1-history /home/const/sn120-v1-archive/v1-history.json
+       EnvironmentFile=/home/operator/sn120-v2/secrets/r2-public-pull.env
+       ExecStart=/home/operator/affine/v2/.venv/bin/python /home/operator/affine/v2/site/pull.py --site-dir /home/operator/subnet120/affine/website --public-url https://affine.io --v1-history /home/operator/sn120-v1-archive/v1-history.json
        ```
 
-       Two paths in the last line are values that you set, not facts of the host: the checkout (`/home/const/affine`, from `$REPO`) and the history file (`/home/const/sn120-v1-archive/v1-history.json`, from `$V1FILE`). If you set `REPO` or `V1FILE` to another path, the line shows your path. The user, the token file and the site directory are Jacob's facts.
+       Two paths in the last line are values that you set, not facts of the host: the checkout (`/home/operator/affine`, from `$REPO`) and the history file (`/home/operator/sn120-v1-archive/v1-history.json`, from `$V1FILE`). If you set `REPO` or `V1FILE` to another path, the line shows your path. The user, the token file and the site directory are Jacob's facts.
 
        Check:
 

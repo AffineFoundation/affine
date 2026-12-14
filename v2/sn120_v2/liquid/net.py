@@ -49,9 +49,6 @@ from .artifacts import CandidatePublisher, PreparedCandidate
 from .pooled import schedule_seed
 
 
-TRAIN_CAPACITY_REASON = "training_capacity: one-GPU training exhausted the production budget"
-
-
 def train_seed(head_hash: str, salt: str, batch_sha256: str) -> str:
     if not is_sha256(head_hash) or not is_sha256(batch_sha256) or len(salt) != 64:
         raise ConfigError("liquid train seed needs a head, batch and 32-byte salt")
@@ -383,21 +380,11 @@ class NetworkCoordinator:
                                    "expected_duration_s": expected_duration_s, "role": "gate"})
         return dict(self.state.liquid_seats[seat["seat_id"]], role="gate", task_start=0, task_stop=2000)
 
-    def heartbeat(self, worker_id: str, lease_id: str, *, challenger_frontier: int = 0,
-                  progress: Mapping[str, Any] | None = None) -> bool:
+    def heartbeat(self, worker_id: str, lease_id: str) -> bool:
         """Extend only the named active lease, using a journal record as authority."""
-        if progress is not None:
-            if "challenger_frontier" in progress:
-                if challenger_frontier:
-                    raise ConfigError("liquid heartbeat frontier has two different values")
-                challenger_frontier = progress["challenger_frontier"]
-        if type(challenger_frontier) is not int or challenger_frontier < 0:
-            raise ConfigError("liquid heartbeat frontier must be a nonnegative integer")
         confirmation = self.state.liquid_confirmation
         if (confirmation is not None and confirmation["worker_id"] == worker_id
                 and confirmation["confirmation_id"] == lease_id):
-            if challenger_frontier:
-                raise ConfigError("confirmation heartbeats do not report a gate frontier")
             self._append(SEAT_HEARTBEAT, {"lease_id": lease_id, "worker_id": worker_id, "role": "confirmation"})
             return True
         seat = next((row for row in self.state.liquid_seats.values()
@@ -405,11 +392,8 @@ class NetworkCoordinator:
                      and row.get("lease_id") == lease_id), None)
         if seat is None:
             return False
-        if challenger_frontier > int(seat.get("task_stop", 2000)) - int(seat.get("task_start", 0)):
-            raise ConfigError("liquid heartbeat frontier exceeds the immutable lease draw")
         self._append(SEAT_HEARTBEAT, {"lease_id": lease_id, "worker_id": worker_id, "role": "gate",
-                                      "seat_id": seat["seat_id"], "challenger_frontier": challenger_frontier,
-                                      "task_stop": seat.get("task_stop", 2000)})
+                                      "seat_id": seat["seat_id"]})
         return True
 
     def fail_seat(self, seat_id: str, *, lease_id: str, reason: str) -> bool:
@@ -421,8 +405,7 @@ class NetworkCoordinator:
         if seat["infra_attempts"] + 1 < self.state.params.max_infra_attempts:
             self._append(SEAT_REQUEUED, {"seat_id": seat_id, "reason": reason,
                                          "head_version_id": self.state.head.version_id,
-                                         "round_seed": seat["round_seed"], "train_seed": seat["train_seed"],
-                                         "training_gpus": 2 if reason == TRAIN_CAPACITY_REASON else 1})
+                                         "round_seed": seat["round_seed"], "train_seed": seat["train_seed"]})
         return True
 
     def settle_gate(self, seat_id: str, *, lease_id: str, outcome: str, n: int, z: float = 0.0,
@@ -739,16 +722,6 @@ def parser() -> argparse.ArgumentParser:
             command.add_argument("--reserve", required=True, help="prepared production reserve catalog directory")
             command.add_argument("--vllm-version", required=True)
             command.add_argument("--king-pool-target", type=int, default=8)
-            command.add_argument("--king-bank-dir", default="",
-                                 help="optional AV /root/liq/kingbank directory, containing <head8>.json")
-            command.add_argument("--box-enabled", action="store_true",
-                                 help="opt in only after independent qualification; default stays pooled")
-            command.add_argument("--box-workers", nargs="*", default=(),
-                                 help="explicit golden-orbit-6e:0..7 workers; never other challenger GPUs")
-            command.add_argument("--box-qualification", default="",
-                                 help="operator measurement JSON: rollouts_per_s, scorer_wall_s, independent_coverage")
-            command.add_argument("--generator-root", default="",
-                                 help="co-located central box reads local generator DONE/progress markers")
             command.add_argument("--lease-ttl-s", type=int, default=3600)
             command.add_argument("--fleet-ttl-s", type=int, default=28800)
             command.add_argument("--execute-fleet", action="store_true", help="permit exact-ID Lium rentals/releases")
@@ -781,7 +754,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     from ..gpu.plan import install_digest
     from .netops import FleetConfig, FleetManager
     from .netruntime import JournalWorkers, NetworkRuntime, NodeBootstrap, load_dry_nodes
-    from .kingbox import BoxScorerActivity
     from .pooled import PoolIdentity, sampling_params_digest
     from .smoke import SshChannel
     if args.poll_s <= 0 or args.max_nodes < 1 or args.max_nodes > 16 or args.king_pool_target < 1:
@@ -826,47 +798,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                                 args.vllm_version, install_digest(), state.head.base_hash)
         network = NetworkCoordinator(journal, artifacts=artifacts, pool_identity=pool_identity,
                                      pool_root=directory, audit=audit, king_pool_target=args.king_pool_target)
-        if not args.box_enabled and (args.box_workers or args.box_qualification or args.generator_root):
-            raise ConfigError("king-box options require explicit --box-enabled")
-        qualification = None
-        if args.box_qualification:
-            raw = Path(args.box_qualification).read_bytes()
-            if len(raw) > 4096:
-                raise ConfigError("king-box qualification is a small operator measurement document")
-            qualification = json.loads(raw)
-            if not isinstance(qualification, dict):
-                raise ConfigError("king-box qualification must be a JSON object")
-        if args.box_enabled:
-            if not args.generator_root or len(set(args.box_workers)) != 8:
-                raise ConfigError("king-box activation needs its generator root and eight distinct box workers")
-            if {worker.rsplit(":", 1)[0] for worker in args.box_workers} != {"golden-orbit-6e"}:
-                raise ConfigError("central king-box workers must be golden-orbit-6e:0..7")
-        scorer_active = (BoxScorerActivity(Path(args.generator_root)) if args.box_enabled
-                         else lambda: False)
         workers_adapter = JournalWorkers(network, stack, workers=workers, channels=channels,
                                          remote_root="/var/lib/sn120/liquid", lease_ttl_s=args.lease_ttl_s,
-                                         vllm_version=args.vllm_version, box_enabled=args.box_enabled,
-                                         box_workers=args.box_workers, box_qualification=qualification,
-                                         scorer_active=scorer_active,
-                                         king_bank_dir=Path(args.king_bank_dir) if args.king_bank_dir else None)
+                                         vllm_version=args.vllm_version)
         holder["workers"] = workers_adapter
         runtime = NetworkRuntime(stack, network, fleet=fleet, workers=workers_adapter, poll_s=args.poll_s)
         # Only channels created from an explicit dry list or the exact rental
         # response are registered. Pod discovery is deliberately absent.
         from .netruntime import rental_ssh
         def prepare(pod_id, channel, bootstrap=True):
-            bootstrapper = NodeBootstrap(channel, pod_id=pod_id, source=Path(args.source), freeze=Path(args.freeze),
-                                         reserve=Path(args.reserve),
-                                         current_bank=workers_adapter._current_bank_path() if args.king_bank_dir else None)
-            bootstrapper.ensure(bootstrap=bootstrap)
-            if pod_id == "golden-orbit-6e" and args.box_enabled:
-                if scorer_active():
-                    raise ConfigError("king-box reconfiguration waits for the local scorer to finish")
-                for gpu in range(8):
-                    bootstrapper.worker(gpu, king_box_port=9100 + gpu,
-                                        generator_root=args.generator_root)
+            NodeBootstrap(channel, pod_id=pod_id, source=Path(args.source), freeze=Path(args.freeze),
+                          reserve=Path(args.reserve)).ensure(bootstrap=bootstrap)
         runtime.bootstrap = {"known_hosts": known_hosts, "bootstrap": prepare}
-        workers_adapter.bootstrap = prepare
         runtime.run(once=args.once, fleet_execute=args.execute_fleet)
     return 0
 

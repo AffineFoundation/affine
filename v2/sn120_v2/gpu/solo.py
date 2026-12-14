@@ -13,9 +13,10 @@ from __future__ import annotations
 
 import queue
 import resource
+import sys
 import threading
 import time
-from collections import Counter
+from collections import Counter, deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from typing import Sequence
@@ -24,7 +25,7 @@ from ..errors import ContractError, InfraError
 from ..judging import drop_at_look, score_entry
 from ..types import KL_FIELDS, NOT_RUN, NOT_SCORED, NULL_MODEL, SCORED, BoxResult, EntryResult, EvalRequest, LoRAArtifact, RoundTicket
 from ..worker import AT_THE_LEASE_S, LocalRunner
-from .evaluator import _Cancelled, _Deadline
+from .evaluator import _Cancelled, _Deadline, rollout_facts
 from .plan import log_phase
 
 
@@ -44,7 +45,7 @@ def lpt_train_all(entries: Sequence, prior: dict[int, float] | None = None) -> l
     return sorted(entries, key=lambda entry: (-prior.get(entry.queue_pos, float(entry.batch.n_rollouts)), entry.queue_pos))
 
 
-NEEDED_RETRIES = 2  # extra tries for a rollout that a still-needed model requires
+NEEDED_RETRIES = 2  # extra isolated tries for a rollout that a still-needed model requires
 
 
 def choose_claim(remaining: Counter, alive: set[str], n_tasks: int, block: int, owner: str = "", own_first: bool = False, bound: str = "") -> tuple[str, int, int] | None:
@@ -297,7 +298,63 @@ class SoloWorker:
         pending: set[Future] = set()
         stopped = False
         held_claim = None
-        tries: Counter = Counter()  # extra attempts of each rollout job on this worker
+        retry: tuple[tuple[str, int, int], int, float] | None = None
+        retry_queue: deque[tuple[str, int, int]] = deque()
+        queued_retries: set[tuple[str, int, int]] = set()
+        # The runner clock can be injected (including a frozen test clock);
+        # never replace its deadline semantics with the host wall clock.
+        runner_clock = (getattr(self.scheduler.runner, "clock", time.time) if self.scheduler is not None else time.time)
+
+        def queue_retry(job):
+            if job not in queued_retries:
+                queued_retries.add(job)
+                retry_queue.append(job)
+
+        def needed_retry():
+            nonlocal retry
+            if retry is None or pending:
+                return
+            job, attempt, ready_at = retry
+            if self.scheduler is not None and getattr(self.scheduler, "failure", None) is not None:
+                queued_retries.discard(job)
+                retry = None
+                return
+            if self.scheduler is not None and not self.scheduler.needs(job[0]):
+                queued_retries.discard(job)
+                retry = None
+                return
+            if deadline and runner_clock() >= deadline:
+                raise _Deadline()
+            # Bound wall-clock backoff by the runner's polls. A frozen
+            # injected clock must not make a retry wait for real seconds.
+            if ready_at > time.monotonic():
+                time.sleep(min(ready_at - time.monotonic(), self.runner_poll_s()))
+                return
+            limiter = getattr(self.evaluator, "_inflight", {}).get(url)
+            if limiter is not None:
+                with limiter._condition:
+                    if limiter._active:
+                        limiter._condition.wait(timeout=self.runner_poll_s())
+                        return
+            # Stop claims and drain every limiter-admitted request, then send
+            # exactly one retry. No ordinary request can join this solo lane.
+            print(f"solo lane needed rollout: model {job[0]}, sample {job[1]}, task index {job[2]}, retry {attempt}", file=sys.stderr, flush=True)
+            reply = self.evaluator._rollout(request, url, job, written)
+            if reply is not None:
+                code = self.evaluator._grade(request.task_ids, [job], [reply], request)[job]
+                result(job[0], job[1], job[2], code)
+                queued_retries.discard(job)
+                retry = None
+                return
+            failures = getattr(self.evaluator, "_rollout_failures", {}).get(job, {})
+            counts = f"timeouts={failures.get('timeout', 0)}, http_failures={failures.get('http', 0)}"
+            if attempt + 1 >= NEEDED_RETRIES:
+                error = InfraError(f"a needed rollout returned no result after {attempt + 2} tries: model {job[0]}, sample {job[1]}, task index {job[2]} / {len(request.task_ids)} ({counts})")
+                if self.scheduler is not None:
+                    self.scheduler.fail(error)
+                raise error
+            retry = job, attempt + 1, time.monotonic() + min(30.0, 2.0 ** attempt, self.runner_poll_s())
+            print(f"solo lane needed rollout failed ({counts}); backing off", file=sys.stderr, flush=True)
 
         def switch(model):
             nonlocal bound, url
@@ -316,8 +373,8 @@ class SoloWorker:
 
         with ThreadPoolExecutor(self.clients) as clients:
             try:
-                while pending or not stopped:
-                    while not stopped and len(pending) < self._client_cap() and held_claim is None:
+                while pending or not stopped or retry is not None or retry_queue:
+                    while not stopped and retry is None and not retry_queue and len(pending) < self._client_cap() and held_claim is None:
                         claim = steal(self.gpu, self.owner, bound) if self.params.eval_merged else steal(self.gpu, self.owner)
                         if claim is None:
                             stopped = True
@@ -335,6 +392,19 @@ class SoloWorker:
                             for sample in range(self.params.null_samples if model == NULL_MODEL else self.params.samples_per_task):
                                 pending.add(submit(clients, model, sample, index))
                     if not pending:
+                        if retry is not None or retry_queue:
+                            if retry is None:
+                                retry = retry_queue.popleft(), 0, 0.0
+                            try:
+                                needed_retry()
+                            except _Deadline:
+                                stopped = True
+                                retry = None
+                                retry_queue.clear()
+                                if self.scheduler is not None:
+                                    self.scheduler.deadline_cut()
+                                break
+                            continue
                         if held_claim is not None:
                             if stopped:
                                 break
@@ -358,6 +428,8 @@ class SoloWorker:
                             reply = future.result()
                         except _Deadline:
                             stopped = True
+                            retry = None
+                            retry_queue.clear()
                             if self.scheduler is not None:
                                 self.scheduler.deadline_cut()
                             continue
@@ -365,16 +437,9 @@ class SoloWorker:
                             reply = None
                         if reply is None:
                             # A rollout that a still-needed model requires is never dropped silently.
-                            if self.scheduler is not None and not self.scheduler.needs(job[0]):
-                                continue
-                            if tries[job] < NEEDED_RETRIES:
-                                tries[job] += 1
-                                pending.add(submit(clients, *job))
-                                continue
-                            error = InfraError(f"a needed rollout returned no result after {NEEDED_RETRIES + 1} tries: model {job[0]}, sample {job[1]}, task index {job[2]}")
-                            if self.scheduler is not None:
-                                self.scheduler.fail(error)
-                            raise error
+                            if (self.scheduler is None and alive()) or (self.scheduler is not None and self.scheduler.needs(job[0])):
+                                queue_retry(job)
+                            continue
                         jobs.append(job)
                         replies.append(reply)
                     if jobs:
@@ -599,6 +664,8 @@ class SoloRunner(LocalRunner):
                 n_gpus=params.n_gpus,
                 configured_clients_per_server=self.evaluator.clients_for(params),
                 clients_per_server=clients,
+                **rollout_facts(self.evaluator.settings, params),
+                adaptive_inflight_per_server={url: limiter.limit for url, limiter in getattr(self.evaluator, "_inflight", {}).items()},
                 open_files_limit=resource.getrlimit(resource.RLIMIT_NOFILE)[0],
             )
         return self._solo_result(ticket, reports, *outcome, started, train_done[0], null_kl, kl_wall_s, kl_metrics, eval_done=eval_done,

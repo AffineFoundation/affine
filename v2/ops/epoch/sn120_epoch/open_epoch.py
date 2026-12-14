@@ -59,6 +59,24 @@ def seed_commit(seed: str) -> str:
     return hashlib.sha256(seed.encode("ascii")).hexdigest()
 
 
+def fresh_seed(root: Path, cfg: dict, hooks, epoch_id: int) -> str:
+    """Seed for an epoch after the first: its own, never the head's round_seed or an earlier epoch's seed.
+
+    A seed file already present for this epoch id is a pre-drawn seed (bank built ahead of time) and is used as is.
+    """
+    pre = st.seed_path(root, epoch_id)
+    if pre.exists() and pre.read_text().strip():
+        return pre.read_text().strip()
+    forbidden = {str((read_json(cfg["head_refjob"], {}) or {}).get("round_seed") or "")}
+    for path in st.epochs_dir(root).glob("epoch-*.seed"):
+        forbidden.add(path.read_text().strip())
+    for _ in range(8):
+        seed = hooks.new_seed()
+        if seed and seed not in forbidden:
+            return seed
+    raise RuntimeError("could not draw a fresh epoch seed distinct from round_seed and earlier epoch seeds")
+
+
 def find_bank(cfg: dict, digest: str, head8: str) -> dict:
     """The king bank for this draw: bank.json with the same draw_digest (and head)."""
     base = cfgmod.bank_dir(cfg)
@@ -124,7 +142,7 @@ def plan(cfg: dict, hooks: Hooks, *, skip_check: bool = False) -> dict:
     elif epoch_id == 1 and cfg["epoch1_seed_source"] == "head_refjob":
         seed, source = str((read_json(cfg["head_refjob"]) or {}).get("round_seed") or ""), "head_refjob"
     else:
-        seed, source = hooks.new_seed(), "fresh"
+        seed, source = fresh_seed(root, cfg, hooks, epoch_id), "fresh"
     if not seed:
         problems.append("no epoch seed (head_refjob round_seed missing?)")
         return {"epoch_id": epoch_id, "problems": problems, "check": check}
@@ -136,16 +154,23 @@ def plan(cfg: dict, hooks: Hooks, *, skip_check: bool = False) -> dict:
         problems.append("no king bank matches the epoch draw digest (set bank_building=true to open anyway)")
     if not bank["ready"] and not bank["name"]:
         problems.append("bank_building needs king_bank_name")
+    if not bank["ready"] and bank["name"]:
+        built = read_json(cfgmod.bank_dir(cfg) / bank["name"] / "bank.json", None)
+        if built and built.get("draw_digest") != digest:
+            problems.append(f"king_bank_name {bank['name']} is a bank for a different draw; this epoch's "
+                            f"{source} draw needs its own bank")
     inputs = load_inputs(root, head8, epoch_id)
     cohort, overflow, exclusions = (resume["cohort"], resume["overflow"], resume["exclusions"]) \
         if resume and resume["cohort"] else build_cohort(
             inputs["queue"], inputs["debits"], inputs["credits"], inputs["ledger"], epoch_id=epoch_id,
             aborted=inputs["aborted"], carry=inputs["carry"], disqualified=inputs["disqualified"],
             cap=cfg["participant_cap"])
-    king = {"uid": restart_check.king_uid(head), "hotkey": (head.get("king") or {}).get("hotkey", head.get("hotkey"))}
+    king = {"uid": restart_check.king_uid(head, cfgmod.root(cfg)), "hotkey": restart_check.king_hotkey(head, cfgmod.root(cfg))}
     return {"epoch_id": epoch_id, "resume": bool(resume), "problems": problems, "check": check, "seed": seed,
             "draw": {"seed_commit": seed_commit(seed), "seed": None, "digest": digest,
-                     "n_tasks": cfg["n_tasks"], "source": source},
+                     "n_tasks": cfg["n_tasks"], "source": source,
+                     # Epoch 1 reuses the head's own draw (head round_seed): that seed is never revealed.
+                     "seed_private": source == "head_refjob"},
             "head_version_id": head_version, "king": king, "king_bank": bank,
             "cohort": cohort, "overflow": overflow, "exclusions": exclusions}
 

@@ -918,7 +918,7 @@ def _seat_opened(state: State, data: dict, at: int) -> None:
         "seat_id", "head_version_id", "uid", "hotkey", "registration_block", "batch_sha256",
         "block_hash", "opened_at", "round_seed", "batch_uri", "train_seed")} | {"status": "queued", "lease_id": "", "infra_attempts": 0, "lease_seq": 0,
         "batch_format": data.get("batch_format", "affine-batch-v1"), "n_prompts": int(data.get("n_prompts", 0)),
-        "n_rollouts": int(data.get("n_rollouts", 0)), "training_gpus": 1}
+        "n_rollouts": int(data.get("n_rollouts", 0))}
 
 
 def _seat_leased(state: State, data: dict, at: int) -> None:
@@ -928,8 +928,7 @@ def _seat_leased(state: State, data: dict, at: int) -> None:
     _need(seat["status"] != "leased" or seat["lease_id"] != data["lease_id"], "a liquid lease repeated")
     seat.update(status="leased", lease_id=str(data["lease_id"]), worker_id=str(data["worker_id"]),
                 leased_at=at, heartbeat_at=at, expected_duration_s=float(data["expected_duration_s"]),
-                role=data.get("role", "gate"), lease_seq=seat["lease_seq"] + 1,
-                task_start=int(data.get("task_start", 0)), task_stop=int(data.get("task_stop", 2000)))
+                role=data.get("role", "gate"), lease_seq=seat["lease_seq"] + 1)
 
 
 def _seat_heartbeat(state: State, data: dict, at: int) -> None:
@@ -950,11 +949,6 @@ def _seat_heartbeat(state: State, data: dict, at: int) -> None:
           and seat.get("worker_id") == worker, "a liquid heartbeat names no active lease")
     _need(at >= seat["leased_at"], "a liquid heartbeat predates its lease")
     seat["heartbeat_at"] = at
-    frontier = data.get("challenger_frontier", 0)
-    _need(type(frontier) is int and 0 <= frontier <= 2000,
-          "a liquid heartbeat frontier must be a bounded integer")
-    if frontier:
-        seat["challenger_frontier"] = max(seat.get("challenger_frontier", 0), frontier)
 
 
 def _seat_settled(state: State, data: dict, at: int) -> None:
@@ -992,10 +986,7 @@ def _seat_requeued(state: State, data: dict, at: int) -> None:
           or seat is not None and seat["status"] == "queued" and data.get("reason") == "confirmed_new_head",
           "an expired or old-head liquid seat cannot requeue")
     _need(data["head_version_id"] == state.head.version_id, "an old-head liquid seat cannot requeue")
-    # Keep the retry sequence monotonic: re-dispatch of an old delivered lease
-    # must never occur under a new worker's capacity capability.
-    seat.update(status="queued", lease_id="", worker_id="", requeued_at=at, requeue_reason=data["reason"],
-                training_gpus=max(int(seat.get("training_gpus", 1)), int(data.get("training_gpus", 1))))
+    seat.update(status="queued", lease_id="", lease_seq=0, worker_id="", requeued_at=at, requeue_reason=data["reason"])
     seat["round_seed"] = data["round_seed"]
     seat["train_seed"] = data["train_seed"]
 

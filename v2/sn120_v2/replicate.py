@@ -33,6 +33,7 @@ from . import judging, layout, sprt
 from .admission import Grader, HFTokens, Invalid, LazyPool, Tokens, check_batch, pool_grader
 from .canonical import file_sha256, manifest_digest, sha256_hex, to_jsonable
 from .envs.math_grader import GradePool
+from .envs.mixed_grader import build_grader
 from .envs.math_pool import ENV_ID, POOL_SHA256, MathPool, load_pool, pool_for_draw
 from .errors import ConfigError, InfraError, V2Error, VerifyError
 from .gpu.evaluator import VllmEvaluator
@@ -229,7 +230,7 @@ def parts(
     free = wait_gpus_free if gpus is None else functools.partial(wait_gpus_free, report=functools.partial(gpu_report, gpus))
     prepared = fold_input or unchanged
     trainer = LoraTrainer(store, box, _read_groups, spawn=train_spawn, fold_input=prepared)
-    evaluator = VllmEvaluator(store, box, pool or load_pool(), grades or GradePool(), gpus_free=free, fold_input=prepared, **(serve or {}))
+    evaluator = VllmEvaluator(store, box, pool or load_pool(), grades or build_grader(GradePool), gpus_free=free, fold_input=prepared, **(serve or {}))
     resident = BaseOnly(store, work)
     resident.merged = fold_input is not None
     trainer.resident = evaluator.resident = resident
@@ -653,7 +654,7 @@ def run(args: argparse.Namespace, contract: Contract) -> dict[str, Any]:
         genesis = GenesisSpec(GENESIS_MODEL_REPO, GENESIS_MODEL_REVISION, GENESIS_BASE_HASH, head.base_fp32_master_digest, "local-replication")
         fold_input = FoldInputs(Path(args.work).resolve(), genesis)
     built = parts(Path(args.work), gpus, pool=pool, fold_input=fold_input)
-    admission = LazyPool(lambda: GradePool(workers=GRADE_WORKERS, timeout_s=GRADE_TIMEOUT_S))
+    admission = LazyPool(lambda: build_grader(lambda: GradePool(workers=GRADE_WORKERS, timeout_s=GRADE_TIMEOUT_S)))
     try:
         tokens = head_tokens(base)
         grader = pool_grader(built.evaluator.pool, admission, chunk=GRADE_WORKERS)

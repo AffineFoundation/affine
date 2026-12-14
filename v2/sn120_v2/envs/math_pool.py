@@ -15,6 +15,11 @@ from pathlib import Path
 from ..canonical import sha256_hex
 from ..errors import ContractError, VerifyError
 from ..gpu.batch import MANDATE, chat_messages
+from .swe.prompt import SWE_MANDATE
+from .ifv.task import IF_MANDATE
+
+SWE_PREFIX = SWE_MANDATE + "\n\n"
+IF_PREFIX = IF_MANDATE + "\n\n"
 
 ENV_ID = "math"
 POOL_FILE = Path(__file__).with_name("math_pool_v2_1.jsonl")
@@ -69,7 +74,12 @@ class MathPool:
 
         A batch prompt is the problem text, with or without ``MANDATE`` and a blank line before it.
         """
-        return self._by_problem.get(prompt.removeprefix(MANDATE + "\n\n"))
+        task = self._by_problem.get(prompt.removeprefix(MANDATE + "\n\n"))
+        if task is None and prompt.startswith(SWE_PREFIX):  # AFF-71: swe_patch_v1 rows share the catalog
+            task = self._by_problem.get(prompt.removeprefix(SWE_PREFIX))
+        if task is None and prompt.startswith(IF_PREFIX):  # AFF-138: if_verify_v1 rows share the catalog
+            task = self._by_problem.get(prompt.removeprefix(IF_PREFIX))
+        return task
 
 
 def load_pool(path: Path | None = None, sha256: str | None = None) -> MathPool:

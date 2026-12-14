@@ -1,0 +1,1 @@
+code-seqrecord-20261214: liquid/runner.py keeps the round scheduler (make_scheduler) so record_from_box always writes the SEQ block and SEQ status. See deploy-history.log 2026-12-14T07:46:14Z. Tests: v2/tests/test_seq_record.py.

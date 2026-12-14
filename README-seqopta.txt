@@ -1,0 +1,1 @@
+code-seqopta-20261213: copy of code-k8bank-20261213b + SEQ-Balanced Option A retune (decide.py SEQ_L 1.151->1.002, SEQ_THETA_A 0.03->0.015, alpha_target 0.02->0.05; runner.py note text). Rollback: ln -sfn code-k8bank-20261213b current-code and deploycode.sh to both endpoints. Copy new code dirs from here.
