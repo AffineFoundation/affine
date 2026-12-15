@@ -1,0 +1,356 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Can training on math improve code? — Affine Research</title>
+<meta name="description" content="How we post-trained Affine-9B on math and tested its coding skills with two timed builds and 792 generated web pages.">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="preload" href="roboto.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="base.css"><link rel="stylesheet" href="site.css?v=performance"><link rel="stylesheet" href="research.css?v=coding">
+</head>
+<body class="report study" id="top">
+<header><a href="index.html#top" aria-label="Affine home"><svg class="affine-mark" width="28" height="28" viewBox="0 0 28 28" fill="none" stroke="currentColor" aria-hidden="true">
+  <circle cx="14" cy="14" r="13" stroke-width="1.3"/>
+  <path d="M14 1 25.258 20.5H2.742Z" stroke-width="1.15" style="stroke-linejoin:bevel"/>
+  <path d="M8.5 20.5v-11h11v11" stroke-width="1.05" style="stroke-linejoin:miter;stroke-linecap:butt"/>
+  <circle cx="14" cy="15" r="5.45" stroke-width="1.05"/>
+</svg></a>
+<nav id="links" aria-label="Main navigation">
+<a href="index.html#models">Models</a><a href="index.html#live">Live</a><a href="index.html#benchmarks">Benchmarks</a></nav>
+<a class="action" href="developers.html">Developers</a>
+<button class="toggle" aria-label="Menu" aria-controls="links" aria-expanded="false"><svg width="24" height="24" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path d="M4 5h16M4 12h16M4 19h16"/></svg></button></header>
+<script src="navigation.js"></script><script defer src="inference.js"></script>
+<main>
+<section>
+<div class="page-meta"><span>Affine / Research</span><span>Model study · Affine-I-9B</span></div>
+<h1>Can training on math improve code?</h1>
+<p class="lead">After math-only post-training, Affine-9B scored 8.5 percentage points higher on SWE-bench Verified than its starting model. To see what that meant in practice, we asked three 9B models to build a desktop, a platform game and a series of web pages.</p>
+<div class="actions"><a class="btn light" href="#training">Training</a><a class="btn light" href="#builds">Timed builds</a><a class="btn light" href="#pages">Web study</a><a class="btn light" href="#examples">Examples ↓</a></div>
+</section>
+<section class="split" id="training">
+<div><div class="label">01 / Training</div><h2>How we trained Affine-9B</h2></div>
+<div>
+<p>We started with MiMo-V2.6-Distill-Qwen-9B, a pretrained model that could already write code. We call this starting point Genesis. For Affine’s post-training run, we used only math problems.</p>
+<p>Miners on Bittensor subnet 120 asked the shared model to solve each problem several times. A grader gave each correct answer a reward of 1 and each incorrect answer a 0. When a batch contained both correct and incorrect attempts at the same problem, reinforcement learning made the successful responses more likely.</p>
+<p>Each miner submitted a batch of attempts. A validator used the batch to train a small set of weights called a low-rank adapter, or LoRA. It then tested the updated model on math. A winning update became part of the shared model, called the king, which miners used for the next round.</p>
+<p>The coding tests came afterward. <a class="report-link" href="index.html#starting-model">SWE-bench Verified</a> asks a model to fix issues in existing software. Building an application from scratch posed a different question. Could the model make all the pieces work together?</p>
+<p><a class="report-link" href="developers.html#training">Read the training method →</a></p>
+</div>
+</section>
+<section id="builds">
+<div class="split"><div><div class="label">02 / Timed builds</div><h2>What worked when we ran the code?</h2></div>
+<div><p>We compared Affine with its starting model and a second 9B model, Qwen3.5-9B. We tried each desktop’s apps and played each platformer where possible. These two demonstrations are separate from the scored web study below.</p></div></div>
+<figure class="coding-demo" aria-label="Timed coding challenges">
+<div class="reel wide">
+<div class="demo-row"><span>Affine <span class="king">/ King</span></span><span>Qwen3.5-9B</span><span>MiMo<span class="variant">-V2.6-Distill-Qwen-9B</span></span></div>
+<video width="1764" height="348" muted loop playsinline preload="none" disablepictureinpicture aria-label="Three desktops and platform games running side by side" src="affine-demos.mp4" poster="affine-demos.jpg"></video>
+<div class="demo-row results"><span>42</span><span>Didn’t open</span><span>No result</span></div>
+</div>
+<div class="reel-controls">
+<select aria-label="Choose an example">
+<option value="0">Desktop · Calculator</option>
+<option value="147">Desktop · Tetris</option>
+<option value="281">Desktop · Snake</option>
+<option value="416">Platformer</option>
+</select>
+<div class="reel-track" aria-hidden="true"></div>
+<button type="button" aria-label="Previous example" data-step="-1">←</button>
+<button type="button" aria-label="Pause examples" class="playback"></button>
+<button type="button" aria-label="Next example" data-step="1">→</button>
+</div>
+</figure>
+<div class="build-notes">
+<div><h3>Operating system <span>/ 30 minutes</span></h3>
+<p>We opened the calculator and tried 7 × 6. Affine returned 42. Its desktop also ran Tetris and Snake. MiMo’s Tetris worked, though its calculator left the expression unevaluated and Snake stayed still. On Qwen’s desktop, the apps didn’t open in our test.</p></div>
+<div><h3>Platformer <span>/ 45 minutes</span></h3>
+<p>We started the game, moved and jumped. In Affine’s version, the character could land on platforms and collect coins. Qwen drew the scene, but the character fell through the ground. MiMo left the project folder empty.</p></div>
+</div>
+</section>
+<section class="split" id="pages">
+<div><div class="label">03 / Web study</div><h2>One sentence, one web page</h2></div>
+<div>
+<p>We gave the same 66 prompts to Affine’s round 297 king, Qwen and MiMo. Each model got four attempts per prompt with identical sampling settings. Each attempt had to produce a complete HTML file in a single reply, without external libraries, images, network calls or hand edits.</p>
+<p>Two AI judges rated the pages without knowing which model made them. We averaged visual scores across all 792 pages. For each prompt, we also compared the highest-rated attempt from each model.</p>
+<table aria-label="Blind ratings of 792 web pages">
+<thead><tr><th scope="col">Model</th><th scope="col">Mean score / 5</th><th scope="col">Outright wins / 66</th></tr></thead>
+<tbody><tr><th scope="row">Affine-9B</th><td>1.90</td><td>31</td></tr>
+<tr><th scope="row">Qwen3.5-9B</th><td>1.68</td><td>5</td></tr>
+<tr><th scope="row">MiMo</th><td>1.35</td><td>14</td></tr></tbody></table>
+<p class="note">Fourteen prompts ended in a tie. Two had no winner.</p>
+<p>Affine won the most prompts, but even its average score was below two out of five. Picking the best of four attempts makes it easy to overestimate what a single reply will deliver.</p>
+<p><a class="report-link" href="https://affine-king-pages.vercel.app/">Original web study ↗</a></p>
+</div>
+</section>
+<section id="examples">
+<div class="split"><div><div class="label">04 / Examples</div><h2>Twelve prompts in detail</h2></div>
+<div><p>We selected twelve prompts where Affine scored higher than both other models. Each row shows the best attempt from each model. Watch the first twelve seconds of each page or select a preview to open the original.</p></div></div>
+<div class="example-links">
+<a href="#pendwave"><span class="label">01</span> Pendulum wave</a>
+<a href="#pelican"><span class="label">02</span> Pelican on a bicycle</a>
+<a href="#invaders"><span class="label">03</span> Space Invaders</a>
+<a href="#ferris"><span class="label">04</span> Ferris wheel</a>
+<a href="#cradle"><span class="label">05</span> Newton's cradle</a>
+<a href="#departures"><span class="label">06</span> Departures board</a>
+<a href="#spirograph"><span class="label">07</span> Spirograph</a>
+<a href="#asteroids"><span class="label">08</span> Asteroids</a>
+<a href="#watch"><span class="label">09</span> Smartwatch</a>
+<a href="#koi"><span class="label">10</span> Koi pond</a>
+<a href="#robot"><span class="label">11</span> Dancing robot</a>
+<a href="#terminal"><span class="label">12</span> Boot sequence</a>
+</div>
+</section>
+<section class="web-example" id="pendwave" aria-labelledby="pendwave-title">
+<div class="example-title"><span class="label">[01]</span><h3 id="pendwave-title">Pendulum wave</h3><button class="playback" aria-label="Pause examples"></button></div>
+<blockquote>“A pendulum wave: fifteen pendulums of slightly different lengths swing side by side, drifting in and out of sync in wave patterns.”</blockquote>
+<div class="demo-row page-outputs">
+<a href="https://affine-king-pages.vercel.app/pages/pendwave_king.html" rel="noopener noreferrer" target="_blank">
+<span>Affine <span class="king">/ King</span></span>
+<video muted loop playsinline preload="none" disablepictureinpicture aria-hidden="true" width="720" height="720" poster="page-demos/pendwave_king.jpg" src="page-demos/pendwave_king.mp4"></video>
+<span class="rating">4.0 / 5</span></a>
+<a href="https://affine-king-pages.vercel.app/pages/pendwave_qwen.html" rel="noopener noreferrer" target="_blank">
+<span>Qwen3.5-9B</span>
+<video muted loop playsinline preload="none" disablepictureinpicture aria-hidden="true" width="720" height="720" poster="page-demos/pendwave_qwen.jpg" src="page-demos/pendwave_qwen.mp4"></video>
+<span class="rating">2.0 / 5<small>Partial match</small></span></a>
+<a href="https://affine-king-pages.vercel.app/pages/pendwave_genesis.html" rel="noopener noreferrer" target="_blank">
+<span>MiMo<span class="variant">-V2.6-Distill-Qwen-9B</span></span>
+<video muted loop playsinline preload="none" disablepictureinpicture aria-hidden="true" width="720" height="720" poster="page-demos/pendwave_genesis.jpg" src="page-demos/pendwave_genesis.mp4"></video>
+<span class="rating">3.0 / 5<small>Partial match</small></span></a>
+</div>
+<p>Watch the colored dots spread into a curve, bunch together and separate again. Small differences in pendulum length change the timing of each swing. Across the row, those differences create a wave.</p>
+</section>
+<section class="web-example" id="pelican" aria-labelledby="pelican-title">
+<div class="example-title"><span class="label">[02]</span><h3 id="pelican-title">Pelican on a bicycle</h3><button class="playback" aria-label="Pause examples"></button></div>
+<blockquote>“Draw a pelican riding a bicycle as an inline SVG and animate it: the wheels turn and the legs pedal.”</blockquote>
+<div class="demo-row page-outputs">
+<a href="https://affine-king-pages.vercel.app/pages/pelican_king.html" rel="noopener noreferrer" target="_blank">
+<span>Affine <span class="king">/ King</span></span>
+<video muted loop playsinline preload="none" disablepictureinpicture aria-hidden="true" width="720" height="720" poster="page-demos/pelican_king.jpg" src="page-demos/pelican_king.mp4"></video>
+<span class="rating">5.0 / 5</span></a>
+<a href="https://affine-king-pages.vercel.app/pages/pelican_qwen.html" rel="noopener noreferrer" target="_blank">
+<span>Qwen3.5-9B</span>
+<video muted loop playsinline preload="none" disablepictureinpicture aria-hidden="true" width="720" height="720" poster="page-demos/pelican_qwen.jpg" src="page-demos/pelican_qwen.mp4"></video>
+<span class="rating">2.0 / 5<small>Partial match</small></span></a>
+<a href="https://affine-king-pages.vercel.app/pages/pelican_genesis.html" rel="noopener noreferrer" target="_blank">
+<span>MiMo<span class="variant">-V2.6-Distill-Qwen-9B</span></span>
+<video muted loop playsinline preload="none" disablepictureinpicture aria-hidden="true" width="720" height="720" poster="page-demos/pelican_genesis.jpg" src="page-demos/pelican_genesis.mp4"></video>
+<span class="rating">3.0 / 5</span></a>
+</div>
+<p>Follow the foot nearest the pedal. A convincing cycle keeps it close to the crank as the knee bends. Affine and MiMo both drew a bicycle with two spoked wheels. The clearest difference is how the feet connect to the pedals.</p>
+</section>
+<section class="web-example" id="invaders" aria-labelledby="invaders-title">
+<div class="example-title"><span class="label">[03]</span><h3 id="invaders-title">Space Invaders</h3><button class="playback" aria-label="Pause examples"></button></div>
+<blockquote>“Space Invaders that plays itself: the player's ship dodges and shoots, rows of aliens march down and shoot back, with shields, score and lives.”</blockquote>
+<div class="demo-row page-outputs">
+<a href="https://affine-king-pages.vercel.app/pages/invaders_king.html" rel="noopener noreferrer" target="_blank">
+<span>Affine <span class="king">/ King</span></span>
+<video muted loop playsinline preload="none" disablepictureinpicture aria-hidden="true" width="720" height="720" poster="page-demos/invaders_king.jpg" src="page-demos/invaders_king.mp4"></video>
+<span class="rating">4.0 / 5</span></a>
+<a href="https://affine-king-pages.vercel.app/pages/invaders_qwen.html" rel="noopener noreferrer" target="_blank">
+<span>Qwen3.5-9B</span>
+<video muted loop playsinline preload="none" disablepictureinpicture aria-hidden="true" width="720" height="720" poster="page-demos/invaders_qwen.jpg" src="page-demos/invaders_qwen.mp4"></video>
+<span class="rating">2.0 / 5<small>Partial match</small></span></a>
+<a href="https://affine-king-pages.vercel.app/pages/invaders_genesis.html" rel="noopener noreferrer" target="_blank">
+<span>MiMo<span class="variant">-V2.6-Distill-Qwen-9B</span></span>
+<video muted loop playsinline preload="none" disablepictureinpicture aria-hidden="true" width="720" height="720" poster="page-demos/invaders_genesis.jpg" src="page-demos/invaders_genesis.mp4"></video>
+<span class="rating">Unrecognizable</span></a>
+</div>
+<p>At the start, the aliens fill the screen in even rows. Gaps open as shots land and the score changes. The game has to keep track of which aliens remain while the whole formation moves.</p>
+</section>
+<section class="web-example" id="ferris" aria-labelledby="ferris-title">
+<div class="example-title"><span class="label">[04]</span><h3 id="ferris-title">Ferris wheel</h3><button class="playback" aria-label="Pause examples"></button></div>
+<blockquote>“A funfair at night: a ferris wheel turns with lit gondolas, a carousel spins and strings of lights blink.”</blockquote>
+<div class="demo-row page-outputs">
+<a href="https://affine-king-pages.vercel.app/pages/ferris_king.html" rel="noopener noreferrer" target="_blank">
+<span>Affine <span class="king">/ King</span></span>
+<video muted loop playsinline preload="none" disablepictureinpicture aria-hidden="true" width="720" height="720" poster="page-demos/ferris_king.jpg" src="page-demos/ferris_king.mp4"></video>
+<span class="rating">4.0 / 5</span></a>
+<a href="https://affine-king-pages.vercel.app/pages/ferris_qwen.html" rel="noopener noreferrer" target="_blank">
+<span>Qwen3.5-9B</span>
+<video muted loop playsinline preload="none" disablepictureinpicture aria-hidden="true" width="720" height="720" poster="page-demos/ferris_qwen.jpg" src="page-demos/ferris_qwen.mp4"></video>
+<span class="rating">3.0 / 5<small>Partial match</small></span></a>
+<a href="https://affine-king-pages.vercel.app/pages/ferris_genesis.html" rel="noopener noreferrer" target="_blank">
+<span>MiMo<span class="variant">-V2.6-Distill-Qwen-9B</span></span>
+<video muted loop playsinline preload="none" disablepictureinpicture aria-hidden="true" width="720" height="720" poster="page-demos/ferris_genesis.jpg" src="page-demos/ferris_genesis.mp4"></video>
+<span class="rating">3.0 / 5<small>Partial match</small></span></a>
+</div>
+<p>The slow wheel on the left shares the scene with a faster ride on the right. The lights overhead give you a fixed reference for comparing the two movements.</p>
+</section>
+<section class="web-example" id="cradle" aria-labelledby="cradle-title">
+<div class="example-title"><span class="label">[05]</span><h3 id="cradle-title">Newton's cradle</h3><button class="playback" aria-label="Pause examples"></button></div>
+<blockquote>“A Newton's cradle with five steel balls: the end balls swing out in turn with realistic motion, shading and a soft shadow.”</blockquote>
+<div class="demo-row page-outputs">
+<a href="https://affine-king-pages.vercel.app/pages/cradle_king.html" rel="noopener noreferrer" target="_blank">
+<span>Affine <span class="king">/ King</span></span>
+<video muted loop playsinline preload="none" disablepictureinpicture aria-hidden="true" width="720" height="720" poster="page-demos/cradle_king.jpg" src="page-demos/cradle_king.mp4"></video>
+<span class="rating">4.0 / 5</span></a>
+<a href="https://affine-king-pages.vercel.app/pages/cradle_qwen.html" rel="noopener noreferrer" target="_blank">
+<span>Qwen3.5-9B</span>
+<video muted loop playsinline preload="none" disablepictureinpicture aria-hidden="true" width="720" height="720" poster="page-demos/cradle_qwen.jpg" src="page-demos/cradle_qwen.mp4"></video>
+<span class="rating">2.0 / 5<small>Partial match</small></span></a>
+<a href="https://affine-king-pages.vercel.app/pages/cradle_genesis.html" rel="noopener noreferrer" target="_blank">
+<span>MiMo<span class="variant">-V2.6-Distill-Qwen-9B</span></span>
+<video muted loop playsinline preload="none" disablepictureinpicture aria-hidden="true" width="720" height="720" poster="page-demos/cradle_genesis.jpg" src="page-demos/cradle_genesis.mp4"></video>
+<span class="rating">Unrecognizable</span></a>
+</div>
+<p>Watch what happens just after the rightmost ball swings back. The opposite ball moves away while the middle three barely shift. The timing of that exchange is what makes the collision convincing.</p>
+</section>
+<section class="web-example" id="departures" aria-labelledby="departures-title">
+<div class="example-title"><span class="label">[06]</span><h3 id="departures-title">Departures board</h3><button class="playback" aria-label="Pause examples"></button></div>
+<blockquote>“An airport departures board with split-flap letters: rows of made-up flights that flip to new destinations, times and gates every few seconds.”</blockquote>
+<div class="demo-row page-outputs">
+<a href="https://affine-king-pages.vercel.app/pages/departures_king.html" rel="noopener noreferrer" target="_blank">
+<span>Affine <span class="king">/ King</span></span>
+<video muted loop playsinline preload="none" disablepictureinpicture aria-hidden="true" width="720" height="720" poster="page-demos/departures_king.jpg" src="page-demos/departures_king.mp4"></video>
+<span class="rating">4.0 / 5</span></a>
+<a href="https://affine-king-pages.vercel.app/pages/departures_qwen.html" rel="noopener noreferrer" target="_blank">
+<span>Qwen3.5-9B</span>
+<video muted loop playsinline preload="none" disablepictureinpicture aria-hidden="true" width="720" height="720" poster="page-demos/departures_qwen.jpg" src="page-demos/departures_qwen.mp4"></video>
+<span class="rating">2.0 / 5</span></a>
+<a href="https://affine-king-pages.vercel.app/pages/departures_genesis.html" rel="noopener noreferrer" target="_blank">
+<span>MiMo<span class="variant">-V2.6-Distill-Qwen-9B</span></span>
+<video muted loop playsinline preload="none" disablepictureinpicture aria-hidden="true" width="720" height="720" poster="page-demos/departures_genesis.jpg" src="page-demos/departures_genesis.mp4"></video>
+<span class="rating">Unrecognizable</span></a>
+</div>
+<p>Affine changes a few destinations at a time, so you can follow one row through an update. Qwen fits more flight details into each row, but several rows flip at once, making the board harder to scan.</p>
+</section>
+<section class="web-example" id="spirograph" aria-labelledby="spirograph-title">
+<div class="example-title"><span class="label">[07]</span><h3 id="spirograph-title">Spirograph</h3><button class="playback" aria-label="Pause examples"></button></div>
+<blockquote>“A spirograph that draws itself: one gear rolls inside another and the pen traces the curve, starting a new pattern with new gears and colors when each one is done.”</blockquote>
+<div class="demo-row page-outputs">
+<a href="https://affine-king-pages.vercel.app/pages/spirograph_king.html" rel="noopener noreferrer" target="_blank">
+<span>Affine <span class="king">/ King</span></span>
+<video muted loop playsinline preload="none" disablepictureinpicture aria-hidden="true" width="720" height="720" poster="page-demos/spirograph_king.jpg" src="page-demos/spirograph_king.mp4"></video>
+<span class="rating">4.0 / 5</span></a>
+<a href="https://affine-king-pages.vercel.app/pages/spirograph_qwen.html" rel="noopener noreferrer" target="_blank">
+<span>Qwen3.5-9B</span>
+<video muted loop playsinline preload="none" disablepictureinpicture aria-hidden="true" width="720" height="720" poster="page-demos/spirograph_qwen.jpg" src="page-demos/spirograph_qwen.mp4"></video>
+<span class="rating">3.0 / 5</span></a>
+<a href="https://affine-king-pages.vercel.app/pages/spirograph_genesis.html" rel="noopener noreferrer" target="_blank">
+<span>MiMo<span class="variant">-V2.6-Distill-Qwen-9B</span></span>
+<video muted loop playsinline preload="none" disablepictureinpicture aria-hidden="true" width="720" height="720" poster="page-demos/spirograph_genesis.jpg" src="page-demos/spirograph_genesis.mp4"></video>
+<span class="rating">2.0 / 5<small>Partial match</small></span></a>
+</div>
+<p>The moving point traces overlapping loops. Affine’s first blue pattern gives way to a red ring with a different symmetry. The paths show up more clearly than the gears that were meant to drive them.</p>
+</section>
+<section class="web-example" id="asteroids" aria-labelledby="asteroids-title">
+<div class="example-title"><span class="label">[08]</span><h3 id="asteroids-title">Asteroids</h3><button class="playback" aria-label="Pause examples"></button></div>
+<blockquote>“Asteroids that plays itself: the ship turns, thrusts and shoots, big asteroids split into smaller ones, with score and lives.”</blockquote>
+<div class="demo-row page-outputs">
+<a href="https://affine-king-pages.vercel.app/pages/asteroids_king.html" rel="noopener noreferrer" target="_blank">
+<span>Affine <span class="king">/ King</span></span>
+<video muted loop playsinline preload="none" disablepictureinpicture aria-hidden="true" width="720" height="720" poster="page-demos/asteroids_king.jpg" src="page-demos/asteroids_king.mp4"></video>
+<span class="rating">4.0 / 5</span></a>
+<a href="https://affine-king-pages.vercel.app/pages/asteroids_qwen.html" rel="noopener noreferrer" target="_blank">
+<span>Qwen3.5-9B</span>
+<video muted loop playsinline preload="none" disablepictureinpicture aria-hidden="true" width="720" height="720" poster="page-demos/asteroids_qwen.jpg" src="page-demos/asteroids_qwen.mp4"></video>
+<span class="rating">3.0 / 5</span></a>
+<a href="https://affine-king-pages.vercel.app/pages/asteroids_genesis.html" rel="noopener noreferrer" target="_blank">
+<span>MiMo<span class="variant">-V2.6-Distill-Qwen-9B</span></span>
+<video muted loop playsinline preload="none" disablepictureinpicture aria-hidden="true" width="720" height="720" poster="page-demos/asteroids_genesis.jpg" src="page-demos/asteroids_genesis.mp4"></video>
+<span class="rating">Unrecognizable</span></a>
+</div>
+<p>Follow a large rock through a hit. The ship has to steer around the fragments while the game updates the score and keeps the remaining rocks in motion.</p>
+</section>
+<section class="web-example" id="watch" aria-labelledby="watch-title">
+<div class="example-title"><span class="label">[09]</span><h3 id="watch-title">Smartwatch</h3><button class="playback" aria-label="Pause examples"></button></div>
+<blockquote>“A smartwatch face: analog hands showing the real time, a ring that fills with steps, a beating heart with a live heart-rate line and the date.”</blockquote>
+<div class="demo-row page-outputs">
+<a href="https://affine-king-pages.vercel.app/pages/watch_king.html" rel="noopener noreferrer" target="_blank">
+<span>Affine <span class="king">/ King</span></span>
+<video muted loop playsinline preload="none" disablepictureinpicture aria-hidden="true" width="720" height="720" poster="page-demos/watch_king.jpg" src="page-demos/watch_king.mp4"></video>
+<span class="rating">4.0 / 5</span></a>
+<a href="https://affine-king-pages.vercel.app/pages/watch_qwen.html" rel="noopener noreferrer" target="_blank">
+<span>Qwen3.5-9B</span>
+<video muted loop playsinline preload="none" disablepictureinpicture aria-hidden="true" width="720" height="720" poster="page-demos/watch_qwen.jpg" src="page-demos/watch_qwen.mp4"></video>
+<span class="rating">2.0 / 5</span></a>
+<a href="https://affine-king-pages.vercel.app/pages/watch_genesis.html" rel="noopener noreferrer" target="_blank">
+<span>MiMo<span class="variant">-V2.6-Distill-Qwen-9B</span></span>
+<video muted loop playsinline preload="none" disablepictureinpicture aria-hidden="true" width="720" height="720" poster="page-demos/watch_genesis.jpg" src="page-demos/watch_genesis.mp4"></video>
+<span class="rating">3.0 / 5</span></a>
+</div>
+<p>The second hand, pulse trace and step counter all change at different rates. Watch the edge of the dial to see how the model fits a progress indicator around a working clock.</p>
+</section>
+<section class="web-example" id="koi" aria-labelledby="koi-title">
+<div class="example-title"><span class="label">[10]</span><h3 id="koi-title">Koi pond</h3><button class="playback" aria-label="Pause examples"></button></div>
+<blockquote>“A koi pond seen from above: koi of different colors swim with bending bodies, lily pads float and ripples spread on the water.”</blockquote>
+<div class="demo-row page-outputs">
+<a href="https://affine-king-pages.vercel.app/pages/koi_king.html" rel="noopener noreferrer" target="_blank">
+<span>Affine <span class="king">/ King</span></span>
+<video muted loop playsinline preload="none" disablepictureinpicture aria-hidden="true" width="720" height="720" poster="page-demos/koi_king.jpg" src="page-demos/koi_king.mp4"></video>
+<span class="rating">4.0 / 5</span></a>
+<a href="https://affine-king-pages.vercel.app/pages/koi_qwen.html" rel="noopener noreferrer" target="_blank">
+<span>Qwen3.5-9B</span>
+<video muted loop playsinline preload="none" disablepictureinpicture aria-hidden="true" width="720" height="720" poster="page-demos/koi_qwen.jpg" src="page-demos/koi_qwen.mp4"></video>
+<span class="rating">3.0 / 5</span></a>
+<a href="https://affine-king-pages.vercel.app/pages/koi_genesis.html" rel="noopener noreferrer" target="_blank">
+<span>MiMo<span class="variant">-V2.6-Distill-Qwen-9B</span></span>
+<video muted loop playsinline preload="none" disablepictureinpicture aria-hidden="true" width="720" height="720" poster="page-demos/koi_genesis.jpg" src="page-demos/koi_genesis.mp4"></video>
+<span class="rating">3.0 / 5<small>Partial match</small></span></a>
+</div>
+<p>Follow a fish as it turns near a lily pad. Its tail trails the turn while circular ripples spread across the surface. The lily pads make the direction of travel easier to see.</p>
+</section>
+<section class="web-example" id="robot" aria-labelledby="robot-title">
+<div class="example-title"><span class="label">[11]</span><h3 id="robot-title">Dancing robot</h3><button class="playback" aria-label="Pause examples"></button></div>
+<blockquote>“A friendly robot dancing on a disco floor: its arms, legs and head move in rhythm, the floor tiles light up and a disco ball spins above.”</blockquote>
+<div class="demo-row page-outputs">
+<a href="https://affine-king-pages.vercel.app/pages/robot_king.html" rel="noopener noreferrer" target="_blank">
+<span>Affine <span class="king">/ King</span></span>
+<video muted loop playsinline preload="none" disablepictureinpicture aria-hidden="true" width="720" height="720" poster="page-demos/robot_king.jpg" src="page-demos/robot_king.mp4"></video>
+<span class="rating">4.0 / 5</span></a>
+<a href="https://affine-king-pages.vercel.app/pages/robot_qwen.html" rel="noopener noreferrer" target="_blank">
+<span>Qwen3.5-9B</span>
+<video muted loop playsinline preload="none" disablepictureinpicture aria-hidden="true" width="720" height="720" poster="page-demos/robot_qwen.jpg" src="page-demos/robot_qwen.mp4"></video>
+<span class="rating">3.0 / 5</span></a>
+<a href="https://affine-king-pages.vercel.app/pages/robot_genesis.html" rel="noopener noreferrer" target="_blank">
+<span>MiMo<span class="variant">-V2.6-Distill-Qwen-9B</span></span>
+<video muted loop playsinline preload="none" disablepictureinpicture aria-hidden="true" width="720" height="720" poster="page-demos/robot_genesis.jpg" src="page-demos/robot_genesis.mp4"></video>
+<span class="rating">2.0 / 5<small>Partial match</small></span></a>
+</div>
+<p>Watch the spacing between the robot’s feet as its arms rise and fall. The changing floor lights give the dance a rhythm, though the top of the robot’s head slips out of frame.</p>
+</section>
+<section class="web-example" id="terminal" aria-labelledby="terminal-title">
+<div class="example-title"><span class="label">[12]</span><h3 id="terminal-title">Boot sequence</h3><button class="playback" aria-label="Pause examples"></button></div>
+<blockquote>“A retro computer booting: green text types out line by line, a memory check counts up, progress bars fill and an ASCII logo appears at the end, then it restarts.”</blockquote>
+<div class="demo-row page-outputs">
+<a href="https://affine-king-pages.vercel.app/pages/terminal_king.html" rel="noopener noreferrer" target="_blank">
+<span>Affine <span class="king">/ King</span></span>
+<video muted loop playsinline preload="none" disablepictureinpicture aria-hidden="true" width="720" height="720" poster="page-demos/terminal_king.jpg" src="page-demos/terminal_king.mp4"></video>
+<span class="rating">4.0 / 5</span></a>
+<a href="https://affine-king-pages.vercel.app/pages/terminal_qwen.html" rel="noopener noreferrer" target="_blank">
+<span>Qwen3.5-9B</span>
+<video muted loop playsinline preload="none" disablepictureinpicture aria-hidden="true" width="720" height="720" poster="page-demos/terminal_qwen.jpg" src="page-demos/terminal_qwen.mp4"></video>
+<span class="rating">3.0 / 5</span></a>
+<a href="https://affine-king-pages.vercel.app/pages/terminal_genesis.html" rel="noopener noreferrer" target="_blank">
+<span>MiMo<span class="variant">-V2.6-Distill-Qwen-9B</span></span>
+<video muted loop playsinline preload="none" disablepictureinpicture aria-hidden="true" width="720" height="720" poster="page-demos/terminal_genesis.jpg" src="page-demos/terminal_genesis.mp4"></video>
+<span class="rating">2.0 / 5<small>Partial match</small></span></a>
+</div>
+<p>The sequence begins with a few lines of system information. The memory check adds a moving count, and the page keeps earlier output visible as new lines appear below it.</p>
+</section>
+<section class="split">
+<div><div class="label">05 / Discussion</div><h2>What carries over?</h2></div>
+<div><p>Math problems give us a way to check an answer automatically. Coding tasks make us check what happens over time. Does a foot stay on its pedal through a full turn? Does a character land after a jump?</p>
+<p>Affine improved on both software repair and web generation relative to Genesis. These comparisons can’t tell us which part of training produced the gains. To isolate the effect of math, we’d need to repeat the run from the same checkpoint with other training data and the same compute budget.</p>
+<div class="actions"><a href="index.html#demos" class="btn">Watch the reel →</a><a href="index.html#comparison" class="btn light">Compare benchmarks →</a></div></div>
+</section>
+</main>
+<footer class="secondary"><div class="columns">
+<div><h3>Mining</h3><a href="developers.html#start">Quickstart</a><a href="developers.html#local">Local testing</a><a href="developers.html#live">Evaluation rules</a></div>
+<div><h3>Models</h3><button data-inference>Use the model</button><a href="index.html#comparison">Benchmark results</a><a href="developers.html#training">Training method</a></div>
+<div id="data"><h3>Public data</h3><a href="https://affine.io/public/evals.json">Evaluations ↗</a><a href="https://affine.io/public/evals/rollouts/index.json">Rollouts ↗</a><a href="https://affine.io/head.json">Current model ↗</a></div>
+<div><h3>Resources</h3><a href="https://github.com/AffineFoundation/affine">GitHub ↗</a><a href="https://affine.io/llms.txt?raw=1">llms.txt ↗</a><a href="https://affine.io/mining.json">mining.json ↗</a></div>
+</div>
+<div class="bottom"><div><a href="mailto:hello@affine.io">Email Affine ↗</a><a href="https://t.me/share/url?url=https%3A%2F%2Faffine.io%2F">Share on Telegram</a><a href="https://discord.gg/bittensor" title="Bittensor community">Discord</a><a href="https://x.com/affine_io">X (Twitter)</a></div><span>© Affine 2026</span></div>
+</footer>
+<dialog id="inference" aria-labelledby="model-title">
+<form method="dialog"><button aria-label="Close">×</button></form>
+<h2 id="model-title">Use Affine-I-9B</h2>
+<p id="guest-state" role="status"></p>
+<p id="guest-note" class="note"></p>
+<div class="credential"><label for="guest-secret">API key</label>
+<div><input id="guest-secret" readonly type="password" autocomplete="off" spellcheck="false"><button id="reveal-key">Show</button><button id="copy-key">Copy</button></div></div>
+<div class="credential"><span>API base URL</span>
+<div><code id="guest-url"></code><button data-copy="guest-url">Copy</button></div></div>
+<div id="clients" class="tabs" role="group" aria-label="Client setup"><button>Claude Code</button><button>Codex</button><button>Cursor</button><button>curl</button><button>Python</button></div>
+<div class="sample"><pre id="guest-code"></pre>
+<button id="copy-client" disabled aria-live="polite" title="Copy code"></button></div>
+</dialog>
+<script src="reel.js"></script></body></html>

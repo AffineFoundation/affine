@@ -1,38 +1,6 @@
 (()=>{
 const q=s=>document.querySelector(s),all=s=>[...document.querySelectorAll(s)]
 const mobile=matchMedia('(max-width:1023px),(max-height:630px)'),reduce=matchMedia('(prefers-reduced-motion: reduce)')
-// The three recordings share one clock. Keep the typography in the page.
-const film=q('#demos video')
-const scenes=[
- [0,'Calculator','42','Didn’t open','No result'],
- [147,'Tetris','Playable','Didn’t open','Playable'],
- [281,'Snake','Playable','Didn’t open','Frozen'],
- [416,'Gameplay','Playable','No ground','No files']
-]
-let scene=0,visible=false
-function updateDemo(){
- const next=scenes.findLastIndex(([frame])=>frame<=Math.round(film.currentTime*30))
- if(next===scene)return
- scene=next
- const game=scene===3
- const title=q('#demos h3')
- title.firstChild.nodeValue=game?'Build a platformer ':'Build an operating system '
- title.querySelector('span').textContent=game?'in 45 mins':'in 30 mins'
- q('#demos .label').textContent=scenes[scene][1]
- all('#demos .results span').forEach((el,i)=>el.textContent=scenes[scene][i+2])
-}
-film.addEventListener('timeupdate',updateDemo)
-function animateDemo(){
- if(visible&&!reduce.matches){
-  film.muted=true
-  film.play().catch(()=>{}) // The static comparison remains visible if autoplay is blocked.
- }else film.pause()
-}
-new IntersectionObserver(([entry])=>{
- visible=entry.isIntersecting
- animateDemo()
-}).observe(film)
-reduce.addEventListener('change',animateDemo)
 const story=q('#network'),panels=all('article')
 const chapterButtons=panels.map(p=>p.querySelector('h3 button'))
 const pictures=panels.map((section,i)=>{

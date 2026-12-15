@@ -40,6 +40,9 @@ class Handler(BaseHTTPRequestHandler):
    elif name=='training':body=encode(training()).encode()
    elif name=='activity':body=encode(activity()).encode()
    elif name=='trace':body=traces(parse_qs(url.query)).encode()
+   elif re.fullmatch(r'page-demos/[a-z]+_(king|qwen|genesis)\.(mp4|jpg)',name) and (ROOT/name).resolve().parent==ROOT/'page-demos':
+    body=(ROOT/name).read_bytes()
+    content=guess_type(name)[0]
    elif '/' not in name and (name.endswith(('.html','.css','.js','.woff2','.mp4','.jpg')) or name=='llms.txt') and (ROOT/name).resolve().parent==ROOT:
     body=(ROOT/name).read_bytes()
     content=guess_type(name)[0] or 'application/octet-stream'

@@ -3,7 +3,7 @@
 <title>Affine — Open Recursive Intelligence</title>
 <meta name="description" content="Train an open model together on Bittensor. Explore Affine-I-9B, compare benchmarks and start mining on subnet 120."><link rel="icon" href="/favicon.ico" sizes="32x32"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><link rel="icon" href="/favicon.png" type="image/png" sizes="32x32"><link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180">
 <link rel="preload" href="roboto.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="base.css"><link rel="stylesheet" href="site.css?v=shared-layout"><script>
+<link rel="stylesheet" href="base.css"><link rel="stylesheet" href="site.css?v=performance"><script>
 function legacyMine(){if(location.hash==='#mine')location.replace('developers.html#start')}
 legacyMine()
 addEventListener('hashchange',legacyMine)
@@ -23,7 +23,6 @@ addEventListener('hashchange',legacyMine)
 <main><section class="hero">
 <h1>Open Recursive Intelligence</h1>
 <p>Affine rewards anyone who improves our shared models.</p>
-<p class="epoch-status" data-epoch-status role="status" hidden></p>
 <div class="actions"><a class="btn" href="developers.html">Start mining</a><button class="btn light" data-inference>Use models</button></div>
 <button id="construction" aria-label="Replay the Affine logo construction">
 <svg viewBox="-195 -125 390 250" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.08">
@@ -64,20 +63,47 @@ addEventListener('hashchange',legacyMine)
 <div id="engine">
 <canvas data-art="engine" role="img" aria-label="An illustration of independent experiments converging into the Affine mark"></canvas>
 </div>
-<figure id="demos" aria-describedby="demo-summary">
-<figcaption><h3>Build an operating system <span>in 30 mins</span></h3><span class="label">Calculator</span></figcaption>
+<div id="web-pages">
+<figure class="coding-demo" id="demos" aria-labelledby="performance-title">
+<figcaption><h3 id="performance-title">Performance beyond its weight class</h3></figcaption>
+<div class="reel wide">
 <div class="demo-row"><span>Affine <span class="king">/ King</span></span><span>Qwen3.5-9B</span><span>MiMo<span class="variant">-V2.6-Distill-Qwen-9B</span></span></div>
-<video width="1764" height="348" muted loop playsinline preload="none" disablepictureinpicture aria-hidden="true" poster="affine-demos.jpg?v=inline" src="affine-demos.mp4?v=inline"></video>
+<video width="1764" height="556" muted loop playsinline preload="none" disablepictureinpicture aria-label="Side-by-side coding examples from Affine, Qwen and MiMo" poster="affine-demos.jpg" src="performance.mp4"></video>
 <div class="demo-row results"><span>42</span><span>Didn’t open</span><span>No result</span></div>
+</div>
+<div class="reel-controls">
+<select aria-label="Choose an example">
+<option value="0">Desktop · Calculator</option>
+<option value="147">Desktop · Tetris</option>
+<option value="281">Desktop · Snake</option>
+<option value="416">Platformer</option>
+<option value="660">Pendulum wave</option>
+<option value="1020">Pelican on a bicycle</option>
+<option value="1380">Space Invaders</option>
+<option value="1740">Ferris wheel</option>
+<option value="2100">Newton's cradle</option>
+<option value="2460">Departures board</option>
+<option value="2820">Spirograph</option>
+<option value="3180">Asteroids</option>
+<option value="3540">Smartwatch</option>
+<option value="3900">Koi pond</option>
+<option value="4260">Dancing robot</option>
+<option value="4620">Boot sequence</option>
+</select>
+<div class="reel-track" aria-hidden="true"></div>
+<button type="button" aria-label="Previous example" data-step="-1">←</button>
+<button type="button" aria-label="Pause examples" class="playback"></button>
+<button type="button" aria-label="Next example" data-step="1">→</button>
+</div>
 </figure>
-<p hidden id="demo-summary">Affine’s calculator produces 42 and its Tetris, Snake and platformer are playable. Qwen’s apps fail to open and its platformer lacks ground. MiMo’s Tetris works, its calculator gives no result, Snake freezes and it produces no platformer files.</p>
 <div class="intro" id="coding-results">
-<p>These two challenges show how Affine-I-9B’s <a class="report-link" href="#comparison">coding benchmark results</a> translate into working software. In a 30-minute challenge, it built a desktop with a calculator and playable versions of Tetris and Snake. In a separate 45-minute challenge, it built a playable platform game.</p>
+<p>Affine-9B excels at coding for its size. We used only math problems for post-training.</p>
+<a class="btn light" href="research.html">View study →</a>
+</div>
 </div>
 </section>
 <section class="feature" id="live">
 <h2 id="evaluations">Live</h2>
-<p class="epoch-status" data-epoch-status role="status" hidden></p>
 <div class="intro"><p>Miners test updates against the reigning model, the king. Each bar shows how long a test runs. Select a bar to follow its progress below. Every batch completes the same task set, and the highest final eligible score wins the epoch. Green lines mark winners.</p></div>
 <div class="chart" id="evidence">
 <div class="activity-head">
@@ -124,4 +150,4 @@ addEventListener('hashchange',legacyMine)
 <div class="sample"><pre id="guest-code"></pre>
 <button id="copy-client" disabled aria-live="polite" title="Copy code"></button></div>
 </dialog>
-<script src="epoch-status.js" defer></script><script src="participation.js"></script><script src="chapters.js"></script><script src="scores.js"></script><script src="activity-snapshot.js"></script><script src="activity.js"></script><script src="site.js?v=live"></script><script defer src="kingbench-history.js"></script><script src="art.js?v=relay-size"></script></body></html>
+<script src="participation.js"></script><script src="chapters.js"></script><script src="scores.js"></script><script src="activity-snapshot.js"></script><script src="activity.js"></script><script src="site.js?v=performance"></script><script src="reel.js"></script><script defer src="kingbench-history.js"></script><script src="art.js?v=relay-size"></script></body></html>

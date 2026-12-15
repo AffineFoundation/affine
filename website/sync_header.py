@@ -13,7 +13,7 @@ def secondary_footer():
     return '<footer class="secondary"><div class="columns">' + links.replace('href="#','href="index.html#') + '</footer>\n<dialog' + dialog + '</dialog>'
 
 if __name__ == '__main__':
-    for name in ('developers',):
+    for name in ('developers','research'):
         path = root / (name + '.html')
         before, tail = path.read_text().split('<header>',1)
         _, after = tail.split('</header>',1)
