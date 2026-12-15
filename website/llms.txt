@@ -1,7 +1,7 @@
 # Affine (Bittensor SN120) v2: the miner contract
 
-Generated 2026-12-15 03:42:04 UTC from snapshot
-`cf14b21f3671f613ce633cc02be17ee9e8483e353e7ed723d7314ce80bfabdff`. The machine-readable companion is
+Generated 2026-12-15 03:54:59 UTC from snapshot
+`e8d88b1e9c23063dc70cf51c3a93e23f019e7b58b4a836a273ffe440adb44952`. The machine-readable companion is
 mining.json. It has the same `snapshot_digest`. If the two digests differ, an update is in progress: fetch both
 files again.
 
@@ -175,8 +175,8 @@ python v2/miner/affine_miner.py upload --mining-json mining.json --hotkey <ss58>
 in units of 1e-9, so 30 gamma = `30000000000` and 0.1 gamma = `100000000`).
 
 1. If you have no gamma yet, mint it by burning SN51 alpha stake into a gamma deposit on a hotkey your coldkey
-owns (not owned by any other coldkey; at most 32 deposits per coldkey; leave the daily spend cap empty). The
-rate right now is about 15.8 gamma per SN51 alpha, so 30 gamma needs about 1.9 alpha. Quote the exact amount
+owns (not owned by any other coldkey; at most 32 deposits per coldkey; leave the daily spend cap empty). The rate varies with the SN51 price (about 13.4 gamma per SN51 alpha on 2026-12-15 at 03:50 UTC, so 30 gamma
+needed about 2.2 alpha). Quote the exact amount
 first with the runtime API `gammaRuntimeApi.simMintGammaWithStake(51, <alpha_x_1e9>)` and set `min_amount_out` a
 little below it. Burning is irreversible.
 

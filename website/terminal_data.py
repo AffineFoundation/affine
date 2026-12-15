@@ -32,6 +32,13 @@ def get(k):
  data=subprocess.check_output(['curl','-fsSL','--max-time','40','--retry','1',urls[k]])
  return data.decode() if k=='llms' else json.loads(data)
 def stamp(t):return int(dt.datetime.fromisoformat(t.replace('Z','+00:00')).timestamp()) if isinstance(t,str) else t
+def guide_rules(text):
+ """Rules shown on the dashboard: sections 4-6 of the short miner guide (llms.txt), each as a ### chunk; no changelog."""
+ i=text.find('\n## 4. ');j=text.find('\n## 7. ',i)
+ if i<0 or j<0:return 'The miner guide is at https://affine.io/llms.txt.\n',''
+ body=text[i+1:j].replace('\n### ','\n#### ')
+ body=('\n'+body).replace('\n## ','\n### ').lstrip('\n')
+ return 'The short rule summary is below; the full miner guide is at https://affine.io/llms.txt.\n\n'+body,'The rule changelog was retired with the short guide; https://affine.io/llms.txt is the current rule set.'
 def build(source):
  e,m,b,p,c,r,idx=[source[k] for k in ('evals','mining','benchmarks','pool','credits','registration','index')]
  aux=source.get('live',{})
@@ -69,15 +76,14 @@ def build(source):
   kings.append(dict(uid=int(uid),share=w,seat=hit['seat'] if hit else None,at=match['applied_at'] if match else hit['at'] if hit else None))
  kings.sort(key=lambda x:x['at'] or 0,reverse=True)
  rules=source['llms']
- live=rules.rsplit('## Live system now',1)[-1]
- change=rules.split('## Rule changelog')[-1].split('\n## ')[0]
+ live,change=guide_rules(rules)
  params=m['params']
  return dict(asof=e['generated_at'],head=e['head'],rules=e['rules'],weights=e['weights'],kings=kings,lineage=m['kings'],rows=rows,running=e['in_flight'],waiting=e['waiting'],counts=e['counts'],bench=bench,cols=cols,benchAt=b['updated_at'],market=market,quotes=source.get('market',{}),long=source.get('market_history90',{}).get('candles',[]),neurons=aux.get('neurons',[]),fees=fee,pool={k:p[k] for k in ['active_size','reserve_size','active_sha','active']},roll=idx,params=params,hash=m['params_hash'],notes=live,changelog=change,legacy=source['confirmation']['total'],v1=source['v1']['kings'],archive=source['v1']['archived_at'],other=aux.get('rules',{}).get('alsoPublished',[]),sources=urls,auxAt=aux.get('fetchedAt'),updates={k:v.get('generated_at') for k,v in source.items() if isinstance(v,dict) and v.get('generated_at')})
 cols=dict(hmmt_feb_2025='HMMT Feb 2025',hmmt_nov_2025='HMMT Nov 2025',hmmt_feb_2026='HMMT Feb 2026',brumo_2025='BRUMO 2025',cmimc_2025='CMIMC 2025',beyondaime='BeyondAIME',gpqa_diamond='GPQA Diamond',mmlu_pro='MMLU-Pro',ifeval='IFEval',ifbench='IFBench')
 def fetch_feed(k):
  try:return get(k)
  except (subprocess.CalledProcessError,ValueError):
-  if k in ('subnet','market_history90'):return {}
+  if k in ('subnet','market_history90','live','market'):return {}
   raise
 def refresh():
  with cf.ThreadPoolExecutor(5) as ex:
