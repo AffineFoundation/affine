@@ -27,6 +27,10 @@ def waiting(epoch, last_closed=None):
     }
 
 
+def integer_uid(value):
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
 def epoch_status(root):
     epoch_dir = Path(root) / "state" / "epochs"
     files = []
@@ -43,19 +47,29 @@ def epoch_status(root):
     crown_plan_path = Path(f"{prefix}.crown-plan.json")
     crowned = Path(f"{prefix}.crowned.json").exists()
     crown = None
+    plan_uid = None
     if crown_plan_path.exists():
-        crown = crown_plan_path.read_text(encoding="utf-8")
-        crown = json.loads(crown).get("crown") is True
+        plan = json.loads(crown_plan_path.read_text(encoding="utf-8"))
+        crown = plan.get("crown") is True
+        if crown:
+            plan_uid = integer_uid(plan.get("uid"))
 
     last_closed = None
     if record.get("status") == "closed":
         result = record.get("result")
-        winner_uid = result.get("winner_uid") if isinstance(result, dict) else None
+        if not isinstance(result, dict):
+            result = {}
+        winner = result.get("winner")
+        winner_uid = integer_uid(result.get("winner_uid"))
+        if winner_uid is None and isinstance(winner, dict):
+            winner_uid = integer_uid(winner.get("uid"))
+        if winner_uid is None:
+            winner_uid = plan_uid
         last_closed = {
             "epoch": epoch,
             "closed_at": record.get("closed_at"),
             "crown": crowned or crown is True,
-            "winner_uid": winner_uid if isinstance(winner_uid, int) and not isinstance(winner_uid, bool) else None,
+            "winner_uid": winner_uid,
         }
         if crowned or crown is not True:
             return waiting(epoch + 1, last_closed)

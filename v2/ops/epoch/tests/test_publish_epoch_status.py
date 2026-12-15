@@ -43,6 +43,45 @@ def test_completed_cohort_is_closing(tmp_path):
     assert result["text"] == "Epoch 4 closing: crowning the best batch"
 
 
+@pytest.mark.parametrize("winner", [
+    {"uid": 84, "hotkey": "private-hotkey"},
+    {"uid": 84, "seat": "private-seat", "hotkey": "private-hotkey"},
+])
+def test_closed_result_winner_dict_provides_only_its_uid(tmp_path, winner):
+    path = epoch(tmp_path, 6, "closed", ["done"], closed_at="2026-12-15T00:30:00Z",
+                 result={"winner": winner})
+    Path(f"{path.with_suffix('')}.crown-plan.json").write_text('{"crown":true,"uid":99}')
+    result = epoch_status(tmp_path)
+    assert result["last_closed"]["winner_uid"] == 84
+    assert set(result["last_closed"]) == {"epoch", "closed_at", "crown", "winner_uid"}
+    assert "private" not in json.dumps(result)
+
+
+def test_closed_crown_plan_uid_is_the_last_fallback(tmp_path):
+    path = epoch(tmp_path, 6, "closed", ["done"], closed_at="2026-12-15T00:30:00Z",
+                 result={"winner": {"hotkey": "private-hotkey", "seat": "private-seat"}})
+    Path(f"{path.with_suffix('')}.crown-plan.json").write_text(
+        '{"crown":true,"uid":99,"hotkey":"private-hotkey","seat":"private-seat"}')
+    result = epoch_status(tmp_path)
+    assert result["last_closed"]["winner_uid"] == 99
+    assert "private" not in json.dumps(result)
+
+
+def test_direct_winner_uid_takes_precedence_and_bool_is_not_a_uid(tmp_path):
+    path = epoch(tmp_path, 6, "closed", ["done"],
+                 result={"winner_uid": 42, "winner": {"uid": 84}})
+    Path(f"{path.with_suffix('')}.crown-plan.json").write_text('{"crown":true,"uid":99}')
+    assert epoch_status(tmp_path)["last_closed"]["winner_uid"] == 42
+    path.write_text(json.dumps({"status": "closed", "cohort": [], "result": {"winner_uid": True}}))
+    assert epoch_status(tmp_path)["last_closed"]["winner_uid"] == 99
+
+
+def test_crown_plan_uid_requires_crown_true(tmp_path):
+    path = epoch(tmp_path, 6, "closed", ["failed"], result={"winner": {"uid": "84"}})
+    Path(f"{path.with_suffix('')}.crown-plan.json").write_text('{"crown":false,"uid":99}')
+    assert epoch_status(tmp_path)["last_closed"]["winner_uid"] is None
+
+
 def test_closed_crown_plan_waits_for_apply(tmp_path):
     path = epoch(tmp_path, 5, "closed", ["done"], closed_at="2026-12-15T00:00:00Z",
                  result={"winner_uid": 42, "seed": "private"})
