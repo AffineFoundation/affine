@@ -30,9 +30,13 @@ def training():
 
 def activity_data(evals,mining):
     end=evals['generated_at']
-    rows=[[r['uid'],r['started_at'],r['finished_at'],r['status'],r['seat']]
+    def scores(r):
+        fields=('n','n_scored','n_tasks','pass_rate','king_pass_rate','delta','se','epoch_rank',
+                'checkpoints','live','sequential')
+        return {k:r[k] for k in fields if k in r}
+    rows=[[r['uid'],r['started_at'],r['finished_at'],r['status'],r['seat'],scores(r)]
           for r in evals['evals'] if r.get('started_at') and r.get('finished_at') and r['status']!='infra']
-    rows.extend([r['uid'],r['started_at'],end,'running',r['seat']]
+    rows.extend([r['uid'],r['started_at'],end,'running',r['seat'],scores(r)]
                 for r in evals['in_flight'] if r.get('started_at'))
     return dict(asof=end,rows=rows,
                 kings=sorted([k['applied_at'],k['uid']] for k in mining.get('kings',[])))

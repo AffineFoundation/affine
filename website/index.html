@@ -104,7 +104,7 @@ addEventListener('hashchange',legacyMine)
 </section>
 <section class="feature" id="live">
 <h2 id="evaluations">Live</h2>
-<div class="intro"><p>Miners test updates against the reigning model, the king. Each bar shows how long a test runs. Every batch completes the same task set, and the highest final eligible score wins the epoch. Green lines mark winners.</p></div>
+<div class="intro"><p>Miners test updates against the reigning model, the king. Select a bar to see how the miner’s score changed as tasks were graded. The highest eligible score at the end of the epoch wins. Green bars mark winners.</p></div>
 <div class="chart" id="evidence">
 <div class="activity-head">
 <div id="activity-count"></div>
@@ -115,6 +115,16 @@ addEventListener('hashchange',legacyMine)
 <div id="durations"></div>
 </div>
 <div class="score-footer"><div id="score-info" aria-live="polite"></div></div>
+<div id="run-detail" role="region" aria-labelledby="run-title" hidden>
+<div class="run-head">
+<h3 id="run-title">Performance against the king</h3>
+<button id="run-close" aria-label="Close evaluation details">×</button>
+</div>
+<p id="run-meta"></p>
+<dl id="run-stats"></dl>
+<div id="run-plot" tabindex="0" role="group" aria-label="Score difference in percentage points. Use the arrow keys to inspect checkpoints."></div>
+<div class="run-foot"><span id="run-note"></span><output id="run-readout"></output></div>
+</div>
 </div>
 </section>
 <section class="feature" id="benchmarks"><div id="comparison"><div id="starting-model"><h2>Benchmarks<span> / Affine</span></h2></div>
