@@ -252,23 +252,19 @@ article [aria-expanded="true"] i,article h3>i{color:var(--ink)}
  .crown-summary,.crown-not-run{font-size:11px;line-height:18px}
 }
 
-#score-plot svg{display:block;cursor:crosshair}
-#score-info,#score-plot text{font:var(--mono);color:var(--caption);fill:var(--caption)}
-#durations svg:has([aria-pressed=true]) g[aria-pressed=false]{opacity:.35}
-#durations g[aria-pressed=true] path:first-child{stroke:#19734a}
+#score-info{font:var(--mono);color:var(--caption);fill:var(--caption)}
 .activity-head,.activity-key{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
 .activity-head{justify-content:space-between;margin-bottom:24px}
 #activity-count{font-size:20px;letter-spacing:-.5px}
 #durations text{font:var(--mono);fill:#646464;color:#646464}
-#durations g{cursor:pointer}
-#durations g:is(:hover,[aria-pressed=true]) path:first-child{stroke-width:5}
+#durations g:is(:hover,:focus) path:first-child{stroke-width:5}
 #durations g:focus-visible{outline:1px dotted #555}
 .activity-key{margin-top:20px;color:#555;font-size:13px}
 .activity-key span:before{content:'';display:inline-block;margin-right:6px;vertical-align:middle;width:16px;height:3px;background:#171717}
 .activity-key span:nth-child(2):before{background:#b3b3b3}
 .activity-key span:last-child:before{background:#19734a}
 @media(max-width:540px){
- #durations text,#score-plot text{font-size:10px}
+ #durations text{font-size:10px}
  #activity-count{font-size:16px}
  .activity-head,.activity-key{gap:10px}
  .activity-key{font-size:12px}
