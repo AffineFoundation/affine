@@ -32,3 +32,4 @@
 .guide-head{grid-column:1/-1}
 @media(max-width:900px){.reader .notice{margin-top:16px}.reader{max-width:100%}}
 .guide-head .actions{align-items:center}
+#live>.epoch-status{justify-content:flex-start;margin:0 0 24px}

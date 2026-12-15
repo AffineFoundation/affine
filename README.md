@@ -1,17 +1,14 @@
-> **Current live version (2026-12-14 UTC).** SN120 runs the epoch system: one crown per completed epoch, highest final eligible
-> score wins. The exact production code is on branch [`live/code-epoch-20261214`](https://github.com/AffineFoundation/affine/tree/live/code-epoch-20261214),
-> commit [`8b512a35`](https://github.com/AffineFoundation/affine/commit/8b512a35da85163fa48c34693b2aa833adb104a2) = the production code directory
-> `code-epoch-20261214` (git `56f0b750` plus its uncommitted live changes), the epoch controls, the eligibility checks, and the
-> remaining live services in `live-ops/`. See [`LIVE.md`](https://github.com/AffineFoundation/affine/blob/8b512a35da85163fa48c34693b2aa833adb104a2/LIVE.md) for what each
-> component is, what was withheld and how to replicate. Live miner rules: <https://affine.io/llms.txt> (section "Live system now").
-> Everything below on this branch (`main`) that describes SPRT, the is-better test, z gates or confirmation rounds is outdated.
-
-> **OUTDATED: this describes the v1 protocol.** The live subnet 120 miner guide is [`v2/REPLICATE.md`](https://github.com/AffineFoundation/affine/blob/v2/v2/REPLICATE.md) (https://github.com/AffineFoundation/affine/blob/v2/v2/REPLICATE.md) and the live rules are in <https://affine.io/llms.txt> and <https://affine.io/mining.json> (SPRT running score, paid at the crown, no confirm round).
+> **SN120 now runs epochs.** The [live miner contract](https://affine.io/llms.txt) is authoritative; [live epoch state](https://affine.io/public/epoch-status.json) is public.
 >
-> **SN120 is now v2. Miners must follow the [`v2` branch](https://github.com/AffineFoundation/affine/tree/v2), not this branch's v1 mining tools.**
-> Use **`python v2/miner/affine_miner.py`** to see bounds, check and upload a batch, or reproduce a round.
-> Start with [`v2/miner/affine_miner.py`](v2/miner/affine_miner.py) and [train and score your batch at home](v2/REPLICATE.md).
-> **The live crown rule is the SPRT running score** (since 2026-12-05T22:21:51Z): a crown needs the running score to reach A = 2.42 after at least 2 rounds, and is paid at the crown, with no confirm round. See [the live crown rule](v2/REPLICATE.md#the-live-crown-rule-sprt-running-score) and run `python -m sn120_v2.sprt show` from `v2/`. **Is-better test:** on 2026-12-06 the subnet owner chose to replace the running score with the is-better test. When `sprt.test` in mining.json is `mixture`, an entry instead keeps the weighted average of its paired deltas, crowns when the evidence for better M+ reaches the crown bound ln(1/`sprt_alpha`) after at least 2 rounds, and is dropped when the evidence for worse reaches ln(1/`sprt_beta`). Each entry gets at most 4 rounds since its last restart, and one whose weighted edge is still below 0.25 pt after 2 rounds is dropped early; see "The is-better test" in [`v2/REPLICATE.md`](v2/REPLICATE.md).
+> - An epoch opens at the first paid, eligible batch and closes when every evaluation finishes. There is no schedule.
+> - One crown per epoch: the highest final eligible score wins, even below the king; ties go to the earliest queue entry.
+> - Each batch pays its own 30-gamma eval fee per epoch, tied to its hotkey and batch sha256.
+> - Replacing a batch requires a new upload and fee, and returns it to the back of the queue.
+> - A batch is cut after 200 minutes or 30 minutes without progress; the epoch does not wait.
+> - Byte-identical duplicates apart from hotkey are ineligible except the earliest copy. There is no participant cap.
+> - The last 10 distinct winning UIDs share weight equally while registered. Miner batches use K=1 on 4000 tasks; the king bank uses K=8.
+>
+> Production code is on [`live/code-epoch-20261214`](https://github.com/AffineFoundation/affine/tree/live/code-epoch-20261214). The v1, SPRT, z-gate and confirmation text below is historical, not the live protocol.
 
 # Affine epoch subnet
 

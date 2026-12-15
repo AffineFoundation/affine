@@ -23,6 +23,7 @@ addEventListener('hashchange',legacyMine)
 <main><section class="hero">
 <h1>Open Recursive Intelligence</h1>
 <p>Affine rewards anyone who improves our shared models.</p>
+<p class="epoch-status" data-epoch-status role="status" hidden></p>
 <div class="actions"><a class="btn" href="developers.html">Start mining</a><button class="btn light" data-inference>Use models</button></div>
 <button id="construction" aria-label="Replay the Affine logo construction">
 <svg viewBox="-195 -125 390 250" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.08">
@@ -76,7 +77,8 @@ addEventListener('hashchange',legacyMine)
 </section>
 <section class="feature" id="live">
 <h2 id="evaluations">Live</h2>
-<div class="intro"><p>Miners test updates against the reigning model, the king. Each bar shows how long a test runs. Select a bar to follow its score below. As results come in, the line rises toward Crown when the update outperforms the king or falls toward Drop when it shows too little improvement. Green lines mark winners.</p></div>
+<p class="epoch-status" data-epoch-status role="status" hidden></p>
+<div class="intro"><p>Miners test updates against the reigning model, the king. Each bar shows how long a test runs. Select a bar to follow its progress below. Every batch completes the same task set, and the highest final eligible score wins the epoch. Green lines mark winners.</p></div>
 <div class="chart" id="evidence">
 <div class="activity-head">
 <div id="activity-count"></div>
@@ -122,4 +124,4 @@ addEventListener('hashchange',legacyMine)
 <div class="sample"><pre id="guest-code"></pre>
 <button id="copy-client" disabled aria-live="polite" title="Copy code"></button></div>
 </dialog>
-<script src="participation.js"></script><script src="chapters.js"></script><script src="scores.js"></script><script src="activity-snapshot.js"></script><script src="activity.js"></script><script src="site.js?v=live"></script><script defer src="kingbench-history.js"></script><script src="art.js?v=relay-size"></script></body></html>
+<script src="epoch-status.js" defer></script><script src="participation.js"></script><script src="chapters.js"></script><script src="scores.js"></script><script src="activity-snapshot.js"></script><script src="activity.js"></script><script src="site.js?v=live"></script><script defer src="kingbench-history.js"></script><script src="art.js?v=relay-size"></script></body></html>
