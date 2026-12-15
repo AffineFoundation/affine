@@ -20,9 +20,9 @@
 <p class="lead">Give your agent this URL and ask it how to get started.</p>
 <div class="actions"><a id="agent-guide" class="report-link" href="https://affine.io/llms.txt?raw=1">https://affine.io/llms.txt?raw=1</a><button class="btn" data-copy="agent-guide" aria-live="polite">Copy URL</button><a class="btn light" href="#start">Quickstart</a></div>
 </section>
-<aside aria-label="Developer sections"><div class="label">Contents</div><a href="#live">Live rules</a><a href="#start">Quickstart</a><a href="#network">Network and head</a><a href="#training">Training recipe</a><a href="#fees">Fees and file verdicts</a><a href="#batch">Batch format</a><a href="#irt">IRT snapshot</a><a href="#objects">Verify objects</a><a href="#inference">Use the model</a><a href="#payout">Payout</a><a href="#notes">Contract notes</a></aside>
+<aside aria-label="Developer sections"><div class="label">Contents</div><a href="#live">Live rules</a><a href="#start">Quickstart</a><a href="#network">Network and head</a><a href="#training">Training recipe</a><a href="#fees">Fees and file verdicts</a><a href="#batch">Batch format</a><a href="#irt">IRT snapshot</a><a href="#objects">Verify objects</a><a href="#local">Local testing</a><a href="#parameters">Parameters</a><a href="#changes">Rule changes</a><a href="#inference">Use the model</a><a href="#payout">Payout</a><a href="#notes">Contract notes</a></aside>
 <div class="reader">
-<select aria-label="Jump to section"><option value="" disabled>Jump to section</option><option value="live">Live rules</option><option value="start">Quickstart</option><option value="network">Network and head</option><option value="training">Training recipe</option><option value="fees">Fees and file verdicts</option><option value="batch">Batch format</option><option value="irt">IRT snapshot</option><option value="objects">Verify objects</option><option value="inference">Use the model</option><option value="payout">Payout</option><option value="notes">Contract notes</option></select>
+<select aria-label="Jump to section"><option value="" disabled>Jump to section</option><option value="live">Live rules</option><option value="start">Quickstart</option><option value="network">Network and head</option><option value="training">Training recipe</option><option value="fees">Fees and file verdicts</option><option value="batch">Batch format</option><option value="irt">IRT snapshot</option><option value="objects">Verify objects</option><option value="local">Local testing</option><option value="parameters">Parameters</option><option value="changes">Rule changes</option><option value="inference">Use the model</option><option value="payout">Payout</option><option value="notes">Contract notes</option></select>
 <p class="notice">Before submitting, check the <a href="https://affine.io/llms.txt?raw=1">latest contract ↗</a> for changes since this snapshot.</p>
 <section id="live"><h2>Live evaluation rules</h2><p class="epoch-status" data-epoch-status role="status" hidden></p><p>This section is the live rule set and it wins over anything above it. The round-era sections on the round, judging,
 payout, crown gates, confirmation and duplicate checks were removed from this file because the live code no longer
@@ -1414,6 +1414,617 @@ to the <code>reason</code> of a round in mining.json and in section 3. To decide
 <code>outcome</code> and <code>status</code>, not the words of a text.</li>
 <li>The LoRA of a winner has a download link only while it is stacked on the head (section 1). After the fold
 (section 6) it is part of the new base, and there is no link for the LoRA alone.</li>
+</ul>
+<a class="back" href="#top">Back to top ↑</a></section><section id="local"><h2>10. Train and score your batch at home</h2><p><strong>Historical reference.</strong> This section retains round-era terminology. The <a href="#live">live epoch rules</a> decide evaluation, eligibility, crowns and payout.</p>
+<blockquote>
+<p>Round-era text: <code>z_crown</code>, <code>z_bar</code>, confirmation, anchors and gate draws below no longer decide crowns. The live
+rules are in the section &quot;Live system now&quot; at the end of this file.</p>
+</blockquote>
+<p><code>python -m sn120_v2.replicate</code> takes your file, checks it as the validator does, trains the LoRA from head M,
+scores the LoRA and null M on the tasks of a round, and judges the result with the win rule. It has no training
+code and no scoring code of its own: it runs the code of the box (the procedures of section 2 and of section 6)
+on your GPUs. So the GPU backend is published: it is the code under <code>sn120_v2/gpu/</code>, and this tool builds it for
+a machine that is not the box. The document of the tool is <code>v2/REPLICATE.md</code> in the code:
+<a href="https://github.com/AffineFoundation/affine/blob/v2/v2/REPLICATE.md">https://github.com/AffineFoundation/affine/blob/v2/v2/REPLICATE.md</a>. It has every argument, the fields of the
+report, and the complete list of what differs from the box.</p>
+<ul>
+<li>Fresh clone, from the repository root: <code>git clone https://github.com/AffineFoundation/affine</code>, then <code>cd affine &amp;&amp; git switch v2</code>. In a clean Python 3.12 venv, <code>python -m pip install -e './v2[gpu,envs,r2]'</code>. If an old
+torch pin conflicts, use a clean venv: <code>vllm==0.32.0</code> requires torch 2.13. Run each command below at that
+repository root; the editable install makes <code>sn120_v2</code> importable. No secrets are needed for these public
+reads. N is the number of your GPUs.</li>
+<li><code>python -m sn120_v2.replicate compare --mining-json https://affine.io/mining.json --gpus &lt;N&gt;</code> prints what
+differs between your machine and the box. It starts nothing and needs no GPU.</li>
+<li><code>python -m sn120_v2.replicate fetch --mining-json https://affine.io/mining.json --work &lt;directory&gt;</code> gets the
+base files of head M through the signed links of section 1 and checks each file against the head manifest.
+With <code>eval_merged=true</code>, it also downloads and verifies the real fp32 king master, tens of GB, from <code>master</code> /
+<code>master_files</code>. Both sets are staged and renamed into cache only when complete. A later fetch retains correct
+files. The report gives base and master digests, directories, file counts and bytes. <code>--master-from &lt;directory&gt;</code> can supply the master with <code>--from</code>; it is never replaced by an upcast bf16 base. The master is
+optional only when <code>eval_merged=false</code>.</li>
+<li><code>python v2/miner/affine_miner.py check --mining-json https://affine.io/mining.json --hotkey &lt;ss58&gt; --tokenizer &lt;directory&gt;/cache --grade batch.json</code> checks your actual file and its token/reward rules before upload.</li>
+<li><code>python -m sn120_v2.replicate run --mining-json https://affine.io/mining.json --hotkey &lt;ss58&gt; --work &lt;directory&gt; --gpus &lt;N&gt; batch.json</code> checks the file, trains, scores and judges. For merged evaluation it
+verifies the master before training, uses <code>SoloRunner</code> to build the fp32-master + LoRA candidate, scores it
+against null M, then runs the official <code>gpu/kl.py</code> path. A missing or corrupt master fails before training.
+When either KL floor is enabled, the measurement uses up to <code>kl_rollouts</code> scored, non-error rollouts (the
+first scored sample of each task (default <code>kl_rollouts</code> 128 and, with <code>kl_max_tokens=0</code>, the full
+completion)); <code>kl_max_tokens</code> caps measured tokens per rollout. A positive <code>params.min_kl_seq</code> (currently 0)
+applies to mean <code>kl_seq</code>; a positive <code>params.min_kl_tok</code> (currently 0.0014) applies to summed KL divided by
+total measured tokens, <code>kl_tok</code>. When both floors are positive both must pass; equality passes. With both at
+zero no KL measurement runs. The report gives <code>kl_seq</code>, <code>kl_seq_se</code>, <code>kl_tok</code>, <code>kl_k</code>, <code>kl_tokens</code>, both
+floors and pass/fail in <code>kl_gate</code>, cap-hit details in <code>cap_hit</code>, and the one-batch result in <code>win_vs_null</code>.
+Add <code>--first-tasks &lt;N&gt;</code> for a one-GPU smoke test; fewer than <code>min_scored_tasks</code> cannot produce a winner. With
+no round argument it uses the open round, or the last closed round when none is open. There is no separate
+<code>replicate kl</code> subcommand.</li>
+<li><strong>Do not rank batches by a short-run z.</strong> Use the first 300 only to drop clear losers. On public rounds
+r000205-r000219 (54 scored entries), mean delta se was about 0.023 on 300 tasks versus 0.0086 on 2000, while
+estimated true LoRA spread was only about 0.005. A z of 2.4 on 300 tasks implies delta about +0.055; with
+spread tau=0.005, Bayesian shrinkage delta*tau^2/(tau^2+se^2) gives about +0.0025 (factor about 0.045; about
+0.25 on 2000). Among N no-effect screens, expected best z is about 1.5, 2.0, 2.25, 2.4 and 2.5 for N=10, 30,
+50, 74 and 100. In mining.json <code>confirmations.rows</code>, 29 measured crowned candidates with initial z&gt;=1.5 had
+mean z about 1.9 and delta about +0.0205; next-round means were z about +0.23 and delta about +0.0021. These
+estimates move over time. Count every screen, confirm finalists on fresh, screen-disjoint draws. For the draw
+recipe see REPLICATE.md section &quot;7. Reconstruct the official gate draw&quot;
+(<a href="https://github.com/AffineFoundation/affine/blob/v2/v2/REPLICATE.md#7-reconstruct-the-official-gate-draw">https://github.com/AffineFoundation/affine/blob/v2/v2/REPLICATE.md#7-reconstruct-the-official-gate-draw</a>); for
+the estimator and shrinkage calculation see REPLICATE.md section &quot;8. Why a local z overstates the official
+result&quot;
+(<a href="https://github.com/AffineFoundation/affine/blob/v2/v2/REPLICATE.md#8-why-a-local-z-overstates-the-official-result">https://github.com/AffineFoundation/affine/blob/v2/v2/REPLICATE.md#8-why-a-local-z-overstates-the-official-result</a>).</li>
+<li><strong>A confirmation round needs an extra draw step.</strong> <code>replicate</code> rebuilds the exact gate draw only with no
+pending crown (<code>confirmation</code> absent or <code>excluded_training_prompts</code> 0). Otherwise the controller first removes
+the pending crown's mapped training tasks from the sampling masses; replicate does not. Map the public pending
+winner batch through every pool the draw can sample (the base math pool, every reserve pool and archived
+reserve tasks), check the count against <code>confirmation.excluded_training_prompts</code>, remove those ids and call
+<code>irt.draw_from_masses</code>. REPLICATE.md section &quot;7. Reconstruct the official gate draw&quot;
+(<a href="https://github.com/AffineFoundation/affine/blob/v2/v2/REPLICATE.md#7-reconstruct-the-official-gate-draw">https://github.com/AffineFoundation/affine/blob/v2/v2/REPLICATE.md#7-reconstruct-the-official-gate-draw</a>) has
+tested code: on r000221 it reproduces all 2000 gate tasks in order with the same weights; without it, only 54
+of the first 300 and 355 of 2000 tasks overlap (no same-position matches in the first 300). Public
+<code>draw.task_ids</code> also interleaves <code>draw.anchor_ids</code>; filter those ids out of gate comparisons. Confirmations
+resolved in r000225 and later exclude every mapped pool; earlier ones (including r000221, 7 ids, and r000224)
+used the base pool only, and <code>confirmation.excluded_training_prompts</code> shows which. The one-sided anchor veto
+can reject a crown but anchors never enter delta or z; replicate does not apply the veto. On v2, <code>against_box</code>
+does not yet filter anchors, so <code>same_draw</code> is not anchor-aware.</li>
+<li><strong>A screen is not the scoring round.</strong> Live <code>train_seed_scope</code> is <code>round</code>: training uses the first 63 bits of
+sha256(&quot;&lt;round_seed&gt;|train&quot;), so the same batch trains to a different LoRA in another round. Tasks and rollout
+seeds change too. Use weighted paired delta with <code>null_samples_per_task</code> null samples (sample 0 shares the
+LoRA seed), live params and <code>params_hash</code>, and <code>--round</code> for the mining.json head. Keep screens disjoint from
+training prompts. Even confirmed z=2 on 1200 tasks is noisy: official z must exceed <code>z_crown</code> on 2000 tasks
+and then pass next-round confirmation.</li>
+<li><strong>The file check does NOT train and does NOT measure <code>kl_seq</code> or <code>kl_tok</code>; a passing file check is NOT a
+passing KL gate.</strong> Use <code>replicate run</code> above for the trained merged candidate and full live gate. The official
+floors are <code>params.min_kl_seq</code> and <code>params.min_kl_tok</code>, not fixed numbers in the miner tool.</li>
+<li><strong>Training time:</strong> there is no cost cap (<code>max_train_token_steps</code> is 0). Your batch must finish training on a
+single B300 within 100 minutes (counted from the start of the lease) or it fails: the entry is charged, cannot
+win and is not paid (status <code>timed_out</code>). Everything inside those 100 minutes is up to you (data, steps,
+learning rate, batching, optimizer settings), within the stated format limits. A bound's <code>decided</code> flag
+freezes the bound into <code>recipe_id</code>; you may still choose its value within the published range.</li>
+<li>What differs from the box. The report of <code>run</code> names each difference under <code>differences</code>. Your install: the
+list of the packages of the box, with their versions, is not published, so in practice your install has
+another digest than the pinned one, and its versions of torch and vLLM can differ. The number of GPUs, when it
+is not 8. The time limits of a round: they do not apply unless you ask for them. The round has one batch,
+yours: <code>winner</code> in the report says that your LoRA beats null M by the win rule, not that it wins a real round,
+where the eligible LoRA with the highest delta wins. For such a difference the tool changes that one value in
+a local copy of the params. Each training value, each scoring value and each rule of the decision stays that
+of mining.json.</li>
+<li>What a run cannot repeat exactly: the text of a rollout, and so its outcome code, and so <code>delta</code> and <code>z</code>; and
+the trained values of the LoRA, and so <code>lora_hash</code>. These depend on the GPU type, on the package versions and
+on the requests that a server computes together. Expect the same pass rate within the noise of sampling, not
+the same text for the same seed. What a run repeats exactly: a no-pending-crown draw (with the exclusion in
+REPLICATE.md section &quot;7. Reconstruct the official gate draw&quot;
+(<a href="https://github.com/AffineFoundation/affine/blob/v2/v2/REPLICATE.md#7-reconstruct-the-official-gate-draw">https://github.com/AffineFoundation/affine/blob/v2/v2/REPLICATE.md#7-reconstruct-the-official-gate-draw</a>)
+otherwise), each seed, the prompt and request settings, the training rows with their advantages and tokens,
+the grade of a given text, and the decision for given outcome strings.</li>
+<li>What is verified. The box trains and scores its rounds on GPUs with the code that <code>run</code> calls. The tool itself
+has not run on a real GPU yet. Tests run it on a CPU, with a stand-in for the training process, for the vLLM
+servers and for the grader. So it is not known which GPU is large enough, how long a run takes, or how close
+null M on your machine is to null M on the box. With <code>--round-file</code> and the round file of a closed round
+(section 9), the report compares the two, task by task.</li>
+<li>A 100-task local delta has a standard error of about 5.3 percentage points, estimated from the public
+2000-task SE scaled by √(n/100).</li>
+<li>The miner tool can call the same code: <code>python v2/miner/affine_miner.py reproduce --mining-json mining.json --hotkey &lt;ss58&gt; --irt-snapshot irt.json --round-seed &lt;seed&gt; --work &lt;directory&gt; --backend sn120_v2.replicate:backend batch.json</code>. This is the code of the box with the params as they are: the same
+trainer, evaluator, round runner and judging. It runs only on a machine with the pinned install, the pinned
+code and the GPU count of the params, so in practice only on the box. It needs the base files: run <code>fetch</code>
+with the same <code>--work</code> directory first. On any other machine use <code>python -m sn120_v2.replicate run</code>.</li>
+<li><code>python v2/miner/affine_miner.py bounds --mining-json mining.json</code> prints the bounds of section 2.</li>
+</ul>
+<a class="back" href="#top">Back to top ↑</a></section><section id="parameters"><h2>11. Every parameter</h2><p><strong>Historical reference.</strong> This section retains round-era terminology. The <a href="#live">live epoch rules</a> decide evaluation, eligibility, crowns and payout.</p>
+<blockquote>
+<p>Round-era text: <code>z_crown</code>, <code>z_bar</code>, confirmation, anchors and gate draws below no longer decide crowns. The live
+rules are in the section &quot;Live system now&quot; at the end of this file.</p>
+</blockquote>
+<p>Each value is pinned into a round when the round starts. The <code>train_seed_scope</code> formula is in section 2. The
+duplicate and null-update parameters are explained in <code>Duplicate and null batches</code> (section 5), and the
+machine-readable <code>contract.duplicate_policy</code> block repeats their thresholds and public evidence schema.</p>
+<div class="scrollbox" tabindex="0" role="region" aria-label="Reference table"><table>
+<thead>
+<tr>
+<th>parameter</th>
+<th>value</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>netuid</code></td>
+<td>120</td>
+</tr>
+<tr>
+<td><code>env</code></td>
+<td>math</td>
+</tr>
+<tr>
+<td><code>env_pin</code></td>
+<td>none</td>
+</tr>
+<tr>
+<td><code>batch_cap</code></td>
+<td>6</td>
+</tr>
+<tr>
+<td><code>max_loras_per_box</code></td>
+<td>32</td>
+</tr>
+<tr>
+<td><code>n_min_start</code></td>
+<td>1</td>
+</tr>
+<tr>
+<td><code>n_gpus</code></td>
+<td>8</td>
+</tr>
+<tr>
+<td><code>n_tasks</code></td>
+<td>2000</td>
+</tr>
+<tr>
+<td><code>eval_time_budget_s</code></td>
+<td>3600</td>
+</tr>
+<tr>
+<td><code>samples_per_task</code></td>
+<td>1</td>
+</tr>
+<tr>
+<td><code>null_samples_per_task</code></td>
+<td>2</td>
+</tr>
+<tr>
+<td><code>looks</code></td>
+<td>0.25, 0.5, 1</td>
+</tr>
+<tr>
+<td><code>drop_alpha</code></td>
+<td>0.05</td>
+</tr>
+<tr>
+<td><code>max_output_tokens</code></td>
+<td>65536</td>
+</tr>
+<tr>
+<td><code>max_context_tokens</code></td>
+<td>69632</td>
+</tr>
+<tr>
+<td><code>temperature</code></td>
+<td>1</td>
+</tr>
+<tr>
+<td><code>top_p</code></td>
+<td>0.95</td>
+</tr>
+<tr>
+<td><code>top_k</code></td>
+<td>20</td>
+</tr>
+<tr>
+<td><code>dtype</code></td>
+<td>bfloat16</td>
+</tr>
+<tr>
+<td><code>kv_cache_dtype</code></td>
+<td>fp8</td>
+</tr>
+<tr>
+<td><code>max_num_seqs</code></td>
+<td>512</td>
+</tr>
+<tr>
+<td><code>eval_merged</code></td>
+<td>yes</td>
+</tr>
+<tr>
+<td><code>irt_draw_rule</code></td>
+<td>sqrt_fisher</td>
+</tr>
+<tr>
+<td><code>irt_middle_band</code></td>
+<td>0.2, 0.8</td>
+</tr>
+<tr>
+<td><code>irt_explore_frac</code></td>
+<td>0.1</td>
+</tr>
+<tr>
+<td><code>rotation_enabled</code></td>
+<td>yes</td>
+</tr>
+<tr>
+<td><code>rotation_active_size</code></td>
+<td>10000</td>
+</tr>
+<tr>
+<td><code>rotation_rule</code></td>
+<td>info-guard</td>
+</tr>
+<tr>
+<td><code>z_bar</code></td>
+<td>0.5</td>
+</tr>
+<tr>
+<td><code>z_crown</code></td>
+<td>1.5</td>
+</tr>
+<tr>
+<td><code>crown_gate</code></td>
+<td>argmax_symmetric</td>
+</tr>
+<tr>
+<td><code>z_field_bar</code></td>
+<td>0</td>
+</tr>
+<tr>
+<td><code>cap_hit_floor</code></td>
+<td>0.33</td>
+</tr>
+<tr>
+<td><code>cap_hit_margin</code></td>
+<td>0.02</td>
+</tr>
+<tr>
+<td><code>min_scored_tasks</code></td>
+<td>100</td>
+</tr>
+<tr>
+<td><code>min_cover</code></td>
+<td>0.95</td>
+</tr>
+<tr>
+<td><code>calibration_tol</code></td>
+<td>0.003</td>
+</tr>
+<tr>
+<td><code>confirm_next_round</code></td>
+<td>yes</td>
+</tr>
+<tr>
+<td><code>merge_after_confirm</code></td>
+<td>yes</td>
+</tr>
+<tr>
+<td><code>min_kl_seq</code></td>
+<td>0</td>
+</tr>
+<tr>
+<td><code>min_kl_tok</code></td>
+<td>0.0014</td>
+</tr>
+<tr>
+<td><code>kl_rollouts</code></td>
+<td>128</td>
+</tr>
+<tr>
+<td><code>kl_max_tokens</code></td>
+<td>8192</td>
+</tr>
+<tr>
+<td><code>kl_time_limit_s</code></td>
+<td>1200</td>
+</tr>
+<tr>
+<td><code>max_kl_tok</code></td>
+<td>0.25</td>
+</tr>
+<tr>
+<td><code>recite_max_share</code></td>
+<td>0.05</td>
+</tr>
+<tr>
+<td><code>anchor_n</code></td>
+<td>300</td>
+</tr>
+<tr>
+<td><code>anchor_min_p</code></td>
+<td>0.8</td>
+</tr>
+<tr>
+<td><code>anchor_min_rollouts</code></td>
+<td>4</td>
+</tr>
+<tr>
+<td><code>anchor_hi_p</code></td>
+<td>0.95</td>
+</tr>
+<tr>
+<td><code>anchor_hi_share</code></td>
+<td>0.25</td>
+</tr>
+<tr>
+<td><code>anchor_z_veto</code></td>
+<td>1.645</td>
+</tr>
+<tr>
+<td><code>anchor_min_scored</code></td>
+<td>100</td>
+</tr>
+<tr>
+<td><code>train_seed_scope</code></td>
+<td>round</td>
+</tr>
+<tr>
+<td><code>dedup_enabled</code></td>
+<td>yes</td>
+</tr>
+<tr>
+<td><code>dedup_rollout_overlap</code></td>
+<td>0.5</td>
+</tr>
+<tr>
+<td><code>dedup_cos_shared_seed</code></td>
+<td>0.135</td>
+</tr>
+<tr>
+<td><code>dedup_cos_own_seed</code></td>
+<td>0.002</td>
+</tr>
+<tr>
+<td><code>min_signal_rollouts</code></td>
+<td>1</td>
+</tr>
+<tr>
+<td><code>min_step_norm</code></td>
+<td>0</td>
+</tr>
+<tr>
+<td><code>fold_every_k</code></td>
+<td>1</td>
+</tr>
+<tr>
+<td><code>max_batch_bytes</code></td>
+<td>536870912</td>
+</tr>
+<tr>
+<td><code>max_prompts</code></td>
+<td>20000</td>
+</tr>
+<tr>
+<td><code>max_rollouts</code></td>
+<td>20000</td>
+</tr>
+<tr>
+<td><code>min_reasoning_tokens</code></td>
+<td>32</td>
+</tr>
+<tr>
+<td><code>reasoning_token_share</code></td>
+<td>0.5</td>
+</tr>
+<tr>
+<td><code>max_answer_only_frac</code></td>
+<td>0.05</td>
+</tr>
+<tr>
+<td><code>max_answer_repeat_frac</code></td>
+<td>0.1</td>
+</tr>
+<tr>
+<td><code>max_answer_repeat_count</code></td>
+<td>32</td>
+</tr>
+<tr>
+<td><code>reward_tolerance</code></td>
+<td>0</td>
+</tr>
+<tr>
+<td><code>min_pool_prompt_frac</code></td>
+<td>0</td>
+</tr>
+<tr>
+<td><code>max_train_token_steps</code></td>
+<td>0</td>
+</tr>
+<tr>
+<td><code>max_stages</code></td>
+<td>5</td>
+</tr>
+<tr>
+<td><code>train_tokens_per_s_floor</code></td>
+<td>0</td>
+</tr>
+<tr>
+<td><code>round_time_limit_s</code></td>
+<td>15000</td>
+</tr>
+<tr>
+<td><code>train_time_budget_s</code></td>
+<td>6000</td>
+</tr>
+<tr>
+<td><code>promote_reserve_s</code></td>
+<td>600</td>
+</tr>
+<tr>
+<td><code>eval_chunk_tasks</code></td>
+<td>500</td>
+</tr>
+<tr>
+<td><code>lease_timeout_s</code></td>
+<td>16200</td>
+</tr>
+<tr>
+<td><code>max_infra_attempts</code></td>
+<td>3</td>
+</tr>
+<tr>
+<td><code>squat_min_wait_s</code></td>
+<td>10800</td>
+</tr>
+<tr>
+<td><code>squat_age_factor</code></td>
+<td>2</td>
+</tr>
+<tr>
+<td><code>queue_drop_at_turn</code></td>
+<td>yes</td>
+</tr>
+<tr>
+<td><code>apply_retry_s</code></td>
+<td>300</td>
+</tr>
+<tr>
+<td><code>apply_max_attempts</code></td>
+<td>12</td>
+</tr>
+<tr>
+<td><code>kings_window</code></td>
+<td>10</td>
+</tr>
+<tr>
+<td><code>null_prune_from_round</code></td>
+<td>r000098</td>
+</tr>
+<tr>
+<td><code>burn_uid</code></td>
+<td>0</td>
+</tr>
+<tr>
+<td><code>weights_cadence_s</code></td>
+<td>3600</td>
+</tr>
+<tr>
+<td><code>weights_rate_limit_blocks</code></td>
+<td>100</td>
+</tr>
+<tr>
+<td><code>budget_usd_per_hour</code></td>
+<td>200</td>
+</tr>
+</tbody>
+</table></div>
+<a class="back" href="#top">Back to top ↑</a></section><section id="changes"><h2>Rule changelog (history; the live rules are in &quot;Live system now&quot;)</h2><p><strong>Historical reference.</strong> This section retains round-era terminology. The <a href="#live">live epoch rules</a> decide evaluation, eligibility, crowns and payout.</p>
+<p>Date (UTC) / field / old → new. Dates identify shipped commits; the parameter table is the current contract.</p>
+<ul>
+<li>
+<p>2026-11-24 / <code>min_kl_seq</code> + <code>min_kl_tok</code> / <code>min_kl_seq=10</code> → <code>min_kl_seq=0</code>, <code>min_kl_tok=0.0014</code> nats per
+token.</p>
+</li>
+<li>
+<p>2026-11-24 / <code>z_bar</code> + paired next-round confirmation / no z bar → crown and paid confirmation both require
+strict <code>z &gt; 1</code>.</p>
+</li>
+<li>
+<p>2026-11-24 / squat trim / queue-rate-stretched wait → flat 6h cap (<code>squat_min_wait_s=10800</code>,
+<code>squat_age_factor=2</code>), retaining the zero-turn guard.</p>
+</li>
+<li>
+<p>2026-11-24 / confirming-round king + old-parent samples / inherited <code>1</code> → matched <code>2</code> per task
+(<code>null_samples_per_task=2</code>).</p>
+</li>
+<li>
+<p>2026-11-25 / <code>service</code> / phase alone → phase plus coarse public service state, reason and next-open estimate.</p>
+</li>
+<li>
+<p>2026-11-25 / local-delta measurement guidance / undocumented → a 100-task local delta has an SE of about 5.3
+percentage points.</p>
+</li>
+<li>
+<p>2026-11-25 / per-round seating / the one-entry-per-round rule is hotkey-only; there is no coldkey seat limit.</p>
+</li>
+<li>
+<p>2026-11-25 / <code>z_bar</code> / <code>z_bar=1</code> → <code>z_bar=0.5</code>: crown needs strict <code>z &gt; 0.5</code>, pending the paired next-round
+confirmation (fresh paired <code>z &gt; 0.5</code>) before any payout.</p>
+</li>
+<li>
+<p>2026-11-25 / miner pool guidance / local <code>math_pool_v2_1.jsonl</code> presented as the pool → sample from the live
+official-active pool (<code>public/pool/summary.json</code> → <code>public/pool/active/&lt;sha&gt;.json</code>); reference generator
+defaults to it; <code>check</code> warns when most prompts are outside it.</p>
+</li>
+<li>
+<p>2026-11-25 / winner stats / canonical-only → byte-identical root <code>winner-stats.json</code> alias and optional
+per-crown fields derived only from crowned winners' public batches.</p>
+</li>
+<li>
+<p>2026-11-25 / miner walkthrough / scattered stale guidance → live-pool, reserve, checking, upload, confirmation
+and payout walkthrough in llms.txt and the miner quickstarts.</p>
+</li>
+<li>
+<p>2026-11-25 / miner-visible v4 edges / <code>check --grade</code> now uses the full verified live catalog including
+<code>gen:</code>; public params visibly show <code>max_stages</code> and the <code>sft_weight</code> default without changing hashes; older
+checkers name the upgrade command and <code>from_public_dict</code> tolerates future bounds; mining.json publication lag
+is shortened on the producer and at the end of site pull.</p>
+</li>
+<li>
+<p>2026-11-27 / <code>rotation_rule</code> / <code>info</code> → <code>info-guard</code> (<code>affine-pool-rotation-v3</code>): a candidate enters the
+active pool only with a recorded pool-quality guard PASS in the sealed public guard ledger; earlier rounds
+replay under their own rule versions.</p>
+</li>
+<li>
+<p>2026-12-04 / trainer options / none → optional <code>length_penalty</code>, <code>target_len</code>, <code>warmup_steps</code>, <code>lr_decay</code>,
+<code>min_lr_ratio</code> and <code>pack</code> in top-level or v4 stage <code>train</code>, each usable only while its MinerBound is
+published; at their defaults training is unchanged, and the validator-owned <code>pack_max_tokens</code> budget is not
+miner-settable.</p>
+</li>
+<li>
+<p>2026-12-05 / squat trim + back seats / a seat moved back stayed at the back after a valid file arrived, and
+one not-valid check could move it → at each round open a seat at the back with a valid file returns to its
+normal place by registration block; squat-trim moves an aged seat back only when its file is missing or stays
+not valid, never for a not-valid check of a file once judged valid under the same params.</p>
+</li>
+<li>
+<p>2026-11-25 / <code>affine-batch-v4</code> / flat GRPO batches only → 1–<code>max_stages</code> ordered GRPO/SFT stages, official SFT
+verification and summed per-stage training cost.</p>
+</li>
+<li>
+<p>2026-11-27 / <code>z_crown</code> / crown and confirmation shared <code>z_bar</code> (strict <code>z &gt; 0.5</code>) → the crown uses <code>z_crown</code>
+(strict <code>z &gt; 1.5</code> in the approved params); confirmation keeps <code>z_bar</code> (fresh paired <code>z &gt; 0.5</code> and recorded
+crown-round <code>z &gt; 0.5</code>); <code>confirm_next_round</code> stays on; existing params hashes are unchanged.</p>
+</li>
+<li>
+<p>2026-11-27 / Generator task check / unpublished → every scored Generator task gets deterministic checks and
+every task passing the 2-6/8 king rule gets an LLM judge; any task judged broken sets that miner's Generator
+score for the epoch to 0 and keeps all its tasks out of the pool; only the verdict category is published
+(<code>contract.generator_task_check</code>); params and params hashes are unchanged.</p>
+</li>
+<li>
+<p>2026-11-27 / <code>recite_max_share</code> + <code>max_kl_tok</code> / no recitation check, no KL ceiling → Anti-recitation: a batch
+whose training targets reproduce pool task text or reference answers (more than recite_max_share of target
+10-grams found in active-pool task text, excluding the row's own prompt) cannot crown, and a pending crown
+whose batch fails this at confirmation fails confirmation unpaid. Behaviour KL ceiling: an entry whose
+measured KL vs head exceeds max_kl_tok nats/token cannot crown; a pending crown above it fails confirmation
+unpaid. Both are 0 (off) by default, so existing params hashes are unchanged. Head reverts: the operator can
+make an earlier folded head the head again. <code>head_version_id</code> is then that head's own id; <code>reverts</code> in the
+head chain names each revert with its <code>reason</code> and the reverted-away heads. Paid kings are unchanged.</p>
+</li>
+<li>
+<p>2026-11-27 / <code>anchor_n</code> easy-task anchors / none → with <code>anchor_n &gt; 0</code> each round also scores a public, seeded
+sample of retired tasks the head solved (<code>anchor_*</code> params); an otherwise-eligible entry whose one-sided
+anchor z is below <code>-anchor_z_veto</code> cannot take the crown; anchors never count toward delta; <code>anchor_n=0</code> (the
+default) leaves rounds and params hashes unchanged.</p>
+</li>
+<li>
+<p>2026-11-28 / <code>merge_after_confirm</code> / A crown (z &gt; z_crown) is not merged into the head until its LoRA passes a
+fresh paired re-test in the next round (z &gt; z_bar). Until then miners train on and are judged against the
+unchanged head. A crown that fails confirmation is discarded and never touches the head; a legacy unconfirmed
+fold that fails is reverted. Only confirmed crowns are merged and paid.</p>
+</li>
+<li>
+<p>2026-12-07: Queue drop at turn. Seats run in registration order; when a seat's turn comes and its batch file
+is missing or not valid, the seat is dropped and the next seat runs. At the switch, every waiting seat without
+a valid file was removed once. Seats are no longer moved to the back.</p>
+</li>
+<li>
+<p><code>eval_time_budget_s</code>: the longest time that the box waits for one answer of a model in scoring. It is not the
+time of the scoring: the times of a round are in section 3.</p>
+</li>
+<li>
+<p><code>burn_uid</code>: the UID of the owner. It has no seat (section 4) and gets no weight: nothing is burned (section
+7).</p>
+</li>
 </ul>
 <a class="back" href="#top">Back to top ↑</a></section><section id="inference"><h2>Use the model (inference API)</h2><p>Affine-I-9B (the current king) is served publicly, free during the beta, OpenAI- and Anthropic-compatible.</p>
 <ul>

@@ -23,6 +23,9 @@ sections = {
     '5. Your file': ('Batch format', 'batch'),
     '8. The IRT snapshot': ('IRT snapshot', 'irt'),
     '9. Objects and how to verify them': ('Verify objects', 'objects'),
+    '10. Train and score your batch at home': ('Local testing', 'local'),
+    '11. Every parameter': ('Parameters', 'parameters'),
+    'Rule changelog': ('Rule changes', 'changes'),
     'Use the model': ('Use the model', 'inference'),
 }
 by_name = {}
@@ -31,17 +34,13 @@ historical_headings = ('10. Train and score your batch at home', '11. Every para
 for part in parts[1:]:
     title = part.split('\n', 1)[0]
     matches = [name for name in sections if title.startswith(name)]
-    if not matches:
-        # Unrendered historical references are asserted below, not page sections.
-        assert title.startswith(historical_headings)
-        continue
     assert len(matches) == 1, f'Unexpected guide heading: {title}'
     by_name[matches[0]] = part
 preamble = parts[0]
 assert set(by_name) == set(sections), f'Unexpected guide sections: {set(by_name) ^ set(sections)}'
 assert 'Live system now: how you are evaluated (epochs' in by_name['Live system now']
 parts = [by_name[name] for name in sections]
-# The three round-era references stay in llms.txt but not the generated live guide.
+# The round-era reference sections remain available below the live rules.
 assert all(any(title.startswith(historical) for title in headings) for historical in historical_headings)
 parts.append('Contract notes\n' + preamble[preamble.index('Generated '):])
 names, keys = zip(*(sections[name] for name in sections))
@@ -76,7 +75,7 @@ for part, key, name in zip(parts, keys, names):
         body = ('Check the [live evaluation rules](#live) and [fee](#fees) before uploading.\n\n'
                 + '\n\n'.join(f'{i}. {items[i].strip()}' for i in range(1, 7))
                 + '\n\n' + heading + rest)
-    if key in {'start', 'fees', 'batch', 'irt', 'objects'}:
+    if key in {'start', 'fees', 'batch', 'irt', 'objects', 'local', 'parameters', 'changes'}:
         body = ('**Historical reference.** This section retains round-era terminology. '
                 'The [live epoch rules](#live) decide evaluation, eligibility, crowns and payout.\n\n' + body)
     text = md.render(body).replace(
