@@ -20,532 +20,102 @@
 <p class="lead">Give your agent this URL and ask it how to get started.</p>
 <div class="actions"><a id="agent-guide" class="report-link" href="https://affine.io/llms.txt?raw=1">https://affine.io/llms.txt?raw=1</a><button class="btn" data-copy="agent-guide" aria-live="polite">Copy URL</button><a class="btn light" href="#start">Quickstart</a></div>
 </section>
-<aside aria-label="Developer sections"><div class="label">Contents</div><a href="#live">Live rules</a><a href="#start">Quickstart</a><a href="#network">Network and head</a><a href="#training">Training recipe</a><a href="#fees">Fees and file verdicts</a><a href="#batch">Batch format</a><a href="#irt">IRT snapshot</a><a href="#objects">Verify objects</a><a href="#local">Local testing</a><a href="#parameters">Parameters</a><a href="#changes">Rule changes</a><a href="#inference">Use the model</a><a href="#payout">Payout</a><a href="#notes">Contract notes</a></aside>
+<aside aria-label="Developer sections"><div class="label">Contents</div><a href="#start">Quickstart</a><a href="#register">Register</a><a href="#training">Train and upload</a><a href="#fees">Pay</a><a href="#live">Live rules</a><a href="#epochs">Epochs</a><a href="#payout">Payout</a><a href="#results">Live results</a><a href="#local">Local testing</a><a href="#source">Source</a><a href="#inference">Use the model</a></aside>
 <div class="reader">
-<select aria-label="Jump to section"><option value="" disabled>Jump to section</option><option value="live">Live rules</option><option value="start">Quickstart</option><option value="network">Network and head</option><option value="training">Training recipe</option><option value="fees">Fees and file verdicts</option><option value="batch">Batch format</option><option value="irt">IRT snapshot</option><option value="objects">Verify objects</option><option value="local">Local testing</option><option value="parameters">Parameters</option><option value="changes">Rule changes</option><option value="inference">Use the model</option><option value="payout">Payout</option><option value="notes">Contract notes</option></select>
+<select aria-label="Jump to section"><option value="" disabled>Jump to section</option><option value="start">Quickstart</option><option value="register">Register</option><option value="training">Train and upload</option><option value="fees">Pay</option><option value="live">Live rules</option><option value="epochs">Epochs</option><option value="payout">Payout</option><option value="results">Live results</option><option value="local">Local testing</option><option value="source">Source</option><option value="inference">Use the model</option></select>
 <p class="notice">Before submitting, check the <a href="https://affine.io/llms.txt?raw=1">latest contract ↗</a> for changes since this snapshot.</p>
-<section id="live"><h2>Live evaluation rules</h2><p class="epoch-status" data-epoch-status role="status" hidden></p><p>This section is the live rule set and it wins over anything above it. The round-era sections on the round, judging,
-payout, crown gates, confirmation and duplicate checks were removed from this file because the live code no longer
-does that; where any remaining text above still mentions rounds, z gates, confirmation or SEQ early stops, ignore it.
-All times are UTC. Everything below was checked against the live source.</p>
-<p><strong>Source, exactly as it runs in production:</strong> branch <code>live/code-epoch-20261214</code>, commit
-<a href="https://github.com/AffineFoundation/affine/commit/8b512a35da85163fa48c34693b2aa833adb104a2">8b512a35</a> (<code>LIVE.md</code> there says what each file is).
-Scoring: <a href="https://github.com/AffineFoundation/affine/blob/8b512a35da85163fa48c34693b2aa833adb104a2/v2/ops/epoch/sn120_epoch/score.py"><code>v2/ops/epoch/sn120_epoch/score.py</code></a>. Close and carryover:
-<a href="https://github.com/AffineFoundation/affine/blob/8b512a35da85163fa48c34693b2aa833adb104a2/v2/ops/epoch/sn120_epoch/close_epoch.py"><code>close_epoch.py</code></a>. Cohort: <a href="https://github.com/AffineFoundation/affine/blob/8b512a35da85163fa48c34693b2aa833adb104a2/v2/ops/epoch/sn120_epoch/cohort.py"><code>cohort.py</code></a>.
-Draw and seed: <a href="https://github.com/AffineFoundation/affine/blob/8b512a35da85163fa48c34693b2aa833adb104a2/v2/ops/epoch/sn120_epoch/open_epoch.py"><code>open_epoch.py</code></a>. Eligibility:
-<a href="https://github.com/AffineFoundation/affine/blob/8b512a35da85163fa48c34693b2aa833adb104a2/v2/ops/epoch/av/eligibility.py"><code>v2/ops/epoch/av/eligibility.py</code></a> and <a href="https://github.com/AffineFoundation/affine/blob/8b512a35da85163fa48c34693b2aa833adb104a2/v2/ops/av/decontam.py"><code>v2/ops/av/decontam.py</code></a>.
-Tests: <a href="https://github.com/AffineFoundation/affine/blob/8b512a35da85163fa48c34693b2aa833adb104a2/v2/ops/epoch/tests"><code>v2/ops/epoch/tests</code></a> (run <code>cd v2/ops/epoch &amp;&amp; pytest -q tests</code>).
-Payout: <a href="https://github.com/AffineFoundation/affine/blob/8b512a35da85163fa48c34693b2aa833adb104a2/live-ops/affine-checkout/v2/sn120_v2/payout.py"><code>payout.py</code></a> and <a href="https://github.com/AffineFoundation/affine/blob/8b512a35da85163fa48c34693b2aa833adb104a2/live-ops/affine-checkout/v2/sn120_v2/weights_writer.py"><code>weights_writer.py</code></a>. Live epoch state is in <code>https://affine.io/public/evals.json</code>
-under <code>epoch</code>, and the rules the code prints are under <code>rules.epoch</code>.</p>
-<h3>0. How an epoch runs: automatic, no schedule</h3>
-<ul>
-<li>There is <strong>no epoch schedule and no manual step</strong>. A poll runs every minute.</li>
-<li><strong>Open:</strong> the next epoch opens automatically as soon as at least one paid, eligible batch is queued (section 1). Until
-then it waits with no start time. Live state: <code>https://affine.io/public/epoch-status.json</code> (<code>state</code> = <code>waiting</code>:
-&quot;Epoch N open for submissions, starts at the first paid batch&quot;; <code>running</code>: X of Y evaluations finished; <code>closing</code>:
-every evaluation is finished and the epoch is closing and crowning). The same line is shown at the top of <a href="https://affine.io">https://affine.io</a>.</li>
-<li><strong>Close:</strong> the epoch closes automatically the moment every evaluation in its cohort has finished (or was cut, below),
-and the crown is decided right then (section 6). The winner becomes the new head, and the next epoch opens on it as
-soon as a paid, eligible batch is queued.</li>
-<li><strong>Time limit:</strong> a batch that runs past <strong>200 minutes</strong> (<code>seat_minutes</code>) or makes <strong>no progress for 30 minutes</strong> is cut:
-it is marked failed and ineligible, its GPU is released, and the epoch does not wait for it.</li>
-<li><strong>Every batch needs its own eval fee for each epoch</strong> (30 gamma, section 1). A fee that was used in one epoch does not
-pay for the next one.</li>
-</ul>
-<h3>1. The cohort: who is in an epoch</h3>
-<p>When an epoch opens, the validator takes a snapshot of the queue. A batch gets in if all of these hold:
-its file verdict is <code>valid</code> and it is not held; the hotkey is not disqualified; it has an unused eval-fee credit for that
-hotkey and batch; and the fee is paid (exempt credits need no payment). There is <strong>no participant cap</strong>. Batches that
-arrive or are paid after the snapshot are not in that epoch.</p>
-<p><strong>Which batches run in an epoch.</strong> When an epoch starts, every batch that is paid and has not been evaluated yet is run. A batch is paid when 30 gamma of your coldkey's prepaid credit covers it, whenever you sent that gamma; each 30 gamma pays for exactly one evaluation. Batches that are unpaid, or that have already been evaluated, never run. A batch uploaded after an epoch starts waits for the next epoch. To run a new batch, upload it and make sure your coldkey has 30 gamma of credit for it. Registered hotkeys don't need to register again.</p>
-<p><strong>Eval fee, per batch and per epoch:</strong></p>
-<ul>
-<li>Every batch needs its own eval fee of <strong>30 gamma</strong> (SN51; <code>queue.eval_fee.gamma_per_batch</code> in mining.json) for each
-epoch it is evaluated in. How to pay and how to check your credit: section 4, &quot;Eval fee (prepaid SN51 gamma)&quot;.</li>
-<li>A fee is tied to the exact hotkey and batch (batch sha256). Replacing your batch is a new upload: it needs a new fee
-and goes to the back of the queue (its <code>confirm_ts</code>, below, is the new upload time or later).</li>
-<li>A batch that was already evaluated in an earlier epoch needs a new fee to compete again.</li>
-</ul>
-<p>The cohort has two parts:</p>
-<ul>
-<li><strong>Carried entries</strong>: batches the previous epoch carried (an infrastructure failure the first time, or an interrupted
-run). They keep their original place in time. If the hotkey has since committed a newer valid batch, a carried entry
-switches to that newest batch once (<code>swapped_from</code> in the cohort), keeping its place.</li>
-<li><strong>New entries</strong>: everything else that passes the checks above.</li>
-</ul>
-<p>Order: everyone is sorted by <code>confirm_ts</code> = the later of the upload time (first check of that file) and the payment time
-(the block of the coldkey top-up that covered this fee, first in, first out); exempt entries use the upload time. Ties
-go to the lower UID. The resulting position is the <code>queue_pos</code>. Example: you upload at 10:00 and your top-up lands at
-10:20, so your <code>confirm_ts</code> is 10:20; someone who uploaded at 10:10 and had already paid is ahead of you.</p>
-<h3>2. Tasks: one 4,000-task draw per epoch</h3>
-<ul>
-<li>At open the validator fixes the head, one draw of <strong>4,000 tasks</strong> shared by every batch, and each batch's credited
-rollouts. The draw comes from the head's IRT snapshot (<code>sn120_v2.irt.draw_from_snapshot</code>); each task has a draw
-weight (an importance weight, the inverse of how likely the task was to be picked, kept within 4x).</li>
-<li>The draw seed is committed at open (<code>seed_commit</code> = sha256 of the seed, in <code>evals.json</code>). It stays private while the
-epoch runs. <strong>Epochs after the first</strong> use their own fresh seed (never the head's round_seed or an earlier epoch's seed)
-and <strong>reveal it at close</strong>, so anyone can rebuild the draw and check the commitment.</li>
-<li><strong>Epoch 1's seed is never revealed.</strong> Epoch 1 reuses the head's own draw (the head's round_seed), so it stays private.</li>
-<li>Every batch runs all 4,000 tasks. There is <strong>no early stop</strong> and no sequential look.</li>
-</ul>
-<h3>3. Sampling</h3>
-<ul>
-<li>Your LoRA: <strong>K=1</strong>, one rollout per task (<code>samples_per_task = 1</code>).</li>
-<li>The king: a fixed <strong>king bank of K=8</strong> rollouts per task on the same 4,000-task draw (epoch 1: bank <code>51f86a13-s4000-k8</code>).
-The bank is published after the next crown, never while its head is live.</li>
-</ul>
-<h3>4. The score</h3>
-<p>For each task i, x_i = the share of your rollouts on task i that pass. Only <code>P</code> counts as a pass: hitting the output
-token cap (<code>C</code>) and errors or no gradable answer (<code>E</code>) count as fail. With draw weights w_i:</p>
-<pre tabindex="0"><code>score = sum_i w_i * x_i / sum_i w_i
-</code></pre>
-<p>A batch has a score only if every one of the 4,000 tasks has an outcome. The king's score is the same formula with x_i =
-the share of the K=8 bank rollouts that pass. The close also records your paired difference with the king
-(<code>delta</code>, <code>se</code>, <code>z</code>) for information only: it does not decide anything.</p>
-<p>Example: three tasks with weights 1, 2, 1 and outcomes P, F, P give score (1 + 0 + 1) / 4 = 0.5.</p>
-<h3>5. Eligibility: checks before a batch can win</h3>
-<p>At close, every complete batch is screened by <code>eligibility.py</code> (exit 0 eligible, 1 ineligible, anything else = the check
-could not decide):</p>
-<ol>
-<li><strong>Pin</strong>: the batch file still hashes to the batch frozen in the cohort at open. A mismatch is an error, never a verdict.</li>
-<li><strong>Disqualification</strong>: the seat (or its base batch) is not on the owner's disqualified list.</li>
-<li><strong>Duplicates</strong>: a batch that is <strong>byte-identical to an earlier-queued cohort batch apart from the hotkey</strong> is ineligible.
-Only the earliest-queued copy competes. Near-duplicates are not merged: one changed byte makes it a different batch.</li>
-<li><strong>Copies and contamination</strong> (<code>decontam.py</code>, against the epoch head's king bank):
-<ul>
-<li><strong>copying king completions</strong>: 3 or more outputs in your batch match a published king completion (normalized
-whitespace, first 2,000 characters of completions longer than 200 characters);</li>
-<li><strong>eval-task contamination</strong>: your batch's prompts match eval tasks (exact match, a task prompt of 60+ characters
-contained in yours, or 5-word-shingle Jaccard &gt;= 0.7), at least 10 eval tasks are matched, and the matches are
-concentrated at the start of the draw (binomial z &gt;= 5 for the first 256 or first 1,024 positions). Overlap spread
-evenly over the draw is normal (the training pool and the eval tasks share a source) and is not flagged.</li>
-<li>A batch with no rows the scanner can read is ineligible (fail closed).</li>
-</ul>
-</li>
+<section id="start"><h2>The flow in seven steps</h2><ol>
+<li>Register a hotkey on SN120 and activate its upload link (one time).</li>
+<li>Train and upload your batch.</li>
+<li>Pay 30 gamma from the coldkey that owns the hotkey. Each 30 gamma pays for one evaluation.</li>
+<li>At the next epoch's start, your batch runs if it is paid, not yet evaluated and uploaded before the start.</li>
+<li>The epoch closes by itself when every evaluation is finished; the highest eligible score is crowned.</li>
+<li>Winners are paid: the 10 most recent distinct winning UIDs get 1/N each while registered.</li>
+<li>Watch live status and every result on the public feed.</li>
 </ol>
-<p><strong>Unresolved checks:</strong> if any check cannot reach a verdict (missing file or bank, pin mismatch, error), the close stops and
-the epoch stays open until it can. It never crowns an unchecked batch. Only aggregate counts are logged, never batch text.</p>
-<h3>6. Crown: one per completed epoch</h3>
-<ul>
-<li>The epoch closes only when every cohort entry has finished or failed for good.</li>
-<li>Then the <strong>highest final score among complete, eligible batches wins</strong>, even if it is below the king's score. There is
-no bar, no margin over the king, no z threshold and no threshold decay.</li>
-<li><strong>Ties</strong> (exact equal score) go to the earliest <code>queue_pos</code>.</li>
-<li>If no batch is complete and eligible, there is no crown and the king stays.</li>
-<li>The close writes the crown plan; the winner's LoRA then becomes the new head right away. The next epoch opens on the new
-head automatically, at the first paid, eligible batch (section 0).</li>
+<a class="back" href="#top">Back to top ↑</a></section><section id="register"><h2>1. Register a hotkey</h2><ul>
+<li>Register a hotkey on Bittensor Finney, <strong>netuid 120</strong>. It must be an <strong>Ed25519</strong> key.</li>
+<li>Activate its sealed upload link once (it costs one chain commitment fee and shows after about 3 minutes):</li>
 </ul>
-<h3>7. Failures and carryover</h3>
-<ul>
-<li><strong>Done</strong> or <strong>invalid</strong>: your credit is used. Invalid batches are removed.</li>
-<li><strong>Infrastructure failure, first time</strong>: the batch is carried into the next epoch at no extra charge.</li>
-<li><strong>Infrastructure failure, second time</strong>: it ends without a crown and your credit is released back to you.</li>
-<li><strong>Interrupted</strong> runs (stopped by the operator, not your fault) are carried to the next epoch.</li>
-<li><strong>Cut for time</strong>: a batch past 200 minutes or with no progress for 30 minutes is marked failed and ineligible; it is
-not waited for and cannot win that epoch (section 0).</li>
-</ul>
-<a class="back" href="#top">Back to top ↑</a></section><section id="payout"><h2>Payout</h2><ul>
-<li>Weights go to the last <strong>10 distinct winning UIDs</strong>, newest first (<code>kings_window = 10</code>). A new crown puts its UID at the
-front and pushes the oldest out; a UID that wins again moves to the front and does not take two places.</li>
-<li>A king is paid only while the hotkey that earned the win is still registered on that UID.</li>
-<li>The paid kings split all the weight equally: <strong>0.1 each when all 10 are still registered</strong>, otherwise 1/N for the N
-that are. Nothing is burned; if no king is registered the writer keeps the last weights on chain.</li>
-<li>The current window comes from an owner roster set on 2026-12-13 (UIDs 724 and 747 are paid as kings by owner decision);
-newer crowns enter on top of it. The live split is in <code>evals.json</code> under <code>weights</code>.</li>
-<li>The hourly writer (:05 UTC) sets weights directly (commit-reveal is off since 2026-12-13 19:25 UTC, block 9715469).</li>
-</ul>
-<h3>9. Epoch 1</h3>
-<p>Opened 2026-12-14 17:40 UTC on head <code>51f86a13</code> (king UID 223). 28 batches: 17 carried from runs interrupted by the
-15:21 UTC freeze (re-run at no charge) and 11 newly paid. Task set: the 4,000-task draw the head's K=8 bank was built on;
-seed commitment in <code>evals.json</code>. Its seed will never be revealed. Closed 2026-12-14 22:15 UTC; the crown went to UID 424 (head <code>9c625df8</code>).</p>
-<p><strong>Which batches run in an epoch.</strong> When an epoch starts, every batch that is paid and has not been evaluated yet is run. A batch is paid when 30 gamma of your coldkey's prepaid credit covers it, whenever you sent that gamma; each 30 gamma pays for exactly one evaluation. Batches that are unpaid, or that have already been evaluated, never run. A batch uploaded after an epoch starts waits for the next epoch. To run a new batch, upload it and make sure your coldkey has 30 gamma of credit for it. Registered hotkeys don't need to register again.</p>
-<h3>10. Staging, not live</h3>
-<p><strong>Concurrent epoch execution</strong> (the king generating the next head's K=8 reference samples at the same time as miner
-training and evaluation) is being built and tested in staging. It is <strong>not live</strong>. Today an epoch scores against a king
-bank that already exists for its draw.</p>
-<p><strong>Your batch stays private.</strong> Submitted batch files are never published. Every eval result and every rollout is public.</p>
-<h3>SWE tasks (<code>swe_patch_v1</code>): in the reserve, not yet in the active pool</h3>
-<ul>
-<li>
-<p>263 real-repository bug-fix tasks (env <code>swe_patch_v1</code>, ids <code>swe:&lt;n&gt;</code>) are in the public reserve as shard
-<code>0417-primeintellect-scale-swe-verified-swe-rebench-v2-c.jsonl</code> (source: PrimeIntellect Scale-SWE-Verified + SWE-rebench-V2,
-per-row licenses). They do not enter the active pool, a draw or a king bank until each has a recorded guard pass; that change will be
-announced in #120 before it happens. Until then nothing about judging, payout or the training recipe changes.</p>
-</li>
-<li>
-<p>Every task was gated before ingest: in a fresh sealed sandbox (no network) at the repository's base commit, the reference fix makes the
-tests pass and an empty fix makes them fail. 851 tasks passed the gate; the 263 whose prompt fits the current context budget are
-ingested now. The rest wait for a later, announced recipe change.</p>
-</li>
-<li>
-<p>Prompt: the system message is exactly: &quot;Fix the GitHub issue. You are given the issue and the full current text of the source
-files to change. Reason step by step in plain text. Then give your fix as one or more edit blocks and nothing after them. Each
-edit block is exactly:&quot; followed by the block format below and &quot;The SEARCH text must match the file exactly once. To create a
-new file, use an empty SEARCH section.&quot; The user message is the task <code>problem</code>: the issue in <code>&lt;issue&gt;...&lt;/issue&gt;</code>, then the full
-current text of each file to change in <code>&lt;file path=&quot;...&quot;&gt;...&lt;/file&gt;</code> blocks. <code>task.batch_prompt()</code> maps the prompt back to
-the task, as for math.</p>
-</li>
-<li>
-<p>Answer: reasoning, then one or more edit blocks and nothing after them. Thinking before the last <code>&lt;/think&gt;</code> is never graded.</p>
-<pre><code>&lt;&lt;&lt;&lt;&lt;&lt;&lt; SEARCH path/to/file.py
-&lt;exact existing lines, copied verbatim&gt;
-=======
-&lt;replacement lines&gt;
-&gt;&gt;&gt;&gt;&gt;&gt;&gt; REPLACE
+<pre tabindex="0"><code>pip install -e &quot;v2[links,chain]&quot;
+python -m sn120_v2.links activate --wallet &lt;wallet name&gt; --hotkey &lt;hotkey name&gt; --execute
 </code></pre>
-<p>The SEARCH text must match the file exactly once; an empty SEARCH creates a new file.</p>
-</li>
-<li>
-<p>Grading: the grader turns the blocks into a unified diff against the files in the prompt (no model line numbers are trusted),
-applies it in a fresh sealed sandbox at the base commit and runs the task's tests. Reward 1 if every FAIL_TO_PASS and PASS_TO_PASS test
-passes, else 0. No edit blocks, an edit that does not apply, or failing tests grade 0; a cap-hit grades as a cap-hit, as for math.
-The task <code>answer</code> field is a content hash; reference fixes and test lists are not part of the task text.</p>
-</li>
-<li>
-<p>The sandbox credential stays on the validator. Eval nodes reach a validator-side grading relay over a private tunnel; no key is on a
-node.</p>
-</li>
-</ul>
-<h3>Instruction-following tasks (<code>if_verify_v1</code>): in the reserve, not yet in the active pool</h3>
+<p>Run it without <code>--execute</code> first to see what it writes. An activation made earlier stays valid.</p>
 <ul>
-<li>266 verifiable instruction-following tasks (env <code>if_verify_v1</code>, ids <code>ifv:&lt;n&gt;</code>) are in the public reserve as shard
-<code>0418-sn120-if-verify-v1-aff138-seed138-fresh-decontamin.jsonl</code> (freshly generated, CC0-1.0; no 6-gram or 8-gram overlap
-with IFEval or IFBench). They do not enter the active pool, a draw or a king bank until each has a recorded guard pass; that change
-will be announced in #120 before it happens. Until then nothing about judging, payout or the training recipe changes.</li>
-<li>Every task was checked before ingest: a constructed reply satisfies all of its instructions, and the current king passes it
-sometimes but not always (tasks it always or never passed were left out).</li>
-<li>Prompt: the system message is exactly: &quot;Follow every instruction in the user's request exactly. Reason step by step in plain
-text first if you like; your final response after the reasoning is checked automatically against each instruction, so it must
-satisfy all of them.&quot; The user message is the task <code>problem</code>: a writing request followed by 2-4 instructions (length, format,
-keywords, case, punctuation, start/end and similar). In a batch file the prompt is the system text, a blank line, then the problem;
-<code>task.batch_prompt()</code> maps the prompt back to the task, as for math.</li>
-<li>Grading is deterministic code, no model judge. The graded reply is the text after the last <code>&lt;/think&gt;</code> (an unclosed
-<code>&lt;think&gt;</code> grades 0; control tokens are removed; outer whitespace is ignored). Reward 1 if every instruction's check passes,
-else 0. An empty reply or one over 40,000 characters grades 0; a cap-hit grades as a cap-hit, as for math. The task <code>answer</code>
-field is the machine-readable list of checks the verifier runs.</li>
+<li>Your link file appears at <code>https://affine.io/ff/links/&lt;hotkey&gt;.json</code> within about 5 minutes. It is public, but only
+your hotkey's secret key opens it. Links are reissued every minute and each one works for 24 hours.</li>
+<li>A registered hotkey keeps its link after its batch is evaluated. To run another batch later, upload a new file and pay
+again; you never need to register again.</li>
 </ul>
-<h3>Public files</h3>
+<p>Install the code from a clone: <code>git clone https://github.com/AffineFoundation/affine &amp;&amp; cd affine &amp;&amp; git switch v2</code>, then
+<code>pip install -e &quot;v2[miner,envs]&quot;</code> (Python 3.12).</p>
+<a class="back" href="#top">Back to top ↑</a></section><section id="training"><h2>2. Train and upload your batch</h2><h3>Get the tasks</h3>
+<p>Every read of <code>https://affine.io</code> files needs your own <code>User-Agent</code> header (Python's default <code>urllib</code> name can get
+HTTP 403). This command fetches and checks the live task pool and writes ready-to-use prompts:</p>
+<pre tabindex="0"><code>python v2/miner/live_pool.py --out tasks.jsonl
+</code></pre>
+<p>Use the live pool, not the bundled <code>math_pool_v2_1.jsonl</code> list (that file only supplies task bodies). The reference
+generator <code>miner/kit/generate.py</code> uses the live pool by default.</p>
+<h3>Make rollouts</h3>
 <ul>
-<li><code>https://affine.io/public/evals.json</code> (rebuilt every 2 minutes; in-flight progress patched about every 45 seconds).
-<code>epoch</code>: the current epoch (cohort with <code>queue_pos</code>, per-batch progress and scores, seed commitment, result) and
-<code>rules.epoch</code>. <code>head</code>: the live head and its king bank (<code>head.king_bank</code>: <code>bank</code>, <code>k</code>, <code>rows</code>, <code>url</code>).
-<code>weights</code>: the live split (<code>block</code>, <code>computed_at</code>, uid to share). <code>in_flight</code>, <code>waiting</code> and <code>evals</code> (newest
-first, one row per finished run: <code>seat</code>, <code>uid</code>, <code>hotkey</code>, <code>batch_sha256</code>, <code>head_version_id</code>, times, <code>status</code>,
-<code>pass_rate</code>, <code>king_pass_rate</code>, <code>candidate_outcomes</code> (one letter per task in draw order), <code>rollouts</code>).
-A seat id is <code>&lt;uid&gt;-&lt;hotkey first 8&gt;-&lt;batch sha256 first 8&gt;</code>, with <code>-eNNNN</code> for an epoch seat.
-Fields such as <code>seq_l</code>, <code>ln_lambda</code>, <code>ln_fut</code>, <code>stopped_at_look</code> and <code>sequential</code> come from runs before epochs
-(SEQ-Balanced, retired 2026-12-14 17:40 UTC). They decide nothing now.</li>
-<li><code>https://affine.io/public/evals/live.json</code>: just the in-flight rows, small enough to poll every 30 seconds.
-<code>https://affine.io/public/evals/live-series.json</code>: a compact chart feed (CORS open, poll every 30 to 60 seconds).
-A running score is a progress estimate only; the crown is decided once, at the epoch close.</li>
-<li><code>https://affine.io/public/evals/rollouts/index.json</code>: every rollout file with <code>url</code>, <code>rows</code>, <code>bytes</code>, <code>sha256</code> and the
-row schema. <code>seats</code> are candidate (miner LoRA) rollouts, appended live while a seat runs (a concatenation of gzip
-members; <code>zcat</code> reads it) and replaced by the final file when it finishes. <code>kings</code> are king bank rollouts
-(<code>&lt;head first 8&gt;-s4000-k8</code>).</li>
-<li>Rollout rows: <code>seat</code>, <code>uid</code>, <code>hotkey</code>, <code>head_version_id</code>, <code>role</code>, <code>model</code>, <code>sample_index</code>, <code>task_pos</code>, <code>task_id</code>,
-<code>prompt</code>, <code>gold_answer</code>, <code>completion</code>, <code>extracted_answer</code>, <code>outcome</code>, <code>reward</code>, <code>capped</code>, <code>output_tokens</code>,
-<code>finish_reason</code>; king rows add <code>bank</code> and <code>sampling</code>.</li>
-<li>Outcome letters: <code>P</code> pass, <code>F</code> fail, <code>C</code> hit the output-token cap (counts as fail), <code>E</code> error or no gradable answer
-(counts as fail), <code>-</code> not run yet.</li>
-<li><code>https://affine.io/public/benchmarks.json</code>: the public benchmark card of each king (65,536-token output cap).</li>
-<li><code>https://affine.io/mining.json</code>: the machine-readable contract (same <code>snapshot_digest</code> as this file).
-<code>round</code> is <code>null</code> and <code>phase</code> is <code>IDLE</code>; that is normal under epochs.</li>
+<li><strong>Model:</strong> sample from the current head. Signed download links for its files are in
+<code>https://affine.io/public/read_links.json</code> (check each file's <code>sha256</code> and <code>size</code>; fetch again after
+<code>expires_at</code>). In vLLM pass <code>--limit-mm-per-prompt '{&quot;image&quot;:0,&quot;video&quot;:0}'</code>.</li>
+<li><strong>Prompt:</strong> store the official prompt from <code>tasks.jsonl</code> (<code>task.batch_prompt()</code>: the official instruction, a blank
+line, then the problem). To sample, render system = the official instruction, user = the problem, and apply the
+head's chat template with <code>add_generation_prompt=True</code> and <code>enable_thinking=True</code>.</li>
+<li><strong>Sampling:</strong> temperature as in <code>train.sample_temperature</code> (default 1), top_k 20, then top_p 0.95.</li>
+<li><strong>Output:</strong> the text the model wrote, decoded with special tokens kept (so <code>&lt;think&gt;</code> and <code>&lt;/think&gt;</code> stay), without the
+final <code>&lt;|im_end|&gt;</code>. Let it end by itself or stop at 65536 tokens.</li>
+<li><strong>Reward:</strong> the official grade, 1.0 for a pass and 0.0 otherwise:
+<code>sn120_v2.envs.math_grader.grade(task, output, capped).reward</code> (<code>capped</code> true only for an output of exactly 65536
+tokens).</li>
+<li><strong>Signal:</strong> give each prompt two or more rollouts with different rewards. A group where every reward is equal trains
+nothing, and a file where nothing trains is invalid.</li>
 </ul>
-<p>&lt;!-- affine-inference:begin --&gt;</p>
-<a class="back" href="#top">Back to top ↑</a></section><section id="start"><h2>Prepare your first batch</h2><p><strong>Historical reference.</strong> This section retains round-era terminology. The <a href="#live">live epoch rules</a> decide evaluation, eligibility, crowns and payout.</p>
-<p>Check the <a href="#live">live evaluation rules</a> and <a href="#fees">fee</a> before uploading.</p>
-<ol>
-<li>
-<p><strong>Register a hotkey.</strong> Register an Ed25519 hotkey on Finney netuid 120 and activate its sealed link as
-section 5 says.</p>
-</li>
-<li>
-<p><strong>Build from the live pool.</strong> Fetch cache-busted <code>https://affine.io/mining.json</code> with a named
-<code>User-Agent</code>. Use <code>round.pool.active</code> and <code>round.pool.active_sha</code>; use
-<code>https://affine.io/public/pool/summary.json</code> only when the round has no pool. Fetch
-<code>https://affine.io/public/pool/active/&lt;active_sha&gt;.json</code> and require sha256(exact bytes) = active_sha. Then run
-<code>python v2/miner/live_pool.py --out tasks.jsonl</code>. It performs those checks and emits <code>task_id</code>, <code>problem</code>,
-<code>answer</code> and official <code>prompt = task.batch_prompt()</code> rows. The reference <code>miner/kit/generate.py</code> defaults to
-this live pool; local generation requires explicit <code>--pool local</code>, optionally with <code>--local-pool PATH</code>.</p>
-</li>
-<li>
-<p><strong>Check locally.</strong> Run <code>python v2/miner/affine_miner.py check --mining-json https://affine.io/mining.json --hotkey &lt;ss58&gt; batch.json</code>. After the ordinary file check, the CLI adds a warning if more than half of mapped
-batch prompts are outside the active set. <code>--active FILE</code> uses a saved active object or helper JSONL;
-<code>--no-live-pool</code> skips this diagnostic. A fetch failure or pool finding never changes <code>valid</code>, rejects a batch
-or changes validator admission.</p>
-</li>
-<li>
-<p><strong>PUT to your sealed link.</strong> Open it with the section-5 command, keep the
-resulting URL secret, and upload the file bytes with <code>Content-Type: application/octet-stream</code>. The official
-<code>upload</code> command performs the same check and PUT.</p>
-</li>
-<li>
-<p><strong>Read file verdicts and pay the fee.</strong> Stored files are re-checked about every five minutes; <code>queue.files_checked_at</code>
-and each row's <code>checked_at</code> in mining.json identify the check. Pay the 30-gamma eval fee for this hotkey and batch
-(section 4, &quot;Eval fee&quot;); every batch needs its own fee for each epoch.</p>
-</li>
-<li>
-<p><strong>Epochs.</strong> Paid, valid batches join the next epoch's cohort; every batch in an epoch runs the same 4,000 tasks and the
-highest final eligible score is crowned once the epoch completes (section &quot;Live system now&quot;).</p>
-</li>
-</ol>
-<h3>Live task bodies and rotation</h3>
+<h3>The file</h3>
+<pre tabindex="0"><code class="language-json">{
+ &quot;version&quot;: &quot;affine-batch-v2&quot;,
+ &quot;hotkey&quot;: &quot;&lt;your hotkey ss58 address&gt;&quot;,
+ &quot;train&quot;: {
+  &quot;lora_lr&quot;: 1e-05
+ },
+ &quot;groups&quot;: [
+  {
+   &quot;prompt&quot;: &quot;&lt;official instruction&gt;\n\n&lt;problem text&gt;&quot;,
+   &quot;rollouts&quot;: [
+    {
+     &quot;output&quot;: &quot;&lt;reasoning&gt; \\boxed{&lt;right answer&gt;}&quot;,
+     &quot;reward&quot;: 1.0
+    },
+    {
+     &quot;output&quot;: &quot;&lt;reasoning&gt; \\boxed{&lt;wrong answer&gt;}&quot;,
+     &quot;reward&quot;: 0.0
+    }
+   ]
+  }
+ ]
+}
+</code></pre>
+<p>Rules (the first one that fails makes the whole file invalid; nothing is repaired):</p>
 <ul>
-<li><strong>Base <code>dapo:</code> / <code>math:</code> IDs:</strong> bodies come from the checked-in <code>sn120_v2/envs/math_pool_v2_1.jsonl</code> catalog,
-but only the live active object selects which IDs score. It is not the current active set.</li>
-<li><strong><code>gen:</code> / reserve IDs:</strong> <code>gen:</code> tasks are Generator-produced public reserve tasks. Read
-<code>https://affine.io/public/pool/reserve/MANIFEST.jsonl</code> and each
-<code>https://affine.io/public/pool/reserve/shards/&lt;name&gt;.&lt;sha&gt;.jsonl</code> named by its manifest row. Reserve rows
-include <code>id</code>, <code>problem</code>, <code>answer</code> and optional <code>prior_p</code>. Verify manifest and shard SHAs; the helper refreshes
-pointers every time and caches only immutable, SHA-addressed shards. Every HTTP request needs a <code>User-Agent</code>
-and cache-busting/no-cache headers.</li>
-<li><strong>Generator task check (mechanism 1):</strong> every scored Generator task gets deterministic checks, and every task
-that passes the 2-6/8 king rule also gets an LLM judge. If any task a miner submitted in an epoch is judged
-broken (wrong answer or logical error; ambiguous or underspecified with no single answer; missing figure;
-multi-answer; ill-posed; format mismatch; proof; truncated), that miner's Generator score for that epoch is 0
-and none of its tasks enter the pool. Only the verdict category is published, never reasoning or answers:
-<code>https://affine.io/generator/sidelined.jsonl</code>. Categories in
-<code>contract.generator_task_check.broken_categories</code>. Guide: <code>https://affine.io/generator/generator-guide.md</code>.</li>
-<li><strong>Rotation-v2:</strong> sufficiently measured tasks use IRT-predicted head pass rate <code>p</code>. Otherwise an available
-reserve <code>prior_p</code> is used, then <code>rotation_prior_p</code>. An active task with an IRT row but too few rounds uses the
-configured fallback, not that reserve prior. Non-dead candidates score <code>p(1-p)</code>; dead tasks with enough head
-rollouts and zero passes score zero. Thus <code>score &gt; 0.16</code> is exactly <code>0.2 &lt; p &lt; 0.8</code>, and the maximum <code>0.25</code>
-occurs at <code>p=0.5</code>; scores from <code>0.15</code> through <code>0.16</code> can lie just outside that middle interval.
-<code>irt_middle_band</code> applies only to <code>irt_draw_rule=&quot;band&quot;</code>, not rotation-v2.</li>
+<li>UTF-8 JSON, at most 536870912 bytes. <code>version</code> is one of affine-batch-v1 to affine-batch-v4; <code>hotkey</code> is your hotkey.</li>
+<li><code>groups</code>: a non-empty list of <code>{prompt, rollouts}</code>; each prompt is unique and non-blank; each rollout is
+<code>{output, reward}</code>. No other keys.</li>
+<li><code>&lt;|im_start|&gt;</code>, <code>&lt;|im_end|&gt;</code> and <code>&lt;|endoftext|&gt;</code> may not appear in a prompt or output.</li>
+<li>At most 20000 prompts and 20000 rollouts (extra groups are dropped in file order).</li>
+<li>An output has at most 65536 tokens; prompt + output at most 69632.</li>
+<li>Reasoning (the text before the first <code>\boxed</code>): at most 5% of rollouts may have under 32 reasoning tokens, and at
+least half of all output tokens must be reasoning.</li>
+<li>One final answer (last <code>\boxed{}</code>) may appear in at most max(32, 10% of rollouts) rollouts.</li>
+<li>Every reward must equal the official grade exactly. One wrong reward makes the file invalid.</li>
+<li>A rollout the grader cannot grade within its time limit is not allowed (<code>grader_time_limit</code>).</li>
 </ul>
-<a class="back" href="#top">Back to top ↑</a></section><section id="network"><h2>1. Network and head</h2><ul>
-<li>Network: Bittensor Finney, netuid 120. Environment: <code>math</code> (pin <code>none</code>).</li>
-<li>Head M <code>version_id</code>: <code>9c625df8c7c5fd03a7719841a2e82232de889a9d6b0a4918a87b88f475582804</code> (parent
-<code>4be39c6506387dbcddd0bea5ad73127d7c0fd0086ff2aa6aed94e84f2e5d7f16</code>)</li>
-<li><code>base_hash</code>: <code>3cb7d7585075d90a5feeafe6be05c4fb1a46eb2a5370d7229ae1b1cdb0593d87</code>; fp32 master digest:
-<code>20bc9b96fa298ec4ccb10c7f0311cf618644c9eccc16a7a45c53429b7bb01c57</code></li>
-<li>Made by round <code>r000299</code> at 2026-12-14 23:16:24 UTC.</li>
-<li>Head manifest (every file with its sha256):
-<code>public/heads/9c625df8c7c5fd03a7719841a2e82232de889a9d6b0a4918a87b88f475582804.json</code></li>
-<li><code>params_hash</code>: <code>7f82d3aecbe3fa6f2f9427b2ce092f6b270d8e7d7c381298e3a11d9bc41c60af</code>; <code>recipe_id</code>:
-<code>71d983b46f0b84d537fb6415b91b9dee991127ef926d7f67916acd2e207372ac</code></li>
-<li>Public objects are served under: <a href="https://affine.io">https://affine.io</a>. Each key below is a path under it, except the weight
-files.</li>
-<li>Weight files are not served under the public address. Signed download links for the files of the current head
-(the base, the stacked LoRAs and the fp32 master) are in <a href="https://affine.io/public/read_links.json">https://affine.io/public/read_links.json</a>. Each link
-works until <code>expires_at</code>; fetch the file again for new links. Check each file against its <code>sha256</code> and <code>size</code>.
-<code>head_version_id</code> in that file names the head of the links. Ordinary mining/sampling needs the <code>base</code> and the
-<code>loras</code>; local <code>replicate run</code> with <code>eval_merged=true</code> also requires the real fp32 <code>master</code> (section 10).</li>
-<li>This file and mining.json are also at <a href="https://affine.io/llms.txt">https://affine.io/llms.txt</a> and <a href="https://affine.io/mining.json">https://affine.io/mining.json</a>. There the
-two files are always a matching pair.</li>
-<li>The current head is also at <a href="https://affine.io/head.json">https://affine.io/head.json</a>. It is updated when a head is applied, without waiting
-for the full close publish.</li>
-<li>Send a client name of your own (the HTTP header <code>User-Agent</code>) with each read of a file under <code>public/</code> and of
-a link file (section 5). The site can answer HTTP 403 to a read with the default client name of Python's
-<code>urllib</code> (<code>Python-urllib/&lt;version&gt;</code>), also for a file that exists. curl, wget and the Python package
-<code>requests</code> send a name that the site accepts. HTTP 403 does not say that a file is missing: with an accepted
-name a missing file gives HTTP 404. Each command that this file names sends a name of its own.</li>
-</ul>
-<p>No LoRA is stacked on the base.</p>
-<a class="back" href="#top">Back to top ↑</a></section><section id="training"><h2>2. The training recipe</h2><p>recipe_id <code>71d983b46f0b84d537fb6415b91b9dee991127ef926d7f67916acd2e207372ac</code></p>
-<p>The validator trains one LoRA from head M for each admitted batch. It runs the same code and the same recipe for
-every batch. Your batch is the only training data. A batch made against an older head is trained on the current
-head. <code>recipe_id</code> is the sha256 of the canonical JSON (sorted keys, no spaces) of the recipe object in
-mining.json (<code>params.recipe</code>). A new recipe gets a new id, and it is shown here before the next round starts.
-The canonical hashed/stored object omits <code>minibatches</code> while the value is 1, <code>adam_eps</code> while it is the default
-1e-8, <code>sft_weight</code> while it is the default 1, and the trainer options <code>length_penalty</code>, <code>target_len</code>,
-<code>warmup_steps</code>, <code>lr_decay</code>, <code>min_lr_ratio</code>, <code>pack</code> and <code>pack_max_tokens</code> while each is at its default. The
-public snapshot visibly includes the effective <code>sft_weight</code> and <code>max_stages</code> defaults and the default of each
-published trainer option; decoding it restores the same canonical object and hashes.</p>
-<div class="scrollbox" tabindex="0" role="region" aria-label="Reference table"><table>
-<thead>
-<tr>
-<th>field</th>
-<th>value</th>
-<th>meaning</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td><code>method</code></td>
-<td>grpo-lora</td>
-<td>GRPO on the LoRA weights only; the base weights are frozen</td>
-</tr>
-<tr>
-<td><code>steps</code></td>
-<td>1</td>
-<td>epochs (full passes) over the batch or each v4 stage; each pass makes <code>minibatches</code> updates</td>
-</tr>
-<tr>
-<td><code>minibatches</code></td>
-<td>1</td>
-<td>updates in each pass; 1 = one update from all rows of your batch or v4 stage</td>
-</tr>
-<tr>
-<td><code>lora_lr</code></td>
-<td>1e-05</td>
-<td>learning rate of each update</td>
-</tr>
-<tr>
-<td><code>adam_eps</code></td>
-<td>1e-08</td>
-<td>epsilon of each Adam update; larger values damp small-gradient weights</td>
-</tr>
-<tr>
-<td><code>max_grad_norm</code></td>
-<td>1</td>
-<td>gradient clip of each update; it does not cap the size of an update (the training procedure, below)</td>
-</tr>
-<tr>
-<td><code>global_norm_cap</code></td>
-<td>1e+06</td>
-<td>cap on the norm of the whole adapter update, for a file that sets none; none = no cap</td>
-</tr>
-<tr>
-<td><code>group_size</code></td>
-<td>0</td>
-<td>rollouts per GRPO group; 0 = the groups of your file</td>
-</tr>
-<tr>
-<td><code>sample_temperature</code></td>
-<td>1</td>
-<td>temperature your rollouts were sampled at</td>
-</tr>
-<tr>
-<td><code>sft_weight</code></td>
-<td>1</td>
-<td>multiplier of each v4 supervised trace's token-mean cross-entropy</td>
-</tr>
-<tr>
-<td><code>length_penalty</code></td>
-<td>0</td>
-<td>length shaping of GRPO rewards in training only (formula below); off at the default</td>
-</tr>
-<tr>
-<td><code>target_len</code></td>
-<td>65536</td>
-<td>output tokens a GRPO rollout may have before <code>length_penalty</code> shapes its reward</td>
-</tr>
-<tr>
-<td><code>warmup_steps</code></td>
-<td>0</td>
-<td>optimizer updates of linear warmup at the start of each optimizer (each v4 stage has its own); none at the default</td>
-</tr>
-<tr>
-<td><code>lr_decay</code></td>
-<td>constant</td>
-<td>learning-rate decay after warmup, per optimizer: constant, cosine or linear</td>
-</tr>
-<tr>
-<td><code>min_lr_ratio</code></td>
-<td>0</td>
-<td>decay floor as a share of <code>lora_lr</code>, reached at the last update of an optimizer</td>
-</tr>
-<tr>
-<td><code>pack</code></td>
-<td>0</td>
-<td>on: run rows in length-sorted right-padded micro-batches; speed only, the same math within float tolerance</td>
-</tr>
-<tr>
-<td><code>pack_max_tokens</code></td>
-<td>0</td>
-<td>validator-owned token budget of one packed micro-batch, padding counted; unset = <code>train_max_context_tokens</code></td>
-</tr>
-<tr>
-<td><code>rank</code></td>
-<td>16</td>
-<td>LoRA rank</td>
-</tr>
-<tr>
-<td><code>alpha</code></td>
-<td>32</td>
-<td>LoRA scale</td>
-</tr>
-<tr>
-<td><code>dropout</code></td>
-<td>0</td>
-<td>LoRA dropout</td>
-</tr>
-<tr>
-<td><code>target_modules</code></td>
-<td>q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj</td>
-<td>layers that get an adapter</td>
-</tr>
-<tr>
-<td><code>ppo_clip</code></td>
-<td>0.2</td>
-<td>the probability ratio (trained policy / head) of a token is clipped to 1 +- this value</td>
-</tr>
-<tr>
-<td><code>dual_clip</code></td>
-<td>3</td>
-<td>a rollout with a negative advantage: its loss per token is at most this many times its advantage</td>
-</tr>
-<tr>
-<td><code>kl</code></td>
-<td>0</td>
-<td>KL term; 0 = off</td>
-</tr>
-<tr>
-<td><code>support_top_k</code></td>
-<td>20</td>
-<td>the policy-gradient term uses only tokens the head could sample (top-k, then top-p)</td>
-</tr>
-<tr>
-<td><code>support_top_p</code></td>
-<td>0.95</td>
-<td>top-p of that support</td>
-</tr>
-<tr>
-<td><code>derail_window</code></td>
-<td>32</td>
-<td>a rollout that hit the cap, with a negative advantage: window of the derail test, in tokens</td>
-</tr>
-<tr>
-<td><code>derail_threshold</code></td>
-<td>-3</td>
-<td>the derail point is the first token where the mean log-probability of the window is below this</td>
-</tr>
-<tr>
-<td><code>derail_tail</code></td>
-<td>64</td>
-<td>tokens later than this many after the derail point do not train</td>
-</tr>
-<tr>
-<td><code>train_max_output_tokens</code></td>
-<td>65536</td>
-<td>training reads at most this many output tokens of a rollout; it is not the scoring cap</td>
-</tr>
-<tr>
-<td><code>train_max_context_tokens</code></td>
-<td>69632</td>
-<td>training reads at most this many prompt + output tokens of a rollout</td>
-</tr>
-<tr>
-<td><code>code_digest</code></td>
-<td>2f38961e9bdff064cf2c67ff67f8b7522a3f3d3148f620cf415d284458f721c4</td>
-<td>sha256 of the training code</td>
-</tr>
-<tr>
-<td><code>image_digests</code></td>
-<td>9a4b16ff282b21baf44350e54c852ed59586b9efb6fe09e5cd2f1e288f4c108a</td>
-<td>worker images that may train and score</td>
-</tr>
-</tbody>
-</table></div>
-<ul>
-<li>Training code: <code>sn120_v2/gpu/</code> in <a href="https://github.com/AffineFoundation/affine/tree/v2/v2">https://github.com/AffineFoundation/affine/tree/v2/v2</a> (sha256
-<code>2f38961e9bdff064cf2c67ff67f8b7522a3f3d3148f620cf415d284458f721c4</code>).</li>
-<li><code>code_digest</code> is the id of the file set <code>sn120_v2/gpu/*.py</code> (section 9). The box refuses to train or score
-when its own files have another id. <code>python -m sn120_v2.gpu.plan</code> prints the <code>code_digest</code> of your copy of the
-code.</li>
-<li>Validator training uses exactly the stored <code>prompt</code> field of each batch row. Sampling context such as a
-separate system message is not kept unless it was written into that stored <code>prompt</code> field. For a pool task the
-recommended stored-prompt template is the official instruction of section 6 (<code>MANDATE</code>), a blank line, then
-the problem, both in that one <code>prompt</code> field, as recent crowned kings do. Official form:
-<code>MathPool.task.batch_prompt()</code> = <code>MANDATE + &quot;\n\n&quot; + problem</code>. For chat rendering, a leading official
-instruction + blank line is stripped first if present. The trainer renders system = the official instruction,
-user = the problem, then applies the head's chat template with <code>add_generation_prompt=True</code> and
-<code>enable_thinking=True</code>. It does not apply that template directly to the raw stored <code>prompt</code> as one message.</li>
-</ul>
-<h3>What you may set</h3>
-<p>You may set only these fields, in the <code>train</code> object of your file. Each one replaces the recipe value above for
-your LoRA only.</p>
+<p><code>affine-batch-v4</code> replaces <code>groups</code> with <code>stages</code>: 1 to 5 ordered stages, each with optional <code>train</code>, GRPO <code>groups</code>
+and/or supervised <code>sft</code> traces (<code>{prompt, output}</code>, graded correct by the official grader). The full v4 rules and the
+training recipe are in mining.json (<code>params.recipe</code>).</p>
+<p>Optional <code>train</code> settings (v2 and later; every key is optional; a value outside its range, or any other key, makes the
+file invalid):</p>
 <div class="scrollbox" tabindex="0" role="region" aria-label="Reference table"><table>
 <thead>
 <tr>
@@ -642,227 +212,25 @@ your LoRA only.</p>
 </tr>
 </tbody>
 </table></div>
+<h3>Check, then upload</h3>
+<pre tabindex="0"><code>python v2/miner/affine_miner.py check --mining-json https://affine.io/mining.json --hotkey &lt;ss58&gt; --tokenizer &lt;head directory&gt; --grade batch.json
+export AFFINE_PUT_URL=&quot;$(python -m sn120_v2.links open --hotkey &lt;ss58&gt; --key &lt;seed file&gt; --links-url https://affine.io/ff/links)&quot;
+python v2/miner/affine_miner.py upload --mining-json mining.json --hotkey &lt;ss58&gt; --tokenizer &lt;head directory&gt; --grade batch.json
+</code></pre>
 <ul>
-<li>The bounds are part of the recipe: a change of a bound gives a new <code>recipe_id</code>.</li>
-<li>Your batch must finish training on a single B300 within 100 minutes (counted from the start of the lease) or
-it fails: the entry is charged, cannot win and is not paid (status <code>timed_out</code>). Everything inside those 100
-minutes is up to you (data, steps, learning rate, batching, optimizer settings), within the stated format
-limits.</li>
-<li><code>decided</code> means the bound is frozen into <code>recipe_id</code>, not that you cannot set the value. You may still set
-<code>minibatches</code>, <code>rank</code>, <code>global_norm_cap</code> and every other field anywhere in its published range above. These
-bounds, not the decided flag alone, are the authority. A bound not yet frozen still leaves the value yours to
-set in range.</li>
-<li>Every key is optional. A key that you do not set keeps its default.</li>
-<li>Values are never clamped. A value outside its bound, a value of the wrong type, or any other key under <code>train</code>
-makes the whole file invalid.</li>
-<li><code>train</code> is allowed in affine-batch-v2, affine-batch-v3, affine-batch-v4. It is not allowed in affine-batch-v1.</li>
-<li>Your <code>train</code> values are published only if your batch wins. For v4, stage <code>train</code> uses the restricted key set
-below; top-level <code>train</code> supplies defaults to each stage.</li>
-<li>A file with <code>train</code> keys that only v1 had (<code>lr</code>, <code>kl</code>, <code>step_mult</code>, the knobs) is invalid. The seat is dropped
-at its turn and not charged, as with any definitively invalid file (section 4).</li>
+<li><code>check</code> runs the validator's own file check. <code>upload</code> runs the same check and sends the file to <code>AFFINE_PUT_URL</code>.</li>
+<li>The seed file holds your hotkey's 32-byte Ed25519 seed as 64 hex characters (an unencrypted bittensor hotkey file also
+works).</li>
+<li>Any HTTP tool works too: PUT the file bytes to that URL with <code>Content-Type: application/octet-stream</code>.</li>
+<li><strong>The opened URL is a secret:</strong> anyone who has it can replace your file until it expires.</li>
+<li>You can upload again as often as you like; each upload replaces the previous file. A new file is a new batch: it needs
+its own fee.</li>
+<li>File verdicts (<code>valid</code>, <code>not_valid</code>, <code>not_judged</code>) are in mining.json under <code>queue.files</code>, re-checked about every
+five minutes.</li>
+<li>HTTP 404 on your link file: the hotkey is not registered or not activated yet.</li>
 </ul>
-<h3>What the trainer does with them</h3>
-<ul>
-<li><code>group_size</code>: 0 means one group per prompt, with all rollouts of the prompt as the file has them. A value G
-above 0 cuts the rollouts of each prompt, in file order, into groups of G; a last group with fewer than G
-rollouts stays a group. The advantage of a rollout is its reward minus the mean reward of its group. The
-default is 0.</li>
-<li><code>target_modules</code>: the default is q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj. You may also
-name <code>in_proj_qkv</code>, <code>in_proj_z</code>, <code>out_proj</code>: projections of the linear-attention layers of the head. The
-trainer handles each of them as it handles the other names: every linear layer with that name gets an adapter
-(the training procedure, below). <code>in_proj_a</code> and <code>in_proj_b</code> are not choices.</li>
-<li>A list with <code>in_proj_z</code> must hold <code>in_proj_qkv</code> too. The server that scores your LoRA holds these two layers
-as one layer, and it does not load an adapter for <code>in_proj_z</code> alone. A list with <code>in_proj_z</code> and no
-<code>in_proj_qkv</code> makes the whole file invalid. <code>in_proj_qkv</code> without <code>in_proj_z</code> is allowed.</li>
-<li><code>sample_temperature</code> T: you state the temperature at which you sampled your rollouts. The trainer divides the
-logits of the head by T before it scores the tokens of a rollout. Evaluation always samples at temperature 1.
-The default T is 1.</li>
-<li><code>global_norm_cap</code>: the largest allowed Frobenius norm of the whole adapter update, sqrt(sum over all target
-modules of ||(alpha / rank) * B @ A||_F^2), in the units of the model weights. If the trained update is
-larger, every B matrix is multiplied by cap / norm. The train report states the norm before the cap and the
-norm after it (<code>step_norm</code> is the norm after the cap). The recipe value is the cap of a file that sets none.
-It is 1e+06 now. <code>train.global_norm_cap</code> sets the cap of your LoRA, from 1e-12 to 1e+06. There is no minimum
-norm, so every valid nonnegative cap passes this static floor check. The cap holds for the whole update,
-however many steps and minibatches made it.</li>
-<li><code>adam_eps</code>: the epsilon of each Adam update. With one Adam step, a larger epsilon damps weights with small
-gradients, so the step concentrates on high-signal weights. Use this instead of the old zero-reward filler
-trick: zero-advantage rows do not train or enter the loss denominator, so adding them has no effect.</li>
-<li><code>minibatches</code>: the count of updates in each pass over your rows. The training procedure, below, has the rule.
-Section 5 has what it costs.</li>
-<li>Train caps: a rollout above <code>train_max_output_tokens</code> (65536) or <code>train_max_context_tokens</code> (69632, prompt +
-output) is truncated, not rejected. The train report counts the truncated rollouts. A rollout with no output
-token left is dropped and counted.</li>
-<li>Trainer options. The keys <code>length_penalty</code>, <code>target_len</code>, <code>warmup_steps</code>, <code>lr_decay</code>, <code>min_lr_ratio</code>, <code>pack</code>
-may go in top-level <code>train</code> or in a v4 stage <code>train</code>. Each stage has a fresh Adam, so the schedule and the
-length shaping are per stage. At their defaults the trainer runs exactly as without them. The SFT mix is
-unchanged.</li>
-<li>Length shaping (<code>length_penalty</code>, <code>target_len</code>): shaped = reward - <code>length_penalty</code> * max(0, L -
-<code>target_len</code>) / <code>target_len</code>. L is the count of output tokens as tokenized for training, before any training
-cut. It is applied to GRPO rewards before the group advantages, in training only. The scorer is unchanged, and
-admission's signal and trainable-row checks use the official rewards. SFT rows are not shaped.
-<code>length_penalty</code>: Allowed: a number from 0 to 10, both ends included. Default: 0. <code>target_len</code>: Allowed: a
-whole number from 1 to 65536, both ends included. Default: 65536.</li>
-<li>Learning-rate schedule (<code>warmup_steps</code>, <code>lr_decay</code>, <code>min_lr_ratio</code>), for each optimizer: total updates =
-<code>steps</code> * min(<code>minibatches</code>, active rows). Warmup: update u (from 0) below <code>warmup_steps</code> uses <code>lora_lr</code> *
-(u + 1) / <code>warmup_steps</code>. Decay runs over the remaining D updates of that stage's optimizer and reaches the
-floor <code>lora_lr</code> * <code>min_lr_ratio</code> at the last update, with p = k / (D - 1) for the k-th of them (from 0).
-Linear: <code>lora_lr</code> - (<code>lora_lr</code> - floor) * p. Cosine: floor + (<code>lora_lr</code> - floor) * (1 + cos(pi p)) / 2.
-Constant keeps <code>lora_lr</code>. One remaining update uses <code>lora_lr</code>. <code>warmup_steps</code>: Allowed: a whole number from 0
-to 1e+06, both ends included. Default: 0. <code>lr_decay</code>: Allowed: one of: constant, cosine, linear. Default:
-constant. <code>min_lr_ratio</code>: Allowed: a number from 0 to 1, both ends included. Default: 0.</li>
-<li><code>pack</code> changes speed only: the same math within float tolerance, and the default 0 reproduces the unpacked
-path exactly. With 1 the trainer runs length-sorted right-padded micro-batches, exact by causality. The budget
-of one micro-batch is the validator-owned <code>pack_max_tokens</code> (69632 tokens, padding counted; 0 means
-<code>train_max_context_tokens</code>). A miner may not set it. <code>pack</code>: Allowed: a whole number from 0 to 1, both ends
-included. Default: 0.</li>
-</ul>
-<h3>The training procedure</h3>
-<p>This is everything that the trainer does with a file, in the order in which it does it. The code is in three
-files: <code>sn120_v2/gpu/trainer.py</code> (the checks around the job), <code>sn120_v2/gpu/train_job.py</code> (the job on the GPUs)
-and <code>sn120_v2/gpu/batch.py</code> (rows, advantages and token caps). Section 10 has the command that runs this code on
-your machine.</p>
-<ul>
-<li>Model: the base files of head M (<code>base_hash</code>, section 1), loaded as <code>bfloat16</code> in the model class that their
-<code>config.json</code> names. The model is in evaluation mode and all its weights are frozen. The box trains and scores
-only a head with no stacked LoRA: it refuses a head whose LoRAs are not folded.</li>
-<li>Recipe: the values of the table above, with your <code>train</code> values in their place. The trainer runs only the
-method <code>grpo-lora</code>, with no dropout and with the KL term off.</li>
-<li>Seed (<code>train_seed_scope</code> is <code>round</code>): the first 63 bits of sha256(&quot;&lt;round_seed&gt;|train&quot;), as a whole number.
-The train report states it. With <code>round</code> scope every batch in the round shares one training seed; legacy
-<code>batch</code> scope adds <code>|&lt;batch_sha256&gt;</code> after <code>|train</code>, so different files have different training seeds.</li>
-<li>LoRA layers: each linear layer whose name is one of <code>target_modules</code> (q_proj, k_proj, v_proj, o_proj,
-gate_proj, up_proj, down_proj) gets two matrices: A (rank x inputs) and B (outputs x rank). The layer then
-gives layer(x) + (alpha / rank) * B(A(x)), with rank 16 and alpha 32. A starts with values drawn uniformly
-from -1/sqrt(inputs) to +1/sqrt(inputs), from a <code>torch.Generator</code> on the CPU with the seed above, layer by
-layer in the order of <code>named_modules()</code>. B starts at zero, so the model is head M before the first update. A
-and B are float32, and only A and B train.</li>
-<li>Rows: one row for each rollout of the groups that the file check keeps (section 5), in file order. The
-advantage of a row is its reward minus the mean reward of its group (<code>group_size</code>, above). The trainer does
-nothing else to it: no division by a standard deviation and no clip. With length shaping (<code>length_penalty</code>
-above 0, above) the GRPO rewards are shaped before the group means. The packed micro-batches of <code>pack</code> 1
-change how rows run on a GPU, not the loss or the updates.</li>
-<li>Tokens of a row. Start from the stored <code>prompt</code> field and strip a leading official instruction + blank line if
-present. Render system = the official instruction (section 6), user = the problem; then apply the head's chat
-template with <code>add_generation_prompt=True</code>, <code>tokenize=False</code> and <code>enable_thinking=True</code>, followed by
-<code>tokenizer.encode(text, add_special_tokens=False)</code>. The template is not applied to the raw stored <code>prompt</code> as
-a single user message. Output: <code>tokenizer.encode(output, add_special_tokens=False)</code>. The tokenizer is the one
-of the base files.</li>
-<li>Room: room = min(<code>train_max_output_tokens</code>, <code>train_max_context_tokens</code> - prompt tokens). An output shorter
-than the room gets the end-of-turn token <code>&lt;|im_end|&gt;</code> after its last token. An output as long as the room or
-longer is cut to the room and gets no end token: the trainer takes it as a rollout that did not end (a capped
-row). A row with no output token or with no room is dropped.</li>
-<li>Rows that train: the rows whose advantage is not zero. With no such row the batch is not trained: <code>skip</code>
-(section 4).</li>
-<li>The score of a token. The trainer takes the logits of the model at each output token, as float32. The support
-at a token: take the 20 tokens with the highest logits (<code>support_top_k</code>), divide their logits by T
-(<code>sample_temperature</code>) and take the softmax over them. From the most likely token down, a token is in the
-support while the summed probability of the tokens before it is below 0.95 (<code>support_top_p</code>). log q of the
-token of your rollout = its logit / T - log(sum of exp(logit / T) over the support).</li>
-<li>First pass, before any update: the trainer stores log q of every output token under head M. This is the old
-policy. The mask of a row holds its tokens that are in the support of head M. A token outside the mask never
-trains. With more than one minibatch this is a pass of its own over all rows that train, before the first
-update, with no loss and no gradient: the old policy of every row is head M, not a model that has moved.</li>
-<li>Derail rule, only for a capped row with a negative advantage. Take the plain log-probability of each output
-token under head M (all logits, no temperature). The derail point is the first token at which the mean of the
-last 32 such values (<code>derail_window</code>), that token included, is below -3 (<code>derail_threshold</code>). The derail point
-and the 64 tokens after it (<code>derail_tail</code>) stay in the mask. Each later token leaves the mask. A row with
-fewer tokens than the window has no derail point.</li>
-<li>Loss, at each step, for a token of a row with advantage A: ratio = exp(log q now - log q of the first pass).
-&quot;Now&quot; is the model with its LoRA at that step, with the support of that model. Token loss = max(-A * ratio,
--A * clip(ratio, 1 - <code>ppo_clip</code>, 1 + <code>ppo_clip</code>)), with <code>ppo_clip</code> 0.2. With A below 0 the token loss is at
-most -A * <code>dual_clip</code>, with <code>dual_clip</code> 3. A token counts when it is in the mask of its row and in the support
-of the model now. Row loss = the sum of its token losses / the number of tokens in its mask. A row with an
-empty mask gives no loss. With one minibatch, the loss of an update = the sum of the row losses / the number
-of rows that train. Rows with advantage 0 do not count. With more than one minibatch, the loss of an update =
-the sum of the row losses of its minibatch / the number of rows in that minibatch.</li>
-<li>Steps: 1 (<code>steps</code>). Minibatches: 1 (<code>minibatches</code>). One step is one pass over all rows that train. With one
-minibatch a pass ends with one update, from all rows. The gradient of the loss of an update, over all A and B
-together, is clipped to the norm 1 (<code>max_grad_norm</code>). Then comes the update, with the learning rate 1e-05
-(<code>lora_lr</code>) and epsilon 1e-08 (<code>adam_eps</code>). The optimizer: adam, fresh per LoRA, betas 0.9/0.999, eps from
-recipe (default 1e-8), weight decay 0. The learning rate of each update follows the schedule of
-<code>warmup_steps</code>, <code>lr_decay</code> and <code>min_lr_ratio</code> (above). A gradient that is not finite stops the training:
-<code>skip</code>.</li>
-<li>The clip does not cap the size of an update. Adam divides each gradient value by its own running size. So with
-the default epsilon the first update moves each weight that has a gradient by about <code>lora_lr</code>, whatever the
-norm of the gradient is. The size of the whole update grows with <code>lora_lr</code>, with the count of updates and with
-the count of weights. The one cap on it is <code>global_norm_cap</code>.</li>
-<li>Minibatches, for a value N above 1. Each pass cuts the rows that train into N minibatches and makes one update
-for each minibatch: steps x N updates in all. If fewer than N rows train, each row is a minibatch of its own,
-and a pass makes one update for each row. The order comes from one <code>random.Random(seed)</code> of Python for the
-whole training, with the seed above. Each pass takes the rows that train, the longest row first and rows of
-the same length in file order, and calls <code>shuffle</code> on a copy of that list. Row k of the shuffled list (k from
-0) goes to minibatch k modulo N. The minibatches train in the order 0 to N - 1. So each pass has another
-order, and every LoRA in the round starts from the same A. The shuffle stream has the same seed, but different
-rows give different minibatch orders. The optimizer is made one time for your file: its state goes from each
-update to the next, through all passes. The LoRA of another file starts with a new optimizer.</li>
-<li>GPUs: the job has the GPUs of its slot (section 3). It puts one copy of the model on each GPU, but not more
-copies than rows that train. The rows that train go to the copies in turn, the longest row first. The
-gradients of the copies are added before the clip. With more than one minibatch, the rows of each minibatch go
-to the copies in turn in the same way. The job never trains on a CPU: with no GPU it stops.</li>
-<li>After the last step: the cap <code>global_norm_cap</code> (above), then a check that each weight is finite. If one is
-not: <code>skip</code>.</li>
-<li>The LoRA is these files: <code>adapter_config.json</code>, <code>adapter_model.safetensors</code>, <code>train_report.json</code>. The weight
-file holds A and B of each layer as float32, with the names <code>base_model.model.&lt;layer path&gt;.lora_A.weight</code> and
-<code>base_model.model.&lt;layer path&gt;.lora_B.weight</code>. The config file has the PEFT layout; its
-<code>base_model_name_or_path</code> is the <code>base_hash</code>. The train report holds the optimizer, the seed, the recipe
-values that were used, the loss and the gradient norm of each update, the count of the mask tokens of the rows
-that trained, the count of the rows, of the truncated rows and of the dropped rows, <code>step_norm</code> and
-<code>step_norm_before_cap</code>. With more than one minibatch the recipe values hold <code>minibatches</code> too. <code>lora_hash</code> is
-the id of this file set (section 9).</li>
-<li>A failure of the box in a training (not of the batch) is tried again: at most 3 tries in all, inside the
-training time. Then the entry is <code>no_decision</code> (section 4). A training still running at the end of the
-training time is not a failure of the box: see <code>timed_out</code> (section 3).</li>
-<li>What a training of your own repeats: with the same round seed, every LoRA in the round starts from the same A.
-The shuffle stream has the same seed, but different rows give different minibatch orders. The trained B can
-differ between two machines, and between two runs on one machine; no run has measured by how much. The tests
-of the code run this training on a CPU, on a very small model. The box runs it on GPUs.</li>
-</ul>
-<h3>Ordered GRPO and SFT stages (<code>affine-batch-v4</code>)</h3>
-<ul>
-<li>A v4 file has <code>stages</code>: an ordered list of 1 to 5 stages (<code>max_stages</code>). Each stage has optional <code>train</code>, plus
-<code>groups</code> and/or <code>sft</code> (at least one, non-empty when present). Stages train one LoRA in order. Each stage
-resolves top-level <code>train</code>, then its own <code>train</code>, gets a fresh Adam state, and measures GRPO's old policy and
-support again after all earlier stage updates. Every stage needs a trainable row: nonzero-advantage GRPO or
-SFT with a positive <code>sft_weight</code>.</li>
-<li>A stage's <code>train</code> allowlist is <code>adam_eps</code>, <code>group_size</code>, <code>length_penalty</code>, <code>lora_lr</code>, <code>lr_decay</code>,
-<code>min_lr_ratio</code>, <code>minibatches</code>, <code>pack</code>, <code>sample_temperature</code>, <code>sft_weight</code>, <code>steps</code>, <code>target_len</code>,
-<code>warmup_steps</code>. Keys outside this list, including <code>rank</code>, <code>alpha</code>, <code>target_modules</code>, <code>global_norm_cap</code> and
-<code>dropout</code>, belong at top level where their bounds permit them, never in a stage. Every stage value must also
-have a published MinerBound; in this recipe the usable stage keys are <code>adam_eps</code>, <code>group_size</code>,
-<code>length_penalty</code>, <code>lora_lr</code>, <code>lr_decay</code>, <code>min_lr_ratio</code>, <code>minibatches</code>, <code>pack</code>, <code>sample_temperature</code>,
-<code>sft_weight</code>, <code>steps</code>, <code>target_len</code>, <code>warmup_steps</code>. The trainer options (<code>length_penalty</code>, <code>target_len</code>,
-<code>warmup_steps</code>, <code>lr_decay</code>, <code>min_lr_ratio</code>, <code>pack</code>) resolve per stage: each stage's fresh Adam starts its own
-warmup and decay, and its own length shaping.</li>
-<li><code>steps</code> means epochs: full passes over that stage's trainable rows, not gradient-update counts. Each pass has
-<code>minibatches</code> updates (fewer when fewer active rows train). Per-stage cost is <code>steps * (grpo_tokens + sft_tokens) + grpo_tokens</code>; the added GRPO tokens are its q_old rescoring pass. File cost is the sum of this
-value over all stages. The top-level <code>steps</code> supplies the default for a stage, and the stage's <code>steps</code>
-replaces it for that stage only. SFT trained tokens count in the training passes, but have no q_old pass.</li>
-<li>SFT rows have exactly <code>prompt</code> and <code>output</code>, with no reward or rollouts. They train token-mean cross-entropy,
-not GRPO advantage. Official verification requires a prompt known to the official grader and an output whose
-official reward is exactly 1. A grader failure or time limit leaves the trace unverified; an SFT output at the
-scoring cap or one that training token caps would cut is invalid.</li>
-<li><code>sft_weight</code> is opt-in here: its published MinerBound allows a number from 0 to 1e+06, both ends included,
-with default 1. Set it in top-level <code>train</code>, or override it in a stage's <code>train</code>; 0 disables the SFT loss
-contribution.</li>
-<li>Start small: SFT is strong. Prefer a lower <code>sft_weight</code>, for example 0.1–0.3, and few SFT traces relative to
-GRPO rollouts. Measure <code>kl_tok</code> locally with <code>python -m sn120_v2.replicate run</code> and the arguments in section
-10 before submission. One anonymized, unattributed public observation: 120 SFT traces + 80x2 GRPO at
-<code>sft_weight=1.0</code> produced <code>kl_tok=0.088</code> and −7 percentage points, versus GRPO-only +1.7 percentage points.
-This is only a caution that a large SFT term at weight 1.0 can move the policy too far, not a predicted
-result.</li>
-<li>Only a crowned winner's batch file, including its stages and SFT rows, becomes public. Waiting and losing
-seats reveal no batch content, stage counts, SFT counts, stage train values or SFT verification details.</li>
-</ul>
-<a class="back" href="#top">Back to top ↑</a></section><section id="fees"><h2>4. Fees and file verdicts</h2><p><strong>Historical reference.</strong> This section retains round-era terminology. The <a href="#live">live epoch rules</a> decide evaluation, eligibility, crowns and payout.</p>
-<blockquote>
-<p>The round-era seat queue (one turn per hotkey, seat zones, <code>eta_rounds</code>, 100-minute training limit, round statuses) is
-retired. Under epochs, who gets in and in what order is in &quot;Live system now&quot;, section 1; time limits and failures are in
-sections 0 and 7. File verdicts are still in mining.json under <code>queue.files</code> (<code>file_verdict</code> is <code>valid</code>, <code>not_valid</code> or
-<code>not_judged</code>; <code>batch_sha256</code> and <code>checked_at</code> per hotkey). Run the <code>check</code> command of section 5 to see which rule a file breaks.</p>
-</blockquote>
-<h3>Eval fee (prepaid SN51 gamma)</h3>
-<ul>
-<li><strong>Fee: 30 gamma per batch, per epoch</strong> (<code>queue.eval_fee.gamma_per_batch</code> in mining.json). Gamma is Bittensor's on-chain
+<a class="back" href="#top">Back to top ↑</a></section><section id="fees"><h2>3. Pay 30 gamma</h2><ul>
+<li><strong>Fee: 30 gamma per evaluation</strong> (<code>queue.eval_fee.gamma_per_batch</code> in mining.json). Gamma is Bittensor's on-chain
 USD credit: 1 gamma = 1 USD, minted by burning SN51 alpha or TAO.</li>
 <li><strong>Who pays: the coldkey that owns the batch's hotkey.</strong> Only gamma sent from that coldkey counts. Gamma sent by anyone
 else is not credited to you.</li>
@@ -870,17 +238,7 @@ else is not credited to you.</li>
 <code>5DvSji33NApDCCufiV891shB1Npzb8bCHDbPTTAaaXg79BFv</code>, netuid 51.</strong> The destination hotkey must be set to exactly that
 hotkey. A transfer with no destination hotkey, a different hotkey, or another netuid is not credited and cannot be returned.</li>
 <li><strong>Prepaid credit per coldkey.</strong> Send any amount; it becomes credit of your coldkey (it shows within about 10 finalized
-blocks). Each fee (one hotkey + one batch sha256) is covered from that credit, first in, first out. A batch joins an
-epoch only when its fee is covered at the epoch's open. Your place in time (<code>confirm_ts</code>) is the later of the upload
-and the top-up that covered the fee.</li>
-<li><strong>What a fee covers:</strong> one evaluation of that exact hotkey + batch in one epoch. A new batch file is a new upload: a
-new fee and the back of the queue. A batch already evaluated in an earlier epoch needs a new fee to compete again.
-Infrastructure failures and interrupted runs are carried at no extra charge (&quot;Live system now&quot;, section 7).</li>
-<li><strong>Which batches run in an epoch.</strong> When an epoch starts, every batch that is paid and has not been evaluated yet is
-run. A batch is paid when 30 gamma of your coldkey's prepaid credit covers it, whenever you sent that gamma; each 30
-gamma pays for exactly one evaluation. Batches that are unpaid, or that have already been evaluated, never run. A
-batch uploaded after an epoch starts waits for the next epoch. To run a new batch, upload it and make sure your
-coldkey has 30 gamma of credit for it. Registered hotkeys don't need to register again.</li>
+blocks). Each batch is covered from that credit, first in, first out, whenever you sent it.</li>
 <li>Credit is not refunded as gamma and is not transferable to another coldkey. Exempt credits (<code>public/fees/exempt.json</code>)
 need no payment.</li>
 </ul>
@@ -908,1119 +266,60 @@ and the transfers (block, extrinsic, origin hotkey, amount) and charges (seat, h
 them. Each queue row in mining.json also shows <code>fee</code> (<code>exempt</code>, <code>paid</code>, <code>charged</code> or <code>unpaid</code>) and the coldkey
 that owns the hotkey. The ledger is computed only from finalized <code>GammaTransferred</code> events, never from our
 deposit balance, which is pooled and spent on compute.</p>
-<a class="back" href="#top">Back to top ↑</a></section><section id="batch"><h2>5. Your file</h2><p><strong>Historical reference.</strong> This section retains round-era terminology. The <a href="#live">live epoch rules</a> decide evaluation, eligibility, crowns and payout.</p>
-<p>You have one private object for each hotkey. A hotkey whose queue entry is not evaluated yet keeps its queue
-position, and may replace its file as often as it likes until the entry is evaluated. There is no fixed window.
-The validator copies the latest file when a round takes the entry: that copy is what is trained. The admission
-checks run again on each new file. A definitively missing or invalid file drops the seat at its turn (section
-4); waiting seats are no longer moved back. The file stays private unless it wins. Then the exact file is
-published (section 9).</p>
-<pre tabindex="0"><code class="language-json">{
- &quot;version&quot;: &quot;affine-batch-v2&quot;,
- &quot;hotkey&quot;: &quot;&lt;your hotkey ss58 address&gt;&quot;,
- &quot;train&quot;: {
-  &quot;lora_lr&quot;: 1e-05
- },
- &quot;groups&quot;: [
-  {
-   &quot;prompt&quot;: &quot;&lt;official instruction of section 6&gt;\n\n&lt;problem text&gt;&quot;,
-   &quot;rollouts&quot;: [
-    {
-     &quot;output&quot;: &quot;&lt;reasoning&gt; \\boxed{&lt;right answer&gt;}&quot;,
-     &quot;reward&quot;: 1.0
-    },
-    {
-     &quot;output&quot;: &quot;&lt;reasoning&gt; \\boxed{&lt;wrong answer&gt;}&quot;,
-     &quot;reward&quot;: 0.0
-    }
-   ]
-  }
- ]
-}
-</code></pre>
-<h3>The <code>affine-batch-v4</code> file</h3>
-<p>The same prompt/output token and control-text rules apply across all stages. Whole groups and SFT traces share
-the file-wide prompt and rollout caps in stage order; each SFT trace counts as one prompt and one rollout for
-those caps and for the public counts of a crowned winner. A v4 example:</p>
-<pre tabindex="0"><code class="language-json">{
- &quot;version&quot;: &quot;affine-batch-v4&quot;,
- &quot;hotkey&quot;: &quot;&lt;your hotkey ss58 address&gt;&quot;,
- &quot;stages&quot;: [
-  {
-   &quot;train&quot;: {
-    &quot;steps&quot;: 1,
-    &quot;sft_weight&quot;: 1.0
-   },
-   &quot;groups&quot;: [
-    {
-     &quot;prompt&quot;: &quot;&lt;official instruction of section 6&gt;\n\n&lt;problem text&gt;&quot;,
-     &quot;rollouts&quot;: [
-      {
-       &quot;output&quot;: &quot;&lt;reasoning&gt; \\boxed{&lt;right answer&gt;}&quot;,
-       &quot;reward&quot;: 1.0
-      },
-      {
-       &quot;output&quot;: &quot;&lt;reasoning&gt; \\boxed{&lt;wrong answer&gt;}&quot;,
-       &quot;reward&quot;: 0.0
-      }
-     ]
-    }
-   ],
-   &quot;sft&quot;: [
-    {
-     &quot;prompt&quot;: &quot;&lt;a known pool prompt&gt;&quot;,
-     &quot;output&quot;: &quot;&lt;reasoning&gt; \\boxed{&lt;officially correct answer&gt;}&quot;
-    }
-   ]
-  }
- ]
-}
-</code></pre>
-<p>GRPO <code>groups</code> have the same shape as the flat example above. <code>sft</code> traces have exactly <code>prompt</code> and <code>output</code>.
-There is no miner-supplied SFT reward: the official grader must verify reward exactly 1 for a known prompt. Run
-the same <code>check --tokenizer ... --grade</code> command below; it checks every stage and trace. Only the crowned
-winner's exact batch file is published; waiting and losing seats expose no stage or SFT counts, content or train
-values.</p>
+<a class="back" href="#top">Back to top ↑</a></section><section id="live"><h2>4. Which batches run</h2><p class="epoch-status" data-epoch-status role="status" hidden></p><p><strong>Which batches run in an epoch.</strong> When an epoch starts, every batch that is paid and has not been evaluated yet is run. A batch is paid when 30 gamma of your coldkey's prepaid credit covers it, whenever you sent that gamma; each 30 gamma pays for exactly one evaluation. Batches that are unpaid, or that have already been evaluated, never run. A batch uploaded after an epoch starts waits for the next epoch. To run a new batch, upload it and make sure your coldkey has 30 gamma of credit for it. Registered hotkeys don't need to register again.</p>
 <ul>
-<li>UTF-8 JSON, at most 536870912 bytes. Top keys: <code>version</code>, <code>hotkey</code>, <code>groups</code>, and the optional <code>train</code> for
-flat formats; <code>affine-batch-v4</code> uses <code>stages</code> instead of <code>groups</code> as documented below. <code>version</code> is one of
-affine-batch-v1, affine-batch-v2, affine-batch-v3, affine-batch-v4. <code>hotkey</code> must be the owner of the object.</li>
-<li><code>groups</code>: a non-empty list of {prompt, rollouts}, with no other key. Each prompt is text with more than white
-space in it, and differs from every other prompt. Each prompt has at least 1 rollout: {output, reward}, with
-no other key. <code>output</code> is text.</li>
-<li>&lt;|im_start|&gt;, &lt;|im_end|&gt;, &lt;|endoftext|&gt; may not appear in a prompt or an output.</li>
-<li>Caps: 20000 prompts and 20000 rollouts. Whole groups are kept in file order while both caps hold. The other
-groups are dropped. All rules below apply to the groups that are kept.</li>
-<li>Tokens: an output has at most 65536 tokens. Prompt + output has at most 69632 tokens: an output below the
-output cap counts 1 token more there, its end-of-sequence token. The prompt is counted with the exact chat
-messages, template and <code>enable_thinking=True</code> of scoring and training (section 2). Training reads at most
-65536 output tokens and 69632 prompt + output tokens of a rollout. A longer rollout is valid: the trainer
-truncates it (section 2).</li>
-<li>Reasoning: the reasoning of an output is the text before its first <code>\boxed</code>, or the whole output when it has
-none. A rollout with fewer than 32 reasoning tokens is answer-only. At most 0.05 of the rollouts may be
-answer-only. At least 0.5 of all output tokens must be reasoning.</li>
-<li>Repeats: the final answer is the content of the last <code>\boxed{}</code>, with all white space removed. One final
-answer may be in at most max(32, 0.1 x rollouts) rollouts.</li>
-<li><code>reward</code>: a finite number. The rewards of one prompt must be small enough to take their mean. A reward must
-equal the grade that the official grader gives to (prompt, output). The allowed difference is 0. One wrong
-reward makes the whole file invalid. Only an output of exactly <code>params.max_output_tokens</code> (65536 tokens now)
-is an official cap-hit: its grade is 0. A shorter local serving cap (for example 8192) is not an official
-cap-hit; a correct boxed answer below the official cap can grade 1.0. At least 0 of the prompts must be tasks
-of the public pool (0 = no such rule). A prompt that is not a task of the pool has no official grade: its
-rewards are not compared with anything.</li>
-<li>A rollout that the official grader cannot grade inside its time limit is not allowed in a file, whatever its
-reward: rule code <code>grader_time_limit</code>.</li>
-<li><code>no_signal</code>: your file must train something. A rollout trains when its advantage is not 0 and it has at least
-1 output token inside the training caps. The advantage is the reward minus the mean reward of its group
-(<code>group_size</code>, section 2). A file in which no rollout trains is invalid. One rollout per prompt never trains.
-So the example above has two rollouts with different rewards.</li>
-<li>With 2 rollouts per prompt, one official-head sample of 960 prompts produced 97 mixed-reward groups, a yield
-of about 10%; plan on about 5–8 times as many prompts as the mixed-reward groups you need, and the file needs
-80 mixed groups.</li>
-<li><code>train_cost</code>: for v1-v3, cost = steps x the tokens of the rollouts that train. For <code>affine-batch-v4</code>, resolve
-each stage's recipe after top-level and stage overrides, then sum <code>steps * (grpo_tokens + sft_tokens) + grpo_tokens</code> across stages. The added GRPO tokens count its q_old rescoring pass; SFT needs no such pass. Both
-active GRPO rows and positive-weight verified SFT traces contribute their trained tokens to their stage and to
-<code>min_signal_rollouts</code>; an SFT trace with <code>sft_weight=0</code> contributes neither. The token-count rule for one row
-is the same for either form: the tokens of one rollout or trace are its prompt tokens plus its output tokens.
-room = min(65536, 69632 - prompt tokens). An output shorter than the room counts its tokens + 1 (the
-end-of-turn token). An output as long as the room or longer counts the room. A GRPO rollout with advantage 0
-counts 0. Thus v1-v3 compare <code>max_train_token_steps</code> with <code>steps x tokens</code>, summed over the kept training
-rows; v4 uses the formula above for each stage and sums those costs. There is no cap on the cost now
-(<code>max_train_token_steps</code> is 0).</li>
-<li>Your batch must finish training on a single B300 within 100 minutes (counted from the start of the lease) or
-it fails: the entry is charged, cannot win and is not paid (status <code>timed_out</code>). Everything inside those 100
-minutes is up to you (data, steps, learning rate, batching, optimizer settings), within the stated format
-limits.</li>
-<li>The cost does not count <code>minibatches</code>; more minibatches mean more updates at the same token cost. The v4
-formula includes GRPO's q_old rescoring pass. Each update also has a fixed cost of its own, about 0.1 s. That
-number is an estimate and not a measured value. So steps x minibatches updates add about 0.1 s x steps x
-minibatches to the training of your file, and no rule of the file check counts that time. A training that
-still runs at the end of the training time is stopped, and the batch is <code>timed_out</code> (section 3). Keep a margin
-of your own when you set <code>minibatches</code> high.</li>
-<li>Nothing is repaired or clamped. The first rule that fails makes the whole file invalid.</li>
-<li>Check a file before you upload it, with the same code as the validator: <code>python v2/miner/affine_miner.py check --mining-json mining.json --hotkey &lt;ss58&gt; batch.json</code>. Add <code>--tokenizer &lt;head directory&gt;</code> for the token rules
-and <code>--grade</code> for the reward rule. <code>--grade</code> needs <code>--tokenizer</code>: only a token count can tell that an output
-stopped at the cap. <code>--tokenizer</code> also accepts the <code>&lt;work&gt;/cache</code> parent made by <code>replicate fetch</code>: the tool
-selects its current-head <code>&lt;base_hash&gt;</code> directory and logs the path. Install, from a copy of the code (section
-2): <code>pip install -e &quot;v2[miner,envs]&quot;</code>.</li>
+<li>There is no participant cap.</li>
+<li>Queue order is <code>confirm_ts</code>: the later of your upload time and the time of the top-up that covered the fee (ties go to
+the lower UID). It matters only for ties and duplicates (below).</li>
 </ul>
-<h3>Rule codes</h3>
-<p>A check stops at the first rule that a file breaks. The <code>check</code> command names that rule. The validator publishes
-only <code>file_valid</code> (section 4), not the rule. The rules run in this order:</p>
-<div class="scrollbox" tabindex="0" role="region" aria-label="Reference table"><table>
-<thead>
-<tr>
-<th>rule code</th>
-<th>the file is invalid when</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td><code>size</code></td>
-<td>the file is empty or larger than the byte cap</td>
-</tr>
-<tr>
-<td><code>json</code></td>
-<td>the file is not UTF-8 JSON</td>
-</tr>
-<tr>
-<td><code>nonfinite</code></td>
-<td>the file holds NaN or Infinity</td>
-</tr>
-<tr>
-<td><code>top_keys</code></td>
-<td>the top level is not an object with exactly version, hotkey, groups (stages for v4) and (v2+) the optional train</td>
-</tr>
-<tr>
-<td><code>stages</code></td>
-<td>v4 stages is not a list of 1 to max_stages objects, or a stage has wrong keys or no groups/sft</td>
-</tr>
-<tr>
-<td><code>stage_train</code></td>
-<td>a v4 stage train has a key other than lora_lr, adam_eps, steps, minibatches, group_size, sample_temperature, sft_weight, length_penalty, target_len, warmup_steps, lr_decay, min_lr_ratio or pack</td>
-</tr>
-<tr>
-<td><code>sft_keys</code></td>
-<td>an SFT trace does not have exactly the keys prompt, output</td>
-</tr>
-<tr>
-<td><code>version</code></td>
-<td>version is not a known format</td>
-</tr>
-<tr>
-<td><code>train</code></td>
-<td>train is not an object, has a key that is not settable, or has a value outside its published bound</td>
-</tr>
-<tr>
-<td><code>hotkey</code></td>
-<td>hotkey is not the owner of the stored object</td>
-</tr>
-<tr>
-<td><code>groups</code></td>
-<td>groups is not a non-empty list</td>
-</tr>
-<tr>
-<td><code>group_keys</code></td>
-<td>a group does not have exactly the keys prompt, rollouts</td>
-</tr>
-<tr>
-<td><code>prompt</code></td>
-<td>a prompt is not non-empty text</td>
-</tr>
-<tr>
-<td><code>duplicate_prompt</code></td>
-<td>two groups have the same prompt</td>
-</tr>
-<tr>
-<td><code>rollouts</code></td>
-<td>rollouts is not a non-empty list</td>
-</tr>
-<tr>
-<td><code>rollout_keys</code></td>
-<td>a rollout does not have exactly the keys output, reward</td>
-</tr>
-<tr>
-<td><code>output</code></td>
-<td>an output is not text</td>
-</tr>
-<tr>
-<td><code>reward</code></td>
-<td>a reward is not a finite number, or the rewards of one prompt are too large to take their mean</td>
-</tr>
-<tr>
-<td><code>cap</code></td>
-<td>the first group alone is larger than the rollout cap</td>
-</tr>
-<tr>
-<td><code>text</code></td>
-<td>a prompt or an output is not valid Unicode text</td>
-</tr>
-<tr>
-<td><code>control_token</code></td>
-<td>a prompt or an output holds a chat control token</td>
-</tr>
-<tr>
-<td><code>tokenizer_fault</code></td>
-<td>a prompt or an output makes the tokenizer fail; checked again at a try to open a round, at most once each 10 minutes; after 3 failed checks in a row the verdict stays until a new file is uploaded</td>
-</tr>
-<tr>
-<td><code>output_tokens</code></td>
-<td>an output is longer than the output token cap</td>
-</tr>
-<tr>
-<td><code>context_tokens</code></td>
-<td>prompt + output is longer than the context token cap</td>
-</tr>
-<tr>
-<td><code>answer_only</code></td>
-<td>too many rollouts have almost no reasoning before the first boxed answer</td>
-</tr>
-<tr>
-<td><code>reasoning_share</code></td>
-<td>too small a share of the output tokens is reasoning</td>
-</tr>
-<tr>
-<td><code>answer_repeat</code></td>
-<td>one final answer is in too many rollouts</td>
-</tr>
-<tr>
-<td><code>sft_unverified</code></td>
-<td>an SFT prompt is unknown to the grader, its official reward is not exactly 1, or the grader cannot verify it</td>
-</tr>
-<tr>
-<td><code>sft_too_long</code></td>
-<td>an SFT output is exactly max_output_tokens or would be cut/dropped by the training token caps</td>
-</tr>
-<tr>
-<td><code>no_signal</code></td>
-<td>no rollout has a reward that differs from the mean reward of its training group, so nothing trains</td>
-</tr>
-<tr>
-<td><code>min_rollouts</code></td>
-<td>too few rollouts have a nonzero advantage; the floor is min_signal_rollouts</td>
-</tr>
-<tr>
-<td><code>null_update</code></td>
-<td>when min_step_norm &gt; 0, the miner's global_norm_cap is below it, so the stored update cannot be large enough to judge</td>
-</tr>
-<tr>
-<td><code>train_cost</code></td>
-<td>steps times the tokens that the trainer runs through the model is above the training cost cap</td>
-</tr>
-<tr>
-<td><code>grader_time_limit</code></td>
-<td>the official grader cannot grade a rollout inside its time limit; checked again at a try to open a round, at most once each 10 minutes; after 3 failed checks in a row the verdict stays until a new file is uploaded</td>
-</tr>
-<tr>
-<td><code>grader_fault</code></td>
-<td>a rollout makes the official grader fail; checked again at a try to open a round, at most once each 10 minutes; after 3 failed checks in a row the verdict stays until a new file is uploaded</td>
-</tr>
-<tr>
-<td><code>grader</code></td>
-<td>a reward is not the official grade</td>
-</tr>
-<tr>
-<td><code>pool</code></td>
-<td>too small a share of the prompts are tasks of the public pool</td>
-</tr>
-<tr>
-<td><code>check_fault</code></td>
-<td>the file makes the checker itself fail, at any step; checked again at a try to open a round, at most once each 10 minutes; after 3 failed checks in a row the verdict stays until a new file is uploaded</td>
-</tr>
-</tbody>
-</table></div>
-<p>Not a final verdict: <code>grader_time_limit</code>, <code>grader_fault</code>, <code>tokenizer_fault</code>, <code>check_fault</code>. Such a code comes
-from one check on our machine at one moment, so the validator checks the file again when it tries to open a
-round, at most once each 10 minutes. A failed check is counted only when our checker passes its own known-good
-case at that moment. After 3 counted checks in a row that fail at the same place of the same file, the verdict
-stays until you upload a new file. A new file is checked at the next try, with no wait. With such a code, before
-and after that, a round does not take the file: you are not charged, and the seat is skipped as with any invalid
-file (section 4). The validator does not publish the code or the count: you see only <code>file_valid</code>. Every other
-code is final for those bytes: upload a new file.</p>
-<h3>How to make rollouts</h3>
-<p>A rollout is one sampled answer of a model to a prompt, with its reward. This is one way to make a file that is
-valid and that trains. Each step says what the code of the validator does with your choice. To see what the file
-does before you upload it, train and score it on your machine (section 10).</p>
-<ul>
-<li>Model: sample from head M. Get its files as section 1 says. The trainer scores your tokens under head M, and a
-token outside the support of head M does not train (section 2). The head has a VL-shaped architecture: disable
-image and video inputs in vLLM serving, evaluation and miner sampling with the exact option
-<code>--limit-mm-per-prompt '{&quot;image&quot;:0,&quot;video&quot;:0}'</code>. The official evaluator and miner Generator search already
-pass it.</li>
-<li>Prompt: the trainer and scorer use the same chat messages and template options (section 2). For a task of the
-pool, <code>task_for_prompt</code> also recognizes the bare problem for grading. The recommended stored <code>prompt</code> is the
-official <code>MathPool.task.batch_prompt()</code>: <code>MANDATE + &quot;\n\n&quot; + problem</code>. Put the official instruction of section
-6, a blank line and the problem in that one field. For your sampler, match the trainer's render: strip a
-leading official instruction + blank line from the stored <code>prompt</code> if present; render system = the official
-instruction, user = the problem; then apply the head's chat template with <code>add_generation_prompt=True</code> and
-<code>enable_thinking=True</code>. Do not apply the template to the raw stored <code>prompt</code> as a single user message. Sample
-on-policy with those exact tokens.</li>
-<li>Bare-problem and other stored-prompt forms stay valid. The miner <code>check</code> warns when a stored prompt maps to a
-pool task but differs from its official <code>task.batch_prompt()</code> text.</li>
-<li>Sampling: use the temperature that you state in <code>train.sample_temperature</code> (default 1), top_k 20 and top_p
-0.95. These are the settings of the support (section 2). The sampler must work as the support does: top_k
-first, then top_p over the tokens that are left. Then each token that you sample is in the support of head M
-on your machine. On the box the logits come from other hardware, so a token at the edge of the support can be
-outside it there; no run has measured how often. No rule checks where an output comes from: text of another
-model or of other settings is valid, and only its tokens in the support of head M train.</li>
-<li>Output: <code>output</code> is the text that the model wrote after the generation prompt: its tokens decoded with the
-special tokens kept (<code>skip_special_tokens</code> false), so that <code>&lt;think&gt;</code> and <code>&lt;/think&gt;</code> are in the text, and
-without the final <code>&lt;|im_end|&gt;</code>. The trainer encodes this text again and adds the end-of-turn token itself
-(section 2). It trains on the tokens of that encoding, which are the tokens that you sampled only if the text
-encodes back to them.</li>
-<li>Stop: let the model end by itself, or stop it at 65536 tokens (<code>params.max_output_tokens</code>). Only an output of
-exactly that many tokens is an official cap-hit; a longer output is invalid. A shorter local serving cap (for
-example 8192) is not an official cap-hit: below the official cap, a correct boxed answer can grade 1.0.</li>
-<li>Live pool: sample from the official-active set shown in the start-here section, not the stale bundled
-active-list approximation. <code>python v2/miner/live_pool.py --out tasks.jsonl</code> resolves verified base and reserve
-bodies and official stored prompts. The reference <code>miner/kit/generate.py</code> defaults to that live pool; local
-mode requires explicit <code>--pool local</code>. It picks a random seed and prints it unless <code>--seed</code> is set.</li>
-<li>Reward of a pool task: the official grade, 1.0 for a pass and 0.0 for every other result. Take it from the
-grader itself, <code>sn120_v2.envs.math_grader.grade(task, output, capped).reward</code>, with <code>capped</code> true only for an
-output that reached <code>params.max_output_tokens</code>. <code>task</code> is a <code>Task</code> or a mapping with string <code>task_id</code>,
-<code>slice</code>, <code>problem</code> and <code>answer</code> fields. Or let the <code>check</code> command compare your rewards (<code>--tokenizer</code> and
-<code>--grade</code>, above). The grader reads the same <code>output</code> text.</li>
-<li>Signal: give a prompt two rollouts or more, with different rewards. The advantage is the reward minus the mean
-reward of the group, so a group in which all rewards are equal trains nothing.</li>
-<li>Length: the trainer reads the room of section 2 and no more. It cuts a longer output there and takes it as a
-rollout that did not end; with a negative advantage the derail rule then applies to it. The cost rule above
-counts the same tokens.</li>
-<li>Before each upload, run the <code>check</code> command with <code>--tokenizer</code> and <code>--grade</code>. It runs the check of the
-validator. It does not train.</li>
+<a class="back" href="#top">Back to top ↑</a></section><section id="epochs"><h2>5. Epochs and the crown</h2><ul>
+<li><strong>No schedule.</strong> A poll runs every minute. An epoch starts as soon as at least one paid batch is waiting, and it
+<strong>closes by itself the moment every evaluation is finished</strong>, crowning right then.</li>
+<li><strong>Tasks:</strong> every batch in an epoch runs the same 4,000 tasks, drawn at the start. The draw seed is committed at the
+start and revealed at the close (epoch 1's seed is never revealed).</li>
+<li><strong>Score:</strong> your LoRA answers each task once; the score is the draw-weighted pass rate over all 4,000 tasks (hitting
+the output cap or giving no gradable answer counts as a fail). The king's score uses a fixed bank of 8 answers per
+task. There is no early stop.</li>
+<li><strong>Crown:</strong> the highest final score among complete, eligible batches wins, even if it is below the king's. Exact ties
+go to the earliest in the queue. If no batch is complete and eligible, the king stays.</li>
+<li><strong>Not eligible:</strong> a batch byte-identical to an earlier-queued batch apart from the hotkey (only the earliest copy
+competes; one changed byte makes a different batch); a batch that copies published king completions; a batch whose
+prompts are concentrated copies of the epoch's eval tasks; a disqualified hotkey.</li>
+<li><strong>Time limits:</strong> a batch running past <strong>200 minutes</strong>, or with <strong>no progress for 30 minutes</strong>, is cut: it fails, cannot
+win, and the epoch does not wait for it.</li>
+<li><strong>Failures:</strong></li>
+<li><strong>Infrastructure failure, first time</strong>: the batch is carried into the next epoch at no extra charge.</li>
+<li><strong>Infrastructure failure, second time</strong>: it ends without a crown and your credit is released back to you.</li>
+<li><strong>Interrupted</strong> runs (stopped by the operator, not your fault) are carried to the next epoch.</li>
 </ul>
-<h3>How to upload</h3>
-<p>You upload with a sealed link: a public file that only the secret key of your hotkey can open. It holds a
-time-limited upload URL for your object.</p>
-<ul>
-<li>Activation (one time): your hotkey must be an Ed25519 key. Run <code>python -m sn120_v2.links activate --wallet &lt;wallet name&gt; --hotkey &lt;hotkey name&gt;</code> to see the activation. Add <code>--execute</code> to write it to the chain. It
-costs the fee of one commitment. The chain shows it after about 3 minutes. An activation made for v1 stays
-valid: do not make it again. Install: <code>pip install -e &quot;v2[links,chain]&quot;</code>.</li>
-<li>Where to get the link: <a href="https://affine.io/ff/links/">https://affine.io/ff/links/</a>&lt;hotkey&gt;.json. The file is public, but only the secret key
-of your hotkey opens it. The links job runs every minute. Each link works for 24 hours. The live index
-<a href="https://affine.io/ff/links.json">https://affine.io/ff/links.json</a> gives the authoritative <code>reissue_every_seconds</code>.</li>
-<li>A new registration gets its sealed link within about 5 minutes of the registration showing on chain (after
-activation), also while a round is open. The public queue is re-checked about every five minutes, including
-while a round is RUNNING (<code>queue.files_checked_at</code> in mining.json), so a mid-round registration with a valid
-file becomes visible then. The file that is trained is the file stored when a round takes your entry, at open.
-Upload before that open check to be judged for the next round.</li>
-<li>You have a link while your hotkey is registered, has the activation, and its queue entry is not evaluated yet.
-You may upload again as often as you like. Each upload replaces the file before. The file that is stored when
-a round takes your entry is the file that is trained.</li>
-<li>Open the link: <code>export AFFINE_PUT_URL=&quot;$(python -m sn120_v2.links open --hotkey &lt;ss58&gt; --key &lt;seed file&gt; --links-url https://affine.io/ff/links)&quot;</code>. <code>open_link</code> is a CLI alias of <code>open</code>: <code>python -m sn120_v2.links open_link ...</code> has the same behavior. The Python function which decrypts a link document is named <code>open_link</code>;
-there was no earlier <code>open_link</code> CLI subcommand. Use either spelling; <code>--help</code> documents both. The seed file
-holds the 32-byte Ed25519 seed of your hotkey as 64 hex characters. A bittensor hotkey file that is not
-encrypted also works. Install: <code>pip install -e &quot;v2[links]&quot;</code>.</li>
-<li>Upload: <code>python v2/miner/affine_miner.py upload --mining-json mining.json --hotkey &lt;ss58&gt; --tokenizer &lt;head directory&gt; --grade batch.json</code> checks the file, reads the URL from the environment variable <code>AFFINE_PUT_URL</code>
-and sends the file. Or use any HTTP tool: an HTTP PUT of the file bytes to that URL with the header
-<code>Content-Type: application/octet-stream</code>. The link is signed for that header: without it the store refuses the
-upload.</li>
-<li>The opened URL is a secret. Anyone who has it can replace your file until the link expires.</li>
-<li>HTTP 404 on your link file means one of three things: the hotkey is not registered, it has no activation, or
-its entry was evaluated. After a new registration or activation, wait for the next link file, within about 5
-minutes. A hotkey whose entry was evaluated gets no link again (section 4).</li>
-<li>After the upload, read <code>file_valid</code> in section 4.</li>
+<a class="back" href="#top">Back to top ↑</a></section><section id="payout"><h2>6. Payout</h2><ul>
+<li>Weights go to the <strong>10 most recent distinct winning UIDs</strong>, <strong>1/N each</strong> for the N of them still registered with the
+hotkey that won (0.1 each when all 10 are). A UID that wins again moves to the front and does not take two places.</li>
+<li>Weights are set hourly (at :05 UTC). The live split is in <code>https://affine.io/public/evals.json</code> under <code>weights</code>.</li>
 </ul>
-<a class="back" href="#top">Back to top ↑</a></section><section id="irt"><h2>8. The IRT snapshot</h2><p><strong>Historical reference.</strong> This section retains round-era terminology. The <a href="#live">live epoch rules</a> decide evaluation, eligibility, crowns and payout.</p>
-<p>The task table of the sampler is public for every round. It is one JSON object for each snapshot id:
-<code>public/irt/SNAPSHOT_ID.json</code>. mining.json names the id (<code>irt_snapshot_id</code>); it does not hold the table.</p>
-<ul>
-<li>Snapshot of the last closed round: id <code>irt-7a89787171fc2c71247a005e91ce8a7a1cb7db4fcbcadeff2fa471c6ec1266ef</code>,
-object <code>public/irt/irt-7a89787171fc2c71247a005e91ce8a7a1cb7db4fcbcadeff2fa471c6ec1266ef.json</code>,
-<a href="https://affine.io/public/irt/irt-7a89787171fc2c71247a005e91ce8a7a1cb7db4fcbcadeff2fa471c6ec1266ef.json">https://affine.io/public/irt/irt-7a89787171fc2c71247a005e91ce8a7a1cb7db4fcbcadeff2fa471c6ec1266ef.json</a></li>
-<li>Model: rasch: P(pass) = 1 / (1 + exp(difficulty - ability)). The object holds the ability of each head and
-LoRA, and for each task: difficulty, information, rounds_seen, sampling_mass.</li>
-<li>Mass rule: q(task) = sqrt(p * (1 - p)), p = predicted_pass(head_ability, difficulty); mass = max(1,
-round(((1 - uniform_frac) * q / sum(q) + uniform_frac / pool_size) * 1000000000000)); the uniform share
-applies to every pool task, and every mass is an integer above zero; MASS_SCALE = 1000000000000.</li>
-<li>Draw rule: pi(task) = min(1, n_tasks * mass / total mass), fixed size n_tasks, systematic sampling on the pool
-ordered by sha256('&lt;round_seed&gt;|irt-order|&lt;task_id&gt;'), start = sha256('&lt;round_seed&gt;|irt-start') mod total
-mass; published weight = 1 / pi; evaluation order by sha256('&lt;round_seed&gt;|draw|&lt;task_id&gt;').</li>
-<li>A round names its snapshot (<code>irt_snapshot_id</code>) and its seed (<code>round_seed</code>) in section 3, in <code>history</code> and in
-its round file. With the snapshot object and the round seed you can rebuild the draw of the round.</li>
+<a class="back" href="#top">Back to top ↑</a></section><section id="results"><h2>7. Live status and results</h2><ul>
+<li><code>https://affine.io/public/epoch-status.json</code>: the current epoch in one line (waiting, running with X of Y
+finished, or closing). The same line is at the top of <a href="https://affine.io">https://affine.io</a>.</li>
+<li><code>https://affine.io/public/evals.json</code>: the current epoch (queue order, live progress and scores, seed commitment,
+result), the head and its king bank, the live weights, and every finished evaluation.</li>
+<li><code>https://affine.io/public/evals/live.json</code> (poll every 30 s) and <code>https://affine.io/public/evals/live-series.json</code>
+(chart feed): running scores are progress only; the crown is decided once, at the close.</li>
+<li><code>https://affine.io/public/evals/rollouts/index.json</code>: every rollout, miners' and the king's.</li>
+<li><code>https://affine.io/public/benchmarks.json</code>: the benchmark card of each king.</li>
+<li><code>https://affine.io/public/fees/credits.json</code>: your gamma credit.</li>
+<li><code>https://affine.io/mining.json</code>: the machine-readable contract (<code>round</code> is <code>null</code> under epochs; that is normal).</li>
 </ul>
-<a class="back" href="#top">Back to top ↑</a></section><section id="objects"><h2>9. Objects and how to verify them</h2><p><strong>Historical reference.</strong> This section retains round-era terminology. The <a href="#live">live epoch rules</a> decide evaluation, eligibility, crowns and payout.</p>
-<div class="scrollbox" tabindex="0" role="region" aria-label="Reference table"><table>
-<thead>
-<tr>
-<th>object</th>
-<th>key</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td>llms_txt</td>
-<td>public/llms.txt</td>
-</tr>
-<tr>
-<td>mining_json</td>
-<td>public/mining.json</td>
-</tr>
-<tr>
-<td>winner_stats</td>
-<td>public/winner-stats.json</td>
-</tr>
-<tr>
-<td>confirmation_stats</td>
-<td>public/confirmation-stats.json</td>
-</tr>
-<tr>
-<td>current_head</td>
-<td>public/head.json</td>
-</tr>
-<tr>
-<td>head_manifest</td>
-<td>public/heads/VERSION_ID.json</td>
-</tr>
-<tr>
-<td>base_file</td>
-<td>public/bases/BASE_HASH/FILE</td>
-</tr>
-<tr>
-<td>master_file</td>
-<td>public/masters/MASTER_DIGEST/FILE</td>
-</tr>
-<tr>
-<td>lora_file</td>
-<td>public/loras/LORA_HASH/FILE</td>
-</tr>
-<tr>
-<td>round_file</td>
-<td>public/rounds/ROUND_ID/round.json</td>
-</tr>
-<tr>
-<td>winner_batch</td>
-<td>public/rounds/ROUND_ID/batch.json</td>
-</tr>
-<tr>
-<td>irt_snapshot</td>
-<td>public/irt/SNAPSHOT_ID.json</td>
-</tr>
-</tbody>
-</table></div>
-<ul>
-<li>A file set (base, fp32 master, LoRA) has the id sha256(canonical JSON of {file name: sha256}). Check each file
-hash, then the id. The fp32 master has its own prefix: do not put it in the directory of the base.</li>
-<li><code>version_id</code> of a head is the sha256 of the canonical JSON of the head object without <code>version_id</code>.</li>
-<li>Only a crowned/applied winner has a public batch, and with it public <code>train</code> values. For every other entry the
-round file shows the decision, batch sha256 and available scores. <code>duplicate</code> and <code>null_update</code> are charged
-and cannot win or be paid. Duplicate clusters publish only the identity and comparison fields listed in
-section 5; they never publish batch content. Waiting seats get only their own stored-file SHA256 and verdict
-check time, never stage counts, SFT counts or SFT verification details. Losing entries likewise expose no
-stage plan.</li>
-<li><code>public/winner-stats.json</code> is <code>sn120-v2-winner-stats-1</code>: integer Unix UTC <code>generated_at</code> and a newest-first
-<code>winners</code> list covering the same last 20 closed rounds as <code>mining.json</code> (not an all-time archive). Each row
-has <code>round_id</code>, <code>uid</code>, <code>hotkey</code>, <code>applied_at</code>, <code>z</code>, <code>delta</code>, <code>se</code>, <code>head</code>, <code>lora</code>, <code>batch_sha256</code>,
-<code>batch_prompts</code>, <code>batch_rollouts</code>, <code>batch_format</code>, winner-only <code>train</code>, <code>batch_url</code>, and confirmation/paid
-flags already in state. <code>batch_url</code> is the public <code>public/rounds/&lt;round_id&gt;/batch.json</code> object. When readable
-and SHA-verified, optional best-effort fields are <code>group_count</code>, <code>boxed_frac</code> (exactly one final balanced
-nonempty <code>\boxed{}</code>), <code>output_chars_p50</code> (median Python character count, not tokens), <code>prompt_sources</code>
-(per-prompt source-prefix counts including <code>unmapped</code>) and <code>prompt_band</code> (mapped prompt counts <code>low</code>,
-<code>middle</code>, <code>high</code> by that crown round's IRT middle band; absent for non-band IRT). Missing, unreadable or
-mismatched public data omits these fields and never blocks publication. <code>winner-stats.json</code> at the site root
-is byte-identical to <code>public/winner-stats.json</code>. Losing, waiting, queued, invalid and unapplied batches are
-never read for these fields or represented here.</li>
-<li>In a round file each entry has a <code>reason</code>. The round has a <code>note</code>, and a <code>reason</code> when it has a result. The
-<code>note</code> is empty unless the round had no result or has the outcome <code>abandoned</code> (section 4). These texts give a
-cause in words, for a person to read: the class of an error and its message. Before the validator publishes
-such a text, a marker replaces each part that it takes for private (<code>[removed-secret]</code>, <code>[removed-login]</code>,
-<code>[removed-query]</code> for the query string of a link, <code>[removed-address]</code> for an IP address), and a text of more
-than 600 characters is cut there and ends with a note of how many characters were cut. The same rule applies
-to the <code>reason</code> of a round in mining.json and in section 3. To decide what applies to your seat, read
-<code>outcome</code> and <code>status</code>, not the words of a text.</li>
-<li>The LoRA of a winner has a download link only while it is stacked on the head (section 1). After the fold
-(section 6) it is part of the new base, and there is no link for the LoRA alone.</li>
-</ul>
-<a class="back" href="#top">Back to top ↑</a></section><section id="local"><h2>10. Train and score your batch at home</h2><p><strong>Historical reference.</strong> This section retains round-era terminology. The <a href="#live">live epoch rules</a> decide evaluation, eligibility, crowns and payout.</p>
-<blockquote>
-<p>Round-era text: <code>z_crown</code>, <code>z_bar</code>, confirmation, anchors and gate draws below no longer decide crowns. The live
-rules are in the section &quot;Live system now&quot; at the end of this file.</p>
-</blockquote>
-<p><code>python -m sn120_v2.replicate</code> takes your file, checks it as the validator does, trains the LoRA from head M,
-scores the LoRA and null M on the tasks of a round, and judges the result with the win rule. It has no training
-code and no scoring code of its own: it runs the code of the box (the procedures of section 2 and of section 6)
-on your GPUs. So the GPU backend is published: it is the code under <code>sn120_v2/gpu/</code>, and this tool builds it for
-a machine that is not the box. The document of the tool is <code>v2/REPLICATE.md</code> in the code:
-<a href="https://github.com/AffineFoundation/affine/blob/v2/v2/REPLICATE.md">https://github.com/AffineFoundation/affine/blob/v2/v2/REPLICATE.md</a>. It has every argument, the fields of the
-report, and the complete list of what differs from the box.</p>
-<ul>
-<li>Fresh clone, from the repository root: <code>git clone https://github.com/AffineFoundation/affine</code>, then <code>cd affine &amp;&amp; git switch v2</code>. In a clean Python 3.12 venv, <code>python -m pip install -e './v2[gpu,envs,r2]'</code>. If an old
-torch pin conflicts, use a clean venv: <code>vllm==0.32.0</code> requires torch 2.13. Run each command below at that
-repository root; the editable install makes <code>sn120_v2</code> importable. No secrets are needed for these public
-reads. N is the number of your GPUs.</li>
-<li><code>python -m sn120_v2.replicate compare --mining-json https://affine.io/mining.json --gpus &lt;N&gt;</code> prints what
-differs between your machine and the box. It starts nothing and needs no GPU.</li>
-<li><code>python -m sn120_v2.replicate fetch --mining-json https://affine.io/mining.json --work &lt;directory&gt;</code> gets the
-base files of head M through the signed links of section 1 and checks each file against the head manifest.
-With <code>eval_merged=true</code>, it also downloads and verifies the real fp32 king master, tens of GB, from <code>master</code> /
-<code>master_files</code>. Both sets are staged and renamed into cache only when complete. A later fetch retains correct
-files. The report gives base and master digests, directories, file counts and bytes. <code>--master-from &lt;directory&gt;</code> can supply the master with <code>--from</code>; it is never replaced by an upcast bf16 base. The master is
-optional only when <code>eval_merged=false</code>.</li>
-<li><code>python v2/miner/affine_miner.py check --mining-json https://affine.io/mining.json --hotkey &lt;ss58&gt; --tokenizer &lt;directory&gt;/cache --grade batch.json</code> checks your actual file and its token/reward rules before upload.</li>
-<li><code>python -m sn120_v2.replicate run --mining-json https://affine.io/mining.json --hotkey &lt;ss58&gt; --work &lt;directory&gt; --gpus &lt;N&gt; batch.json</code> checks the file, trains, scores and judges. For merged evaluation it
-verifies the master before training, uses <code>SoloRunner</code> to build the fp32-master + LoRA candidate, scores it
-against null M, then runs the official <code>gpu/kl.py</code> path. A missing or corrupt master fails before training.
-When either KL floor is enabled, the measurement uses up to <code>kl_rollouts</code> scored, non-error rollouts (the
-first scored sample of each task (default <code>kl_rollouts</code> 128 and, with <code>kl_max_tokens=0</code>, the full
-completion)); <code>kl_max_tokens</code> caps measured tokens per rollout. A positive <code>params.min_kl_seq</code> (currently 0)
-applies to mean <code>kl_seq</code>; a positive <code>params.min_kl_tok</code> (currently 0.0014) applies to summed KL divided by
-total measured tokens, <code>kl_tok</code>. When both floors are positive both must pass; equality passes. With both at
-zero no KL measurement runs. The report gives <code>kl_seq</code>, <code>kl_seq_se</code>, <code>kl_tok</code>, <code>kl_k</code>, <code>kl_tokens</code>, both
-floors and pass/fail in <code>kl_gate</code>, cap-hit details in <code>cap_hit</code>, and the one-batch result in <code>win_vs_null</code>.
-Add <code>--first-tasks &lt;N&gt;</code> for a one-GPU smoke test; fewer than <code>min_scored_tasks</code> cannot produce a winner. With
-no round argument it uses the open round, or the last closed round when none is open. There is no separate
-<code>replicate kl</code> subcommand.</li>
-<li><strong>Do not rank batches by a short-run z.</strong> Use the first 300 only to drop clear losers. On public rounds
-r000205-r000219 (54 scored entries), mean delta se was about 0.023 on 300 tasks versus 0.0086 on 2000, while
-estimated true LoRA spread was only about 0.005. A z of 2.4 on 300 tasks implies delta about +0.055; with
-spread tau=0.005, Bayesian shrinkage delta*tau^2/(tau^2+se^2) gives about +0.0025 (factor about 0.045; about
-0.25 on 2000). Among N no-effect screens, expected best z is about 1.5, 2.0, 2.25, 2.4 and 2.5 for N=10, 30,
-50, 74 and 100. In mining.json <code>confirmations.rows</code>, 29 measured crowned candidates with initial z&gt;=1.5 had
-mean z about 1.9 and delta about +0.0205; next-round means were z about +0.23 and delta about +0.0021. These
-estimates move over time. Count every screen, confirm finalists on fresh, screen-disjoint draws. For the draw
-recipe see REPLICATE.md section &quot;7. Reconstruct the official gate draw&quot;
-(<a href="https://github.com/AffineFoundation/affine/blob/v2/v2/REPLICATE.md#7-reconstruct-the-official-gate-draw">https://github.com/AffineFoundation/affine/blob/v2/v2/REPLICATE.md#7-reconstruct-the-official-gate-draw</a>); for
-the estimator and shrinkage calculation see REPLICATE.md section &quot;8. Why a local z overstates the official
-result&quot;
-(<a href="https://github.com/AffineFoundation/affine/blob/v2/v2/REPLICATE.md#8-why-a-local-z-overstates-the-official-result">https://github.com/AffineFoundation/affine/blob/v2/v2/REPLICATE.md#8-why-a-local-z-overstates-the-official-result</a>).</li>
-<li><strong>A confirmation round needs an extra draw step.</strong> <code>replicate</code> rebuilds the exact gate draw only with no
-pending crown (<code>confirmation</code> absent or <code>excluded_training_prompts</code> 0). Otherwise the controller first removes
-the pending crown's mapped training tasks from the sampling masses; replicate does not. Map the public pending
-winner batch through every pool the draw can sample (the base math pool, every reserve pool and archived
-reserve tasks), check the count against <code>confirmation.excluded_training_prompts</code>, remove those ids and call
-<code>irt.draw_from_masses</code>. REPLICATE.md section &quot;7. Reconstruct the official gate draw&quot;
-(<a href="https://github.com/AffineFoundation/affine/blob/v2/v2/REPLICATE.md#7-reconstruct-the-official-gate-draw">https://github.com/AffineFoundation/affine/blob/v2/v2/REPLICATE.md#7-reconstruct-the-official-gate-draw</a>) has
-tested code: on r000221 it reproduces all 2000 gate tasks in order with the same weights; without it, only 54
-of the first 300 and 355 of 2000 tasks overlap (no same-position matches in the first 300). Public
-<code>draw.task_ids</code> also interleaves <code>draw.anchor_ids</code>; filter those ids out of gate comparisons. Confirmations
-resolved in r000225 and later exclude every mapped pool; earlier ones (including r000221, 7 ids, and r000224)
-used the base pool only, and <code>confirmation.excluded_training_prompts</code> shows which. The one-sided anchor veto
-can reject a crown but anchors never enter delta or z; replicate does not apply the veto. On v2, <code>against_box</code>
-does not yet filter anchors, so <code>same_draw</code> is not anchor-aware.</li>
-<li><strong>A screen is not the scoring round.</strong> Live <code>train_seed_scope</code> is <code>round</code>: training uses the first 63 bits of
-sha256(&quot;&lt;round_seed&gt;|train&quot;), so the same batch trains to a different LoRA in another round. Tasks and rollout
-seeds change too. Use weighted paired delta with <code>null_samples_per_task</code> null samples (sample 0 shares the
-LoRA seed), live params and <code>params_hash</code>, and <code>--round</code> for the mining.json head. Keep screens disjoint from
-training prompts. Even confirmed z=2 on 1200 tasks is noisy: official z must exceed <code>z_crown</code> on 2000 tasks
-and then pass next-round confirmation.</li>
-<li><strong>The file check does NOT train and does NOT measure <code>kl_seq</code> or <code>kl_tok</code>; a passing file check is NOT a
-passing KL gate.</strong> Use <code>replicate run</code> above for the trained merged candidate and full live gate. The official
-floors are <code>params.min_kl_seq</code> and <code>params.min_kl_tok</code>, not fixed numbers in the miner tool.</li>
-<li><strong>Training time:</strong> there is no cost cap (<code>max_train_token_steps</code> is 0). Your batch must finish training on a
-single B300 within 100 minutes (counted from the start of the lease) or it fails: the entry is charged, cannot
-win and is not paid (status <code>timed_out</code>). Everything inside those 100 minutes is up to you (data, steps,
-learning rate, batching, optimizer settings), within the stated format limits. A bound's <code>decided</code> flag
-freezes the bound into <code>recipe_id</code>; you may still choose its value within the published range.</li>
-<li>What differs from the box. The report of <code>run</code> names each difference under <code>differences</code>. Your install: the
-list of the packages of the box, with their versions, is not published, so in practice your install has
-another digest than the pinned one, and its versions of torch and vLLM can differ. The number of GPUs, when it
-is not 8. The time limits of a round: they do not apply unless you ask for them. The round has one batch,
-yours: <code>winner</code> in the report says that your LoRA beats null M by the win rule, not that it wins a real round,
-where the eligible LoRA with the highest delta wins. For such a difference the tool changes that one value in
-a local copy of the params. Each training value, each scoring value and each rule of the decision stays that
-of mining.json.</li>
-<li>What a run cannot repeat exactly: the text of a rollout, and so its outcome code, and so <code>delta</code> and <code>z</code>; and
-the trained values of the LoRA, and so <code>lora_hash</code>. These depend on the GPU type, on the package versions and
-on the requests that a server computes together. Expect the same pass rate within the noise of sampling, not
-the same text for the same seed. What a run repeats exactly: a no-pending-crown draw (with the exclusion in
-REPLICATE.md section &quot;7. Reconstruct the official gate draw&quot;
-(<a href="https://github.com/AffineFoundation/affine/blob/v2/v2/REPLICATE.md#7-reconstruct-the-official-gate-draw">https://github.com/AffineFoundation/affine/blob/v2/v2/REPLICATE.md#7-reconstruct-the-official-gate-draw</a>)
-otherwise), each seed, the prompt and request settings, the training rows with their advantages and tokens,
-the grade of a given text, and the decision for given outcome strings.</li>
-<li>What is verified. The box trains and scores its rounds on GPUs with the code that <code>run</code> calls. The tool itself
-has not run on a real GPU yet. Tests run it on a CPU, with a stand-in for the training process, for the vLLM
-servers and for the grader. So it is not known which GPU is large enough, how long a run takes, or how close
-null M on your machine is to null M on the box. With <code>--round-file</code> and the round file of a closed round
-(section 9), the report compares the two, task by task.</li>
-<li>A 100-task local delta has a standard error of about 5.3 percentage points, estimated from the public
-2000-task SE scaled by √(n/100).</li>
-<li>The miner tool can call the same code: <code>python v2/miner/affine_miner.py reproduce --mining-json mining.json --hotkey &lt;ss58&gt; --irt-snapshot irt.json --round-seed &lt;seed&gt; --work &lt;directory&gt; --backend sn120_v2.replicate:backend batch.json</code>. This is the code of the box with the params as they are: the same
-trainer, evaluator, round runner and judging. It runs only on a machine with the pinned install, the pinned
-code and the GPU count of the params, so in practice only on the box. It needs the base files: run <code>fetch</code>
-with the same <code>--work</code> directory first. On any other machine use <code>python -m sn120_v2.replicate run</code>.</li>
-<li><code>python v2/miner/affine_miner.py bounds --mining-json mining.json</code> prints the bounds of section 2.</li>
-</ul>
-<a class="back" href="#top">Back to top ↑</a></section><section id="parameters"><h2>11. Every parameter</h2><p><strong>Historical reference.</strong> This section retains round-era terminology. The <a href="#live">live epoch rules</a> decide evaluation, eligibility, crowns and payout.</p>
-<blockquote>
-<p>Round-era text: <code>z_crown</code>, <code>z_bar</code>, confirmation, anchors and gate draws below no longer decide crowns. The live
-rules are in the section &quot;Live system now&quot; at the end of this file.</p>
-</blockquote>
-<p>Each value is pinned into a round when the round starts. The <code>train_seed_scope</code> formula is in section 2. The
-duplicate and null-update parameters are explained in <code>Duplicate and null batches</code> (section 5), and the
-machine-readable <code>contract.duplicate_policy</code> block repeats their thresholds and public evidence schema.</p>
-<div class="scrollbox" tabindex="0" role="region" aria-label="Reference table"><table>
-<thead>
-<tr>
-<th>parameter</th>
-<th>value</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td><code>netuid</code></td>
-<td>120</td>
-</tr>
-<tr>
-<td><code>env</code></td>
-<td>math</td>
-</tr>
-<tr>
-<td><code>env_pin</code></td>
-<td>none</td>
-</tr>
-<tr>
-<td><code>batch_cap</code></td>
-<td>6</td>
-</tr>
-<tr>
-<td><code>max_loras_per_box</code></td>
-<td>32</td>
-</tr>
-<tr>
-<td><code>n_min_start</code></td>
-<td>1</td>
-</tr>
-<tr>
-<td><code>n_gpus</code></td>
-<td>8</td>
-</tr>
-<tr>
-<td><code>n_tasks</code></td>
-<td>2000</td>
-</tr>
-<tr>
-<td><code>eval_time_budget_s</code></td>
-<td>3600</td>
-</tr>
-<tr>
-<td><code>samples_per_task</code></td>
-<td>1</td>
-</tr>
-<tr>
-<td><code>null_samples_per_task</code></td>
-<td>2</td>
-</tr>
-<tr>
-<td><code>looks</code></td>
-<td>0.25, 0.5, 1</td>
-</tr>
-<tr>
-<td><code>drop_alpha</code></td>
-<td>0.05</td>
-</tr>
-<tr>
-<td><code>max_output_tokens</code></td>
-<td>65536</td>
-</tr>
-<tr>
-<td><code>max_context_tokens</code></td>
-<td>69632</td>
-</tr>
-<tr>
-<td><code>temperature</code></td>
-<td>1</td>
-</tr>
-<tr>
-<td><code>top_p</code></td>
-<td>0.95</td>
-</tr>
-<tr>
-<td><code>top_k</code></td>
-<td>20</td>
-</tr>
-<tr>
-<td><code>dtype</code></td>
-<td>bfloat16</td>
-</tr>
-<tr>
-<td><code>kv_cache_dtype</code></td>
-<td>fp8</td>
-</tr>
-<tr>
-<td><code>max_num_seqs</code></td>
-<td>512</td>
-</tr>
-<tr>
-<td><code>eval_merged</code></td>
-<td>yes</td>
-</tr>
-<tr>
-<td><code>irt_draw_rule</code></td>
-<td>sqrt_fisher</td>
-</tr>
-<tr>
-<td><code>irt_middle_band</code></td>
-<td>0.2, 0.8</td>
-</tr>
-<tr>
-<td><code>irt_explore_frac</code></td>
-<td>0.1</td>
-</tr>
-<tr>
-<td><code>rotation_enabled</code></td>
-<td>yes</td>
-</tr>
-<tr>
-<td><code>rotation_active_size</code></td>
-<td>10000</td>
-</tr>
-<tr>
-<td><code>rotation_rule</code></td>
-<td>info-guard</td>
-</tr>
-<tr>
-<td><code>z_bar</code></td>
-<td>0.5</td>
-</tr>
-<tr>
-<td><code>z_crown</code></td>
-<td>1.5</td>
-</tr>
-<tr>
-<td><code>crown_gate</code></td>
-<td>argmax_symmetric</td>
-</tr>
-<tr>
-<td><code>z_field_bar</code></td>
-<td>0</td>
-</tr>
-<tr>
-<td><code>cap_hit_floor</code></td>
-<td>0.33</td>
-</tr>
-<tr>
-<td><code>cap_hit_margin</code></td>
-<td>0.02</td>
-</tr>
-<tr>
-<td><code>min_scored_tasks</code></td>
-<td>100</td>
-</tr>
-<tr>
-<td><code>min_cover</code></td>
-<td>0.95</td>
-</tr>
-<tr>
-<td><code>calibration_tol</code></td>
-<td>0.003</td>
-</tr>
-<tr>
-<td><code>confirm_next_round</code></td>
-<td>yes</td>
-</tr>
-<tr>
-<td><code>merge_after_confirm</code></td>
-<td>yes</td>
-</tr>
-<tr>
-<td><code>min_kl_seq</code></td>
-<td>0</td>
-</tr>
-<tr>
-<td><code>min_kl_tok</code></td>
-<td>0.0014</td>
-</tr>
-<tr>
-<td><code>kl_rollouts</code></td>
-<td>128</td>
-</tr>
-<tr>
-<td><code>kl_max_tokens</code></td>
-<td>8192</td>
-</tr>
-<tr>
-<td><code>kl_time_limit_s</code></td>
-<td>1200</td>
-</tr>
-<tr>
-<td><code>max_kl_tok</code></td>
-<td>0.25</td>
-</tr>
-<tr>
-<td><code>recite_max_share</code></td>
-<td>0.05</td>
-</tr>
-<tr>
-<td><code>anchor_n</code></td>
-<td>300</td>
-</tr>
-<tr>
-<td><code>anchor_min_p</code></td>
-<td>0.8</td>
-</tr>
-<tr>
-<td><code>anchor_min_rollouts</code></td>
-<td>4</td>
-</tr>
-<tr>
-<td><code>anchor_hi_p</code></td>
-<td>0.95</td>
-</tr>
-<tr>
-<td><code>anchor_hi_share</code></td>
-<td>0.25</td>
-</tr>
-<tr>
-<td><code>anchor_z_veto</code></td>
-<td>1.645</td>
-</tr>
-<tr>
-<td><code>anchor_min_scored</code></td>
-<td>100</td>
-</tr>
-<tr>
-<td><code>train_seed_scope</code></td>
-<td>round</td>
-</tr>
-<tr>
-<td><code>dedup_enabled</code></td>
-<td>yes</td>
-</tr>
-<tr>
-<td><code>dedup_rollout_overlap</code></td>
-<td>0.5</td>
-</tr>
-<tr>
-<td><code>dedup_cos_shared_seed</code></td>
-<td>0.135</td>
-</tr>
-<tr>
-<td><code>dedup_cos_own_seed</code></td>
-<td>0.002</td>
-</tr>
-<tr>
-<td><code>min_signal_rollouts</code></td>
-<td>1</td>
-</tr>
-<tr>
-<td><code>min_step_norm</code></td>
-<td>0</td>
-</tr>
-<tr>
-<td><code>fold_every_k</code></td>
-<td>1</td>
-</tr>
-<tr>
-<td><code>max_batch_bytes</code></td>
-<td>536870912</td>
-</tr>
-<tr>
-<td><code>max_prompts</code></td>
-<td>20000</td>
-</tr>
-<tr>
-<td><code>max_rollouts</code></td>
-<td>20000</td>
-</tr>
-<tr>
-<td><code>min_reasoning_tokens</code></td>
-<td>32</td>
-</tr>
-<tr>
-<td><code>reasoning_token_share</code></td>
-<td>0.5</td>
-</tr>
-<tr>
-<td><code>max_answer_only_frac</code></td>
-<td>0.05</td>
-</tr>
-<tr>
-<td><code>max_answer_repeat_frac</code></td>
-<td>0.1</td>
-</tr>
-<tr>
-<td><code>max_answer_repeat_count</code></td>
-<td>32</td>
-</tr>
-<tr>
-<td><code>reward_tolerance</code></td>
-<td>0</td>
-</tr>
-<tr>
-<td><code>min_pool_prompt_frac</code></td>
-<td>0</td>
-</tr>
-<tr>
-<td><code>max_train_token_steps</code></td>
-<td>0</td>
-</tr>
-<tr>
-<td><code>max_stages</code></td>
-<td>5</td>
-</tr>
-<tr>
-<td><code>train_tokens_per_s_floor</code></td>
-<td>0</td>
-</tr>
-<tr>
-<td><code>round_time_limit_s</code></td>
-<td>15000</td>
-</tr>
-<tr>
-<td><code>train_time_budget_s</code></td>
-<td>6000</td>
-</tr>
-<tr>
-<td><code>promote_reserve_s</code></td>
-<td>600</td>
-</tr>
-<tr>
-<td><code>eval_chunk_tasks</code></td>
-<td>500</td>
-</tr>
-<tr>
-<td><code>lease_timeout_s</code></td>
-<td>16200</td>
-</tr>
-<tr>
-<td><code>max_infra_attempts</code></td>
-<td>3</td>
-</tr>
-<tr>
-<td><code>squat_min_wait_s</code></td>
-<td>10800</td>
-</tr>
-<tr>
-<td><code>squat_age_factor</code></td>
-<td>2</td>
-</tr>
-<tr>
-<td><code>queue_drop_at_turn</code></td>
-<td>yes</td>
-</tr>
-<tr>
-<td><code>apply_retry_s</code></td>
-<td>300</td>
-</tr>
-<tr>
-<td><code>apply_max_attempts</code></td>
-<td>12</td>
-</tr>
-<tr>
-<td><code>kings_window</code></td>
-<td>10</td>
-</tr>
-<tr>
-<td><code>null_prune_from_round</code></td>
-<td>r000098</td>
-</tr>
-<tr>
-<td><code>burn_uid</code></td>
-<td>0</td>
-</tr>
-<tr>
-<td><code>weights_cadence_s</code></td>
-<td>3600</td>
-</tr>
-<tr>
-<td><code>weights_rate_limit_blocks</code></td>
-<td>100</td>
-</tr>
-<tr>
-<td><code>budget_usd_per_hour</code></td>
-<td>200</td>
-</tr>
-</tbody>
-</table></div>
-<a class="back" href="#top">Back to top ↑</a></section><section id="changes"><h2>Rule changelog (history; the live rules are in &quot;Live system now&quot;)</h2><p><strong>Historical reference.</strong> This section retains round-era terminology. The <a href="#live">live epoch rules</a> decide evaluation, eligibility, crowns and payout.</p>
-<p>Date (UTC) / field / old → new. Dates identify shipped commits; the parameter table is the current contract.</p>
-<ul>
-<li>
-<p>2026-11-24 / <code>min_kl_seq</code> + <code>min_kl_tok</code> / <code>min_kl_seq=10</code> → <code>min_kl_seq=0</code>, <code>min_kl_tok=0.0014</code> nats per
-token.</p>
-</li>
-<li>
-<p>2026-11-24 / <code>z_bar</code> + paired next-round confirmation / no z bar → crown and paid confirmation both require
-strict <code>z &gt; 1</code>.</p>
-</li>
-<li>
-<p>2026-11-24 / squat trim / queue-rate-stretched wait → flat 6h cap (<code>squat_min_wait_s=10800</code>,
-<code>squat_age_factor=2</code>), retaining the zero-turn guard.</p>
-</li>
-<li>
-<p>2026-11-24 / confirming-round king + old-parent samples / inherited <code>1</code> → matched <code>2</code> per task
-(<code>null_samples_per_task=2</code>).</p>
-</li>
-<li>
-<p>2026-11-25 / <code>service</code> / phase alone → phase plus coarse public service state, reason and next-open estimate.</p>
-</li>
-<li>
-<p>2026-11-25 / local-delta measurement guidance / undocumented → a 100-task local delta has an SE of about 5.3
-percentage points.</p>
-</li>
-<li>
-<p>2026-11-25 / per-round seating / the one-entry-per-round rule is hotkey-only; there is no coldkey seat limit.</p>
-</li>
-<li>
-<p>2026-11-25 / <code>z_bar</code> / <code>z_bar=1</code> → <code>z_bar=0.5</code>: crown needs strict <code>z &gt; 0.5</code>, pending the paired next-round
-confirmation (fresh paired <code>z &gt; 0.5</code>) before any payout.</p>
-</li>
-<li>
-<p>2026-11-25 / miner pool guidance / local <code>math_pool_v2_1.jsonl</code> presented as the pool → sample from the live
-official-active pool (<code>public/pool/summary.json</code> → <code>public/pool/active/&lt;sha&gt;.json</code>); reference generator
-defaults to it; <code>check</code> warns when most prompts are outside it.</p>
-</li>
-<li>
-<p>2026-11-25 / winner stats / canonical-only → byte-identical root <code>winner-stats.json</code> alias and optional
-per-crown fields derived only from crowned winners' public batches.</p>
-</li>
-<li>
-<p>2026-11-25 / miner walkthrough / scattered stale guidance → live-pool, reserve, checking, upload, confirmation
-and payout walkthrough in llms.txt and the miner quickstarts.</p>
-</li>
-<li>
-<p>2026-11-25 / miner-visible v4 edges / <code>check --grade</code> now uses the full verified live catalog including
-<code>gen:</code>; public params visibly show <code>max_stages</code> and the <code>sft_weight</code> default without changing hashes; older
-checkers name the upgrade command and <code>from_public_dict</code> tolerates future bounds; mining.json publication lag
-is shortened on the producer and at the end of site pull.</p>
-</li>
-<li>
-<p>2026-11-27 / <code>rotation_rule</code> / <code>info</code> → <code>info-guard</code> (<code>affine-pool-rotation-v3</code>): a candidate enters the
-active pool only with a recorded pool-quality guard PASS in the sealed public guard ledger; earlier rounds
-replay under their own rule versions.</p>
-</li>
-<li>
-<p>2026-12-04 / trainer options / none → optional <code>length_penalty</code>, <code>target_len</code>, <code>warmup_steps</code>, <code>lr_decay</code>,
-<code>min_lr_ratio</code> and <code>pack</code> in top-level or v4 stage <code>train</code>, each usable only while its MinerBound is
-published; at their defaults training is unchanged, and the validator-owned <code>pack_max_tokens</code> budget is not
-miner-settable.</p>
-</li>
-<li>
-<p>2026-12-05 / squat trim + back seats / a seat moved back stayed at the back after a valid file arrived, and
-one not-valid check could move it → at each round open a seat at the back with a valid file returns to its
-normal place by registration block; squat-trim moves an aged seat back only when its file is missing or stays
-not valid, never for a not-valid check of a file once judged valid under the same params.</p>
-</li>
-<li>
-<p>2026-11-25 / <code>affine-batch-v4</code> / flat GRPO batches only → 1–<code>max_stages</code> ordered GRPO/SFT stages, official SFT
-verification and summed per-stage training cost.</p>
-</li>
-<li>
-<p>2026-11-27 / <code>z_crown</code> / crown and confirmation shared <code>z_bar</code> (strict <code>z &gt; 0.5</code>) → the crown uses <code>z_crown</code>
-(strict <code>z &gt; 1.5</code> in the approved params); confirmation keeps <code>z_bar</code> (fresh paired <code>z &gt; 0.5</code> and recorded
-crown-round <code>z &gt; 0.5</code>); <code>confirm_next_round</code> stays on; existing params hashes are unchanged.</p>
-</li>
-<li>
-<p>2026-11-27 / Generator task check / unpublished → every scored Generator task gets deterministic checks and
-every task passing the 2-6/8 king rule gets an LLM judge; any task judged broken sets that miner's Generator
-score for the epoch to 0 and keeps all its tasks out of the pool; only the verdict category is published
-(<code>contract.generator_task_check</code>); params and params hashes are unchanged.</p>
-</li>
-<li>
-<p>2026-11-27 / <code>recite_max_share</code> + <code>max_kl_tok</code> / no recitation check, no KL ceiling → Anti-recitation: a batch
-whose training targets reproduce pool task text or reference answers (more than recite_max_share of target
-10-grams found in active-pool task text, excluding the row's own prompt) cannot crown, and a pending crown
-whose batch fails this at confirmation fails confirmation unpaid. Behaviour KL ceiling: an entry whose
-measured KL vs head exceeds max_kl_tok nats/token cannot crown; a pending crown above it fails confirmation
-unpaid. Both are 0 (off) by default, so existing params hashes are unchanged. Head reverts: the operator can
-make an earlier folded head the head again. <code>head_version_id</code> is then that head's own id; <code>reverts</code> in the
-head chain names each revert with its <code>reason</code> and the reverted-away heads. Paid kings are unchanged.</p>
-</li>
-<li>
-<p>2026-11-27 / <code>anchor_n</code> easy-task anchors / none → with <code>anchor_n &gt; 0</code> each round also scores a public, seeded
-sample of retired tasks the head solved (<code>anchor_*</code> params); an otherwise-eligible entry whose one-sided
-anchor z is below <code>-anchor_z_veto</code> cannot take the crown; anchors never count toward delta; <code>anchor_n=0</code> (the
-default) leaves rounds and params hashes unchanged.</p>
-</li>
-<li>
-<p>2026-11-28 / <code>merge_after_confirm</code> / A crown (z &gt; z_crown) is not merged into the head until its LoRA passes a
-fresh paired re-test in the next round (z &gt; z_bar). Until then miners train on and are judged against the
-unchanged head. A crown that fails confirmation is discarded and never touches the head; a legacy unconfirmed
-fold that fails is reverted. Only confirmed crowns are merged and paid.</p>
-</li>
-<li>
-<p>2026-12-07: Queue drop at turn. Seats run in registration order; when a seat's turn comes and its batch file
-is missing or not valid, the seat is dropped and the next seat runs. At the switch, every waiting seat without
-a valid file was removed once. Seats are no longer moved to the back.</p>
-</li>
-<li>
-<p><code>eval_time_budget_s</code>: the longest time that the box waits for one answer of a model in scoring. It is not the
-time of the scoring: the times of a round are in section 3.</p>
-</li>
-<li>
-<p><code>burn_uid</code>: the UID of the owner. It has no seat (section 4) and gets no weight: nothing is burned (section
-7).</p>
-</li>
-</ul>
+<p><strong>Your batch stays private.</strong> Submitted batch files are never published. Every eval result and every rollout is public.</p>
+<a class="back" href="#top">Back to top ↑</a></section><section id="local"><h2>8. Test your batch at home</h2><p><code>python -m sn120_v2.replicate</code> checks, trains and scores your file with the validator's own code on your GPUs. Start with
+<code>python -m sn120_v2.replicate compare --mining-json https://affine.io/mining.json --gpus &lt;N&gt;</code>, then <code>fetch</code> and <code>run</code>.
+All arguments: <a href="https://github.com/AffineFoundation/affine/blob/v2/v2/REPLICATE.md">https://github.com/AffineFoundation/affine/blob/v2/v2/REPLICATE.md</a>.</p>
+<a class="back" href="#top">Back to top ↑</a></section><section id="source"><h2>Source</h2><p>The live epoch code: branch <code>live/code-epoch-20261214</code>, commit
+<a href="https://github.com/AffineFoundation/affine/commit/8b512a35da85163fa48c34693b2aa833adb104a2">8b512a35</a>: scoring
+<a href="https://github.com/AffineFoundation/affine/blob/8b512a35da85163fa48c34693b2aa833adb104a2/v2/ops/epoch/sn120_epoch/score.py"><code>score.py</code></a>, close
+<a href="https://github.com/AffineFoundation/affine/blob/8b512a35da85163fa48c34693b2aa833adb104a2/v2/ops/epoch/sn120_epoch/close_epoch.py"><code>close_epoch.py</code></a>, cohort
+<a href="https://github.com/AffineFoundation/affine/blob/8b512a35da85163fa48c34693b2aa833adb104a2/v2/ops/epoch/sn120_epoch/cohort.py"><code>cohort.py</code></a>, eligibility
+<a href="https://github.com/AffineFoundation/affine/blob/8b512a35da85163fa48c34693b2aa833adb104a2/v2/ops/epoch/av/eligibility.py"><code>eligibility.py</code></a>, payout
+<a href="https://github.com/AffineFoundation/affine/blob/8b512a35da85163fa48c34693b2aa833adb104a2/live-ops/affine-checkout/v2/sn120_v2/payout.py"><code>payout.py</code></a>.</p>
 <a class="back" href="#top">Back to top ↑</a></section><section id="inference"><h2>Use the model (inference API)</h2><p>Affine-I-9B (the current king) is served publicly, free during the beta, OpenAI- and Anthropic-compatible.</p>
 <ul>
 <li>Base URL: <code>https://affine.io/v1</code>. Model id: <code>Affine-I-9B</code>. Auth: <code>Authorization: Bearer &lt;key&gt;</code> (or <code>x-api-key</code>).</li>
@@ -2028,17 +327,8 @@ time of the scoring: the times of a round are in section 3.</p>
 <li>Endpoints: <code>POST /v1/chat/completions</code>, <code>/v1/completions</code>, <code>/v1/responses</code>, <code>/v1/messages</code> (Anthropic), <code>/v1/messages/count_tokens</code>, <code>GET /v1/models</code>.</li>
 <li>Context: up to 1,010,000 tokens (input plus output together; native 262,144 extended with YaRN factor 4). There is no gateway cap on max_tokens: if you omit it the answer may use all remaining context. Request bodies up to 100 MB. Non-streaming requests that run long are kept alive, so a multi-hour generation returns normally; streaming is recommended for long outputs.</li>
 <li>Claude Code: set <code>CLAUDE_CODE_MAX_CONTEXT_TOKENS=960000</code>. Codex: add <code>-c model_context_window=1000000</code>.</li>
-<li>Fair use: 600 requests/min and 16 concurrent requests per key, 64 per network.
-&lt;!-- affine-inference:end --&gt;</li>
+<li>Fair use: 600 requests/min and 16 concurrent requests per key, 64 per network.</li>
 </ul>
-<a class="back" href="#top">Back to top ↑</a></section><section id="notes"><h2>Contract notes</h2><p>Generated 2026-12-15 03:35:13 UTC from snapshot
-<code>0b3c17ebe0d431d3b8b5a7d5bd36fe6df82f217ac905aaed8ad877906f3de59f</code>. The machine-readable companion is
-mining.json. It has the same <code>snapshot_digest</code>. If the two digests differ, an update is in progress: fetch both
-files again. These two files are the whole miner contract. The document of the local tool (section 10) explains
-a tool; it sets no rule.</p>
-<p>You upload one JSON file per hotkey: prompts, rollouts and rewards. The validator trains one bounded LoRA from the
-current head with the published recipe and scores it in the next epoch. How epochs, scoring, eligibility, the crown and
-payout work now is in the section &quot;Live system now&quot; at the end of this file.</p>
 <a class="back" href="#top">Back to top ↑</a></section>
 </div></main>
 <footer class="secondary"><div class="columns">
