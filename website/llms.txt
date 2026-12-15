@@ -9,8 +9,8 @@
 > SEQ early stops, round payout, the seat queue) are retired and were removed from this file.
 <!-- sn120-liquid-public-evals:top-end -->
 
-Generated 2026-12-15 00:48:22 UTC from snapshot
-`777960d589dbdd320242243abc3561ded1065878ae11ffe35ff079cbe1e269de`. The machine-readable companion is
+Generated 2026-12-15 01:10:29 UTC from snapshot
+`20b45bb9bc062be363179ccda456e3359cd1b9089a5a465b99e5d740b33e7598`. The machine-readable companion is
 mining.json. It has the same `snapshot_digest`. If the two digests differ, an update is in progress: fetch both
 files again. These two files are the whole miner contract. The document of the local tool (section 10) explains
 a tool; it sets no rule.
@@ -421,8 +421,9 @@ your machine.
 - **What a fee covers:** one evaluation of that exact hotkey + batch in one epoch. A new batch file is a new upload: a
   new fee and the back of the queue. A batch already evaluated in an earlier epoch needs a new fee to compete again.
   Infrastructure failures and interrupted runs are carried at no extra charge ("Live system now", section 7).
-<!-- TODO(fee-carryover): one sentence pending an owner check, not yet published: whether a fee paid during one epoch for a
-batch that was not seated in that epoch carries over to the next epoch. -->
+- **A fee pays for exactly one epoch and never carries over.** A fee paid during or for an earlier epoch does not count
+  toward a later one, so each epoch needs a new fee debit. To run a batch in a later epoch, pay the fee again for the
+  same registered hotkey (from the coldkey that owns it); no new hotkey or registration is needed.
 - Credit is not refunded as gamma and is not transferable to another coldkey. Exempt credits (`public/fees/exempt.json`)
   need no payment.
 
@@ -1143,8 +1144,8 @@ When an epoch opens, the validator takes a snapshot of the queue. A batch gets i
 its file verdict is `valid` and it is not held; the hotkey is not disqualified; it has an unused eval-fee credit for that
 hotkey and batch; and the fee is paid (exempt credits need no payment). There is **no participant cap**. Batches that
 arrive or are paid after the snapshot are not in that epoch.
-<!-- TODO(fee-carryover): one sentence pending an owner check, not yet published: whether a fee paid during one epoch for a
-batch that was not seated in that epoch carries over to the next epoch. -->
+
+**A fee pays for exactly one epoch and never carries over.** A fee paid during or for an earlier epoch does not count toward a later one, so each epoch needs a new fee debit. To run a batch in a later epoch, pay the fee again for the same registered hotkey (from the coldkey that owns it); no new hotkey or registration is needed.
 
 **Eval fee, per batch and per epoch:**
 - Every batch needs its own eval fee of **30 gamma** (SN51; `queue.eval_fee.gamma_per_batch` in mining.json) for each
@@ -1249,8 +1250,8 @@ the epoch stays open until it can. It never crowns an unchecked batch. Only aggr
 Opened 2026-12-14 17:40 UTC on head `51f86a13` (king UID 223). 28 batches: 17 carried from runs interrupted by the
 15:21 UTC freeze (re-run at no charge) and 11 newly paid. Task set: the 4,000-task draw the head's K=8 bank was built on;
 seed commitment in `evals.json`. Its seed will never be revealed. Closed 2026-12-14 22:15 UTC; the crown went to UID 424 (head `9c625df8`).
-<!-- TODO(fee-carryover): one sentence pending an owner check, not yet published: whether a fee paid during one epoch for a
-batch that was not seated in that epoch carries over to the next epoch. -->
+
+**A fee pays for exactly one epoch and never carries over.** A fee paid during or for an earlier epoch does not count toward a later one, so each epoch needs a new fee debit. To run a batch in a later epoch, pay the fee again for the same registered hotkey (from the coldkey that owns it); no new hotkey or registration is needed.
 
 ### 10. Staging, not live
 
