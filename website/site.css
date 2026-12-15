@@ -116,7 +116,7 @@ dialog .actions{justify-content:start}
 .ribbon em,.intro p,.reveal p,.source,.columns h3,.bottom span,article i,dialog p{color:var(--caption)}
 .chart .label,.pair i,.agent .label{color:var(--on-wash)}
 .hero .epoch-status{margin-top:16px}
-#live>.epoch-status{justify-content:flex-start;margin:16px 0 0}
+#live>.epoch-status{text-align:left;margin:16px 0 0}
 #live>.epoch-status time{color:var(--caption)}
 article [aria-expanded="true"] i,article h3>i{color:var(--ink)}
 .thesis{font:var(--body);margin-top:16px;max-width:350px;color:var(--caption);text-wrap:pretty}

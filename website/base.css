@@ -46,9 +46,10 @@ a, button, summary {
 }
 button {background:none;border:0;padding:0}
 :focus-visible {outline:2px solid var(--ink);outline-offset:2px}
-.epoch-status{font:var(--action);color:var(--muted);display:flex;align-items:center;justify-content:center;gap:8px;max-width:none;text-wrap:balance}
-.epoch-status::before{content:"";width:6px;height:6px;flex:none;border-radius:50%;background:currentColor;animation:epoch-pulse 2s ease-in-out infinite}
-.epoch-status time{font-family:Mono,monospace;font-size:12px}
+.epoch-status{display:block;font:var(--action);color:var(--muted);max-width:none;text-align:center;text-wrap:wrap}
+.epoch-status::before{content:"•";margin-right:8px;animation:epoch-pulse 2s ease-in-out infinite}
+.epoch-status time{font:inherit;color:inherit;white-space:nowrap}
+.epoch-status time::before{content:"·";margin:0 8px}
 @keyframes epoch-pulse{50%{opacity:.25}}
 @media(prefers-reduced-motion:reduce){.epoch-status::before{animation:none}}
 svg {display:block;stroke-linecap:round;stroke-linejoin:round}
