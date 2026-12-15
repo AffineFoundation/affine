@@ -15,7 +15,7 @@
 <button class="toggle" aria-label="Menu" aria-controls="links" aria-expanded="false"><svg width="24" height="24" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path d="M4 5h16M4 12h16M4 19h16"/></svg></button></header><script src="navigation.js"></script><script defer src="inference.js"></script>
 <main>
 <section class="guide-head">
-<div class="page-meta"><span>Affine / Developers</span><span>2026-12-15 01:10 UTC</span></div>
+<div class="page-meta"><span>Affine / Developers</span><span>2026-12-15 03:35 UTC</span></div>
 <h1>Miner contract</h1>
 <p class="lead">Give your agent this URL and ask it how to get started.</p>
 <div class="actions"><a id="agent-guide" class="report-link" href="https://affine.io/llms.txt?raw=1">https://affine.io/llms.txt?raw=1</a><button class="btn" data-copy="agent-guide" aria-live="polite">Copy URL</button><a class="btn light" href="#start">Quickstart</a></div>
@@ -57,7 +57,7 @@ pay for the next one.</li>
 its file verdict is <code>valid</code> and it is not held; the hotkey is not disqualified; it has an unused eval-fee credit for that
 hotkey and batch; and the fee is paid (exempt credits need no payment). There is <strong>no participant cap</strong>. Batches that
 arrive or are paid after the snapshot are not in that epoch.</p>
-<p><strong>A fee pays for exactly one epoch and never carries over.</strong> A fee debited for one epoch cannot be reused for a later one, so each epoch takes a new fee debit; unspent prepaid gamma credit stays on the coldkey for the next epoch's open. To run a batch in a later epoch, pay the fee again for the same registered hotkey (from the coldkey that owns it); no new hotkey or registration is needed.</p>
+<p><strong>Which batches run in an epoch.</strong> When an epoch starts, every batch that is paid and has not been evaluated yet is run. A batch is paid when 30 gamma of your coldkey's prepaid credit covers it, whenever you sent that gamma; each 30 gamma pays for exactly one evaluation. Batches that are unpaid, or that have already been evaluated, never run. A batch uploaded after an epoch starts waits for the next epoch. To run a new batch, upload it and make sure your coldkey has 30 gamma of credit for it. Registered hotkeys don't need to register again.</p>
 <p><strong>Eval fee, per batch and per epoch:</strong></p>
 <ul>
 <li>Every batch needs its own eval fee of <strong>30 gamma</strong> (SN51; <code>queue.eval_fee.gamma_per_batch</code> in mining.json) for each
@@ -158,7 +158,7 @@ newer crowns enter on top of it. The live split is in <code>evals.json</code> un
 <p>Opened 2026-12-14 17:40 UTC on head <code>51f86a13</code> (king UID 223). 28 batches: 17 carried from runs interrupted by the
 15:21 UTC freeze (re-run at no charge) and 11 newly paid. Task set: the 4,000-task draw the head's K=8 bank was built on;
 seed commitment in <code>evals.json</code>. Its seed will never be revealed. Closed 2026-12-14 22:15 UTC; the crown went to UID 424 (head <code>9c625df8</code>).</p>
-<p><strong>A fee pays for exactly one epoch and never carries over.</strong> A fee debited for one epoch cannot be reused for a later one, so each epoch takes a new fee debit; unspent prepaid gamma credit stays on the coldkey for the next epoch's open. To run a batch in a later epoch, pay the fee again for the same registered hotkey (from the coldkey that owns it); no new hotkey or registration is needed.</p>
+<p><strong>Which batches run in an epoch.</strong> When an epoch starts, every batch that is paid and has not been evaluated yet is run. A batch is paid when 30 gamma of your coldkey's prepaid credit covers it, whenever you sent that gamma; each 30 gamma pays for exactly one evaluation. Batches that are unpaid, or that have already been evaluated, never run. A batch uploaded after an epoch starts waits for the next epoch. To run a new batch, upload it and make sure your coldkey has 30 gamma of credit for it. Registered hotkeys don't need to register again.</p>
 <h3>10. Staging, not live</h3>
 <p><strong>Concurrent epoch execution</strong> (the king generating the next head's K=8 reference samples at the same time as miner
 training and evaluation) is being built and tested in staging. It is <strong>not live</strong>. Today an epoch scores against a king
@@ -876,10 +876,11 @@ and the top-up that covered the fee.</li>
 <li><strong>What a fee covers:</strong> one evaluation of that exact hotkey + batch in one epoch. A new batch file is a new upload: a
 new fee and the back of the queue. A batch already evaluated in an earlier epoch needs a new fee to compete again.
 Infrastructure failures and interrupted runs are carried at no extra charge (&quot;Live system now&quot;, section 7).</li>
-<li><strong>A fee pays for exactly one epoch and never carries over.</strong> A fee debited for one epoch cannot be reused for a later
-one, so each epoch takes a new fee debit; unspent prepaid gamma credit stays on the coldkey for the next epoch's open.
-To run a batch in a later epoch, pay the fee again for the same registered hotkey (from the coldkey that owns it); no new
-hotkey or registration is needed.</li>
+<li><strong>Which batches run in an epoch.</strong> When an epoch starts, every batch that is paid and has not been evaluated yet is
+run. A batch is paid when 30 gamma of your coldkey's prepaid credit covers it, whenever you sent that gamma; each 30
+gamma pays for exactly one evaluation. Batches that are unpaid, or that have already been evaluated, never run. A
+batch uploaded after an epoch starts waits for the next epoch. To run a new batch, upload it and make sure your
+coldkey has 30 gamma of credit for it. Registered hotkeys don't need to register again.</li>
 <li>Credit is not refunded as gamma and is not transferable to another coldkey. Exempt credits (<code>public/fees/exempt.json</code>)
 need no payment.</li>
 </ul>
@@ -2030,8 +2031,8 @@ time of the scoring: the times of a round are in section 3.</p>
 <li>Fair use: 600 requests/min and 16 concurrent requests per key, 64 per network.
 &lt;!-- affine-inference:end --&gt;</li>
 </ul>
-<a class="back" href="#top">Back to top ↑</a></section><section id="notes"><h2>Contract notes</h2><p>Generated 2026-12-15 01:10:29 UTC from snapshot
-<code>20b45bb9bc062be363179ccda456e3359cd1b9089a5a465b99e5d740b33e7598</code>. The machine-readable companion is
+<a class="back" href="#top">Back to top ↑</a></section><section id="notes"><h2>Contract notes</h2><p>Generated 2026-12-15 03:35:13 UTC from snapshot
+<code>0b3c17ebe0d431d3b8b5a7d5bd36fe6df82f217ac905aaed8ad877906f3de59f</code>. The machine-readable companion is
 mining.json. It has the same <code>snapshot_digest</code>. If the two digests differ, an update is in progress: fetch both
 files again. These two files are the whole miner contract. The document of the local tool (section 10) explains
 a tool; it sets no rule.</p>
