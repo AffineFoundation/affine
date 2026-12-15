@@ -4,7 +4,8 @@
  const controls=[...document.querySelectorAll('[data-hours]')]
  const utc=t=>new Date(t).toISOString().slice(11,16)
  const day=t=>new Date(t).toISOString().slice(5,10)
- let data=activitySnapshot,hours=72,busy=false,offline=true
+ let data=null,hours=72,busy=false,offline=false,historyLoaded=false
+ let kings=[]
  const plane=$('.eval-grid')
  plane.onpointermove=e=>{
   const offset=e.clientX-plane.getBoundingClientRect().left
@@ -13,9 +14,9 @@
  const info=$('#score-info')
  const text=(x,y,t,align='start')=>`<text x="${x}" y="${y}" text-anchor="${align}">${t}</text>`
  function timeline(w,start,now){
-  const left=w<540?40:48,right=w-12
+  const left=10,right=w-10
   const x=t=>left+(t-start)/(now-start)*(right-left)
-  const ticks=w<540?(hours===72?2:3):hours===72&&w<850?3:6
+  const ticks=hours===72?(w<300?1:w<540?2:w<850?3:6):w<540?3:6
   function grid(top,height){
    let svg=''
    for(let i=0;i<=ticks;i++){
@@ -29,19 +30,24 @@
   return {left,right,x,grid}
  }
  function draw(){
+  controls.forEach(b=>b.setAttribute('aria-pressed',String(+b.dataset.hours===hours)))
+  if(!data){
+   $('#activity-count').textContent='Loading evaluations…'
+   return
+  }
   const now=Date.parse(data.asof),start=now-hours*3600000
   const w=box.clientWidth
   if(!w)return
   const axis=timeline(w,start,now)
   const {left,right}=axis
   const x=t=>axis.x(Math.max(start,Math.min(now,t)))
-  const rows=data.rows.map(([uid,a,b,status,seat])=>({uid,seat,a:Date.parse(a),b:Date.parse(b),status}))
+  const rows=data.rows.map(([uid,a,b,status,seat])=>({uid,seat,a:Date.parse(a),b:status==='running'?now:Date.parse(b),status}))
    .filter(r=>r.b>=start&&r.a<=now&&r.a<=r.b).sort((r,s)=>r.a-s.a)
   const running=rows.filter(r=>r.status==='running').length
-  $('#activity-count').textContent=running+' running'
-  controls.forEach(b=>b.setAttribute('aria-pressed',String(+b.dataset.hours===hours)))
-  const stamp=offline?' · Snapshot '+day(now)+' '+utc(now)+' UTC':''
-  const overview=rows.length+' evaluations · UTC'+stamp
+  const stale=offline||Date.now()-now>3*60000
+  $('#activity-count').textContent=stale?'Snapshot':running+' running'
+  const stamp=stale?' · '+day(now)+' '+utc(now)+' UTC':' · UTC'
+  const overview=historyLoaded?rows.length+' evaluations'+stamp:'Showing active evaluations only'+stamp
   info.textContent=overview
   const line=(x,y,to,c,width)=>`<path d="M${x} ${y}H${to}" stroke="${c}" stroke-width="${width}" stroke-linecap="round"/>`
   const slots=[]
@@ -52,9 +58,8 @@
    r.lane=lane
   }
   const step=Math.min(24,Math.max(5,218/(slots.length||1)))
-  const height=80+Math.max(5,slots.length)*step
-  let svg=axis.grid(33,height)+text(left,15,'King')+text(right,15,'UTC','end')
-  const kings=data.kings
+  const height=110+Math.max(5,slots.length)*step
+  let svg=axis.grid(33,height)+(kings.length?text(left,15,'King'):'')+text(right,15,'UTC','end')
   for(let i=0;i<kings.length;i++){
    const [t]=kings[i],from=x(t*1000),to=x(kings[i+1]?.[0]*1000||now)
    if(to<=from)continue
@@ -63,7 +68,7 @@
   }
   const message=r=>{
    const minutes=Math.round((r.b-r.a)/60000)
-   return 'UID '+Number(r.uid)+' · '+day(r.a)+' '+utc(r.a)+' UTC · '+Math.floor(minutes/60)+'h '+minutes%60+'m · '+r.status.replaceAll('_',' ')
+   return 'UID '+Number(r.uid)+' · '+day(r.a)+' '+utc(r.a)+' UTC · '+Math.floor(minutes/60)+'h '+minutes%60+'m · '+(stale&&r.status==='running'?'running at snapshot':r.status.replaceAll('_',' '))
   }
   rows.forEach((r,i)=>{
    const y=69+step*r.lane,live=r.status==='running',color=live?'#161616':r.status==='win'?'#19734a':'#b3b3b3'
@@ -90,31 +95,68 @@
  controls.forEach(b=>b.onclick=()=>{hours=+b.dataset.hours;draw()})
  let width=0
  new ResizeObserver(()=>{if(width!==box.clientWidth){width=box.clientWidth;draw()}}).observe(box)
- async function refresh(){
-  if(busy||document.hidden||location.protocol==='file:')return
-  busy=true
-  try{
-   async function read(url){
-    const response=await fetch(url,{cache:'no-store',signal:AbortSignal.timeout(25000)})
-    if(!response.ok)throw Error()
-    return response.json()
-   }
-   let next
-   if(['localhost','127.0.0.1'].includes(location.hostname))next=await read('/activity')
-   else{
-    const [feed,mining]=await Promise.all([read('/public/evals.json'),read('/mining.json')])
-    const row=(r,live)=>[r.uid,r.started_at,live?feed.generated_at:r.finished_at,live?'running':r.status,r.seat]
-    next={asof:feed.generated_at,
-     kings:mining.kings.map(k=>[k.applied_at,k.uid]).sort((a,b)=>a[0]-b[0]),
-     rows:[...feed.evals.filter(r=>r.status!=='infra').map(r=>row(r,false)),...feed.in_flight.map(r=>row(r,true))]}
-   }
-   if(!next.rows||!next.kings||!Date.parse(next.asof))throw Error()
-   data=next;offline=false
-  }catch{offline=true}
-  finally{busy=false}
+ function redraw(){
   const active=box.querySelector('g:focus')?.dataset.id
   draw()
   if(active)box.querySelector('g[data-id="'+CSS.escape(active)+'"]')?.focus({preventScroll:true})
+ }
+ async function read(url){
+  const response=await fetch(url,{cache:'no-store',signal:AbortSignal.timeout(25000)})
+  if(!response.ok)throw Error()
+  return response.json()
+ }
+ // The small active feed and full history have independent publication times.
+ // Never let a slower history request move the timeline or running bars back.
+ function apply(asof,active,finished){
+  const time=Date.parse(asof)
+  if(!Number.isFinite(time)||!Array.isArray(active))throw Error()
+  const newer=!data||time>=Date.parse(data.asof)
+  if(!newer&&!finished)return
+  const previous=data?.rows||[]
+  const live=newer?active:previous.filter(row=>row[3]==='running')
+  const history=finished||previous.filter(row=>row[3]!=='running')
+  data={asof:newer?asof:data.asof,rows:history.concat(live)}
+  if(finished)historyLoaded=true
+  offline=false
+  redraw()
+ }
+ async function loadRuns(url,full){
+  const feed=await read(url)
+  const active=feed.in_flight.filter(r=>r.started_at).map(r=>[r.uid,r.started_at,feed.generated_at,'running',r.seat])
+  const finished=full?feed.evals.filter(r=>r.status!=='infra'&&r.finished_at&&r.started_at)
+   .map(r=>[r.uid,r.started_at,r.finished_at,r.status,r.seat]):null
+  apply(feed.generated_at,active,finished)
+ }
+ async function loadKings(){
+  const mining=await read('/mining.json')
+  kings=mining.kings.map(k=>[k.applied_at,k.uid]).sort((a,b)=>a[0]-b[0])
+  redraw()
+ }
+ async function refresh(){
+  if(busy||document.hidden)return
+  busy=true
+  try{
+   if(location.protocol==='file:')throw Error()
+   if(['localhost','127.0.0.1'].includes(location.hostname)){
+    const next=await read('/activity')
+    kings=next.kings
+    apply(next.asof,next.rows.filter(r=>r[3]==='running'),next.rows.filter(r=>r[3]!=='running'))
+   }else{
+    // King markers are optional. A missing mining manifest must not block evaluations.
+    const [live,full]=await Promise.allSettled([
+     loadRuns('/public/evals/live.json',false),loadRuns('/public/evals.json',true),loadKings()
+    ])
+    if(live.status==='rejected'&&full.status==='rejected')throw Error()
+   }
+  }catch{
+   if(!data){
+    data=activitySnapshot
+    kings=data.kings
+    historyLoaded=true
+   }
+   offline=true
+   redraw()
+  }finally{busy=false}
  }
  draw();refresh()
  setInterval(refresh,60000)

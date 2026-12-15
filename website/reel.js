@@ -11,6 +11,11 @@ const outcomes=[
  ['Playable','Didn’t open','Frozen'],
  ['Playable','No ground','No files']
 ]
+// Let the browser buffer the fast-start MP4 while the visitor reads the page.
+// Keep the study's individual comparisons lazy and never start playback offscreen.
+if(reel.id==='demos'&&!reduce.matches&&!navigator.connection?.saveData){
+ film.preload='auto'
+}
 let current=-1
 function update(){
  const frame=Math.floor(film.currentTime*30+.001)
