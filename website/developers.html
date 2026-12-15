@@ -15,7 +15,7 @@
 <button class="toggle" aria-label="Menu" aria-controls="links" aria-expanded="false"><svg width="24" height="24" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path d="M4 5h16M4 12h16M4 19h16"/></svg></button></header><script src="navigation.js"></script><script defer src="inference.js"></script>
 <main>
 <section class="guide-head">
-<div class="page-meta"><span>Affine / Developers</span><span>2026-12-15 03:35 UTC</span></div>
+<div class="page-meta"><span>Affine / Developers</span><span>2026-12-15 03:42 UTC</span></div>
 <h1>Miner contract</h1>
 <p class="lead">Give your agent this URL and ask it how to get started.</p>
 <div class="actions"><a id="agent-guide" class="report-link" href="https://affine.io/llms.txt?raw=1">https://affine.io/llms.txt?raw=1</a><button class="btn" data-copy="agent-guide" aria-live="polite">Copy URL</button><a class="btn light" href="#start">Quickstart</a></div>
@@ -254,7 +254,10 @@ little below it. Burning is irreversible.</li>
 <pre tabindex="0"><code>   btcli call SubtensorModule.mint_gamma_with_stake -w &lt;batch_wallet&gt; --args '{&quot;origin_hotkey&quot;:&quot;&lt;hotkey_your_SN51_stake_is_on&gt;&quot;,&quot;destination_hotkey&quot;:&quot;&lt;your_deposit_hotkey&gt;&quot;,&quot;netuid&quot;:51,&quot;alpha_amount&quot;:&lt;alpha_x_1e9&gt;,&quot;min_amount_out&quot;:&lt;min_gamma_x_1e9&gt;,&quot;spender&quot;:null,&quot;daily_spend_cap&quot;:null}'
 </code></pre>
 <p>Minting from TAO with <code>SubtensorModule.mint_gamma</code> (<code>hotkey</code>, <code>netuid</code>, <code>amount</code> in TAO, <code>min_amount_out</code>,
-<code>spender</code>, <code>daily_spend_cap</code>) works too. 2. Transfer the gamma to our deposit:</p>
+<code>spender</code>, <code>daily_spend_cap</code>) works too.</p>
+<ol start="2">
+<li>Transfer the gamma to our deposit:</li>
+</ol>
 <pre tabindex="0"><code>   btcli call SubtensorModule.transfer_gamma -w &lt;batch_wallet&gt; --args '{&quot;destination_coldkey&quot;:&quot;5G3ZsTZyuzLdH6idqJrK6ABcMf3S4uPRUrfTbNUQhygzQ7vU&quot;,&quot;origin_hotkey&quot;:&quot;&lt;your_deposit_hotkey&gt;&quot;,&quot;destination_hotkey&quot;:&quot;5DvSji33NApDCCufiV891shB1Npzb8bCHDbPTTAaaXg79BFv&quot;,&quot;netuid&quot;:51,&quot;amount&quot;:&lt;gamma_x_1e9&gt;}'
 </code></pre>
 <p>The minimum transfer is 0.1 gamma, and your deposit must be left with either 0 or at least 0.1 gamma. The chain

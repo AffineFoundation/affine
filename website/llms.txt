@@ -1,7 +1,7 @@
 # Affine (Bittensor SN120) v2: the miner contract
 
-Generated 2026-12-15 03:35:13 UTC from snapshot
-`0b3c17ebe0d431d3b8b5a7d5bd36fe6df82f217ac905aaed8ad877906f3de59f`. The machine-readable companion is
+Generated 2026-12-15 03:42:04 UTC from snapshot
+`cf14b21f3671f613ce633cc02be17ee9e8483e353e7ed723d7314ce80bfabdff`. The machine-readable companion is
 mining.json. It has the same `snapshot_digest`. If the two digests differ, an update is in progress: fetch both
 files again.
 
@@ -184,7 +184,9 @@ little below it. Burning is irreversible.
    btcli call SubtensorModule.mint_gamma_with_stake -w <batch_wallet> --args '{"origin_hotkey":"<hotkey_your_SN51_stake_is_on>","destination_hotkey":"<your_deposit_hotkey>","netuid":51,"alpha_amount":<alpha_x_1e9>,"min_amount_out":<min_gamma_x_1e9>,"spender":null,"daily_spend_cap":null}'
 ```
 Minting from TAO with `SubtensorModule.mint_gamma` (`hotkey`, `netuid`, `amount` in TAO, `min_amount_out`,
-`spender`, `daily_spend_cap`) works too. 2. Transfer the gamma to our deposit:
+`spender`, `daily_spend_cap`) works too.
+
+2. Transfer the gamma to our deposit:
 
 ```
    btcli call SubtensorModule.transfer_gamma -w <batch_wallet> --args '{"destination_coldkey":"5G3ZsTZyuzLdH6idqJrK6ABcMf3S4uPRUrfTbNUQhygzQ7vU","origin_hotkey":"<your_deposit_hotkey>","destination_hotkey":"5DvSji33NApDCCufiV891shB1Npzb8bCHDbPTTAaaXg79BFv","netuid":51,"amount":<gamma_x_1e9>}'
