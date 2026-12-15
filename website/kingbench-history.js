@@ -1,12 +1,11 @@
 (()=>{
  const latest=crowns=>crowns[crowns.length-1]
- const controller=new AbortController()
- const timeout=setTimeout(()=>controller.abort(),8000)
+ let previousVersion,selectedCrown,busy=false
  function validTest(test){
-  return Array.isArray(test)&&test.length>=4&&typeof test[0]==='string'&&test.slice(1,4).every(Number.isFinite)
+  return Array.isArray(test)&&typeof test[0]==='string'&&Number.isFinite(test[1])&&Math.abs(test[1])<=100
  }
  function valid(history){
-  return history&&history.schema==='affine-kingbench-history-1'&&typeof history.baseline==='string'&&Array.isArray(history.crowns)&&history.crowns.length>0&&history.crowns.every(crown=>crown&&typeof crown.label==='string'&&Number.isInteger(crown.uid)&&typeof crown.crowned_at==='string'&&Array.isArray(crown.tests)&&crown.tests.length>0&&crown.tests.every(validTest)&&(crown.not_run===undefined||Array.isArray(crown.not_run)&&crown.not_run.every(test=>Array.isArray(test)&&typeof test[0]==='string')))
+  return history&&history.schema==='affine-kingbench-history-1'&&typeof history.baseline==='string'&&Array.isArray(history.crowns)&&history.crowns.length>0&&history.crowns.every(crown=>crown&&typeof crown.label==='string'&&Number.isInteger(crown.uid)&&typeof crown.crowned_at==='string'&&Number.isFinite(Date.parse(crown.crowned_at))&&Array.isArray(crown.tests)&&crown.tests.length>0&&crown.tests.every(validTest)&&(crown.not_run===undefined||Array.isArray(crown.not_run)&&crown.not_run.every(test=>Array.isArray(test)&&typeof test[0]==='string')))
  }
  function crownUTC(value){
   const date=new Date(value)
@@ -14,8 +13,9 @@
   return 'crowned '+new Intl.DateTimeFormat('en-GB',{day:'numeric',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit',hour12:false,timeZone:'UTC'}).format(date).replace(',','')+' UTC'
  }
  function initialize(history,render){
-  const crowns=history.crowns
-  let selected=crowns.length-1
+  const crowns=history.crowns.slice().sort((a,b)=>Date.parse(a.crowned_at)-Date.parse(b.crowned_at))
+  let selected=crowns.findIndex(c=>c.crowned_at===selectedCrown)
+  if(selected<0)selected=crowns.length-1
   const controls=document.createElement('div')
   controls.id='crown-history'
   const navigation=document.createElement('div')
@@ -37,14 +37,12 @@
   ticks.className='crown-ticks'
   ticks.setAttribute('aria-hidden','true')
   crowns.forEach((crown,i)=>{
+   if(crowns.length>5&&i!==0&&i!==crowns.length-1)return
    const tick=document.createElement('span')
    tick.className='crown-tick'
-   tick.style.left=(100*i/(crowns.length-1))+'%'
-   tick.textContent=crown.label+' · UID '+crown.uid
-   if(crowns.length>1&&timeline.clientWidth&&timeline.clientWidth/(crowns.length-1)<125){
-    const stride=Math.ceil(125* (crowns.length-1)/timeline.clientWidth)
-    if(i%stride!==0&&i!==crowns.length-1)tick.dataset.thinned='true'
-   }
+   tick.dataset.index=i
+   tick.style.left=(100*i/Math.max(1,crowns.length-1))+'%'
+   tick.textContent=crown.label
    ticks.append(tick)
   })
   const next=document.createElement('button')
@@ -79,17 +77,18 @@
   const select=index=>{
    selected=Math.max(0,Math.min(crowns.length-1,index))
    const crown=crowns[selected]
+   selectedCrown=selected===crowns.length-1?null:crown.crowned_at
    const wins=crown.tests.filter(test=>test[1]>0).length
    const measured=Number.isInteger(crown.measured)&&crown.measured>=0?crown.measured:crown.tests.length
    range.value=String(selected)
    range.setAttribute('aria-valuetext',`Crown ${crown.label}, UID ${crown.uid}, ${crownUTC(crown.crowned_at)}`)
    previous.disabled=selected===0
    next.disabled=selected===crowns.length-1
-   ticks.querySelectorAll('.crown-tick').forEach((tick,i)=>tick.setAttribute('data-active',String(i===selected)))
+   ticks.querySelectorAll('.crown-tick').forEach(tick=>tick.setAttribute('data-active',String(+tick.dataset.index===selected)))
    summary.textContent=`Crown ${crown.label} · UID ${crown.uid} · ${crownUTC(crown.crowned_at)} · leads on ${wins} of ${measured} measured benchmarks`
-   notRun.textContent=crown.not_run&&crown.not_run.length?'Not measured this crown: '+crown.not_run.map(test=>test[0]).join(', '):''
+   notRun.textContent=crown.not_run&&crown.not_run.length?'Unmeasured · '+crown.not_run.map(test=>test[0]).join(', '):''
    notRun.hidden=!notRun.textContent
-   if(compare.value==='tests')render({tests:crown.tests,measured,previous:selected>0?crowns[selected-1].tests:[]})
+   render({crowns,selected,tests:crown.tests,measured,previous:selected>0?crowns[selected-1].tests:[]})
   }
   previous.addEventListener('click',()=>select(selected-1))
   next.addEventListener('click',()=>select(selected+1))
@@ -102,28 +101,32 @@
    if(event.key==='End')target=crowns.length-1
    if(target!==undefined){event.preventDefault();select(target)}
   })
-  compare.addEventListener('change',()=>{
-   controls.hidden=compare.value!=='tests'
-   if(!controls.hidden)select(selected)
-  })
+  navigation.hidden=crowns.length===1
   timeline.append(range,ticks)
   navigation.append(previous,timeline,next)
   controls.append(navigation,summary,notRun)
+  document.querySelector('#crown-history')?.remove()
   document.querySelector('#tests').append(controls)
   updateIntro()
   select(selected)
  }
- fetch('/public/kingbench-history.json',{cache:'no-cache',signal:controller.signal})
-  .then(response=>{if(!response.ok)throw new Error('History unavailable');return response.json()})
-  .then(history=>{
+ async function refresh(){
+  if(busy||document.hidden||location.protocol==='file:')return
+  busy=true
+  try{
+   const response=await fetch('/public/kingbench-history.json',{cache:'no-cache',signal:AbortSignal.timeout(12000)})
+   if(!response.ok)return
+   const history=await response.json()
    if(!valid(history))return
-   const start=()=>{
-    if(typeof window.affineRenderBenchmarks!=='function')return
-    initialize(history,window.affineRenderBenchmarks)
-   }
-   if(typeof window.affineRenderBenchmarks==='function')start()
-   else addEventListener('benchmarksready',start,{once:true})
-  })
-  .catch(()=>{}) // The embedded comparison remains untouched if live history is unavailable.
-  .finally(()=>clearTimeout(timeout))
+   const version=JSON.stringify([history.baseline,history.crowns])
+   if(version===previousVersion)return
+   initialize(history,window.affineRenderBenchmarks)
+   previousVersion=version
+  }catch{} // Leave the last valid comparison in place if the feed is offline.
+  finally{busy=false}
+ }
+ if(typeof window.affineRenderBenchmarks==='function')refresh()
+ else addEventListener('benchmarksready',refresh,{once:true})
+ setInterval(refresh,60000)
+ document.addEventListener('visibilitychange',refresh)
 })()

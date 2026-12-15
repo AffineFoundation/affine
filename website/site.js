@@ -74,11 +74,80 @@ for(let j=0;j<2;j++)for(const [name,value] of ribbon){
  samples.append(item)
 }
 const compare=q('#compare')
-function results(options={}){
+let crownView=null
+function benchmarkValues(data,{crowns,selected}){
+ const section=q('#benchmark-values'),table=section.querySelector('table')
+ const reference=compare.selectedOptions[0].textContent
+ const names=new Set(data.map(([name])=>name))
+ const columns=[]
+ let active
+ table.replaceChildren()
+ const head=table.createTHead().insertRow(),body=table.createTBody()
+ function heading(row,label){
+  const cell=document.createElement('th')
+  cell.scope=row===head?'col':'row'
+  cell.textContent=label
+  row.append(cell)
+  return cell
+ }
+ heading(head,'Benchmark')
+ if(crowns){
+  q('#values-heading').textContent='Benchmark values by crown'
+  q('#values-note').textContent='Difference from '+reference+' in points. A dash means the benchmark was not measured.'
+  for(let i=crowns.length-1;i>=0;i--){
+   const crown=crowns[i],values=new Map(crown.tests)
+   for(const [name] of [...crown.tests,...(crown.not_run||[])])names.add(name)
+   columns.push(values)
+   const cell=heading(head,crown.label+' · UID '+crown.uid)
+   const date=document.createElement('small')
+   date.textContent=new Date(crown.crowned_at).toLocaleDateString('en-GB',{day:'numeric',month:'short',year:'numeric',timeZone:'UTC'})
+   cell.append(date)
+   if(i===selected){
+    cell.setAttribute('aria-current','true')
+    active=cell
+   }
+  }
+ }else{
+  // The published comparison predates the crown feed. It has no crown ID.
+  q('#values-heading').textContent='Benchmark values'
+  q('#values-note').textContent='Scores and point differences are rounded separately.'+(compare.value==='tests'?' New crowns will appear here as results are published.':'')
+  for(const label of [reference,'Affine-I-9B','Difference'])heading(head,label)
+  columns.push(new Map(data))
+ }
+ for(const name of names){
+  const row=body.insertRow()
+  heading(row,name)
+  if(!crowns){
+   const scoresForTest=scores.absolute[name]
+   row.insertCell().textContent=scoresForTest?.[compare.value==='tests'?0:1]??'—'
+   row.insertCell().textContent=scoresForTest?.[2]??'—'
+  }
+  for(const column of columns){
+   const value=column.get(name),cell=row.insertCell()
+   cell.textContent=Number.isFinite(value)?diff(value):'—'
+   if(value>0)cell.className='gain'
+   if(active&&cell.cellIndex===active.cellIndex)cell.classList.add('current')
+  }
+ }
+ section.hidden=false
+ const viewport=table.parentElement
+ if(active){
+  const start=active.offsetLeft-head.cells[0].offsetWidth
+  const end=active.offsetLeft+active.offsetWidth-viewport.clientWidth
+  viewport.scrollLeft=Math.min(start,Math.max(end,viewport.scrollLeft))
+ }else viewport.scrollLeft=0
+}
+function results(){
+ const options=compare.value==='tests'&&crownView||{}
+ const history=q('#crown-history')
+ if(history)history.hidden=!options.crowns
+
  const data=options.tests||scores[compare.value]
  const wins=data.filter(r=>r[1]>0).length
  const measured=options.measured??data.length
- const high=30,low=compare.value==='start'?0:-30
+ const values=[...data,...(options.previous||[])].map(row=>row[1])
+ const high=Math.ceil(Math.max(30,...values)/10)*10
+ const low=Math.floor(Math.min(compare.value==='start'?0:-30,...values)/10)*10
  const y=v=>100*(high-v)/(high-low)
  const chart=q('#results'),readout=q('#benchmark-value')
  q('#description strong').textContent=`Affine-I-9B leads on ${wins} of ${measured} benchmarks`
@@ -122,11 +191,15 @@ function results(options={}){
   columns.append(item)
  })
  chart.scrollLeft=0
+ benchmarkValues(data,options)
  if(!reduce.matches){
   chart.animate([{opacity:.65},{opacity:1}],{duration:180,easing:'ease-out'})
  }
 }
-window.affineRenderBenchmarks=results
+window.affineRenderBenchmarks=options=>{
+ crownView=options
+ results()
+}
 window.dispatchEvent(new Event('benchmarksready'))
 compare.onchange=()=>{
  window.dispatchEvent(new Event('comparisonchange'))
