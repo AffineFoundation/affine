@@ -106,13 +106,14 @@ for(let j=0;j<2;j++)for(const [name,value] of ribbon){
  samples.append(item)
 }
 const compare=q('#compare')
-function results(){
- const data=scores[compare.value]
+function results(options={}){
+ const data=options.tests||scores[compare.value]
  const wins=data.filter(r=>r[1]>0).length
+ const measured=options.measured??data.length
  const high=30,low=compare.value==='start'?0:-30
  const y=v=>100*(high-v)/(high-low)
  const chart=q('#results'),readout=q('#benchmark-value')
- q('#description strong').textContent=`Affine-I-9B leads on ${wins} of ${data.length} benchmarks`
+ q('#description strong').textContent=`Affine-I-9B leads on ${wins} of ${measured} benchmarks`
  const ticks=[]
  for(let v=high;v>=low;v-=low===0?5:10){
   ticks.push(`<div class="benchmark-tick ${v===0?'zero':''}" style="top:${y(v)}%"><span>${v>0?'+':''}${v}</span></div>`)
@@ -120,11 +121,13 @@ function results(){
  chart.innerHTML=`<div class="benchmark-frame">${ticks.join('')}<div class="benchmark-columns"></div></div>`
  const columns=chart.querySelector('.benchmark-columns')
  readout.textContent=''
+ const previous=new Map((options.previous||[]).map(([name,v])=>[name,v]))
  data.forEach(([name,v])=>{
   const item=document.createElement('div')
   item.tabIndex=0
   item.className='benchmark-item'
-  const value=name+'  '+diff(v)+' pts'
+  const change=previous.has(name)?v-previous.get(name):null
+  const value=name+'  '+diff(v)+' pts'+(change===null?'':` (${diff(change)} vs previous crown)`)
   item.setAttribute('role','img')
   item.setAttribute('aria-label',value)
   item.style.setProperty('--tip',y(v)+'%')
@@ -133,13 +136,32 @@ function results(){
   const label=document.createElement('span')
   label.textContent=name
   item.append(label)
+  if(change!==null&&Math.abs(change)>=0.05){
+   const marker=document.createElement('small')
+   marker.className='benchmark-change'
+   marker.textContent=(change>0?'▲ ':'▼ ')+diff(change)
+   item.append(marker)
+  }
+  if(previous.has(name)){
+   const ghost=document.createElement('i')
+   ghost.className='benchmark-previous'
+   ghost.style.setProperty('--previous',y(previous.get(name))+'%')
+   ghost.setAttribute('aria-hidden','true')
+   item.append(ghost)
+  }
   item.onpointerenter=item.onfocus=item.onclick=()=>{readout.textContent=value}
   item.onpointerleave=item.onblur=()=>{if(document.activeElement!==item)readout.textContent=''}
   columns.append(item)
  })
  chart.scrollLeft=0
+ if(!reduce.matches){
+  chart.animate([{opacity:.65},{opacity:1}],{duration:180,easing:'ease-out'})
+ }
 }
+window.affineRenderBenchmarks=results
+window.dispatchEvent(new Event('benchmarksready'))
 compare.onchange=()=>{
+ window.dispatchEvent(new Event('comparisonchange'))
  history.replaceState(null,'',compare.value==='start'?'#starting-model':'#comparison')
  window.dispatchEvent(new Event('sectionchange'))
  results()
