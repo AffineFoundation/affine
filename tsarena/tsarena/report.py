@@ -40,6 +40,14 @@ def build(out, rating, timings, seats, excluded, usd_per_hour, base_hash):
         safe["train_order"] = [labels.get(s, s) for s in timings["train_order"]]
     if "reused_train" in timings:
         safe["reused_train"] = [labels.get(s, s) for s in timings["reused_train"]]
+    if isinstance(timings.get("train_plan"), dict):
+        tp = dict(timings["train_plan"])
+        if isinstance(tp.get("seats"), list):
+            tp["seats"] = [
+                dict(e, seat=labels.get(e.get("seat"), e.get("seat"))) if isinstance(e, dict) else e
+                for e in tp["seats"]
+            ]
+        safe["train_plan"] = tp
     safe["longest"] = dict(timings["longest"], player=labels[timings["longest"]["player"]])
     seconds = phases["epoch"]["seconds"]
     winner = labels[rating["winner"]]

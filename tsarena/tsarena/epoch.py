@@ -295,6 +295,15 @@ def run(a):
         train_gpus_per_lora = str(getattr(a, "train_gpus_per_lora", "1"))
         if train_gpus_per_lora != "1":
             cmd.extend(["--train-gpus-per-lora", train_gpus_per_lora])
+        train_schedule = getattr(a, "train_schedule", "dp-lpt")
+        if train_schedule != "dp-lpt":
+            cmd.extend(["--train-schedule", train_schedule])
+        dp_eff = getattr(a, "dp_eff", 0.85)
+        if dp_eff != 0.85:
+            cmd.extend(["--dp-eff", str(dp_eff)])
+        train_overhead_s = getattr(a, "train_overhead_s", 70.0)
+        if train_overhead_s != 70.0:
+            cmd.extend(["--train-overhead-s", str(train_overhead_s)])
         if getattr(a, "force_pack", False):
             cmd.append("--force-pack")
         if getattr(a, "persistent_trainers", False):
@@ -460,6 +469,9 @@ def main():
     parser.add_argument("--train-gpus")
     parser.add_argument("--eval-gpus")
     parser.add_argument("--train-gpus-per-lora", default="1")
+    parser.add_argument("--train-schedule", choices=["lpt", "dp-lpt"], default="dp-lpt")
+    parser.add_argument("--dp-eff", type=float, default=0.85)
+    parser.add_argument("--train-overhead-s", type=float, default=70.0)
     parser.add_argument("--force-pack", action="store_true")
     parser.add_argument("--persistent-trainers", action="store_true")
     parser.add_argument("--reuse-train")

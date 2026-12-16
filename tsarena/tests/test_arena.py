@@ -1630,3 +1630,34 @@ class SingleLayoutSchedule(unittest.IsolatedAsyncioTestCase):
                     await p3.acquire([0])
             finally:
                 p3.release_all()
+
+    def test_dp_lpt_pass0_makespan(self):
+        from tsarena.pod.train_schedule import estimate_job_seconds, plan_train_schedule
+
+        # Pass0-like token counts: seat 197 = 2.0M, seat 337 = 10.9M, others ~3-6M
+        jobs = [
+            ("seat-197", 2_000_000),
+            ("seat-337", 10_900_000),
+            ("seat-201", 6_000_000),
+            ("seat-205", 5_500_000),
+            ("seat-214", 5_000_000),
+            ("seat-228", 4_500_000),
+            ("seat-240", 3_800_000),
+            ("seat-255", 3_200_000),
+        ]
+        gpus = list(range(8))
+        lpt = plan_train_schedule(jobs, gpus, mode="lpt", fixed_gpus_per_lora=1, dp_eff=0.85, overhead_s=70.0)
+        dp = plan_train_schedule(jobs, gpus, mode="dp-lpt", dp_eff=0.85, overhead_s=70.0)
+
+        ideal_lower_bound = sum(estimate_job_seconds(t, 1, overhead_s=70.0) for _, t in jobs) / 8.0
+        # Naive 1-GPU LPT is bottlenecked by seat-337 (1160s); DP-LPT brings makespan near total/8 (~581s)
+        self.assertAlmostEqual(lpt["makespan_est_s"], 1160.0, delta=1.0)
+        self.assertLess(dp["makespan_est_s"], lpt["makespan_est_s"] * 0.65)
+        self.assertLess(dp["makespan_est_s"], ideal_lower_bound * 1.25)
+
+        by_seat = {e["seat"]: e for e in dp["seats"]}
+        self.assertGreaterEqual(by_seat["seat-337"]["n_gpus"], 2)
+        for e in dp["seats"]:
+            self.assertEqual(len(e["gpus"]), e["n_gpus"])
+            self.assertGreaterEqual(e["start"], 0.0)
+            self.assertGreater(e["est"], 0.0)
