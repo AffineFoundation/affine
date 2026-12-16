@@ -328,14 +328,20 @@ def pass_flops(
     *,
     p_lora: int = 0,
     mode: str = "score_old",
-    include_remat: bool = False,
+    include_remat: bool = True,
 ) -> dict[str, float]:
-    """Compute FLOPs for one pass over rows [(total_len, output_len), ...].
+    """Compute causal FLOPs for one pass over rows [(total_len, output_len), ...].
+
+    Matches ``v2/sn120_v2/gpu/train_job.py`` (where ``keep_one_graph`` wraps 100%
+    of decoder layers in ``Replay`` gradient checkpointing, while ``lm_head``
+    runs outside ``Replay`` in ``LOGIT_CHUNK`` chunks):
 
     mode:
-      - "score_old": forward-only pass (2*P_dec*L + 2*P_lm*T_out + 2*P_lora*L + 2*A_quad*L^2)
-      - "train":     frozen-base forward+backward (4*P_dec*L + 4*P_lm*T_out + 6*P_lora*L + 6*A_quad*L^2)
-                     (plus +2*P_dec*L + 2*P_lora*L + 2*A_quad*L^2 if include_remat=True for Replay)
+      - "score_old": forward-only pass (no Replay, no backward)
+                     2*P_dec*L + 2*P_lm*T_out + 2*P_lora*L + 2*A_quad*L^2
+      - "train":     frozen-base forward + Replay recompute + backward activation-grad
+                     6*P_dec*L + 4*P_lm*T_out + 8*P_lora*L + 9*A_quad*L^2
+                     (with ``include_remat=False``: 4*P_dec*L + 4*P_lm*T_out + 6*P_lora*L + 7*A_quad*L^2)
     """
     total_L = sum(L for L, _ in row_pairs)
     total_out = sum(T for _, T in row_pairs)
@@ -350,21 +356,32 @@ def pass_flops(
         triton_f = 2.0 * spec.p_linear_attn_eq * total_L
         remat_f = 0.0
     elif mode == "train":
-        decoder_f = 4.0 * spec.p_decoder * total_L
-        lm_f = 4.0 * spec.p_lm_head * total_out
-        lora_f = 6.0 * p_lora * total_L
-        attn_f = 6.0 * a_quad * sq_sum
-        triton_f = 4.0 * spec.p_linear_attn_eq * total_L
-        remat_f = (2.0 * spec.p_decoder * total_L + 2.0 * p_lora * total_L + 2.0 * a_quad * sq_sum) if include_remat else 0.0
         if include_remat:
-            triton_f += 2.0 * spec.p_linear_attn_eq * total_L
+            # 100% of decoder layers are wrapped in Replay (2 fwd + 2 recompute + 2 bwd dX = 6*P_dec).
+            # lm_head is outside Replay (2 fwd + 2 bwd dX = 4*P_lm).
+            # LoRA: 2 fwd + 2 recompute + 4 bwd (dX, dA, dB) = 8*P_lora.
+            # Causal full-attention: 2 fwd + 2 recompute + 5 bwd (2.5x fwd) = 9*A_quad*L^2.
+            decoder_f = 6.0 * spec.p_decoder * total_L
+            lm_f = 4.0 * spec.p_lm_head * total_out
+            lora_f = 8.0 * p_lora * total_L
+            attn_f = 9.0 * a_quad * sq_sum
+            triton_f = 6.0 * spec.p_linear_attn_eq * total_L
+            remat_f = 2.0 * spec.p_decoder * total_L + 2.0 * p_lora * total_L + 2.0 * a_quad * sq_sum
+        else:
+            decoder_f = 4.0 * spec.p_decoder * total_L
+            lm_f = 4.0 * spec.p_lm_head * total_out
+            lora_f = 6.0 * p_lora * total_L
+            attn_f = 7.0 * a_quad * sq_sum
+            triton_f = 4.0 * spec.p_linear_attn_eq * total_L
+            remat_f = 0.0
     else:
         raise ValueError(f"unknown mode: {mode}")
 
-    total = decoder_f + lm_f + lora_f + attn_f + remat_f
+    total = decoder_f + lm_f + lora_f + attn_f
     return {
         "total_flops": total,
         "decoder_flops": decoder_f,
+        "dense_matmul_flops": decoder_f - triton_f,
         "lm_head_flops": lm_f,
         "lora_flops": lora_f,
         "full_attn_flops": attn_f,

@@ -402,15 +402,39 @@ class BudgetTests(unittest.TestCase):
         pred_t = pass_flops(
             spec, pairs, p_lora=estimate_lora_params(spec, recipe), mode="train", include_remat=True
         )
-        # Simulate FlopCounterMode missing custom Triton linear-attn FLOPs
-        measured_s = pred_s["total_flops"] - pred_s["triton_linear_attn_flops"]
-        measured_t = pred_t["total_flops"] - pred_t["triton_linear_attn_flops"]
+        # Simulate FlopCounterMode reporting 2x non-causal SDPA and missing custom Triton FLOPs
+        score_comps = {
+            "dense_matmul": pred_s["dense_matmul_flops"],
+            "lm_head": pred_s["lm_head_flops"],
+            "attention_quadratic": 2.0 * pred_s["full_attn_flops"],
+            "lora": pred_s["lora_flops"],
+        }
+        train_comps = {
+            "dense_matmul": pred_t["dense_matmul_flops"],
+            "lm_head": pred_t["lm_head_flops"],
+            "attention_quadratic": 2.0 * pred_t["full_attn_flops"],
+            "lora": pred_t["lora_flops"],
+        }
+        measured_s = sum(score_comps.values())
+        measured_t = sum(train_comps.values())
         cmp_doc = profile_train.build_flop_count_comparison(
-            spec, pairs, recipe, measured_s, measured_t, custom_triton_used=True
+            spec,
+            pairs,
+            recipe,
+            measured_s,
+            measured_t,
+            custom_triton_used=True,
+            score_components=score_comps,
+            train_components=train_comps,
         )
         self.assertGreater(cmp_doc["score_old"]["analytical_triton_flops"], 0)
-        self.assertAlmostEqual(cmp_doc["score_old"]["ratio_to_budget"], 1.0, places=3)
-        self.assertAlmostEqual(cmp_doc["train_rows"]["ratio_to_remat"], 1.0, places=3)
+        self.assertEqual(cmp_doc["attention_convention"], "causal")
+        self.assertGreater(cmp_doc["score_old"]["ratio_to_budget_raw"], 1.0)
+        self.assertAlmostEqual(cmp_doc["score_old"]["ratio_to_budget_causal"], 1.0, places=3)
+        self.assertAlmostEqual(cmp_doc["train_rows"]["ratio_to_budget_causal"], 1.0, places=3)
+        table_names = [r["component"] for r in cmp_doc["train_rows"]["component_table"]]
+        for expected_comp in ("dense_matmul", "lm_head", "attention_raw", "attention_causal", "lora", "fla_conv_analytic"):
+            self.assertIn(expected_comp, table_names)
 
         # Verify _format_profile_txt handles --skip-timing (empty unprofiled/profiled) cleanly
         txt = profile_train._format_profile_txt(
@@ -443,22 +467,31 @@ class BudgetTests(unittest.TestCase):
         import types
         from unittest.mock import patch
 
+        class FakeTensor:
+            def __init__(self, shape):
+                self.shape = shape
+
         class FakeDispatchMode:
+            def __init__(self):
+                self._lazy_init_old_dispatch_mode_flags = True
             def __enter__(self):
+                assert self._lazy_init_old_dispatch_mode_flags
                 return self
             def __exit__(self, *args):
                 return False
 
         class FakeFlopCounterMode(FakeDispatchMode):
             def __init__(self, mods=None, display=False, depth=2):
+                super().__init__()
                 self.mods = mods
-                self.flop_counts = {}
+                self.flop_counts = {"Global": {"aten.mm": 900_000.0, "aten._scaled_dot_product_flash_attention": 100_000.0}}
                 self.parents = ["Global"]
             def get_total_flops(self):
                 return 1_000_000.0
 
         class FakeEvt:
             def __init__(self, flops, is_cuda=False):
+                self.key = "aten::mm"
                 self.flops = flops
                 self.device_type = "CUDA" if is_cuda else "CPU"
 
@@ -470,11 +503,39 @@ class BudgetTests(unittest.TestCase):
             def key_averages(self):
                 return [FakeEvt(3_500_000.0, False), FakeEvt(999.0, True)]
 
+        def fake_tree_map(fn, obj):
+            if isinstance(obj, tuple):
+                return tuple(fake_tree_map(fn, x) for x in obj)
+            if isinstance(obj, list):
+                return [fake_tree_map(fn, x) for x in obj]
+            if isinstance(obj, dict):
+                return {k: fake_tree_map(fn, v) for k, v in obj.items()}
+            return fn(obj)
+
+        class _FakePacket:
+            def __str__(self):
+                return "aten.mm"
+
+        class _FakeFunc:
+            def __init__(self, packet, out_shape):
+                self._overloadpacket = packet
+                self._out_shape = out_shape
+            def __call__(self, *args, **kwargs):
+                return FakeTensor(self._out_shape)
+
+        fake_mm = _FakePacket()
+        fake_flop_registry = {fake_mm: lambda a, b, out_val=None: 2 * a[0] * a[1] * b[1]}
+
         fake_torch = types.SimpleNamespace(
+            Tensor=FakeTensor,
             cuda=types.SimpleNamespace(synchronize=lambda: None),
             utils=types.SimpleNamespace(
                 _python_dispatch=types.SimpleNamespace(TorchDispatchMode=FakeDispatchMode),
-                flop_counter=types.SimpleNamespace(FlopCounterMode=FakeFlopCounterMode),
+                _pytree=types.SimpleNamespace(tree_map=fake_tree_map),
+                flop_counter=types.SimpleNamespace(
+                    FlopCounterMode=FakeFlopCounterMode,
+                    flop_registry=fake_flop_registry,
+                ),
             ),
             profiler=types.SimpleNamespace(
                 ProfilerActivity=types.SimpleNamespace(CPU="CPU", CUDA="CUDA"),
@@ -494,7 +555,30 @@ class BudgetTests(unittest.TestCase):
                 raise RuntimeError("A leaf node was passed to _will_engine_execute_node")
             return 0.5, 3
 
-        with patch.dict(sys.modules, {"torch.utils.flop_counter": fake_torch.utils.flop_counter}):
+        patched_mods = {
+            "torch.utils._python_dispatch": fake_torch.utils._python_dispatch,
+            "torch.utils._pytree": fake_torch.utils._pytree,
+            "torch.utils.flop_counter": fake_torch.utils.flop_counter,
+        }
+        with patch.dict(sys.modules, patched_mods):
+            # Test op-only counter directly classifies lm_head / lora / dense_matmul
+            op_fc = profile_train._make_op_only_flop_counter(fake_torch, vocab_size=1000, lora_rank=16)
+            with op_fc:
+                op_fc.__torch_dispatch__(
+                    _FakeFunc(fake_mm, (4, 1000)),
+                    (),
+                    (FakeTensor((4, 256)), FakeTensor((256, 1000))),
+                    {},
+                )
+                op_fc.__torch_dispatch__(
+                    _FakeFunc(fake_mm, (4, 16)),
+                    (),
+                    (FakeTensor((4, 256)), FakeTensor((256, 16))),
+                    {},
+                )
+            self.assertEqual(op_fc.component_flops["lm_head"], 2 * 4 * 256 * 1000)
+            self.assertEqual(op_fc.component_flops["lora"], 2 * 4 * 256 * 16)
+
             rep, _, _ = profile_train._run_flop_counter_validation(
                 fake_replica, selected, recipe, self.base, score_fn, train_fn, fake_torch, custom_triton_used=True
             )

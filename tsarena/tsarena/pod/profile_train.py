@@ -801,18 +801,29 @@ def _format_profile_txt(summary: dict[str, Any], table_score_old: str, table_tra
 
     if summary.get("flop_count"):
         fc = summary["flop_count"]
-        lines.append("=== FLOP COUNT VALIDATION (FlopCounterMode vs budget.py) ===")
+        lines.append("=== FLOP COUNT VALIDATION (FlopCounterMode vs budget.py, causal attention) ===")
         for label in ("score_old", "train_rows"):
             rec = fc[label]
             method = rec.get("method", "flop_counter_mode")
             lines.append(
-                f"  {label:12s}  [{method}]  measured={rec['measured_flop_counter_flops']/1e12:8.3f} TF  "
-                f"triton_analytical={rec['analytical_triton_flops']/1e12:7.3f} TF  "
-                f"measured+triton={rec['measured_plus_triton_flops']/1e12:8.3f} TF  "
-                f"budget_pred={rec['predicted_budget_flops']/1e12:8.3f} TF  "
-                f"remat_pred={rec['predicted_with_remat_flops']/1e12:8.3f} TF  "
-                f"ratio_budget={rec['ratio_to_budget']:.3f}  ratio_remat={rec['ratio_to_remat']:.3f}"
+                f"--- {label} [{method}] ---\n"
+                f"  measured_raw={rec['measured_flop_counter_flops']/1e12:.3f} TF  "
+                f"triton_analytic={rec['analytical_triton_flops']/1e12:.3f} TF  "
+                f"raw+triton={rec['measured_plus_triton_flops']/1e12:.3f} TF (ratio_raw={rec['ratio_to_budget_raw']:.3f})  "
+                f"causal+triton={rec['measured_plus_triton_causal_flops']/1e12:.3f} TF  "
+                f"budget_pred={rec['predicted_budget_flops']/1e12:.3f} TF (ratio_causal={rec['ratio_to_budget_causal']:.3f})"
             )
+            if rec.get("fallback_reason"):
+                lines.append(f"  fallback_reason: {rec['fallback_reason']}")
+            table = rec.get("component_table")
+            if table:
+                lines.append(f"  {'component':<24s} {'measured_TF':>12s} {'predicted_TF':>13s} {'ratio':>8s}")
+                for row in table:
+                    r_str = f"{row['ratio']:.3f}" if row["ratio"] is not None else "n/a"
+                    lines.append(
+                        f"  {row['component']:<24s} {row['measured_tflops']:>12.3f} "
+                        f"{row['predicted_tflops']:>13.3f} {r_str:>8s}"
+                    )
         lines.append("")
 
     if table_score_old:
@@ -826,6 +837,68 @@ def _format_profile_txt(summary: dict[str, Any], table_score_old: str, table_tra
     return "\n".join(lines)
 
 
+_SDPA_OP_SUBSTRINGS = (
+    "scaled_dot_product",
+    "flash_attention",
+    "efficient_attention",
+    "cudnn_attention",
+)
+
+
+def _is_sdpa_op(op_name: str) -> bool:
+    low = (op_name or "").lower()
+    return any(s in low for s in _SDPA_OP_SUBSTRINGS)
+
+
+def _extract_fc_components(flop_counts: dict[str, dict[Any, Any]] | None) -> tuple[dict[str, float], list[dict[str, Any]]]:
+    """Extract per-component and top-op FLOPs from FlopCounterMode.flop_counts."""
+    comps = {"dense_matmul": 0.0, "lm_head": 0.0, "attention_quadratic": 0.0, "lora": 0.0}
+    if not flop_counts:
+        return comps, []
+
+    global_ops = flop_counts.get("Global") or {}
+    op_totals: Counter[str] = Counter()
+    total_all = 0.0
+    for op, val in global_ops.items():
+        name = str(op)
+        f = float(val or 0.0)
+        if f <= 0.0:
+            continue
+        op_totals[name] += f
+        total_all += f
+        if _is_sdpa_op(name):
+            comps["attention_quadratic"] += f
+
+    # Attribute lm_head and LoRA from module keys when present.
+    mod_totals: dict[str, float] = {}
+    for mod_name, ops in flop_counts.items():
+        if mod_name == "Global" or not isinstance(ops, dict):
+            continue
+        mod_totals[mod_name] = sum(float(v or 0.0) for v in ops.values())
+
+    for mod_name, val in mod_totals.items():
+        low = mod_name.lower()
+        if low.endswith("lm_head") or ".lm_head" in low:
+            comps["lm_head"] += val
+
+    # For LoraLinear modules: child "<path>.base" holds base linear FLOPs; parent minus base = LoRA FLOPs.
+    for mod_name, val in mod_totals.items():
+        if mod_name.endswith(".base"):
+            parent = mod_name[: -len(".base")]
+            if parent in mod_totals:
+                diff = max(0.0, mod_totals[parent] - val)
+                comps["lora"] += diff
+
+    comps["dense_matmul"] = max(
+        0.0, total_all - comps["attention_quadratic"] - comps["lm_head"] - comps["lora"]
+    )
+    top_ops = [
+        {"op": op, "flops": float(f), "tflops": round(float(f) / 1e12, 4)}
+        for op, f in op_totals.most_common(15)
+    ]
+    return comps, top_ops
+
+
 def build_flop_count_comparison(
     spec: Any,
     row_pairs: Sequence[tuple[int, int]],
@@ -837,16 +910,25 @@ def build_flop_count_comparison(
     score_method: str = "flop_counter_mode",
     train_method: str = "op_dispatch_flop_counter",
     train_fallback_reason: str | None = None,
+    score_components: dict[str, float] | None = None,
+    train_components: dict[str, float] | None = None,
+    score_top_ops: list[dict[str, Any]] | None = None,
+    train_top_ops: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Compare FlopCounterMode measurements against budget.py analytical FLOPs."""
+    """Compare FlopCounterMode measurements against budget.py analytical FLOPs.
+
+    PyTorch FlopCounterMode / flop_registry counts SDPA as full (non-causal) L^2,
+    which is 2x causal attention. We report both raw (non-causal) and causal-adjusted
+    measured totals; budget.py uses causal attention as the proxy for real GPU cost.
+    """
     from tsarena.budget import estimate_lora_params, linear_attn_kernel_flops, pass_flops
 
     p_lora = estimate_lora_params(spec, recipe)
     seq_lengths = [L for L, _ in row_pairs]
 
-    pred_score = pass_flops(spec, row_pairs, p_lora=p_lora, mode="score_old", include_remat=False)
-    pred_train = pass_flops(spec, row_pairs, p_lora=p_lora, mode="train", include_remat=False)
-    pred_train_remat = pass_flops(spec, row_pairs, p_lora=p_lora, mode="train", include_remat=True)
+    pred_score = pass_flops(spec, row_pairs, p_lora=p_lora, mode="score_old")
+    pred_train = pass_flops(spec, row_pairs, p_lora=p_lora, mode="train", include_remat=True)
+    pred_train_no_remat = pass_flops(spec, row_pairs, p_lora=p_lora, mode="train", include_remat=False)
 
     triton_score = linear_attn_kernel_flops(spec, seq_lengths, backward=False) if custom_triton_used else 0.0
     triton_train = linear_attn_kernel_flops(spec, seq_lengths, backward=True, remat=True) if custom_triton_used else 0.0
@@ -855,31 +937,79 @@ def build_flop_count_comparison(
         measured: float,
         triton_f: float,
         pred_budget: dict[str, float],
-        pred_remat: dict[str, float],
+        pred_no_remat: dict[str, float],
         method: str,
+        meas_comps: dict[str, float] | None,
+        top_ops: list[dict[str, Any]] | None,
         fallback_reason: str | None = None,
     ) -> dict[str, Any]:
-        combined = float(measured) + float(triton_f)
+        mc = dict(meas_comps or {})
+        attn_raw = float(mc.get("attention_quadratic", 0.0))
+        # PyTorch FlopCounterMode counts SDPA as non-causal (2x causal) when raw ~ 2 * predicted_causal.
+        pred_attn = float(pred_budget["full_attn_flops"])
+        if attn_raw > 0.0 and pred_attn > 0.0 and (attn_raw / pred_attn) > 1.4:
+            attn_causal = attn_raw / 2.0
+        else:
+            attn_causal = attn_raw
+
+        combined_raw = float(measured) + float(triton_f)
+        combined_causal = (float(measured) - attn_raw + attn_causal) + float(triton_f)
         b_f = float(pred_budget["total_flops"])
-        r_f = float(pred_remat["total_flops"])
+        nr_f = float(pred_no_remat["total_flops"])
+
+        def _row(name: str, meas_val: float, pred_val: float) -> dict[str, Any]:
+            return {
+                "component": name,
+                "measured_flops": float(meas_val),
+                "predicted_flops": float(pred_val),
+                "measured_tflops": round(float(meas_val) / 1e12, 4),
+                "predicted_tflops": round(float(pred_val) / 1e12, 4),
+                "ratio": round(float(meas_val) / float(pred_val), 4) if pred_val > 0 else None,
+            }
+
+        component_table = [
+            _row("dense_matmul", mc.get("dense_matmul", 0.0), pred_budget["dense_matmul_flops"]),
+            _row("lm_head", mc.get("lm_head", 0.0), pred_budget["lm_head_flops"]),
+            _row("attention_raw", attn_raw, pred_attn),
+            _row("attention_causal", attn_causal, pred_attn),
+            _row("lora", mc.get("lora", 0.0), pred_budget["lora_flops"]),
+            _row("fla_conv_analytic", triton_f, pred_budget["triton_linear_attn_flops"]),
+            _row("TOTAL_causal+triton", combined_causal, b_f),
+        ]
+
         rec: dict[str, Any] = {
             "method": method,
             "measured_flop_counter_flops": float(measured),
+            "attention_measured_raw_flops": attn_raw,
+            "attention_measured_causal_flops": attn_causal,
             "analytical_triton_flops": float(triton_f),
-            "measured_plus_triton_flops": combined,
+            "measured_plus_triton_flops": combined_raw,
+            "measured_plus_triton_causal_flops": combined_causal,
             "predicted_budget_flops": b_f,
-            "predicted_with_remat_flops": r_f,
+            "predicted_no_remat_flops": nr_f,
             "predicted_breakdown": {
+                "dense_matmul_flops": pred_budget["dense_matmul_flops"],
                 "decoder_flops": pred_budget["decoder_flops"],
                 "lm_head_flops": pred_budget["lm_head_flops"],
                 "lora_flops": pred_budget["lora_flops"],
-                "full_attn_flops": pred_budget["full_attn_flops"],
+                "full_attn_flops": pred_attn,
                 "triton_linear_attn_flops": pred_budget["triton_linear_attn_flops"],
-                "remat_extra_flops": pred_remat["remat_extra_flops"],
+                "remat_extra_flops": pred_budget["remat_extra_flops"],
             },
+            "measured_components": {
+                "dense_matmul": mc.get("dense_matmul", 0.0),
+                "lm_head": mc.get("lm_head", 0.0),
+                "attention_raw": attn_raw,
+                "attention_causal": attn_causal,
+                "lora": mc.get("lora", 0.0),
+                "fla_conv_analytic": float(triton_f),
+            },
+            "component_table": component_table,
+            "top_ops_by_flops": list(top_ops or []),
             "ratio_measured_to_budget": round(float(measured) / b_f, 4) if b_f > 0 else 0.0,
-            "ratio_to_budget": round(combined / b_f, 4) if b_f > 0 else 0.0,
-            "ratio_to_remat": round(combined / r_f, 4) if r_f > 0 else 0.0,
+            "ratio_to_budget_raw": round(combined_raw / b_f, 4) if b_f > 0 else 0.0,
+            "ratio_to_budget_causal": round(combined_causal / b_f, 4) if b_f > 0 else 0.0,
+            "ratio_to_budget": round(combined_causal / b_f, 4) if b_f > 0 else 0.0,
         }
         if fallback_reason:
             rec["fallback_reason"] = fallback_reason
@@ -889,42 +1019,147 @@ def build_flop_count_comparison(
         "active_params": int(spec.active_params),
         "p_lora": int(p_lora),
         "custom_triton_used": bool(custom_triton_used),
-        "score_old": _entry(measured_score_flops, triton_score, pred_score, pred_score, score_method),
+        "attention_convention": "causal",
+        "score_old": _entry(
+            measured_score_flops,
+            triton_score,
+            pred_score,
+            pred_score,
+            score_method,
+            score_components,
+            score_top_ops,
+        ),
         "train_rows": _entry(
-            measured_train_flops, triton_train, pred_train, pred_train_remat, train_method, train_fallback_reason
+            measured_train_flops,
+            triton_train,
+            pred_train,
+            pred_train_no_remat,
+            train_method,
+            train_components,
+            train_top_ops,
+            train_fallback_reason,
         ),
     }
 
 
-def _make_op_only_flop_counter(flop_counter_cls: type, torch_mod: Any) -> Any:
-    """Create a FlopCounterMode that uses only TorchDispatchMode (zero nn.Module hooks).
+def _classify_dispatched_op(
+    op_name: str,
+    arg_shapes: Sequence[Any],
+    out_shapes: Any,
+    vocab_size: int,
+    lora_rank: int,
+) -> str:
+    if _is_sdpa_op(op_name):
+        return "attention_quadratic"
+    dims: set[int] = set()
 
-    Avoids PyTorch's ``_will_engine_execute_node`` RuntimeError when
-    ``train_job.Replay.backward`` invokes ``torch.autograd.grad()``.
+    def _collect(x: Any) -> None:
+        if isinstance(x, (tuple, list)):
+            if x and all(isinstance(d, int) for d in x):
+                dims.update(int(d) for d in x)
+            else:
+                for item in x:
+                    _collect(item)
+
+    _collect(arg_shapes)
+    _collect(out_shapes)
+    if vocab_size > 0 and vocab_size in dims:
+        return "lm_head"
+    if lora_rank > 0 and lora_rank in dims:
+        return "lora"
+    return "dense_matmul"
+
+
+def _make_op_only_flop_counter(torch_mod: Any, *, vocab_size: int = 0, lora_rank: int = 0) -> Any:
+    """Pure op-level TorchDispatchMode using torch.utils.flop_counter.flop_registry.
+
+    Properly initializes ``TorchDispatchMode`` (calling ``super().__init__()``)
+    and registers ZERO ``nn.Module`` hooks, avoiding PyTorch's
+    ``_will_engine_execute_node`` RuntimeError when ``train_job.Replay.backward``
+    invokes ``torch.autograd.grad()``.
     """
-    dispatch_cls = torch_mod.utils._python_dispatch.TorchDispatchMode
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from torch.utils._pytree import tree_map
+    from torch.utils.flop_counter import flop_registry
 
-    class _OpOnlyFlopCounterMode(flop_counter_cls):  # type: ignore[valid-type, misc]
+    tensor_cls = getattr(torch_mod, "Tensor", ())
+
+    def _to_shape(x: Any) -> Any:
+        if tensor_cls and isinstance(x, tensor_cls):
+            return tuple(x.shape)
+        return x
+
+    class _OpFlopCounter(TorchDispatchMode):  # type: ignore[misc]
         def __init__(self) -> None:
-            super().__init__(mods=[], display=False, depth=None)
+            super().__init__()
+            self.op_flops: Counter[str] = Counter()
+            self.component_flops: dict[str, float] = {
+                "dense_matmul": 0.0,
+                "lm_head": 0.0,
+                "attention_quadratic": 0.0,
+                "lora": 0.0,
+            }
 
-        def __enter__(self) -> Any:
-            if hasattr(self, "flop_counts"):
-                self.flop_counts.clear()
-            if hasattr(self, "parents"):
-                self.parents = ["Global"]
-            return dispatch_cls.__enter__(self)
+        def get_total_flops(self) -> float:
+            return float(sum(self.op_flops.values()))
 
-        def __exit__(self, *exc_info: Any) -> Any:
-            return dispatch_cls.__exit__(self, *exc_info)
+        def get_top_ops(self, limit: int = 15) -> list[dict[str, Any]]:
+            return [
+                {"op": op, "flops": float(f), "tflops": round(float(f) / 1e12, 4)}
+                for op, f in self.op_flops.most_common(limit)
+            ]
 
-    return _OpOnlyFlopCounterMode()
+        def __torch_dispatch__(self, func: Any, types: Any, args: Any = (), kwargs: Any = None) -> Any:
+            kwargs = kwargs or {}
+            out = func(*args, **kwargs)
+            packet = getattr(func, "_overloadpacket", func)
+            flop_fn = flop_registry.get(packet) or flop_registry.get(func)
+            if flop_fn is not None:
+                args_shapes = tree_map(_to_shape, args)
+                kwargs_shapes = tree_map(_to_shape, kwargs)
+                out_shapes = tree_map(_to_shape, out)
+                flops = 0
+                try:
+                    flops = flop_fn(*args_shapes, out_val=out_shapes, **kwargs_shapes)
+                except TypeError:
+                    out_tuple = out_shapes if isinstance(out_shapes, (tuple, list)) else (out_shapes,)
+                    try:
+                        flops = flop_fn(args_shapes, out_tuple)
+                    except TypeError:
+                        flops = 0
+                if flops:
+                    op_name = str(packet)
+                    fval = float(flops)
+                    self.op_flops[op_name] += fval
+                    comp = _classify_dispatched_op(op_name, args_shapes, out_shapes, vocab_size, lora_rank)
+                    self.component_flops[comp] += fval
+            return out
+
+    return _OpFlopCounter()
 
 
-def _profiler_total_flops(prof: Any) -> float:
-    return float(
-        sum(float(getattr(e, "flops", 0) or 0) for e in prof.key_averages() if not _is_cuda_event(e))
-    )
+def _profiler_flops_and_ops(prof: Any) -> tuple[float, dict[str, float], list[dict[str, Any]]]:
+    op_totals: Counter[str] = Counter()
+    comps = {"dense_matmul": 0.0, "lm_head": 0.0, "attention_quadratic": 0.0, "lora": 0.0}
+    total = 0.0
+    for e in prof.key_averages():
+        if _is_cuda_event(e):
+            continue
+        f = float(getattr(e, "flops", 0) or 0)
+        if f <= 0.0:
+            continue
+        name = getattr(e, "key", None) or getattr(e, "name", "") or ""
+        op_totals[name] += f
+        total += f
+        if _is_sdpa_op(name):
+            comps["attention_quadratic"] += f
+        else:
+            comps["dense_matmul"] += f
+    top_ops = [
+        {"op": op, "flops": float(f), "tflops": round(float(f) / 1e12, 4)}
+        for op, f in op_totals.most_common(15)
+    ]
+    return total, comps, top_ops
 
 
 def _run_flop_counter_validation(
@@ -945,8 +1180,9 @@ def _run_flop_counter_validation(
     spec = load_model_spec(base_dir)
     row_pairs = [(len(r["prompt_ids"]) + len(r["tokens"]), len(r["tokens"])) for r in selected]
     fc_rows = _fresh_rows(selected)
+    lora_rank = int(getattr(recipe, "rank", 0) or 0)
 
-    # (a) score_old: standard FlopCounterMode (no backward / no autograd.grad).
+    # (a) score_old: standard FlopCounterMode (proven working on B300, no backward).
     if kern_inst is not None:
         kern_inst.reset()
     torch_mod.cuda.synchronize()
@@ -954,21 +1190,26 @@ def _run_flop_counter_validation(
         score_fn(replica, fc_rows)
         torch_mod.cuda.synchronize()
     measured_score = float(fc_score.get_total_flops())
+    score_comps, score_top_ops = _extract_fc_components(getattr(fc_score, "flop_counts", None))
     kern_score = kern_inst.snapshot() if kern_inst is not None else None
 
-    # (b) train_rows: op-level TorchDispatchMode without module hooks (safe with
-    #     Replay.backward's torch.autograd.grad), falling back to torch.profiler(with_flops=True).
+    # (b) train_rows: op-level TorchDispatchMode using flop_registry directly (zero module hooks,
+    #     safe with Replay.backward's torch.autograd.grad), falling back to torch.profiler(with_flops=True).
     if kern_inst is not None:
         kern_inst.reset()
     train_method = "op_dispatch_flop_counter"
     fallback_reason: str | None = None
     measured_train = 0.0
+    train_comps: dict[str, float] = {}
+    train_top_ops: list[dict[str, Any]] = []
     try:
         torch_mod.cuda.synchronize()
-        with _make_op_only_flop_counter(FlopCounterMode, torch_mod) as fc_train:
+        with _make_op_only_flop_counter(torch_mod, vocab_size=spec.vocab_size, lora_rank=lora_rank) as fc_train:
             train_fn(replica, fc_rows, len(fc_rows))
             torch_mod.cuda.synchronize()
         measured_train = float(fc_train.get_total_flops())
+        train_comps = dict(fc_train.component_flops)
+        train_top_ops = fc_train.get_top_ops(15)
         if measured_train <= 0.0:
             raise RuntimeError("op_dispatch_flop_counter returned 0 FLOPs")
     except Exception as exc:
@@ -983,7 +1224,7 @@ def _run_flop_counter_validation(
         with torch_mod.profiler.profile(activities=activities, record_shapes=True, with_flops=True) as prof_fc:
             train_fn(replica, fc_rows, len(fc_rows))
             torch_mod.cuda.synchronize()
-        measured_train = _profiler_total_flops(prof_fc)
+        measured_train, train_comps, train_top_ops = _profiler_flops_and_ops(prof_fc)
 
     kern_train = kern_inst.snapshot() if kern_inst is not None else None
     _zero_grads(replica)
@@ -1007,6 +1248,10 @@ def _run_flop_counter_validation(
         score_method="flop_counter_mode",
         train_method=train_method,
         train_fallback_reason=fallback_reason,
+        score_components=score_comps,
+        train_components=train_comps,
+        score_top_ops=score_top_ops,
+        train_top_ops=train_top_ops,
     )
     return report, kern_score, kern_train
 
@@ -1218,17 +1463,26 @@ def run_profile(args: argparse.Namespace) -> dict[str, Any]:
             kern_train = fc_kern_train
         _log(
             f"flop_count score_old [{flop_count_report['score_old']['method']}]: "
-            f"measured+triton={flop_count_report['score_old']['measured_plus_triton_flops']/1e12:.2f} TF "
+            f"causal+triton={flop_count_report['score_old']['measured_plus_triton_causal_flops']/1e12:.2f} TF "
+            f"(raw+triton={flop_count_report['score_old']['measured_plus_triton_flops']/1e12:.2f} TF) "
             f"vs budget={flop_count_report['score_old']['predicted_budget_flops']/1e12:.2f} TF "
-            f"(ratio={flop_count_report['score_old']['ratio_to_budget']:.3f})"
+            f"(ratio_causal={flop_count_report['score_old']['ratio_to_budget_causal']:.3f})"
         )
         _log(
             f"flop_count train_rows [{flop_count_report['train_rows']['method']}]: "
-            f"measured+triton={flop_count_report['train_rows']['measured_plus_triton_flops']/1e12:.2f} TF "
+            f"causal+triton={flop_count_report['train_rows']['measured_plus_triton_causal_flops']/1e12:.2f} TF "
+            f"(raw+triton={flop_count_report['train_rows']['measured_plus_triton_flops']/1e12:.2f} TF) "
             f"vs budget={flop_count_report['train_rows']['predicted_budget_flops']/1e12:.2f} TF "
-            f"remat={flop_count_report['train_rows']['predicted_with_remat_flops']/1e12:.2f} TF "
-            f"(ratio_remat={flop_count_report['train_rows']['ratio_to_remat']:.3f})"
+            f"(ratio_causal={flop_count_report['train_rows']['ratio_to_budget_causal']:.3f})"
         )
+        for label in ("score_old", "train_rows"):
+            _log(f"component breakdown ({label}):")
+            for row in flop_count_report[label]["component_table"]:
+                r_str = f"{row['ratio']:.3f}" if row["ratio"] is not None else "n/a"
+                _log(
+                    f"  {row['component']:<22s} meas={row['measured_tflops']:8.3f} TF  "
+                    f"pred={row['predicted_tflops']:8.3f} TF  ratio={r_str}"
+                )
 
     empty_kern = {
         "counts": {},
