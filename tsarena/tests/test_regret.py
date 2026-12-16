@@ -258,6 +258,26 @@ class RegretTests(unittest.TestCase):
         self.assertGreater(srv.preemptions, 0)
         self.assertEqual(completed, [2, 10])
 
+    def test_kv_peak_tracking_at_low_concurrency(self):
+        """Regression test: C=128 with ~27k-token sequences must report >20% peak KV, not 1.8%."""
+        kv = regret.KVCapacity()  # B300 fp8: 13906 blocks x 1056 tokens
+        curve = regret.ThroughputCurve([(0, 0.0), (128, 128 * 50.0)])
+        srv = regret._KVGPUServer(0, capacity=128, curve=curve, kv=kv, prio="none")
+        for i in range(128):
+            srv.add(regret._RunningReq(0.0, i + 1, i, 0, "p1", 1, 27000, prompt_tokens=1024), 0.0)
+        # Advance through ~500s (25k tokens/seq -> ~26 blocks/seq -> 128*26/13906 ~= 23.9%).
+        t = 0.0
+        while t < 500.0:
+            tn = srv.next_completion_time(t)
+            if tn > 500.0:
+                srv.sync_kv(500.0)
+                break
+            t = tn
+            srv.pop_completed(t)
+        peak_util = srv.peak_blocks_used / kv.num_gpu_blocks
+        self.assertGreater(peak_util, 0.20)
+        self.assertLess(peak_util, 0.35)
+
     def test_validate_live_run_exact_match(self):
         """Part E: validate_live_run reproduces exact completed counts on a PS-generated trace."""
         curve = regret.ThroughputCurve([(0, 0.0), (1, 1000.0)])

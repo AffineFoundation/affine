@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import gzip
 import heapq
 import json
 import math
@@ -51,12 +52,18 @@ def _valid_correct(row: dict) -> int | None:
     return None if val is None else int(val)
 
 
+def _open_binary(path: Path):
+    if path.suffix == ".gz":
+        return gzip.open(path, "rb")
+    return path.open("rb")
+
+
 def load_outcomes(paths: Sequence[Path | str]) -> list[dict]:
-    """Load and concatenate one or more outcomes.jsonl files."""
+    """Load and concatenate one or more outcomes.jsonl (or .jsonl.gz) files."""
     rows: list[dict] = []
     for p in paths:
         path = Path(p)
-        with path.open("rb") as f:
+        with _open_binary(path) as f:
             for line in f:
                 if line.strip():
                     rows.append(json.loads(line))
@@ -539,7 +546,7 @@ class ThroughputCurve:
         samples: list[tuple[float, float]] = []
         for p in paths:
             path = Path(p)
-            with path.open("rb") as f:
+            with _open_binary(path) as f:
                 for line in f:
                     if not line.strip():
                         continue
@@ -1027,7 +1034,9 @@ class _KVGPUServer:
             if free_b <= 0:
                 kv_step = 0.5 * self.kv.block_size
             else:
-                safe_blocks_per_seq = max(0.5, (free_b / self.n_running) * 0.85)
+                # Cap sync interval at 2 blocks/seq so peak KV tracking stays
+                # accurate even at low concurrency (e.g. C=128) where free_b is large.
+                safe_blocks_per_seq = max(0.5, min(2.0, (free_b / self.n_running) * 0.85))
                 kv_step = safe_blocks_per_seq * self.kv.block_size
             self.v_next_kv = self.v_last_kv + kv_step
             rem_kv = self.v_next_kv - self.v_work
@@ -1038,6 +1047,12 @@ class _KVGPUServer:
             self.v_next_kv = float("inf")
             rem = rem_comp
         self.t_next = self.t_last + rem / rate
+
+    def sync_kv(self, t_now: float) -> None:
+        """Advance to ``t_now`` and refresh KV block usage / peak tracking."""
+        self.advance(t_now)
+        self._sync_kv_and_preempt()
+        self._recompute_next()
 
     def advance(self, t_now: float) -> None:
         dt = t_now - self.t_last
@@ -2108,6 +2123,9 @@ def simulate_trajectory(
         return s.n_admitted if kv.enabled else s.n_running
 
     def record_snapshot(mark_t: float) -> None:
+        if kv.enabled:
+            for s in servers:
+                s.sync_kv(mark_t)
         crowned = policy.crown()
         mean_tasks = (
             fmean(len(answered_tasks[p]) for p in pool.batch_players)
