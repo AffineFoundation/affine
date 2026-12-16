@@ -863,7 +863,7 @@ class TrainTelemetryAndBench(unittest.TestCase):
             ]
         )
         self.assertEqual(a.train_cap_s, 3600)
-        self.assertEqual(a.train_gpus_per_lora, 1)
+        self.assertEqual(a.train_gpus_per_lora, "1")
         self.assertFalse(a.force_pack)
 
         captured = {}
@@ -887,7 +887,7 @@ class TrainTelemetryAndBench(unittest.TestCase):
             ):
                 epoch.main()
         self.assertEqual(captured["a"].train_cap_s, 3600)
-        self.assertEqual(captured["a"].train_gpus_per_lora, 1)
+        self.assertEqual(captured["a"].train_gpus_per_lora, "1")
         self.assertFalse(captured["a"].force_pack)
 
     def test_make_job_pack_and_rows_limit(self):
@@ -931,3 +931,702 @@ class TrainTelemetryAndBench(unittest.TestCase):
         self.assertIn("s_v2", table)
         self.assertIn("s_v4", table)
         self.assertIn("affine-batch-v4", table)
+
+    def test_build_server_argv_and_env(self):
+        from tsarena.pod.run_pod import build_server_argv, build_server_env
+
+        # Multi layout (LoRA enabled, custom max_loras=17, max_lora_rank=32)
+        argv_multi = build_server_argv(
+            "/base",
+            8100,
+            self.params,
+            model_name="base",
+            merged=False,
+            max_loras=17,
+            max_lora_rank=32,
+            max_num_seqs=64,
+            max_num_batched_tokens=32768,
+            vllm_extra="--enforce-eager --disable-log-requests",
+        )
+        self.assertIn("--enable-lora", argv_multi)
+        self.assertEqual(argv_multi[argv_multi.index("--max-loras") + 1], "17")
+        self.assertEqual(argv_multi[argv_multi.index("--max-lora-rank") + 1], "32")
+        self.assertEqual(argv_multi[argv_multi.index("--max-num-seqs") + 1], "64")
+        self.assertEqual(argv_multi[argv_multi.index("--max-num-batched-tokens") + 1], "32768")
+        self.assertIn("--enforce-eager", argv_multi)
+        self.assertIn("--disable-log-requests", argv_multi)
+
+        # Single merged mode (no --enable-lora, even when params.eval_merged is False)
+        argv_merged = build_server_argv(
+            "/merged/s1",
+            8101,
+            self.params,
+            model_name="s1",
+            merged=True,
+        )
+        self.assertNotIn("--enable-lora", argv_merged)
+        self.assertNotIn("--max-loras", argv_merged)
+        self.assertEqual(argv_merged[argv_merged.index("--served-model-name") + 1], "s1")
+
+        # Single lora mode (--enable-lora --max-loras 1)
+        argv_lora = build_server_argv(
+            "/base",
+            8102,
+            self.params,
+            model_name="base",
+            merged=False,
+            max_loras=1,
+        )
+        self.assertIn("--enable-lora", argv_lora)
+        self.assertEqual(argv_lora[argv_lora.index("--max-loras") + 1], "1")
+
+        # Persistent per-GPU cache dirs
+        cache_root = self.dir / "persistent-cache"
+        env = build_server_env(3, self.dir / "run", cache_root=cache_root)
+        self.assertEqual(env["VLLM_CACHE_ROOT"], str(cache_root / "gpu3" / "vllm"))
+        self.assertEqual(env["TORCHINDUCTOR_CACHE_DIR"], str(cache_root / "gpu3" / "inductor"))
+        self.assertEqual(env["TRITON_CACHE_DIR"], str(cache_root / "gpu3" / "triton"))
+        self.assertTrue((cache_root / "gpu3" / "vllm").is_dir())
+        self.assertTrue((cache_root / "gpu3" / "inductor").is_dir())
+        self.assertTrue((cache_root / "gpu3" / "triton").is_dir())
+
+        from tsarena.pod.run_pod import build_train_env, round_robin_imbalance
+
+        tenv = build_train_env([2, 3], self.dir / "run", cache_root=cache_root)
+        self.assertEqual(tenv["CUDA_VISIBLE_DEVICES"], "2,3")
+        self.assertEqual(tenv["TRITON_CACHE_DIR"], str(cache_root / "train-gpu2" / "triton"))
+        self.assertEqual(tenv["TORCHINDUCTOR_CACHE_DIR"], str(cache_root / "train-gpu2" / "inductor"))
+        self.assertTrue((cache_root / "train-gpu2" / "triton").is_dir())
+        self.assertTrue((cache_root / "train-gpu2" / "inductor").is_dir())
+
+        imb = round_robin_imbalance([4000, 3000, 1000, 500], 4)
+        self.assertGreater(imb["max_over_mean"], 1.8)
+        self.assertAlmostEqual(imb["max_over_min"], 8.0)
+
+    def test_persistent_model_cache_strips_lora_and_replay(self):
+        from tsarena.pod import train_wrap
+
+        class FakeLinear:
+            def __init__(self, tag):
+                self.tag = tag
+
+        class FakeLora:
+            def __init__(self, base, job_id):
+                self.base = base
+                self.lora_A = f"A-{job_id}"
+                self.lora_B = f"B-{job_id}"
+
+        class FakeBlock:
+            def __init__(self):
+                self.q_proj = FakeLinear("q")
+                self._orig_forward = self.forward
+
+            def forward(self, x):
+                return x
+
+            def named_children(self):
+                return [("q_proj", self.q_proj)]
+
+        class FakeModel:
+            def __init__(self):
+                self.block = FakeBlock()
+
+            def modules(self):
+                return [self, self.block]
+
+            def named_children(self):
+                return [("block", self.block)]
+
+        load_calls = 0
+        warm_calls = 0
+
+        def fake_load_head(base_dir, dtype):
+            nonlocal load_calls
+            load_calls += 1
+            return FakeModel()
+
+        class FakeReplica:
+            def __init__(self, device):
+                self.device = device
+
+            def warm_up(self, ids):
+                nonlocal warm_calls
+                warm_calls += 1
+
+        fake_tj = SimpleNamespace(load_head=fake_load_head, LoraLinear=FakeLora, Replica=FakeReplica)
+        cache = train_wrap.PersistentModelCache()
+        cache.install(fake_tj)
+
+        # Job 1: loads head, wraps q_proj in FakeLora and wraps block.forward, runs warm_up
+        cache.begin_job()
+        m1 = fake_tj.load_head("/base", "bfloat16")
+        orig_linear = m1.block.q_proj
+        orig_fwd = m1.block.forward
+        m1.block.q_proj = FakeLora(orig_linear, job_id=1)
+        m1.block.forward = lambda x: ("replayed", x)
+        rep1 = fake_tj.Replica("cuda:0")
+        rep1.warm_up([1, 2, 3])
+        self.assertEqual((load_calls, warm_calls), (1, 1))
+
+        # Job 2: returns cached model with FakeLora stripped and block.forward restored; skips warm_up
+        cache.begin_job()
+        m2 = fake_tj.load_head("/base", "bfloat16")
+        self.assertIs(m2, m1)
+        self.assertIs(m2.block.q_proj, orig_linear)
+        self.assertEqual(m2.block.forward, orig_fwd)
+        rep2 = fake_tj.Replica("cuda:0")
+        rep2.warm_up([1, 2, 3])
+        self.assertEqual((load_calls, warm_calls), (1, 1))
+
+    def test_report_records_layout_and_masks_per_gpu(self):
+        players, rows = simulate([0.5, 0.6], 12)
+        result = rating.rate(rows, players)
+        result.update(winner="p1", stability=rating.stability(rows, players, splits=2, bootstrap=2))
+        timings = {
+            "serve_layout": "single",
+            "single_mode": "merged",
+            "phases": {
+                "epoch": {"seconds": 120},
+                "train/p1": {"seconds": 20},
+                "merge/p1": {"seconds": 10},
+            },
+            "per_gpu": {
+                "0": {"player": "p1", "merge_s": 10.0, "server_start_s": 30.0, "generate_s": 40.0, "tokens": 4000, "tokens_s": 100.0},
+                "1": {"player": "base", "merge_s": 0.0, "server_start_s": 25.0, "generate_s": 35.0, "tokens": 3500, "tokens_s": 100.0},
+            },
+            "longest": {"player": "p1"},
+            "failed": {},
+        }
+        report.build(
+            self.dir,
+            result,
+            timings,
+            [{"seat": "p1", "uid": 1, "hotkey": "secret-long"}],
+            {},
+            10,
+            "hash",
+        )
+        doc = json.loads((self.dir / "report.json").read_text())
+        self.assertEqual(doc["serve_layout"], "single")
+        self.assertEqual(doc["single_mode"], "merged")
+        self.assertEqual(doc["timings"]["per_gpu"]["0"]["player"], "1-secr…")
+        self.assertEqual(doc["timings"]["per_gpu"]["1"]["player"], "base")
+        self.assertIn("merge/1-secr…", doc["timings"]["phases"])
+        self.assertNotIn("secret-long", (self.dir / "report.json").read_text())
+
+
+class SingleLayoutSchedule(unittest.IsolatedAsyncioTestCase):
+    async def test_single_merged_under_8_seats_no_barrier(self):
+        arena = object.__new__(Arena)
+        arena.a = SimpleNamespace(base=Path("/base"), out=Path("/out"))
+        arena.serve_layout = "single"
+        arena.single_mode = "merged"
+        arena.full = False
+        arena.train_gpus_per_lora = 1
+        arena.phases = {}
+        arena.queue = asyncio.Queue()
+        arena.seats = [Path("fast"), Path("slow")]
+        arena.tasks = [(f"t{i}", 100 + i) for i in range(4)]
+
+        events = []
+        generated = {}
+
+        async def train(g, path):
+            await asyncio.sleep(0.05 if path.name == "slow" else 0.005)
+            events.append(("train_done", g, path.name))
+            return path.name
+
+        async def merge_seat(g, p):
+            events.append(("merge", g, p))
+            return Path(f"/merged/{p}")
+
+        async def server(g, **kw):
+            events.append(("server", g, kw.get("model_name"), kw.get("merged")))
+            return None
+
+        async def generate(p, *, gpu=None, task_indices=None):
+            idxs = list(range(len(arena.tasks))) if task_indices is None else list(task_indices)
+            generated.setdefault(p, []).extend((gpu, i, arena.tasks[i][1]) for i in idxs)
+            events.append(("gen_done", gpu, p))
+
+        async def grade():
+            await arena.queue.get()
+            events.append(("grade_done",))
+
+        arena.train, arena.merge_seat, arena.server, arena.generate, arena.grade = (
+            train,
+            merge_seat,
+            server,
+            generate,
+            grade,
+        )
+        await arena.pipeline()
+
+        # Fast seat finished generating BEFORE slow seat finished training (no cross-GPU barrier).
+        self.assertLess(
+            events.index(("gen_done", 0, "fast")),
+            events.index(("train_done", 1, "slow")),
+        )
+        # Base got free GPU 2 with merged=True (plain server, no --enable-lora).
+        self.assertIn(("server", 2, "base", True), events)
+        # Paired seeds across all players for all K tasks.
+        for p in ("base", "fast", "slow"):
+            self.assertEqual([(i, s) for _, i, s in generated[p]], [(i, 100 + i) for i in range(4)])
+
+    async def test_single_8_seats_lora_and_merged_base_timeshare(self):
+        # 1) 8 seats in lora mode: base sharded across the 8 already-running servers (no restart).
+        arena = object.__new__(Arena)
+        arena.a = SimpleNamespace(base=Path("/base"), out=Path("/out"))
+        arena.serve_layout = "single"
+        arena.single_mode = "lora"
+        arena.full = False
+        arena.train_gpus_per_lora = 1
+        arena.phases = {}
+        arena.queue = asyncio.Queue()
+        arena.seats = [Path(f"s{i}") for i in range(8)]
+        arena.tasks = [(f"t{i}", 200 + i) for i in range(16)]
+
+        server_calls = []
+        base_shards = []
+
+        async def train(g, path):
+            return path.name
+
+        async def server(g, **kw):
+            server_calls.append((g, kw.get("merged"), kw.get("max_loras")))
+            return None
+
+        async def load(p, *, gpus=None):
+            self.assertEqual(len(gpus), 1)
+            return p
+
+        async def generate(p, *, gpu=None, task_indices=None):
+            if p == "base":
+                base_shards.append((gpu, list(task_indices)))
+
+        async def grade():
+            await arena.queue.get()
+
+        arena.train, arena.server, arena.load, arena.generate, arena.grade = (
+            train,
+            server,
+            load,
+            generate,
+            grade,
+        )
+        await arena.pipeline()
+        # Only 8 server starts total (zero restarts for base) and all 16 base tasks covered.
+        self.assertEqual(len(server_calls), 8)
+        self.assertTrue(all(merged is False and max_loras == 1 for _, merged, max_loras in server_calls))
+        covered = sorted(i for _, idxs in base_shards for i in idxs)
+        self.assertEqual(covered, list(range(16)))
+
+        # 2) 8 seats in merged mode: base runs on the first GPU whose seat finishes.
+        arena2 = object.__new__(Arena)
+        arena2.a = SimpleNamespace(base=Path("/base"), out=Path("/out"))
+        arena2.serve_layout = "single"
+        arena2.single_mode = "merged"
+        arena2.full = False
+        arena2.train_gpus_per_lora = 1
+        arena2.phases = {}
+        arena2.queue = asyncio.Queue()
+        arena2.seats = [Path(f"s{i}") for i in range(8)]
+        arena2.tasks = [(f"t{i}", 300 + i) for i in range(8)]
+
+        base_gpus = []
+
+        async def train2(g, path):
+            await asyncio.sleep(0.002 if g == 5 else 0.03)
+            return path.name
+
+        async def merge2(g, p):
+            return Path(f"/merged/{p}")
+
+        async def server2(g, **kw):
+            return None
+
+        async def generate2(p, *, gpu=None, task_indices=None):
+            if p == "base":
+                base_gpus.append(gpu)
+
+        async def grade2():
+            await arena2.queue.get()
+
+        arena2.train, arena2.merge_seat, arena2.server, arena2.generate, arena2.grade = (
+            train2,
+            merge2,
+            server2,
+            generate2,
+            grade2,
+        )
+        await arena2.pipeline()
+        self.assertEqual(base_gpus, [5])
+
+    async def test_decoupled_pools_n16_lpt_and_full_overlap(self):
+        from tsarena.pod.run_pod import resolve_gpus_per_lora, schedule_seats_lpt
+
+        # Auto GPU-per-LoRA resolution
+        self.assertEqual(resolve_gpus_per_lora("auto", 2, 8), 4)
+        self.assertEqual(resolve_gpus_per_lora("auto", 3, 8), 2)
+        self.assertEqual(resolve_gpus_per_lora("auto", 16, 4), 1)
+        self.assertEqual(resolve_gpus_per_lora("2", 4, 8), 2)
+        with self.assertRaises(ValueError):
+            resolve_gpus_per_lora("5", 4, 4)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            seats_dir = d / "seats"
+            params = Params(min_signal_rollouts=2)
+            # Create 16 seats with varying output lengths so LPT ordering is non-trivial.
+            for i in range(16):
+                sd = seats_dir / f"seat_{i:02d}"
+                sd.mkdir(parents=True)
+                hotkey = f"hk_{i:02d}"
+                words = " ".join(["tok"] * (5 + (i % 5) * 20))
+                batch = {
+                    "version": "affine-batch-v2",
+                    "hotkey": hotkey,
+                    "groups": [
+                        {
+                            "prompt": f"p{i}",
+                            "rollouts": [
+                                {"output": words, "reward": 1},
+                                {"output": "short", "reward": 0},
+                            ],
+                        }
+                    ],
+                }
+                raw = json.dumps(batch).encode()
+                (sd / "batch.json").write_bytes(raw)
+                (sd / "seat.json").write_text(
+                    json.dumps(
+                        {
+                            "uid": i + 1,
+                            "seat": sd.name,
+                            "position": i + 1,
+                            "hotkey": hotkey,
+                            "batch_sha256": hashlib.sha256(raw).hexdigest(),
+                        }
+                    )
+                )
+
+            contract_path = d / "mining.json"
+            contract_path.write_bytes(params.to_json())
+            tasks_path = d / "tasks.json"
+            tasks_path.write_text(
+                json.dumps(
+                    {
+                        "train_seed": 1,
+                        "tasks": [
+                            {"task_id": f"q{i}", "kind": "math", "problem": "1+1", "answer": "2", "seed": i}
+                            for i in range(4)
+                        ],
+                    }
+                )
+            )
+
+            # LPT ordering places longest-token seats first
+            all_seats = sorted(seats_dir.iterdir())
+            lpt = schedule_seats_lpt(all_seats, params, Path("model"), tokenizer=_StubTokenizer())
+            costs = [c for _, c in lpt]
+            self.assertEqual(costs, sorted(costs, reverse=True))
+
+            # Arena accepts N=16 seats, defaults max_loras to 17, and rejects max_loras < 17
+            args_ok = SimpleNamespace(
+                contract=contract_path,
+                tasks=tasks_path,
+                batches=seats_dir,
+                base=Path("model"),
+                overlap="full",
+                train_gpus="0,1,2,3",
+                eval_gpus="4,5,6,7",
+                train_gpus_per_lora="auto",
+            )
+            with patch.dict(sys.modules, {"sn120_v2.envs.math_grader": SimpleNamespace(GradePool=None)}):
+                arena = Arena(args_ok)
+            self.assertEqual(len(arena.seats), 16)
+            self.assertEqual(arena.max_loras, 17)
+            self.assertEqual(arena.max_lora_rank, 16)
+            self.assertEqual(arena.train_gpus, [0, 1, 2, 3])
+            self.assertEqual(arena.eval_gpus, [4, 5, 6, 7])
+            self.assertEqual(arena.train_gpus_per_lora, 1)
+
+            args_bad = SimpleNamespace(**vars(args_ok), max_loras=16)
+            with patch.dict(sys.modules, {"sn120_v2.envs.math_grader": SimpleNamespace(GradePool=None)}):
+                with self.assertRaises(ValueError):
+                    Arena(args_bad)
+
+            # Run decoupled full-overlap pipeline: train on 0..3 back-to-back, eval on 4..7
+            eval_servers_started = []
+            train_gpus_used = []
+            train_start_order = []
+            loaded_order = []
+            active_train = 0
+            max_active_train = 0
+
+            async def mock_server(g):
+                eval_servers_started.append(g)
+
+            async def mock_train(g, path):
+                nonlocal active_train, max_active_train
+                active_train += 1
+                max_active_train = max(max_active_train, active_train)
+                train_gpus_used.append(g)
+                train_start_order.append(path.name)
+                await asyncio.sleep(0.005)
+                active_train -= 1
+                return path.name
+
+            async def mock_load(p):
+                loaded_order.append(p)
+                return p
+
+            async def mock_generate(p):
+                pass
+
+            async def mock_grade():
+                await arena.queue.get()
+
+            arena.server = mock_server
+            arena.train = mock_train
+            arena.load = mock_load
+            arena.generate = mock_generate
+            arena.grade = mock_grade
+            await arena.pipeline()
+
+            self.assertEqual(sorted(eval_servers_started), [4, 5, 6, 7])
+            self.assertTrue(set(train_gpus_used) <= {0, 1, 2, 3})
+            self.assertLessEqual(max_active_train, 4)
+            self.assertEqual(len(train_start_order), 16)
+            self.assertEqual(len(loaded_order), 16)
+            # First batch started is one of the longest seats (cost == max cost)
+            max_cost = costs[0]
+            top_names = {p.name for p, c in lpt if c == max_cost}
+            self.assertIn(train_start_order[0], top_names)
+
+    async def test_eval_dispatcher_saturation_and_adaptive_source(self):
+        from tsarena.pod.eval_dispatch import (
+            EvalDispatcher,
+            EvalRequest,
+            FullKRequestSource,
+            parse_nvidia_smi_csv,
+            parse_vllm_metrics,
+            summarize_eval_util,
+        )
+        from tsarena.pod.run_pod import build_server_argv, compute_max_lora_rank
+
+        # 1) Server saturation flag defaults
+        params = Params()
+        argv = build_server_argv("/base", 8100, params, max_loras=9, max_lora_rank=32)
+        self.assertIn("--enable-prefix-caching", argv)
+        self.assertIn("--enable-chunked-prefill", argv)
+        self.assertEqual(argv[argv.index("--max-num-batched-tokens") + 1], "16384")
+        self.assertNotIn("--enforce-eager", argv)
+
+        # compute_max_lora_rank rounds up to 16/32/64
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            for name, r in (("a", 8), ("b", 24)):
+                (d / name).mkdir()
+                (d / name / "batch.json").write_text(json.dumps({"train": {"rank": r}}))
+            self.assertEqual(compute_max_lora_rank([d / "a"], params), 16)
+            self.assertEqual(compute_max_lora_rank([d / "a", d / "b"], params), 32)
+
+        # 2) Shared work queue: slow straggler on GPU 0 does not block GPU 1; hot-loaded player joins immediately
+        tasks = [(f"t{i}", i) for i in range(12)]
+        source = FullKRequestSource(tasks)
+        per_gpu_inflight = {0: 0, 1: 0}
+        per_gpu_max = {0: 0, 1: 0}
+        per_gpu_count = {0: 0, 1: 0}
+        seen = []
+
+        async def answer_fn(req, gpu):
+            per_gpu_inflight[gpu] += 1
+            per_gpu_max[gpu] = max(per_gpu_max[gpu], per_gpu_inflight[gpu])
+            # Simulate one slow straggler on GPU 0
+            delay = 0.04 if (gpu == 0 and req.task_index == 0 and req.player == "base") else 0.002
+            await asyncio.sleep(delay)
+            per_gpu_inflight[gpu] -= 1
+            per_gpu_count[gpu] += 1
+            seen.append((req.player, req.task_index, gpu))
+            return {"player": req.player, "task_index": req.task_index, "correct": 1}
+
+        disp = EvalDispatcher([0, 1], source, answer_fn, target_inflight=4)
+        await disp.add_player("base")
+        run_task = asyncio.create_task(disp.run())
+        await asyncio.sleep(0.005)
+        await disp.add_player("lora1")  # hot-loaded mid-eval
+        await disp.finish_players()
+        stats = await run_task
+
+        self.assertEqual(stats["completed"], 24)
+        self.assertLessEqual(per_gpu_max[0], 4)
+        self.assertLessEqual(per_gpu_max[1], 4)
+        self.assertGreater(per_gpu_count[0], 0)
+        self.assertGreater(per_gpu_count[1], 0)
+        self.assertEqual({(p, i) for p, i, _ in seen}, {(p, i) for p in ("base", "lora1") for i in range(12)})
+
+        # 3) Adaptive wave source (simulating duel.py shrinking contenders and topping up survivors)
+        class AdaptiveWaveSource:
+            def __init__(self):
+                self.contenders = ["base", "a", "b"]
+                self.next_idx = {p: 0 for p in self.contenders}
+                self.wave_calls = 0
+                self.results = 0
+
+            def add_player(self, player):
+                pass
+
+            def finish_players(self):
+                pass
+
+            def on_result(self, req, row):
+                self.results += 1
+                # Drop contender "b" once 4 results arrive
+                if self.results >= 4 and "b" in self.contenders:
+                    self.contenders.remove("b")
+
+            def next_wave(self, want):
+                self.wave_calls += 1
+                out = []
+                while len(out) < want and self.contenders:
+                    progressed = False
+                    for p in list(self.contenders):
+                        if self.next_idx[p] < 6 and len(out) < want:
+                            i = self.next_idx[p]
+                            self.next_idx[p] += 1
+                            out.append(EvalRequest(player=p, task_index=i, task=f"t{i}", seed=i))
+                            progressed = True
+                    if not progressed:
+                        break
+                return out
+
+            def is_exhausted(self):
+                return all(self.next_idx[p] >= 6 for p in self.contenders)
+
+        adaptive = AdaptiveWaveSource()
+        disp2 = EvalDispatcher(
+            [0, 1],
+            adaptive,
+            lambda req, gpu: asyncio.sleep(0.001, result={"ok": True}),
+            target_inflight=2,
+            low_water=2,
+            wave_size=2,
+        )
+        stats2 = await disp2.run()
+        self.assertGreater(adaptive.wave_calls, 1)
+        self.assertEqual(stats2["completed"], adaptive.results)
+        self.assertEqual(adaptive.next_idx["base"], 6)
+        self.assertEqual(adaptive.next_idx["a"], 6)
+
+        # 4) Telemetry parsing & summary
+        metrics_txt = (
+            "# HELP vllm:num_requests_running Running\n"
+            'vllm:num_requests_running{engine="0"} 48.0\n'
+            'vllm:num_requests_waiting{engine="0"} 12.0\n'
+            'vllm:kv_cache_usage_perc{engine="0"} 0.78\n'
+            'vllm:generation_tokens_total{engine="0"} 98765.0\n'
+        )
+        parsed_m = parse_vllm_metrics(metrics_txt)
+        self.assertEqual(parsed_m["num_requests_running"], 48.0)
+        self.assertEqual(parsed_m["num_requests_waiting"], 12.0)
+        self.assertAlmostEqual(parsed_m["kv_cache_usage"], 0.78)
+        self.assertEqual(parsed_m["generation_tokens_total"], 98765.0)
+
+        smi_txt = "0, 99, 80, 650.5\n1, 40, 75, 420.0\n"
+        parsed_smi = parse_nvidia_smi_csv(smi_txt)
+        self.assertEqual(parsed_smi[0]["sm_pct"], 99.0)
+        self.assertEqual(parsed_smi[1]["power_w"], 420.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            up = Path(tmp) / "eval_util.jsonl"
+            samples = [
+                {"elapsed_s": 0.0, "gpus": {"0": {"sm_pct": 95.0}, "1": {"sm_pct": 40.0}}},
+                {"elapsed_s": 2.0, "gpus": {"0": {"sm_pct": 99.0}, "1": {"sm_pct": 90.0}}},
+                {"elapsed_s": 4.0, "gpus": {"0": {"sm_pct": 97.0}, "1": {"sm_pct": 30.0}}},
+            ]
+            up.write_text("\n".join(json.dumps(s) for s in samples) + "\n")
+            summ = summarize_eval_util(up, interval_s=2.0, tail_s=1.25, gpu_tokens={0: 6000, 1: 4000}, eval_elapsed_s=6.0)
+            self.assertAlmostEqual(summ["tail_s"], 1.25)
+            self.assertEqual(summ["per_gpu"]["0"]["idle_s"], 0.0)
+            self.assertEqual(summ["per_gpu"]["1"]["idle_s"], 4.0)
+            self.assertAlmostEqual(summ["per_gpu"]["0"]["mean_sm_pct"], 97.0)
+            self.assertAlmostEqual(summ["per_gpu"]["0"]["tokens_s"], 1000.0)
+
+    async def test_reuse_train(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            prev = d / "prev"
+            (prev / "train" / "seat_ok" / "lora").mkdir(parents=True)
+            (prev / "train" / "seat_ok" / "lora" / "adapter_model.safetensors").write_bytes(b"weights")
+            (prev / "train" / "seat_ok" / "report.json").write_text(json.dumps({"status": "ok", "step_norm": 0.5}))
+            (prev / "train" / "seat_bad" / "lora").mkdir(parents=True)
+            (prev / "train" / "seat_bad" / "report.json").write_text(json.dumps({"status": "failed"}))
+
+            out = d / "cur"
+            arena = object.__new__(Arena)
+            arena.a = SimpleNamespace(out=out)
+            arena.reuse_train = prev
+            arena.phases = {}
+            arena.trained = []
+            arena.reused_train = []
+
+            # seat_ok is reused without touching any GPU or spawning a process
+            res = await arena.train(0, d / "batches" / "seat_ok")
+            self.assertEqual(res, "seat_ok")
+            self.assertTrue(arena.phases["train/seat_ok"]["reused"])
+            self.assertEqual(arena.reused_train, ["seat_ok"])
+            self.assertTrue((out / "train" / "seat_ok" / "lora" / "adapter_model.safetensors").exists())
+            self.assertEqual(json.loads((out / "train" / "seat_ok" / "report.json").read_text())["status"], "ok")
+
+            # seat_bad (status != ok) is NOT reused
+            self.assertFalse(arena._try_reuse_train("seat_bad", out / "train" / "seat_bad"))
+
+    async def test_gpu_preflight_and_lock(self):
+        from tsarena.pod.gpu_lock import (
+            GpuLockPool,
+            foreign_apps_on_gpu,
+            parse_compute_apps,
+            parse_gpu_uuids,
+        )
+
+        # 1) Parse nvidia-smi GPU UUIDs and compute apps
+        uuids = parse_gpu_uuids("0, GPU-aaa\n1, GPU-bbb\n")
+        self.assertEqual(uuids, {"GPU-aaa": 0, "GPU-bbb": 1})
+        apps = parse_compute_apps("GPU-aaa, 999999, python, 4096\nGPU-bbb, 1, init, 100\n", uuids)
+        self.assertEqual(apps[0][0]["pid"], 999999)
+        # Own PID is excluded from foreign apps
+        self.assertEqual(foreign_apps_on_gpu(0, {0: [{"pid": __import__("os").getpid(), "name": "self", "used_mib": "10"}]}), [])
+        self.assertEqual(len(foreign_apps_on_gpu(0, apps)), 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_dir = Path(tmp)
+            # 2) Exclusive flock blocks second pool until timeout, succeeds after release
+            p1 = GpuLockPool(wait_s=0.1, poll_s=0.05, lock_dir=lock_dir, query_fn=lambda: {})
+            p2 = GpuLockPool(wait_s=0.15, poll_s=0.05, lock_dir=lock_dir, query_fn=lambda: {})
+            try:
+                await p1.acquire([0, 1])
+                # Same pool re-acquiring its own GPU succeeds immediately (overlap full)
+                await p1.acquire([0])
+                with self.assertRaisesRegex(RuntimeError, "held by another process"):
+                    await p2.acquire([1])
+            finally:
+                p1.release_all()
+            # After release, p2 acquires cleanly
+            try:
+                await p2.acquire([1])
+            finally:
+                p2.release_all()
+
+            # 3) Foreign compute app triggers wait then clear error
+            p3 = GpuLockPool(
+                wait_s=0.15,
+                poll_s=0.05,
+                lock_dir=lock_dir,
+                query_fn=lambda: {0: [{"pid": 999999, "name": "rogue_bench", "used_mib": "8192"}]},
+            )
+            try:
+                with self.assertRaisesRegex(RuntimeError, "foreign compute process.*rogue_bench"):
+                    await p3.acquire([0])
+            finally:
+                p3.release_all()

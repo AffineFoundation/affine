@@ -10,6 +10,7 @@ Results are bit-identical to calling ``train_job`` directly.
 from __future__ import annotations
 
 import functools
+import gc
 import json
 import os
 import sys
@@ -363,17 +364,19 @@ class ProgressTracker:
 
 
 def install_patches(
-    tracker: ProgressTracker,
+    tracker: ProgressTracker | Callable[[], ProgressTracker],
     train_job_mod: Any,
     packing_mod: Any | None = None,
     staged_mod: Any | None = None,
 ) -> None:
     """Monkeypatch v2 training modules in memory to report progress to ``tracker``."""
+    get_tracker: Callable[[], ProgressTracker] = tracker if callable(tracker) else (lambda _t=tracker: _t)
 
     def _wrap_encode(orig):
         @functools.wraps(orig)
         def wrapped(tokenizer, rows, recipe, *args, **kwargs):
-            tracker.start_tokenize(len(rows))
+            tr = get_tracker()
+            tr.start_tokenize(len(rows))
             out, dropped = orig(tokenizer, rows, recipe, *args, **kwargs)
             total_tokens = sum(_row_tokens(r) for r in out)
             if out and "kind" in out[0]:
@@ -390,7 +393,7 @@ def install_patches(
             updates_total = getattr(recipe, "steps", 1) * _updates_per_pass(
                 len(active), getattr(recipe, "minibatches", 1)
             )
-            tracker.end_tokenize(
+            tr.end_tokenize(
                 len(out),
                 len(rows),
                 total_tokens,
@@ -406,34 +409,36 @@ def install_patches(
     def _wrap_score_old(orig):
         @functools.wraps(orig)
         def wrapped(replica, rows, *args, **kwargs):
-            depth = getattr(tracker._tls, "score_old_depth", 0)
-            tracker._tls.score_old_depth = depth + 1
+            tr = get_tracker()
+            depth = getattr(tr._tls, "score_old_depth", 0)
+            tr._tls.score_old_depth = depth + 1
             if depth == 0:
-                tracker.enter_score_old(rows)
+                tr.enter_score_old(rows)
             try:
                 return orig(replica, rows, *args, **kwargs)
             finally:
-                tracker._tls.score_old_depth = depth
+                tr._tls.score_old_depth = depth
                 if depth == 0:
-                    tracker.exit_score_old()
+                    tr.exit_score_old()
 
         return wrapped
 
     def _wrap_train_rows(orig, is_method: bool = False):
         @functools.wraps(orig)
         def wrapped(*args, **kwargs):
+            tr = get_tracker()
             rows = args[1] if len(args) > 1 else kwargs.get("rows", ())
             n_rows = args[2] if len(args) > 2 else kwargs.get("n_rows", len(rows))
-            depth = getattr(tracker._tls, "train_depth", 0)
-            tracker._tls.train_depth = depth + 1
+            depth = getattr(tr._tls, "train_depth", 0)
+            tr._tls.train_depth = depth + 1
             if depth == 0:
-                tracker.enter_train_rows(rows, int(n_rows))
+                tr.enter_train_rows(rows, int(n_rows))
             try:
                 return orig(*args, **kwargs)
             finally:
-                tracker._tls.train_depth = depth
+                tr._tls.train_depth = depth
                 if depth == 0:
-                    tracker.exit_train_rows()
+                    tr.exit_train_rows()
 
         return wrapped
 
@@ -441,7 +446,7 @@ def install_patches(
         @functools.wraps(orig)
         def wrapped(optimizer, recipe, update, total, *args, **kwargs):
             res = orig(optimizer, recipe, update, total, *args, **kwargs)
-            tracker.on_update_done(int(update), int(total))
+            get_tracker().on_update_done(int(update), int(total))
             return res
 
         return wrapped
@@ -458,11 +463,12 @@ def install_patches(
 
         @functools.wraps(orig_init)
         def wrapped_init(self, *args, **kwargs):
-            tracker.start_load()
+            tr = get_tracker()
+            tr.start_load()
             try:
                 return orig_init(self, *args, **kwargs)
             finally:
-                tracker.end_load()
+                tr.end_load()
 
         replica_cls.__init__ = wrapped_init
 
@@ -471,11 +477,12 @@ def install_patches(
 
             @functools.wraps(orig_warm_up)
             def wrapped_warm_up(self, ids, *args, **kwargs):
-                tracker.start_warm_up(len(ids))
+                tr = get_tracker()
+                tr.start_warm_up(len(ids))
                 try:
                     return orig_warm_up(self, ids, *args, **kwargs)
                 finally:
-                    tracker.end_warm_up(len(ids))
+                    tr.end_warm_up(len(ids))
 
             replica_cls.warm_up = wrapped_warm_up
 
@@ -485,7 +492,7 @@ def install_patches(
             @functools.wraps(orig_hidden)
             def wrapped_hidden(self, ids, *args, **kwargs):
                 out = orig_hidden(self, ids, *args, **kwargs)
-                tracker.on_step_tokens(1, len(ids))
+                get_tracker().on_step_tokens(1, len(ids))
                 return out
 
             replica_cls.hidden = wrapped_hidden
@@ -509,7 +516,7 @@ def install_patches(
             @functools.wraps(orig_hidden_batch)
             def wrapped_hidden_batch(replica, rows, *args, **kwargs):
                 out = orig_hidden_batch(replica, rows, *args, **kwargs)
-                tracker.on_step_tokens(len(rows), sum(len(ids) for ids in rows))
+                get_tracker().on_step_tokens(len(rows), sum(len(ids) for ids in rows))
                 return out
 
             packing_mod.hidden_batch = wrapped_hidden_batch
@@ -536,10 +543,152 @@ def install_patches(
 
             @functools.wraps(orig_run_stages)
             def wrapped_run_stages(*args, **kwargs):
-                tracker.staged = True
+                get_tracker().staged = True
                 return orig_run_stages(*args, **kwargs)
 
             staged_mod.run_stages = wrapped_run_stages
+
+
+def capture_block_forwards(model: Any) -> list[tuple[Any, Any]]:
+    """Record original ``forward`` callables before ``keep_one_graph`` wraps decoder layers."""
+    saved = []
+    seen: set[int] = set()
+    for mod in model.modules():
+        if id(mod) not in seen and hasattr(mod, "forward"):
+            seen.add(id(mod))
+            saved.append((mod, mod.forward))
+    return saved
+
+
+def strip_lora_and_replay(
+    model: Any,
+    orig_forwards: Sequence[tuple[Any, Any]],
+    lora_cls: type | None = None,
+) -> tuple[int, int]:
+    """Restore original nn.Linear modules and original block forwards on a cached frozen head."""
+    stripped = 0
+    for module in list(model.modules()):
+        for name, child in list(module.named_children()):
+            is_lora = (
+                isinstance(child, lora_cls)
+                if lora_cls is not None
+                else (hasattr(child, "base") and hasattr(child, "lora_A") and hasattr(child, "lora_B"))
+            )
+            if is_lora:
+                setattr(module, name, child.base)
+                stripped += 1
+    restored = 0
+    for mod, orig_fwd in orig_forwards:
+        if getattr(mod, "forward", None) is not orig_fwd:
+            mod.forward = orig_fwd
+            restored += 1
+    return stripped, restored
+
+
+class PersistentModelCache:
+    """Caches frozen base head(s) across jobs in one long-lived trainer worker process."""
+
+    def __init__(self):
+        self.models: dict[tuple[str, str, int], Any] = {}
+        self.orig_forwards: dict[tuple[str, str, int], list[tuple[Any, Any]]] = {}
+        self.warmed_devices: set[str] = set()
+        self.replica_cursor = 0
+
+    def begin_job(self) -> None:
+        self.replica_cursor = 0
+
+    def install(self, train_job_mod: Any) -> None:
+        orig_load_head = train_job_mod.load_head
+        lora_cls = getattr(train_job_mod, "LoraLinear", None)
+
+        @functools.wraps(orig_load_head)
+        def cached_load_head(base_dir: str, dtype: str):
+            idx = self.replica_cursor
+            self.replica_cursor += 1
+            key = (str(base_dir), str(dtype), idx)
+            if key in self.models:
+                model = self.models[key]
+                strip_lora_and_replay(model, self.orig_forwards[key], lora_cls=lora_cls)
+                return model
+            model = orig_load_head(base_dir, dtype)
+            self.orig_forwards[key] = capture_block_forwards(model)
+            self.models[key] = model
+            return model
+
+        train_job_mod.load_head = cached_load_head
+
+        replica_cls = getattr(train_job_mod, "Replica", None)
+        if replica_cls is not None and hasattr(replica_cls, "warm_up"):
+            orig_warm_up = replica_cls.warm_up
+
+            @functools.wraps(orig_warm_up)
+            def cached_warm_up(self_rep, ids):
+                dev = str(getattr(self_rep, "device", "cpu"))
+                if dev in self.warmed_devices:
+                    return None
+                res = orig_warm_up(self_rep, ids)
+                self.warmed_devices.add(dev)
+                return res
+
+            replica_cls.warm_up = cached_warm_up
+
+
+def _cleanup_cuda() -> None:
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            for idx in range(torch.cuda.device_count()):
+                torch.cuda.reset_peak_memory_stats(idx)
+    except Exception:
+        pass
+
+
+def worker_main() -> None:
+    """Long-lived persistent trainer worker: reads JSON job requests on stdin, replies on stdout."""
+    proto_out = sys.stdout
+    sys.stdout = sys.stderr
+
+    from sn120_v2.gpu import train_job
+
+    try:
+        from sn120_v2.gpu import packing
+    except ImportError:
+        packing = None
+    try:
+        from sn120_v2.gpu import staged
+    except ImportError:
+        staged = None
+
+    apply_memory_fraction(train_job)
+    cache = PersistentModelCache()
+    cache.install(train_job)
+
+    interval_s = float(os.environ.get("TSARENA_PROGRESS_INTERVAL_S", str(DEFAULT_INTERVAL_S)))
+    active_tracker: list[ProgressTracker | None] = [None]
+    install_patches(lambda: active_tracker[0], train_job, packing_mod=packing, staged_mod=staged)
+
+    for raw in sys.stdin:
+        line = raw.strip()
+        if not line:
+            continue
+        req = json.loads(line)
+        if req.get("cmd") == "quit":
+            break
+        job_dir = Path(req["job_dir"])
+        active_tracker[0] = ProgressTracker(job_dir / "progress.jsonl", interval_s=interval_s)
+        cache.begin_job()
+        try:
+            train_job.main(job_dir)
+            resp = {"ok": True, "job_dir": str(job_dir)}
+        except Exception as exc:  # noqa: BLE001 - report error over protocol and keep worker alive
+            resp = {"ok": False, "job_dir": str(job_dir), "error": f"{type(exc).__name__}: {exc}"}
+        finally:
+            _cleanup_cuda()
+        proto_out.write(json.dumps(resp) + "\n")
+        proto_out.flush()
 
 
 def apply_memory_fraction(train_job_mod: Any) -> float | None:
@@ -582,4 +731,7 @@ def main(job_dir: Path) -> None:
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]))
+    if sys.argv[1:2] == ["worker"]:
+        worker_main()
+    else:
+        main(Path(sys.argv[1]))

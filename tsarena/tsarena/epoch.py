@@ -288,14 +288,57 @@ def run(a):
             cmd.extend(["--swe-refs", swe_refs])
         if getattr(a, "max_tokens", None) is not None:
             cmd.extend(["--max-tokens", str(a.max_tokens)])
-        train_gpus_per_lora = getattr(a, "train_gpus_per_lora", 1)
-        if train_gpus_per_lora != 1:
-            cmd.extend(["--train-gpus-per-lora", str(train_gpus_per_lora)])
+        if getattr(a, "train_gpus", None):
+            cmd.extend(["--train-gpus", str(a.train_gpus)])
+        if getattr(a, "eval_gpus", None):
+            cmd.extend(["--eval-gpus", str(a.eval_gpus)])
+        train_gpus_per_lora = str(getattr(a, "train_gpus_per_lora", "1"))
+        if train_gpus_per_lora != "1":
+            cmd.extend(["--train-gpus-per-lora", train_gpus_per_lora])
         if getattr(a, "force_pack", False):
             cmd.append("--force-pack")
+        if getattr(a, "persistent_trainers", False):
+            cmd.append("--persistent-trainers")
+        if getattr(a, "reuse_train", None) is not None:
+            cmd.extend(["--reuse-train", str(a.reuse_train)])
+        serve_layout = getattr(a, "serve_layout", "multi")
+        if serve_layout != "multi":
+            cmd.extend(["--serve-layout", serve_layout])
+            cmd.extend(["--single-mode", getattr(a, "single_mode", "merged")])
+        if getattr(a, "vllm_extra", ""):
+            cmd.extend(["--vllm-extra", a.vllm_extra])
+        if getattr(a, "max_num_seqs", None) is not None:
+            cmd.extend(["--max-num-seqs", str(a.max_num_seqs)])
+        if getattr(a, "max_num_batched_tokens", None) is not None:
+            cmd.extend(["--max-num-batched-tokens", str(a.max_num_batched_tokens)])
+        if getattr(a, "enable_prefix_caching", True) is False:
+            cmd.append("--no-enable-prefix-caching")
+        if getattr(a, "enable_chunked_prefill", True) is False:
+            cmd.append("--no-enable-chunked-prefill")
+        if getattr(a, "kv_cache_dtype", None):
+            cmd.extend(["--kv-cache-dtype", str(a.kv_cache_dtype)])
+        if getattr(a, "enforce_eager", False):
+            cmd.append("--enforce-eager")
+        if getattr(a, "eval_inflight_per_gpu", None) is not None:
+            cmd.extend(["--eval-inflight-per-gpu", str(a.eval_inflight_per_gpu)])
+        eval_inflight_mult = getattr(a, "eval_inflight_mult", 1.25)
+        if eval_inflight_mult != 1.25:
+            cmd.extend(["--eval-inflight-mult", str(eval_inflight_mult)])
+        util_sample_s = getattr(a, "util_sample_s", 2.0)
+        if util_sample_s != 2.0:
+            cmd.extend(["--util-sample-s", str(util_sample_s)])
+        if getattr(a, "max_loras", None) is not None:
+            cmd.extend(["--max-loras", str(a.max_loras)])
+        if getattr(a, "max_lora_rank", None) is not None:
+            cmd.extend(["--max-lora-rank", str(a.max_lora_rank)])
+        if getattr(a, "vllm_cache_dir", None) is not None:
+            cmd.extend(["--vllm-cache-dir", str(a.vllm_cache_dir)])
         heartbeat_s = getattr(a, "heartbeat_s", 30.0)
         if heartbeat_s != 30.0:
             cmd.extend(["--heartbeat-s", str(heartbeat_s)])
+        gpu_wait_s = getattr(a, "gpu_wait_s", 600.0)
+        if gpu_wait_s != 600.0:
+            cmd.extend(["--gpu-wait-s", str(gpu_wait_s)])
         pod.launch("arena", cmd)
         pod.wait("arena")
     with phase(phases, "fetch"):
@@ -307,12 +350,13 @@ def run(a):
                 "--include=/outcomes.jsonl",
                 "--include=/timings.json",
                 "--include=/heartbeat.json",
+                "--include=/eval_util.jsonl",
                 "--include=/train/",
                 "--include=/train/*/",
                 "--include=/train/*/report.json",
                 "--exclude=*",
             ],
-            tar_paths=("outcomes.jsonl", "timings.json", "heartbeat.json", "train/*/report.json"),
+            tar_paths=("outcomes.jsonl", "timings.json", "heartbeat.json", "eval_util.jsonl", "train/*/report.json"),
         )
         timings = json.loads((out / "timings.json").read_bytes())
         rows = [json.loads(line) for line in (out / "outcomes.jsonl").read_bytes().splitlines()]
@@ -380,7 +424,7 @@ def main():
     parser.add_argument("--dry-run", action="store_true")
     for name in ("seats-dir", "contract", "out"):
         parser.add_argument("--" + name, type=Path, required=True)
-    parser.add_argument("--n", type=int, choices=range(1, 9))
+    parser.add_argument("--n", type=int)
     parser.add_argument("--k", type=int)
     parser.add_argument("--tasks-limit", type=int)
     parser.add_argument("--max-tokens", type=int)
@@ -394,11 +438,31 @@ def main():
     parser.add_argument("--pod-master")
     parser.add_argument("--swe-refs")
     parser.add_argument("--heartbeat-s", type=float, default=30.0)
+    parser.add_argument("--gpu-wait-s", type=float, default=600.0)
     parser.add_argument("--ssh-opts", default="")
     parser.add_argument("--overlap", choices=["none", "full"], default="none")
+    parser.add_argument("--serve-layout", choices=["multi", "single"], default="multi")
+    parser.add_argument("--single-mode", choices=["merged", "lora"], default="merged")
+    parser.add_argument("--vllm-extra", default="")
+    parser.add_argument("--max-num-seqs", type=int)
+    parser.add_argument("--max-num-batched-tokens", type=int)
+    parser.add_argument("--enable-prefix-caching", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--enable-chunked-prefill", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--kv-cache-dtype")
+    parser.add_argument("--enforce-eager", action="store_true")
+    parser.add_argument("--eval-inflight-per-gpu", type=int)
+    parser.add_argument("--eval-inflight-mult", type=float, default=1.25)
+    parser.add_argument("--util-sample-s", type=float, default=2.0)
+    parser.add_argument("--max-loras", type=int)
+    parser.add_argument("--max-lora-rank", type=int)
+    parser.add_argument("--vllm-cache-dir")
     parser.add_argument("--train-cap-s", type=float, default=3600)
-    parser.add_argument("--train-gpus-per-lora", type=int, default=1)
+    parser.add_argument("--train-gpus")
+    parser.add_argument("--eval-gpus")
+    parser.add_argument("--train-gpus-per-lora", default="1")
     parser.add_argument("--force-pack", action="store_true")
+    parser.add_argument("--persistent-trainers", action="store_true")
+    parser.add_argument("--reuse-train")
     parser.add_argument("--mem-frac", type=float, default=0.40)
     parser.add_argument("--train-frac", type=float)
     parser.add_argument("--usd-per-hour", type=float, default=0)
@@ -424,7 +488,7 @@ def main():
         parser.error("--pod-base and --pod-master require --skip-boot")
     if not a.skip_boot and not a.freeze_file.is_file():
         parser.error("supply --freeze-file or --skip-boot")
-    if a.k < 2 or a.workers < 1 or a.train_cap_s <= 0 or a.heartbeat_s <= 0:
+    if a.n < 1 or a.k < 2 or a.workers < 1 or a.train_cap_s <= 0 or a.heartbeat_s <= 0:
         parser.error("invalid count or cap")
     if a.max_tokens is not None and a.max_tokens < 1:
         parser.error("invalid --max-tokens")

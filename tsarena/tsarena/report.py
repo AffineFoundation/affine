@@ -19,15 +19,34 @@ def build(out, rating, timings, seats, excluded, usd_per_hour, base_hash):
     public["stability"] = dict(summary, bootstrap_top1=players(summary["bootstrap_top1"]))
     phases = timings["phases"]
     safe = dict(timings, failed=players(timings["failed"]), tokens=players(timings.get("tokens", {})))
-    safe["phases"] = {
-        ("train/" + labels[k[6:]] if k.startswith("train/") else k): v for k, v in phases.items()
-    }
+
+    def mask_phase(k):
+        for prefix in ("train/", "merge/"):
+            if k.startswith(prefix) and k[len(prefix):] in labels:
+                return prefix + labels[k[len(prefix):]]
+        return k
+
+    safe["phases"] = {mask_phase(k): v for k, v in phases.items()}
+    if "per_gpu" in timings:
+        safe["per_gpu"] = {
+            g: (
+                dict(entry, player=labels.get(entry.get("player"), entry.get("player")))
+                if isinstance(entry, dict)
+                else entry
+            )
+            for g, entry in timings["per_gpu"].items()
+        }
+    if "train_order" in timings:
+        safe["train_order"] = [labels.get(s, s) for s in timings["train_order"]]
+    if "reused_train" in timings:
+        safe["reused_train"] = [labels.get(s, s) for s in timings["reused_train"]]
     safe["longest"] = dict(timings["longest"], player=labels[timings["longest"]["player"]])
     seconds = phases["epoch"]["seconds"]
     winner = labels[rating["winner"]]
     doc = dict(
         public,
         winner=winner,
+        serve_layout=timings.get("serve_layout", "multi"),
         timings=safe,
         wall_s=seconds,
         cost_usd=seconds * usd_per_hour / 3600,
@@ -35,6 +54,8 @@ def build(out, rating, timings, seats, excluded, usd_per_hour, base_hash):
         excluded=excluded,
         base_hash=base_hash,
     )
+    if timings.get("single_mode") is not None:
+        doc["single_mode"] = timings["single_mode"]
     lines = [
         "# Dry-run arena",
         f"Winner **{winner}** · {seconds:.2f} s · ${doc['cost_usd']:.2f}",
