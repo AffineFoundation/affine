@@ -579,8 +579,29 @@ class ThroughputCurve:
         return cls(knots)
 
 
+@dataclass(frozen=True)
+class KVCapacity:
+    """Per-GPU KV cache block capacity.
+
+    Measured on B300 with fp8 KV: 13906 blocks x 1056 tokens (attention + mamba
+    share block size) -> ~14.68M tokens per GPU. Each running sequence holds
+    ``ceil((prompt + generated) / block_size) + mamba_blocks_per_seq`` blocks.
+    """
+
+    num_gpu_blocks: int = 13906
+    block_size: int = 1056
+    mamba_blocks_per_seq: int = 1
+    default_prompt_tokens: int = 1024
+    enabled: bool = True
+
+    def blocks_for(self, prompt_tokens: int, generated_tokens: float) -> int:
+        tot = prompt_tokens + (generated_tokens if generated_tokens > 0.0 else 0.0)
+        return max(1, int(math.ceil(tot / self.block_size))) + self.mamba_blocks_per_seq
+
+
 class _RunningReq:
     __slots__ = (
+        "v_start",
         "v_finish",
         "req_id",
         "task_idx",
@@ -588,6 +609,9 @@ class _RunningReq:
         "player",
         "correct",
         "work",
+        "prompt_tokens",
+        "blocks",
+        "in_running",
         "cancelled",
     )
 
@@ -600,7 +624,9 @@ class _RunningReq:
         player: str,
         correct: int | None,
         work: int,
+        prompt_tokens: int = 1024,
     ):
+        self.v_start = 0.0
         self.v_finish = v_finish
         self.req_id = req_id
         self.task_idx = task_idx
@@ -608,6 +634,9 @@ class _RunningReq:
         self.player = player
         self.correct = correct
         self.work = work
+        self.prompt_tokens = prompt_tokens
+        self.blocks = 0
+        self.in_running = False
         self.cancelled = False
 
 
@@ -824,6 +853,252 @@ class _FCFSServer:
                     self.n_active -= 1
                 freed += 1
         if freed:
+            self._recompute_next()
+        return freed
+
+
+class _KVGPUServer:
+    """Single GPU server with KV block capacity, recompute preemption, and priority scheduling.
+
+    - ``n_admitted`` (running + waiting) is capped at ``capacity`` (max-num-seqs).
+    - ``n_running`` is additionally capped by ``kv.num_gpu_blocks``: each running
+      sequence holds ``ceil((prompt + generated) / block_size) + 1`` blocks.
+    - Decode throughput is ``R(n_running)`` (per-seq rate ``R(n_running)/n_running``).
+    - When KV blocks are exhausted as running sequences grow, vLLM preempts the
+      lowest-priority running sequence (recompute: discards generated tokens,
+      frees its KV blocks, and returns it to the waiting priority queue).
+    - Priority modes:
+      - ``none``: FIFO admission; preempts newest running request (max ``req_id``).
+      - ``task``: lowest ``(task_idx, sample_idx, req_id)`` admitted first;
+        preempts highest ``(task_idx, sample_idx, req_id)`` (lowest-priority task).
+      - ``long``: oldest ``req_id`` admitted first; preempts newest ``req_id``.
+    """
+
+    __slots__ = (
+        "gpu_id",
+        "capacity",
+        "curve",
+        "kv",
+        "prio",
+        "t_last",
+        "v_work",
+        "n_running",
+        "n_admitted",
+        "blocks_used",
+        "peak_blocks_used",
+        "preemptions",
+        "cur_rate",
+        "t_next",
+        "v_last_kv",
+        "v_next_kv",
+        "running_set",
+        "comp_heap",
+        "waiting_heap",
+        "by_player",
+    )
+
+    def __init__(
+        self,
+        gpu_id: int,
+        capacity: int,
+        curve: ThroughputCurve,
+        kv: KVCapacity,
+        prio: str = "none",
+    ):
+        self.gpu_id = gpu_id
+        self.capacity = capacity
+        self.curve = curve
+        self.kv = kv
+        self.prio = prio
+        self.t_last = 0.0
+        self.v_work = 0.0
+        self.n_running = 0
+        self.n_admitted = 0
+        self.blocks_used = 0
+        self.peak_blocks_used = 0
+        self.preemptions = 0
+        self.cur_rate = 0.0
+        self.t_next = float("inf")
+        self.v_last_kv = 0.0
+        self.v_next_kv = float("inf")
+        self.running_set: list[_RunningReq] = []
+        self.comp_heap: list[tuple[float, int, _RunningReq]] = []
+        self.waiting_heap: list[tuple[tuple, _RunningReq]] = []
+        self.by_player: dict[str, list[_RunningReq]] = {}
+
+    def _prio_key(self, req: _RunningReq) -> tuple:
+        if self.prio == "task":
+            return (req.task_idx, req.sample_idx, req.req_id)
+        return (req.req_id,)
+
+    def _sync_kv_and_preempt(self) -> None:
+        """Recompute KV blocks for all running sequences; preempt lowest-priority if over cap."""
+        if not self.kv.enabled or not self.running_set:
+            self.v_last_kv = self.v_work
+            return
+        v = self.v_work
+        self.v_last_kv = v
+        bs = self.kv.block_size
+        mb = self.kv.mamba_blocks_per_seq
+        tot = 0
+        alive: list[_RunningReq] = []
+        for r in self.running_set:
+            if r.cancelled or not r.in_running:
+                continue
+            gen = v - r.v_start
+            if gen < 0.0:
+                gen = 0.0
+            b = int(math.ceil((r.prompt_tokens + gen) / bs))
+            if b < 1:
+                b = 1
+            b += mb
+            r.blocks = b
+            tot += b
+            alive.append(r)
+        self.running_set = alive
+        self.n_running = len(alive)
+        self.blocks_used = tot
+        if tot > self.peak_blocks_used:
+            self.peak_blocks_used = min(tot, self.kv.num_gpu_blocks)
+
+        cap_blocks = self.kv.num_gpu_blocks
+        if self.blocks_used > cap_blocks and len(self.running_set) > 1:
+            self.running_set.sort(key=self._prio_key)
+            while self.blocks_used > cap_blocks and len(self.running_set) > 1:
+                victim = self.running_set.pop()
+                self.blocks_used -= victim.blocks
+                victim.in_running = False
+                victim.blocks = 0
+                victim.v_start = 0.0
+                victim.v_finish = 0.0
+                self.n_running -= 1
+                self.preemptions += 1
+                heapq.heappush(self.waiting_heap, (self._prio_key(victim), victim))
+
+    def _admit_waiting(self) -> None:
+        """Admit highest-priority waiting requests that fit in capacity & KV blocks."""
+        cap_blocks = self.kv.num_gpu_blocks
+        kv_on = self.kv.enabled
+        wh = self.waiting_heap
+        while wh and self.n_running < self.capacity:
+            _, req = wh[0]
+            if req.cancelled or req.in_running:
+                heapq.heappop(wh)
+                continue
+            start_b = self.kv.blocks_for(req.prompt_tokens, 0.0) if kv_on else 0
+            if kv_on and self.blocks_used + start_b > cap_blocks:
+                break
+            if kv_on and self.preemptions > 0 and self.blocks_used + start_b + max(8, start_b) > cap_blocks:
+                break
+            heapq.heappop(wh)
+            req.in_running = True
+            req.v_start = self.v_work
+            req.v_finish = self.v_work + float(req.work)
+            req.blocks = start_b
+            self.running_set.append(req)
+            self.n_running += 1
+            self.blocks_used += start_b
+            if self.blocks_used > self.peak_blocks_used:
+                self.peak_blocks_used = min(self.blocks_used, cap_blocks)
+            heapq.heappush(self.comp_heap, (req.v_finish, req.req_id, req))
+
+    def _recompute_next(self) -> None:
+        self._admit_waiting()
+        ch = self.comp_heap
+        while ch and (ch[0][2].cancelled or not ch[0][2].in_running):
+            heapq.heappop(ch)
+        if not ch or self.n_running <= 0:
+            self.cur_rate = 0.0
+            self.t_next = float("inf")
+            self.v_next_kv = float("inf")
+            return
+        rate = self.curve.per_seq_rate(self.n_running)
+        self.cur_rate = rate
+        if rate <= 0.0:
+            self.t_next = float("inf")
+            self.v_next_kv = float("inf")
+            return
+        rem_comp = ch[0][0] - self.v_work
+        if rem_comp < 0.0:
+            rem_comp = 0.0
+
+        if self.kv.enabled:
+            free_b = self.kv.num_gpu_blocks - self.blocks_used
+            if free_b <= 0:
+                kv_step = 0.5 * self.kv.block_size
+            else:
+                safe_blocks_per_seq = max(0.5, (free_b / self.n_running) * 0.85)
+                kv_step = safe_blocks_per_seq * self.kv.block_size
+            self.v_next_kv = self.v_last_kv + kv_step
+            rem_kv = self.v_next_kv - self.v_work
+            if rem_kv < 0.0:
+                rem_kv = 0.0
+            rem = rem_comp if rem_comp <= rem_kv else rem_kv
+        else:
+            self.v_next_kv = float("inf")
+            rem = rem_comp
+        self.t_next = self.t_last + rem / rate
+
+    def advance(self, t_now: float) -> None:
+        dt = t_now - self.t_last
+        if dt > 0.0 and self.n_running > 0:
+            self.v_work += dt * self.cur_rate
+        self.t_last = t_now
+
+    def next_completion_time(self, t_now: float) -> float:
+        return self.t_next
+
+    def add(self, req: _RunningReq, t_now: float) -> None:
+        self.advance(t_now)
+        if self.v_work + 1e-6 >= self.v_next_kv:
+            self._sync_kv_and_preempt()
+        self.n_admitted += 1
+        self.by_player.setdefault(req.player, []).append(req)
+        heapq.heappush(self.waiting_heap, (self._prio_key(req), req))
+        self._recompute_next()
+
+    def pop_completed(self, t_now: float) -> _RunningReq | None:
+        self.advance(t_now)
+        if self.v_work + 1e-6 >= self.v_next_kv:
+            self._sync_kv_and_preempt()
+        ch = self.comp_heap
+        while ch and (ch[0][2].cancelled or not ch[0][2].in_running):
+            heapq.heappop(ch)
+        if not ch:
+            self._recompute_next()
+            return None
+        if ch[0][0] > self.v_work + 1e-6:
+            self._recompute_next()
+            return None
+        _, _, req = heapq.heappop(ch)
+        req.cancelled = True
+        req.in_running = False
+        self.blocks_used = max(0, self.blocks_used - req.blocks)
+        req.blocks = 0
+        self.n_running -= 1
+        self.n_admitted -= 1
+        self._recompute_next()
+        return req
+
+    def cancel_player(self, player: str, t_now: float) -> int:
+        reqs = self.by_player.pop(player, None)
+        if not reqs:
+            return 0
+        self.advance(t_now)
+        freed = 0
+        for req in reqs:
+            if not req.cancelled:
+                req.cancelled = True
+                self.n_admitted -= 1
+                if req.in_running:
+                    req.in_running = False
+                    self.n_running -= 1
+                    self.blocks_used = max(0, self.blocks_used - req.blocks)
+                    req.blocks = 0
+                freed += 1
+        if freed:
+            if self.v_work + 1e-6 >= self.v_next_kv:
+                self._sync_kv_and_preempt()
             self._recompute_next()
         return freed
 
@@ -1687,7 +1962,7 @@ class AlgoConfig:
                     raise ValueError("drain must be >= 0")
             elif k == "PRIO":
                 prio = v.lower()
-                if prio not in ("none", "long"):
+                if prio not in ("none", "long", "task"):
                     raise ValueError(f"unknown prio mode: {v}")
             else:
                 raise ValueError(f"unknown algo parameter: {k}={v}")
@@ -1780,17 +2055,20 @@ def simulate_trajectory(
     *,
     t_marks_s: Sequence[float],
     curve: ThroughputCurve | None = None,
+    kv: KVCapacity | None = None,
     n_gpus: int = 8,
     seed: int = 0,
     world: SampledWorld | None = None,
 ) -> list[dict]:
-    """Run one 8xB300 processor-sharing episode, snapshotting metrics at each mark in ``t_marks_s``.
+    """Run one 8xB300 serving episode, snapshotting metrics at each mark in ``t_marks_s``.
 
     Uses Common Random Numbers: ``seed`` determines the task/sample stream and
     policy tie-break RNG independently of algorithm identity.
     """
     if curve is None:
         curve = ThroughputCurve()
+    if kv is None:
+        kv = KVCapacity()
     marks = sorted(float(x) for x in t_marks_s)
     if not marks:
         return []
@@ -1805,8 +2083,11 @@ def simulate_trajectory(
         time_limit_s=max_t,
         seed=seed + 31,
     )
-    server_cls = _FCFSServer if cfg.prio == "long" else _GPUServer
-    servers = [server_cls(g, cfg.concurrency, curve) for g in range(n_gpus)]
+    if kv.enabled:
+        servers = [_KVGPUServer(g, cfg.concurrency, curve, kv, prio=cfg.prio) for g in range(n_gpus)]
+    else:
+        server_cls = _FCFSServer if cfg.prio == "long" else _GPUServer
+        servers = [server_cls(g, cfg.concurrency, curve) for g in range(n_gpus)]
     drain_start_s = (
         max(0.0, max_t - cfg.drain_min * 60.0) if cfg.drain_min > 0.0 else float("inf")
     )
@@ -1823,11 +2104,20 @@ def simulate_trajectory(
     snapshots: list[dict] = []
     mark_i = 0
 
+    def _srv_load(s) -> int:
+        return s.n_admitted if kv.enabled else s.n_running
+
     def record_snapshot(mark_t: float) -> None:
         crowned = policy.crown()
         mean_tasks = (
             fmean(len(answered_tasks[p]) for p in pool.batch_players)
             if pool.batch_players
+            else 0.0
+        )
+        tot_preempts = sum(s.preemptions for s in servers) if kv.enabled else 0
+        peak_kv = (
+            max((s.peak_blocks_used / kv.num_gpu_blocks for s in servers), default=0.0)
+            if kv.enabled and kv.num_gpu_blocks > 0
             else 0.0
         )
         snapshots.append(
@@ -1836,6 +2126,8 @@ def simulate_trajectory(
                 "crowned": crowned,
                 "gens_used": completed,
                 "cancelled": cancelled_total,
+                "preemptions": tot_preempts,
+                "peak_kv_util": peak_kv,
                 "stop_time_s": min(t_now, mark_t),
                 "stopped_early": policy.done(),
                 "mean_answered_tasks": mean_tasks,
@@ -1856,7 +2148,8 @@ def simulate_trajectory(
             return
         use_ov, cap_ov = policy.current_max_tokens()
         reqs = policy.pull(free_slots)
-        if free_slots == 1 and hint_server is not None and len(reqs) == 1 and hint_server.n_running < hint_server.capacity:
+        prompt_tok = kv.default_prompt_tokens
+        if free_slots == 1 and hint_server is not None and len(reqs) == 1 and _srv_load(hint_server) < hint_server.capacity:
             task_idx, sample_idx, player = reqs[0]
             corr, work = episode.lookup(
                 task_idx,
@@ -1866,15 +2159,19 @@ def simulate_trajectory(
                 use_override=use_ov,
             )
             req_id += 1
-            hint_server.add(_RunningReq(0.0, req_id, task_idx, sample_idx, player, corr, work), t_now)
+            hint_server.add(
+                _RunningReq(0.0, req_id, task_idx, sample_idx, player, corr, work, prompt_tok),
+                t_now,
+            )
             total_busy += 1
             return
         for task_idx, sample_idx, player in reqs:
             g = servers[0]
-            best_n = g.n_running
+            best_n = _srv_load(g)
             for s in servers[1:]:
-                if s.n_running < best_n:
-                    best_n = s.n_running
+                sn = _srv_load(s)
+                if sn < best_n:
+                    best_n = sn
                     g = s
             if best_n >= g.capacity:
                 break
@@ -1886,7 +2183,10 @@ def simulate_trajectory(
                 use_override=use_ov,
             )
             req_id += 1
-            g.add(_RunningReq(0.0, req_id, task_idx, sample_idx, player, corr, work), t_now)
+            g.add(
+                _RunningReq(0.0, req_id, task_idx, sample_idx, player, corr, work, prompt_tok),
+                t_now,
+            )
             total_busy += 1
 
     refill()
@@ -1958,16 +2258,18 @@ def simulate_fixed_time(
     *,
     time_limit_s: float,
     curve: ThroughputCurve | None = None,
+    kv: KVCapacity | None = None,
     n_gpus: int = 8,
     seed: int = 0,
     world: SampledWorld | None = None,
 ) -> dict:
-    """Run one time-faithful 8xB300 processor-sharing eval episode up to ``time_limit_s``."""
+    """Run one time-faithful 8xB300 serving eval episode up to ``time_limit_s``."""
     return simulate_trajectory(
         pool,
         cfg,
         t_marks_s=[time_limit_s],
         curve=curve,
+        kv=kv,
         n_gpus=n_gpus,
         seed=seed,
         world=world,
@@ -1980,7 +2282,7 @@ def simulate_fixed_time(
 
 
 def _eval_worlds_chunk(args):
-    sim_pool, gt_pool, cfg, t_marks_s, curve_knots, n_gpus, p_best, base_seed, world_ids = args
+    sim_pool, gt_pool, cfg, t_marks_s, curve_knots, kv, n_gpus, p_best, base_seed, world_ids = args
     curve = ThroughputCurve(curve_knots)
     k = len(t_marks_s)
     world_wrongs = [0] * k
@@ -1988,6 +2290,8 @@ def _eval_worlds_chunk(args):
     gens = [[] for _ in range(k)]
     tasks_pp = [[] for _ in range(k)]
     pc_tasks = [[] for _ in range(k)]
+    preempts = [[] for _ in range(k)]
+    peak_kvs = [[] for _ in range(k)]
     stop_times = [[] for _ in range(k)]
     idles = [[] for _ in range(k)]
     extra_samp_flags = [False] * k
@@ -2002,6 +2306,7 @@ def _eval_worlds_chunk(args):
                     cfg,
                     time_limit_s=t_s,
                     curve=curve,
+                    kv=kv,
                     n_gpus=n_gpus,
                     seed=crn_seed,
                     world=world,
@@ -2014,6 +2319,7 @@ def _eval_worlds_chunk(args):
                 cfg,
                 t_marks_s=t_marks_s,
                 curve=curve,
+                kv=kv,
                 n_gpus=n_gpus,
                 seed=crn_seed,
                 world=world,
@@ -2025,12 +2331,25 @@ def _eval_worlds_chunk(args):
             gens[i].append(res["gens_used"])
             tasks_pp[i].append(res["mean_answered_tasks"])
             pc_tasks[i].append(res["paired_complete_tasks"])
+            preempts[i].append(res["preemptions"])
+            peak_kvs[i].append(res["peak_kv_util"])
             stop_times[i].append(res["stop_time_s"])
             idles[i].append(res["idle_slot_fraction"])
             if res["resampled_extra_samples"]:
                 extra_samp_flags[i] = True
 
-    return world_wrongs, post_regrets, gens, tasks_pp, pc_tasks, stop_times, idles, extra_samp_flags
+    return (
+        world_wrongs,
+        post_regrets,
+        gens,
+        tasks_pp,
+        pc_tasks,
+        preempts,
+        peak_kvs,
+        stop_times,
+        idles,
+        extra_samp_flags,
+    )
 
 
 def _compute_unweighted_full_data_regret(
@@ -2070,6 +2389,7 @@ def evaluate_algo_curve(
     t_list_min: Sequence[float],
     replays: int = 2000,
     curve: ThroughputCurve | None = None,
+    kv: KVCapacity | None = None,
     n_gpus: int = 8,
     seed: int = 0,
     workers: int = 1,
@@ -2078,6 +2398,8 @@ def evaluate_algo_curve(
     """Evaluate one AlgoConfig across all ``t_list_min`` marks using world-sampling CRN."""
     if curve is None:
         curve = ThroughputCurve()
+    if kv is None:
+        kv = KVCapacity()
     t_sorted = sorted(float(t) for t in t_list_min)
     t_marks_s = [t * 60.0 for t in t_sorted]
     p_best = gt["p_best"]
@@ -2090,6 +2412,7 @@ def evaluate_algo_curve(
             cfg,
             t_marks_s,
             curve.knots,
+            kv,
             n_gpus,
             p_best,
             seed,
@@ -2112,9 +2435,11 @@ def evaluate_algo_curve(
         gens = [x for p in parts for x in p[2][i]]
         tasks_pp = [x for p in parts for x in p[3][i]]
         pc_t = [x for p in parts for x in p[4][i]]
-        stop_times = [x for p in parts for x in p[5][i]]
-        idles = [x for p in parts for x in p[6][i]]
-        extra_s = any(p[7][i] for p in parts)
+        preempts = [x for p in parts for x in p[5][i]]
+        peak_kvs = [x for p in parts for x in p[6][i]]
+        stop_times = [x for p in parts for x in p[7][i]]
+        idles = [x for p in parts for x in p[8][i]]
+        extra_s = any(p[9][i] for p in parts)
         reg = wrongs / max(1, replays)
         out.append(
             {
@@ -2133,6 +2458,8 @@ def evaluate_algo_curve(
                 "mean_gens_used": fmean(gens) if gens else 0.0,
                 "mean_answered_tasks_per_player": fmean(tasks_pp) if tasks_pp else 0.0,
                 "mean_paired_complete_tasks": fmean(pc_t) if pc_t else 0.0,
+                "mean_preemptions": fmean(preempts) if preempts else 0.0,
+                "mean_peak_kv_util": fmean(peak_kvs) if peak_kvs else 0.0,
                 "mean_stop_time_min": (fmean(stop_times) / 60.0) if stop_times else 0.0,
                 "mean_idle_slot_fraction": fmean(idles) if idles else 0.0,
                 "resampled_extra_samples": extra_s,
@@ -2150,6 +2477,7 @@ def evaluate_algo(
     time_min: float,
     replays: int = 2000,
     curve: ThroughputCurve | None = None,
+    kv: KVCapacity | None = None,
     n_gpus: int = 8,
     seed: int = 0,
     workers: int = 1,
@@ -2163,6 +2491,7 @@ def evaluate_algo(
         t_list_min=[time_min],
         replays=replays,
         curve=curve,
+        kv=kv,
         n_gpus=n_gpus,
         seed=seed,
         workers=workers,
@@ -2180,6 +2509,7 @@ def _run_benchmark_split(
     replays: int,
     gt_bootstrap: int,
     curve: ThroughputCurve,
+    kv: KVCapacity,
     n_gpus: int,
     seed: int,
     eff_workers: int,
@@ -2218,6 +2548,7 @@ def _run_benchmark_split(
                 t_list_min=t_sorted,
                 replays=replays,
                 curve=curve,
+                kv=kv,
                 n_gpus=n_gpus,
                 seed=seed,
                 workers=eff_workers,
@@ -2259,6 +2590,7 @@ def run_benchmark(
     gt_bootstrap: int = 4000,
     gt_holdout: float = 0.0,
     curve: ThroughputCurve | None = None,
+    kv: KVCapacity | None = None,
     n_gpus: int = 8,
     seed: int = 0,
     workers: int = 1,
@@ -2272,6 +2604,8 @@ def run_benchmark(
         gt_pool = outcomes_pool
     if curve is None:
         curve = ThroughputCurve()
+    if kv is None:
+        kv = KVCapacity()
     if algos is None:
         algos = [
             AlgoConfig.parse("uniform"),
@@ -2300,6 +2634,7 @@ def run_benchmark(
             replays=replays,
             gt_bootstrap=gt_bootstrap,
             curve=curve,
+            kv=kv,
             n_gpus=n_gpus,
             seed=seed,
             eff_workers=eff_workers,
@@ -2318,6 +2653,7 @@ def run_benchmark(
                 replays=replays,
                 gt_bootstrap=gt_bootstrap,
                 curve=curve,
+                kv=kv,
                 n_gpus=n_gpus,
                 seed=seed + 777,
                 eff_workers=eff_workers,
@@ -2330,6 +2666,12 @@ def run_benchmark(
     return {
         "n_gpus": n_gpus,
         "throughput_knots": curve.knots,
+        "kv_capacity": {
+            "enabled": kv.enabled,
+            "num_gpu_blocks": kv.num_gpu_blocks,
+            "block_size": kv.block_size,
+            "mamba_blocks_per_seq": kv.mamba_blocks_per_seq,
+        },
         "T_min": t_sorted,
         "opt_T_min": float(opt_t),
         "replays": replays,
@@ -2368,16 +2710,15 @@ def _format_section(title: str, results_by_n: dict[str, dict], t_list: list[floa
         lines.append(f"### Leaderboard at T = {entry['opt_T_min']:.0f} min")
         lines.append("")
         lines.append(
-            "| Algo | Regret ± SE | Posterior Regret | Mean Gens | Paired-Complete Tasks | Mean Tasks/Player | Stop (min) | Extra-S |"
+            "| Algo | Regret ± SE | Posterior Regret | Mean Gens | Paired-Complete | Preempts | Peak KV% | Stop (min) |"
         )
-        lines.append("|---|---:|---:|---:|---:|---:|---:|:---:|")
+        lines.append("|---|---:|---:|---:|---:|---:|---:|---:|")
         for r in entry["leaderboard"]:
-            ex_flag = "yes" if r["resampled_extra_samples"] else "no"
             lines.append(
                 f"| `{r['algo']}` | {r['regret']:.4f} ± {r['regret_se']:.4f} | "
                 f"{r['posterior_regret']:.4f} | {r['mean_gens_used']:.1f} | "
-                f"{r['mean_paired_complete_tasks']:.1f} | {r['mean_answered_tasks_per_player']:.1f} | "
-                f"{r['mean_stop_time_min']:.1f} | {ex_flag} |"
+                f"{r['mean_paired_complete_tasks']:.1f} | {r['mean_preemptions']:.0f} | "
+                f"{100.0 * r['mean_peak_kv_util']:.1f}% | {r['mean_stop_time_min']:.1f} |"
             )
         lines.append("")
         lines.append("### Regret vs T (min)")
@@ -2634,6 +2975,10 @@ def main() -> None:
     parser.add_argument("--json", action="store_true", dest="as_json")
     parser.add_argument("--validate-live", type=Path, default=None)
     parser.add_argument("--concurrency", type=int, default=1024)
+    parser.add_argument("--priority", choices=["none", "task", "long"], default=None, help="Default vLLM priority scheduling for algos without explicit prio=")
+    parser.add_argument("--kv-blocks", type=int, default=13906, help="Per-GPU KV blocks (B300 fp8 default: 13906)")
+    parser.add_argument("--kv-block-size", type=int, default=1056, help="Tokens per KV block (default: 1056)")
+    parser.add_argument("--no-kv", action="store_true", help="Disable KV-capacity preemption modeling")
     parser.add_argument("--synthetic", action="store_true", help="Run on synthetic 9-player data")
     parser.add_argument(
         "--synthetic-real",
@@ -2681,7 +3026,18 @@ def main() -> None:
         )
 
     n_list = _parse_int_list(args.N)
-    algos = [AlgoConfig.parse(x) for x in args.algos.split(",") if x.strip()]
+    kv = KVCapacity(
+        num_gpu_blocks=args.kv_blocks,
+        block_size=args.kv_block_size,
+        enabled=not args.no_kv,
+    )
+    raw_specs = [x.strip() for x in args.algos.split(",") if x.strip()]
+    algos = []
+    for spec in raw_specs:
+        cfg = AlgoConfig.parse(spec)
+        if args.priority is not None and cfg.prio == "none" and "prio" not in spec.lower():
+            cfg = AlgoConfig.parse(f"{spec}:prio={args.priority}")
+        algos.append(cfg)
     report = run_benchmark(
         outcomes_pool,
         gt_pool,
@@ -2693,6 +3049,7 @@ def main() -> None:
         gt_bootstrap=args.gt_bootstrap,
         gt_holdout=args.gt_holdout,
         curve=curve,
+        kv=kv,
         n_gpus=args.n_gpus,
         seed=args.seed,
         workers=args.workers,

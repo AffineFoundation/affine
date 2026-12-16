@@ -221,9 +221,42 @@ class RegretTests(unittest.TestCase):
         md = regret.format_markdown(rep)
         self.assertIn("Infinite-data floor", md)
         self.assertIn("Unweighted full-data crown regret", md)
-        self.assertIn("Paired-Complete Tasks", md)
+        self.assertIn("Paired-Complete", md)
+        self.assertIn("Preempts", md)
+        self.assertIn("Peak KV%", md)
         self.assertIn("Holdout split", md)
         self.assertIn("not-available", md)
+
+    def test_kv_capacity_preemption_and_task_priority(self):
+        """KV block cap triggers recompute preemptions; prio=task preempts highest task_idx first."""
+        # Small KV cap: 10 blocks x 100 tokens (+1 mamba block/seq).
+        # At prompt=100, start_blocks=2; after 500 generated tokens -> 7 blocks.
+        kv = regret.KVCapacity(num_gpu_blocks=10, block_size=100, mamba_blocks_per_seq=1, default_prompt_tokens=100)
+        self.assertEqual(kv.blocks_for(100, 0), 2)
+        self.assertEqual(kv.blocks_for(100, 500), 7)
+
+        curve = regret.ThroughputCurve([(0, 0.0), (1, 1000.0), (4, 1000.0)])
+        srv = regret._KVGPUServer(0, capacity=4, curve=curve, kv=kv, prio="task")
+        # Add task 10 first (older req_id=1), then task 2 second (newer req_id=2).
+        # Under prio=task, task 2 has HIGHER priority (lower task_idx) so task 10 must be preempted!
+        r_low_prio = regret._RunningReq(0.0, 1, 10, 0, "p1", 1, 800, prompt_tokens=100)
+        r_high_prio = regret._RunningReq(0.0, 2, 2, 0, "p2", 1, 800, prompt_tokens=100)
+        srv.add(r_low_prio, 0.0)
+        srv.add(r_high_prio, 0.0)
+
+        t = 0.0
+        completed = []
+        for _ in range(50):
+            tn = srv.next_completion_time(t)
+            if tn == float("inf"):
+                break
+            t = tn
+            done = srv.pop_completed(t)
+            if done is not None:
+                completed.append(done.task_idx)
+        # Task 2 must finish BEFORE task 10 because task 10 was preempted when KV filled!
+        self.assertGreater(srv.preemptions, 0)
+        self.assertEqual(completed, [2, 10])
 
     def test_validate_live_run_exact_match(self):
         """Part E: validate_live_run reproduces exact completed counts on a PS-generated trace."""
