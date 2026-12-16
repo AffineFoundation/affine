@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import dataclasses
 import json
 import math
 import os
@@ -13,6 +14,7 @@ from contextlib import suppress
 from pathlib import Path
 
 GPUS = range(8)
+TRAIN_WRAP = Path(__file__).resolve().with_name("train_wrap.py")
 
 
 def log(msg):
@@ -20,18 +22,10 @@ def log(msg):
     print(f"[{ts}] {msg}", flush=True)
 
 
-def _tail_line(path, max_bytes=4096, max_chars=160):
-    with suppress(OSError):
-        with path.open("rb") as f:
-            f.seek(0, os.SEEK_END)
-            size = f.tell()
-            f.seek(max(0, size - max_bytes))
-            chunk = f.read().decode("utf-8", errors="replace")
-        for line in reversed(chunk.splitlines()):
-            s = line.strip()
-            if s:
-                return s[:max_chars]
-    return ""
+def _latest_progress(job_dir):
+    from tsarena.pod.train_wrap import latest_progress_line
+
+    return latest_progress_line(Path(job_dir) / "progress.jsonl")
 
 
 def _write_heartbeat(path, payload):
@@ -44,7 +38,65 @@ def read(path):
     return json.loads(path.read_bytes())
 
 
-def make_job(path, base, params, seed):
+def _apply_pack(job, recipe, pack_val):
+    pack_val = int(pack_val)
+    if pack_val not in (0, 1):
+        raise ValueError(f"invalid pack value: {pack_val}")
+    if pack_val:
+        job["recipe"]["pack"] = 1
+    else:
+        job["recipe"].pop("pack", None)
+    for stage in job.get("stages", ()):
+        if pack_val:
+            stage["recipe"]["pack"] = 1
+        else:
+            stage["recipe"].pop("pack", None)
+    return dataclasses.replace(recipe, pack=pack_val) if hasattr(recipe, "pack") else recipe
+
+
+def _limit_rows(rows, limit, length_penalty=0.0):
+    if len(rows) <= limit:
+        return rows
+    if length_penalty > 0:
+        # Keep whole prompt groups when length shaping is active.
+        cut = 0
+        i = 0
+        while i < len(rows):
+            j = i + 1
+            while j < len(rows) and rows[j]["prompt"] == rows[i]["prompt"]:
+                j += 1
+            if j <= limit:
+                cut = j
+            else:
+                break
+            i = j
+        if cut > 0:
+            return rows[:cut]
+    return rows[:limit]
+
+
+def _apply_rows_limit(job, limit):
+    if limit < 1:
+        raise ValueError("rows-limit must be >= 1")
+    if "stages" in job:
+        remaining = limit
+        kept = []
+        for stage in job["stages"]:
+            if remaining <= 0:
+                break
+            lp = float(stage["recipe"].get("length_penalty", 0.0))
+            sliced = _limit_rows(stage["rows"], remaining, lp)
+            if sliced:
+                stage["rows"] = sliced
+                kept.append(stage)
+                remaining -= len(sliced)
+        job["stages"] = kept
+    elif "rows" in job:
+        lp = float(job["recipe"].get("length_penalty", 0.0))
+        job["rows"] = _limit_rows(job["rows"], limit, lp)
+
+
+def make_job(path, base, params, seed, *, pack=None, rows_limit=None):
     from sn120_v2.admission import check_batch
     from sn120_v2.gpu.batch import staged_rows, training_rows
     from tsarena.hparams import validate
@@ -71,6 +123,10 @@ def make_job(path, base, params, seed):
             job["stages"].append({"recipe": r.to_dict(), "rows": staged_rows(stage, r)})
     else:
         job["rows"] = training_rows(batch.groups, recipe.group_size)
+    if pack is not None:
+        recipe = _apply_pack(job, recipe, pack)
+    if rows_limit is not None:
+        _apply_rows_limit(job, rows_limit)
     return job, recipe
 
 
@@ -116,6 +172,8 @@ class Arena:
         self.grade_workers = getattr(a, "grade_workers", 16)
         self.heartbeat_s = getattr(a, "heartbeat_s", 30.0)
         self.max_tokens = getattr(a, "max_tokens", None) or self.params.max_output_tokens
+        self.train_gpus_per_lora = int(getattr(a, "train_gpus_per_lora", 1))
+        self.force_pack = bool(getattr(a, "force_pack", False))
         self.phases = {}
         self.failed = {}
         self.servers = []
@@ -184,36 +242,39 @@ class Arena:
             _write_heartbeat(hb_path, self._heartbeat_payload("running"))
             await asyncio.sleep(self.heartbeat_s)
 
-    async def train(self, gpu, path):
+    async def train(self, gpus, path):
         from sn120_v2.gpu.trainer import LoraTrainer, job_env
         from tsarena.timing import phase
 
+        gpu_list = [gpus] if isinstance(gpus, int) else list(gpus)
+        gpu_label = ",".join(str(g) for g in gpu_list)
         p = path.name
         d = self.a.out / "train" / p
         (d / "lora").mkdir(parents=True)
         t0 = time.monotonic()
-        log(f"train start gpu={gpu} seat={p}")
+        log(f"train start gpu={gpu_label} seat={p}")
         with phase(self.phases, "train/" + p):
             try:
                 async with asyncio.timeout(self.a.train_cap_s):
+                    pack = 1 if self.force_pack else None
                     job, recipe = await asyncio.to_thread(
-                        make_job, path, self.a.base, self.params, self.seed
+                        make_job, path, self.a.base, self.params, self.seed, pack=pack
                     )
                     await asyncio.to_thread(lambda: (d / "job.json").write_text(json.dumps(job)))
-                    env = job_env([gpu], self.a.out)
+                    env = job_env(gpu_list, self.a.out)
                     if self.full:
-                        env["TS_TRAIN_SHARE"] = str(self.a.train_frac or 0.95 - self.a.mem_frac)
-                    proc = await spawn([sys.executable, __file__, "train", str(d)], env, d / "log")
+                        env["TSARENA_TRAIN_FRAC"] = str(self.a.train_frac or 0.95 - self.a.mem_frac)
+                    proc = await spawn([sys.executable, str(TRAIN_WRAP), str(d)], env, d / "log")
                     try:
                         while True:
                             try:
                                 rc = await asyncio.wait_for(proc.wait(), 30)
                                 break
                             except TimeoutError:
-                                tail = _tail_line(d / "log")
+                                prog = _latest_progress(d)
                                 elapsed = time.monotonic() - t0
-                                suffix = f" last={tail!r}" if tail else ""
-                                log(f"train progress gpu={gpu} seat={p} elapsed={elapsed:.0f}s{suffix}")
+                                suffix = f" {prog}" if prog else ""
+                                log(f"train progress gpu={gpu_label} seat={p} elapsed={elapsed:.0f}s{suffix}")
                         if rc:
                             raise RuntimeError("training process failed")
                     finally:
@@ -223,7 +284,7 @@ class Arena:
                         raise ValueError("nonfinite norm")
                     self.trained.append(p)
                     log(
-                        f"train done gpu={gpu} seat={p} elapsed={time.monotonic() - t0:.1f}s "
+                        f"train done gpu={gpu_label} seat={p} elapsed={time.monotonic() - t0:.1f}s "
                         f"step_norm={report['step_norm']:.4f}"
                     )
                     return p
@@ -231,7 +292,7 @@ class Arena:
                 self.failed[p] = type(exc).__name__
                 self.grade_expected = max(0, self.grade_expected - len(self.tasks))
                 log(
-                    f"train failed gpu={gpu} seat={p} elapsed={time.monotonic() - t0:.1f}s "
+                    f"train failed gpu={gpu_label} seat={p} elapsed={time.monotonic() - t0:.1f}s "
                     f"reason={self.failed[p]}"
                 )
                 if not (d / "report.json").exists():
@@ -448,7 +509,22 @@ class Arena:
                 group.create_task(self.grade())
                 plays = [group.create_task(play())]
             with phase(self.phases, "train"):
-                jobs = [group.create_task(self.train(g, path)) for g, path in enumerate(self.seats)]
+                n_per = getattr(self, "train_gpus_per_lora", 1)
+                if n_per <= 1:
+                    jobs = [group.create_task(self.train(g, path)) for g, path in enumerate(self.seats)]
+                else:
+                    gpu_slots = asyncio.Queue()
+                    for k in range(len(GPUS) // n_per):
+                        gpu_slots.put_nowait(list(range(k * n_per, (k + 1) * n_per)))
+
+                    async def train_with_slot(path):
+                        slot = await gpu_slots.get()
+                        try:
+                            return await self.train(slot, path)
+                        finally:
+                            gpu_slots.put_nowait(slot)
+
+                    jobs = [group.create_task(train_with_slot(path)) for path in self.seats]
                 if self.full:
                     plays.extend(group.create_task(play(j)) for j in jobs)
                 trained = await asyncio.gather(*jobs)
@@ -502,6 +578,8 @@ class Arena:
                 "tokens": self.tokens,
                 "gpu_tokens_s": throughput,
                 "longest": self.longest,
+                "force_pack": self.force_pack,
+                "train_gpus_per_lora": self.train_gpus_per_lora,
             }
             (self.a.out / "timings.json").write_text(json.dumps(timings, indent=2))
             _write_heartbeat(self.a.out / "heartbeat.json", self._heartbeat_payload(status))
@@ -512,41 +590,323 @@ class Arena:
             )
 
 
-def main():
-    if sys.argv[1:2] == ["train"]:
-        from sn120_v2.gpu import train_job
+def _parse_gpus(spec):
+    parts = [s.strip() for s in str(spec).split(",") if s.strip()]
+    if not parts:
+        raise ValueError("empty --gpus")
+    gpus = [int(p) for p in parts]
+    if any(g < 0 for g in gpus) or len(set(gpus)) != len(gpus):
+        raise ValueError(f"invalid --gpus: {spec!r}")
+    return gpus
 
-        if "TS_TRAIN_SHARE" in os.environ:
-            train_job.torch_share = lambda _: float(os.environ["TS_TRAIN_SHARE"])
-        train_job.main(Path(sys.argv[2]))
-        return
-    merge = sys.argv[1:2] == ["merge"]
+
+def _encode_rows(tokenizer, rows, recipe):
+    """Tokenize rows using train_job.encode (or its identical pure-Python batch.py path when torch is absent)."""
+    try:
+        from sn120_v2.gpu.train_job import encode
+
+        return encode(tokenizer, rows, recipe)
+    except ModuleNotFoundError as exc:
+        if exc.name != "torch":
+            raise
+    from sn120_v2.errors import InfraError
+    from sn120_v2.gpu.batch import END_OF_TURN, fit_tokens, render_prompt_ids, shape
+
+    eos = tokenizer.convert_tokens_to_ids(END_OF_TURN)
+    if not isinstance(eos, int) or eos < 0 or eos == tokenizer.unk_token_id:
+        raise InfraError(f"the tokenizer has no {END_OF_TURN} token")
+    prompts = {}
+    out, dropped = [], 0
+    outputs = [tokenizer.encode(row["output"], add_special_tokens=False) for row in rows]
+    advantage = shape(rows, outputs, recipe) if recipe.length_penalty > 0 else [row["advantage"] for row in rows]
+    for row, output, row_advantage in zip(rows, outputs, advantage):
+        if row["prompt"] not in prompts:
+            prompts[row["prompt"]] = render_prompt_ids(tokenizer, row["prompt"])
+        prompt_ids = prompts[row["prompt"]]
+        tokens, capped, cut = fit_tokens(
+            len(prompt_ids),
+            output,
+            eos,
+            recipe.train_max_output_tokens,
+            recipe.train_max_context_tokens,
+        )
+        if not tokens:
+            dropped += 1
+            continue
+        rec = {
+            "prompt_ids": prompt_ids,
+            "tokens": tokens,
+            "capped": capped,
+            "truncated": cut,
+            "advantage": row_advantage,
+        }
+        if "kind" in row:
+            rec["kind"] = row["kind"]
+        out.append(rec)
+    return out, dropped
+
+
+def inspect_batches(batches_dir, contract_path, base_dir, *, tokenizer=None):
+    """CPU-only batch inspection: tokenize every seat with train_job's encode path and collect cost metrics."""
+    from sn120_v2.params import Recipe
+    from tsarena.hparams import contract
+
+    params = contract(Path(contract_path))
+    if tokenizer is None:
+        import transformers
+
+        tokenizer = transformers.AutoTokenizer.from_pretrained(str(base_dir), local_files_only=True)
+
+    seats = sorted(p for p in Path(batches_dir).iterdir() if p.is_dir())
+    summary = []
+    for seat_dir in seats:
+        raw_doc = read(seat_dir / "batch.json")
+        version = str(raw_doc.get("version", "?"))
+        job, recipe = make_job(seat_dir, Path(base_dir), params, seed=0)
+        if "stages" in job:
+            stages_count = len(job["stages"])
+            total_rows = 0
+            active_rows = 0
+            total_tokens = 0
+            active_tokens = 0
+            forward_tokens = 0
+            longest_tokens = 0
+            mb_list = []
+            steps_list = []
+            for stage in job["stages"]:
+                st_recipe = Recipe.from_dict(stage["recipe"])
+                encoded, _ = _encode_rows(tokenizer, stage["rows"], st_recipe)
+                active = [
+                    r
+                    for r in encoded
+                    if (r.get("kind") == "sft" and st_recipe.sft_weight > 0)
+                    or (r.get("kind", "grpo") == "grpo" and r["advantage"] != 0)
+                ]
+                lengths = [len(r["prompt_ids"]) + len(r["tokens"]) for r in encoded]
+                total_rows += len(encoded)
+                active_rows += len(active)
+                total_tokens += sum(lengths)
+                active_tokens += sum(len(r["prompt_ids"]) + len(r["tokens"]) for r in active)
+                if lengths:
+                    longest_tokens = max(longest_tokens, max(lengths))
+                grpo_tok = sum(
+                    len(r["prompt_ids"]) + len(r["tokens"]) for r in active if r.get("kind", "grpo") == "grpo"
+                )
+                sft_tok = sum(
+                    len(r["prompt_ids"]) + len(r["tokens"]) for r in active if r.get("kind") == "sft"
+                )
+                forward_tokens += grpo_tok * (st_recipe.steps + 1) + sft_tok * st_recipe.steps
+                mb_list.append(st_recipe.minibatches)
+                steps_list.append(st_recipe.steps)
+            minibatches = mb_list[0] if len(set(mb_list)) == 1 else mb_list
+            steps = sum(steps_list)
+        else:
+            stages_count = 0
+            encoded, _ = _encode_rows(tokenizer, job["rows"], recipe)
+            active = [r for r in encoded if r["advantage"] != 0]
+            lengths = [len(r["prompt_ids"]) + len(r["tokens"]) for r in encoded]
+            total_rows = len(encoded)
+            active_rows = len(active)
+            total_tokens = sum(lengths)
+            active_tokens = sum(len(r["prompt_ids"]) + len(r["tokens"]) for r in active)
+            longest_tokens = max(lengths, default=0)
+            minibatches = recipe.minibatches
+            steps = recipe.steps
+            forward_tokens = active_tokens * (recipe.steps + (1 if recipe.minibatches > 1 else 0))
+        summary.append(
+            {
+                "seat": seat_dir.name,
+                "version": version,
+                "rows": total_rows,
+                "active_rows": active_rows,
+                "tokens": total_tokens,
+                "active_tokens": active_tokens,
+                "forward_tokens": forward_tokens,
+                "longest_tokens": longest_tokens,
+                "minibatches": minibatches,
+                "steps": steps,
+                "stages": stages_count,
+            }
+        )
+    return summary
+
+
+def format_batches_table(rows):
+    headers = ("seat", "version", "rows", "active", "tokens", "longest", "minibatches", "steps", "stages")
+    lines = [
+        f"{headers[0]:<22} {headers[1]:<16} {headers[2]:>6} {headers[3]:>6} "
+        f"{headers[4]:>10} {headers[5]:>8} {headers[6]:>11} {headers[7]:>5} {headers[8]:>6}"
+    ]
+    for r in rows:
+        mb = ",".join(str(x) for x in r["minibatches"]) if isinstance(r["minibatches"], list) else str(r["minibatches"])
+        lines.append(
+            f"{r['seat']:<22} {r['version']:<16} {r['rows']:>6} {r['active_rows']:>6} "
+            f"{r['tokens']:>10} {r['longest_tokens']:>8} {mb:>11} {r['steps']:>5} {r['stages']:>6}"
+        )
+    return "\n".join(lines)
+
+
+async def run_bench_train(a):
+    from sn120_v2.gpu.trainer import job_env
+    from tsarena.hparams import contract
+    from tsarena.pod.train_wrap import parse_progress_summary
+
+    gpu_ids = _parse_gpus(a.gpus)
+    gpu_label = ",".join(str(g) for g in gpu_ids)
+    params = contract(a.contract)
+    a.out.mkdir(parents=True, exist_ok=True)
+    (a.out / "lora").mkdir(parents=True, exist_ok=True)
+
+    job, recipe = make_job(
+        a.batch,
+        a.base,
+        params,
+        a.seed,
+        pack=a.pack,
+        rows_limit=a.rows_limit,
+    )
+    (a.out / "job.json").write_text(json.dumps(job))
+    env = job_env(gpu_ids, a.out)
+    if a.train_frac is not None:
+        env["TSARENA_TRAIN_FRAC"] = str(a.train_frac)
+
+    t0 = time.monotonic()
+    log(
+        f"bench-train start seat={a.batch.name} gpus={gpu_label} "
+        f"pack={getattr(recipe, 'pack', 0)} rows_limit={a.rows_limit}"
+    )
+    rc = -1
+    try:
+        async with asyncio.timeout(a.train_cap_s):
+            proc = await spawn([sys.executable, str(TRAIN_WRAP), str(a.out)], env, a.out / "log")
+            try:
+                while True:
+                    try:
+                        rc = await asyncio.wait_for(proc.wait(), 30)
+                        break
+                    except TimeoutError:
+                        prog = _latest_progress(a.out)
+                        elapsed = time.monotonic() - t0
+                        suffix = f" {prog}" if prog else ""
+                        log(f"bench-train progress gpus={gpu_label} seat={a.batch.name} elapsed={elapsed:.0f}s{suffix}")
+            finally:
+                await stop(proc)
+    finally:
+        (a.out / "job.json").unlink(missing_ok=True)
+
+    elapsed = time.monotonic() - t0
+    report_path = a.out / "report.json"
+    report = read(report_path) if report_path.exists() else {}
+    prog_summary = parse_progress_summary(a.out / "progress.jsonl")
+    bench = {
+        "seat": a.batch.name,
+        "gpus": gpu_ids,
+        "pack": getattr(recipe, "pack", 0),
+        "rows_limit": a.rows_limit,
+        "exit_code": rc,
+        "elapsed_s": round(elapsed, 3),
+        "rows": report.get("rows", prog_summary["rows"]),
+        "active_rows": prog_summary["active_rows"],
+        "forward_tokens": report.get("forward_tokens", 0),
+        "trained_tokens": report.get("tokens", 0),
+        "phase_seconds": prog_summary["phase_seconds"],
+        "phase_tokens_s": prog_summary["phase_tokens_s"],
+        "peak_memory_bytes": prog_summary["peak_memory_bytes"],
+        "peak_memory_gib": prog_summary["peak_memory_gib"],
+        "report": report,
+    }
+    (a.out / "bench.json").write_text(json.dumps(bench, indent=2))
+    log(
+        f"bench-train done seat={a.batch.name} rc={rc} elapsed={elapsed:.1f}s "
+        f"phases={bench['phase_seconds']} peak_mem={bench['peak_memory_gib']:.2f}GiB"
+    )
+    if rc != 0:
+        raise RuntimeError(f"bench-train failed with exit code {rc}")
+    return bench
+
+
+def _build_arena_parser():
     parser = argparse.ArgumentParser()
-    for name in ("base", "master", "out"):
+    for name in ("base", "master", "out", "batches", "tasks", "contract"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--code", type=Path, default=Path("/root/ts/code"))
-    if merge:
+    parser.add_argument("--overlap", choices=["none", "full"], default="none")
+    parser.add_argument("--train-cap-s", type=float, default=3600)
+    parser.add_argument(
+        "--train-gpus-per-lora",
+        type=int,
+        default=1,
+        help="GPUs per LoRA training job (default 1). Values >1 use data-parallel replicas over "
+        "CUDA_VISIBLE_DEVICES: same recipe, different gradient reduction order.",
+    )
+    parser.add_argument(
+        "--force-pack",
+        action="store_true",
+        help="Force recipe pack=1 (packed micro-batches) for all training jobs in this arena run.",
+    )
+    parser.add_argument("--grade-workers", type=int, default=16)
+    parser.add_argument("--mem-frac", type=float, default=0.4)
+    parser.add_argument("--train-frac", type=float)
+    parser.add_argument("--tasks-limit", type=int)
+    parser.add_argument("--max-tokens", type=int)
+    parser.add_argument("--reserve-dir", type=Path)
+    parser.add_argument("--swe-refs", type=Path)
+    parser.add_argument("--heartbeat-s", type=float, default=30.0)
+    return parser
+
+
+def _setup_code_path(code_dir):
+    paths = [str(code_dir / "v2"), str(code_dir / "tsarena")]
+    sys.path[:0] = paths
+    os.environ["PYTHONPATH"] = os.pathsep.join(paths)
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    if cmd == "train":
+        from tsarena.pod import train_wrap
+
+        train_wrap.main(Path(sys.argv[2]))
+        return
+    if cmd == "bench-train":
+        parser = argparse.ArgumentParser(prog="run_pod.py bench-train")
+        for name in ("batch", "base", "contract", "out"):
+            parser.add_argument("--" + name, type=Path, required=True)
+        parser.add_argument("--code", type=Path, default=Path("/root/ts/code"))
+        parser.add_argument("--gpus", required=True)
+        parser.add_argument("--pack", type=int, choices=[0, 1])
+        parser.add_argument("--rows-limit", type=int)
+        parser.add_argument("--seed", type=int, default=0)
+        parser.add_argument("--train-cap-s", type=float, default=3600)
+        parser.add_argument("--train-frac", type=float)
+        a = parser.parse_args(sys.argv[2:])
+        if a.rows_limit is not None and a.rows_limit < 1:
+            parser.error("invalid --rows-limit")
+        if not math.isfinite(a.train_cap_s) or a.train_cap_s <= 0:
+            parser.error("invalid --train-cap-s")
+        _setup_code_path(a.code)
+        asyncio.run(run_bench_train(a))
+        return
+    if cmd == "bench-batches":
+        parser = argparse.ArgumentParser(prog="run_pod.py bench-batches")
+        for name in ("batches", "contract", "base"):
+            parser.add_argument("--" + name, type=Path, required=True)
+        parser.add_argument("--code", type=Path, default=Path("/root/ts/code"))
+        a = parser.parse_args(sys.argv[2:])
+        _setup_code_path(a.code)
+        rows = inspect_batches(a.batches, a.contract, a.base)
+        print(format_batches_table(rows))
+        return
+    if cmd == "merge":
+        parser = argparse.ArgumentParser(prog="run_pod.py merge")
+        for name in ("base", "master", "out"):
+            parser.add_argument("--" + name, type=Path, required=True)
+        parser.add_argument("--code", type=Path, default=Path("/root/ts/code"))
         source = parser.add_mutually_exclusive_group(required=True)
         source.add_argument("--lora", type=Path)
         source.add_argument("--merge-winner-from", type=Path)
-    else:
-        for name in ("batches", "tasks", "contract"):
-            parser.add_argument("--" + name, type=Path, required=True)
-        parser.add_argument("--overlap", choices=["none", "full"], default="none")
-        parser.add_argument("--train-cap-s", type=float, default=900)
-        parser.add_argument("--grade-workers", type=int, default=16)
-        parser.add_argument("--mem-frac", type=float, default=0.4)
-        parser.add_argument("--train-frac", type=float)
-        parser.add_argument("--tasks-limit", type=int)
-        parser.add_argument("--max-tokens", type=int)
-        parser.add_argument("--reserve-dir", type=Path)
-        parser.add_argument("--swe-refs", type=Path)
-        parser.add_argument("--heartbeat-s", type=float, default=30.0)
-    a = parser.parse_args(sys.argv[2:] if merge else None)
-    paths = [str(a.code / "v2"), str(a.code / "tsarena")]
-    sys.path[:0] = paths
-    os.environ["PYTHONPATH"] = os.pathsep.join(paths)
-    if merge:
+        a = parser.parse_args(sys.argv[2:])
+        _setup_code_path(a.code)
         from sn120_v2.gpu.merged import build_candidate_base
 
         lora = (
@@ -580,21 +940,27 @@ def main():
             },
         )
         log(f"merge done base_hash={result.base_hash} elapsed={time.monotonic() - t0:.1f}s")
-    else:
-        if not math.isfinite(a.train_cap_s) or a.train_cap_s <= 0:
-            parser.error("invalid training cap")
-        if not 0 < a.mem_frac < 0.95 or (
-            a.train_frac is not None and not 0 < a.train_frac <= 0.95 - a.mem_frac + 1e-9
-        ):
-            parser.error("invalid training/server memory fractions")
-        if a.tasks_limit is not None and a.tasks_limit < 1:
-            parser.error("invalid tasks-limit")
-        if a.max_tokens is not None and a.max_tokens < 1:
-            parser.error("invalid max-tokens")
-        if not math.isfinite(a.heartbeat_s) or a.heartbeat_s <= 0:
-            parser.error("invalid heartbeat-s")
-        a.out.mkdir(parents=True, exist_ok=True)
-        asyncio.run(Arena(a).run())
+        return
+
+    parser = _build_arena_parser()
+    a = parser.parse_args()
+    _setup_code_path(a.code)
+    if not math.isfinite(a.train_cap_s) or a.train_cap_s <= 0:
+        parser.error("invalid training cap")
+    if not 1 <= a.train_gpus_per_lora <= len(GPUS):
+        parser.error("invalid --train-gpus-per-lora")
+    if not 0 < a.mem_frac < 0.95 or (
+        a.train_frac is not None and not 0 < a.train_frac <= 0.95 - a.mem_frac + 1e-9
+    ):
+        parser.error("invalid training/server memory fractions")
+    if a.tasks_limit is not None and a.tasks_limit < 1:
+        parser.error("invalid tasks-limit")
+    if a.max_tokens is not None and a.max_tokens < 1:
+        parser.error("invalid max-tokens")
+    if not math.isfinite(a.heartbeat_s) or a.heartbeat_s <= 0:
+        parser.error("invalid heartbeat-s")
+    a.out.mkdir(parents=True, exist_ok=True)
+    asyncio.run(Arena(a).run())
 
 
 if __name__ == "__main__":

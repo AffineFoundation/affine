@@ -24,7 +24,7 @@ LIMITS = {
     "global_norm_cap": (0, 10),
     "pack": {0, 1},
 }
-TRAIN_CAP_S = 900
+TRAIN_CAP_S = 3600
 
 
 def contract(path):

@@ -622,3 +622,312 @@ class Schedule(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(hb["servers_ready"], 8)
             self.assertEqual(hb["grade_done"], 1)
             self.assertEqual(hb["gen_total"], 2)
+
+    async def test_train_gpus_per_lora_slots(self):
+        arena = object.__new__(Arena)
+        arena.full = False
+        arena.phases = {}
+        arena.queue = asyncio.Queue()
+        arena.train_gpus_per_lora = 4
+        arena.seats = [Path(f"seat{i}") for i in range(4)]
+        assigned = []
+        active = 0
+        max_active = 0
+
+        async def train(gpus, path):
+            nonlocal active, max_active
+            active += 1
+            max_active = max(max_active, active)
+            assigned.append((path.name, list(gpus)))
+            await asyncio.sleep(0.02)
+            active -= 1
+            return path.name
+
+        async def noop(*_a, **_kw):
+            pass
+
+        async def load(p):
+            return p
+
+        arena.train, arena.server, arena.load, arena.generate, arena.grade = (
+            train,
+            noop,
+            load,
+            noop,
+            noop,
+        )
+        await arena.pipeline()
+        self.assertEqual(max_active, 2)
+        self.assertEqual(len(assigned), 4)
+        for _, gpus in assigned:
+            self.assertIn(gpus, ([0, 1, 2, 3], [4, 5, 6, 7]))
+
+
+class _StubTokenizer:
+    unk_token_id = 0
+
+    def convert_tokens_to_ids(self, tok):
+        return 99 if tok == "<|im_end|>" else 0
+
+    def apply_chat_template(self, messages, add_generation_prompt=True, tokenize=False, **_kw):
+        return " | ".join(m["content"] for m in messages)
+
+    def encode(self, text, add_special_tokens=False):
+        return [i + 1 for i, _ in enumerate(text.split())]
+
+
+class TrainTelemetryAndBench(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.params = Params(min_signal_rollouts=2)
+
+    def _make_seat(self, seats_dir, name, pos, version=2, prompt="2+2"):
+        d = seats_dir / name
+        d.mkdir(parents=True, exist_ok=True)
+        hotkey = name + "hk"
+        groups = [
+            {
+                "prompt": prompt,
+                "rollouts": [
+                    {"output": "four is the answer", "reward": 1},
+                    {"output": "five", "reward": 0},
+                ],
+            }
+        ]
+        batch = {"version": f"affine-batch-v{version}", "hotkey": hotkey}
+        if version == 4:
+            batch.update(
+                train={"rank": 16, "alpha": 32},
+                stages=[
+                    {"groups": groups, "train": {"steps": 2, "minibatches": 2}},
+                    {"groups": [dict(groups[0], prompt="3+3")], "train": {"steps": 1, "minibatches": 1}},
+                ],
+            )
+        else:
+            batch["groups"] = groups
+            batch["train"] = {"minibatches": 2, "steps": 1}
+        raw = json.dumps(batch).encode()
+        (d / "batch.json").write_bytes(raw)
+        meta = {
+            "uid": pos,
+            "seat": name,
+            "position": pos,
+            "hotkey": hotkey,
+            "batch_sha256": hashlib.sha256(raw).hexdigest(),
+        }
+        (d / "seat.json").write_text(json.dumps(meta))
+        return d
+
+    def test_progress_format_and_summary(self):
+        from tsarena.pod import train_wrap
+
+        t = [0.0]
+
+        def clock():
+            return t[0]
+
+        p = self.dir / "progress.jsonl"
+        tracker = train_wrap.ProgressTracker(p, interval_s=20.0, clock=clock, mem_fn=lambda: 2 * 1024**3)
+        tracker.start_tokenize(4)
+        t[0] = 1.5
+        tracker.end_tokenize(4, 4, 400, 3, 3, 300, 2)
+
+        tracker.start_load()
+        t[0] = 6.5
+        tracker.end_load()
+
+        tracker.start_warm_up(128)
+        t[0] = 8.5
+        tracker.end_warm_up(128)
+
+        rows = [{"prompt_ids": [1, 2], "tokens": [3, 4, 5]}] * 3
+        tracker.enter_score_old(rows)
+        t[0] = 30.0
+        tracker.on_step_tokens(1, 100)  # triggers tick (>= 20s since start)
+        t[0] = 38.5
+        tracker.on_step_tokens(2, 200)
+        tracker.exit_score_old()
+
+        tracker.enter_train_rows(rows, 3)
+        t[0] = 58.5
+        tracker.on_step_tokens(3, 300)
+        tracker.exit_train_rows()
+        tracker.on_update_done(0, 2)
+
+        latest = train_wrap.latest_progress_line(p)
+        self.assertIn("phase='train update 1/2'", latest)
+        self.assertIn("rows=3/3", latest)
+        self.assertIn("tokens=300/", latest)
+        self.assertIn("mem=2.00GiB", latest)
+
+        summary = train_wrap.parse_progress_summary(p)
+        self.assertEqual(summary["rows"], 4)
+        self.assertEqual(summary["active_rows"], 3)
+        self.assertAlmostEqual(summary["phase_seconds"]["tokenize"], 1.5)
+        self.assertAlmostEqual(summary["phase_seconds"]["load"], 5.0)
+        self.assertAlmostEqual(summary["phase_seconds"]["warm_up"], 2.0)
+        self.assertAlmostEqual(summary["phase_seconds"]["score_old"], 30.0)
+        self.assertAlmostEqual(summary["phase_seconds"]["train"], 20.0)
+        self.assertEqual(summary["peak_memory_bytes"], 2 * 1024**3)
+        self.assertGreater(summary["phase_tokens_s"]["train"], 0)
+
+    def test_install_patches_preserves_results(self):
+        from tsarena.pod import train_wrap
+
+        t = [0.0]
+        p = self.dir / "patched_progress.jsonl"
+        tracker = train_wrap.ProgressTracker(p, interval_s=10.0, clock=lambda: t[0], mem_fn=lambda: 1024**3)
+
+        class FakeReplica:
+            def __init__(self, base_dir, device, dtype, recipe, seed):
+                t[0] += 1.0
+                self.recipe = recipe
+
+            def hidden(self, ids):
+                t[0] += 5.0
+                return len(ids)
+
+            def warm_up(self, ids):
+                self.hidden(ids)
+
+            def train_rows(self, rows, n_rows):
+                tot = sum(self.hidden(r["prompt_ids"] + r["tokens"]) for r in rows)
+                return 0.5, tot
+
+        def fake_encode(tokenizer, rows, recipe):
+            t[0] += 0.5
+            return [
+                {"prompt_ids": [1, 2], "tokens": [3, 4], "advantage": 1.0, "truncated": False}
+                for _ in rows
+            ], 0
+
+        def fake_score_old(replica, rows):
+            for r in rows:
+                replica.hidden(r["prompt_ids"] + r["tokens"])
+            return "scored"
+
+        def fake_set_lr(opt, recipe, update, total):
+            return update
+
+        fake_tj = SimpleNamespace(
+            Replica=FakeReplica,
+            encode=fake_encode,
+            score_old=fake_score_old,
+            set_lr=fake_set_lr,
+        )
+        fake_pack = SimpleNamespace(
+            score_old=lambda rep, rows: fake_tj.score_old(rep, rows),
+            train_rows=lambda rep, rows, n_rows: rep.train_rows(rows, n_rows),
+        )
+        train_wrap.install_patches(tracker, fake_tj, packing_mod=fake_pack)
+
+        recipe = SimpleNamespace(steps=1, minibatches=2)
+        encoded, dropped = fake_tj.encode(None, [{}, {}], recipe)
+        self.assertEqual((len(encoded), dropped), (2, 0))
+        rep = fake_tj.Replica("base", "cpu", "bf16", recipe, 0)
+        rep.warm_up([1, 2, 3])
+        self.assertEqual(fake_pack.score_old(rep, encoded), "scored")
+        self.assertEqual(fake_pack.train_rows(rep, encoded[:1], 1), (0.5, 4))
+        fake_tj.set_lr(None, recipe, 0, 2)
+        self.assertEqual(fake_pack.train_rows(rep, encoded[1:], 1), (0.5, 4))
+        fake_tj.set_lr(None, recipe, 1, 2)
+
+        recs = [json.loads(line) for line in p.read_text().splitlines()]
+        phases = [r["phase"] for r in recs if r["event"] == "end"]
+        self.assertEqual(
+            phases,
+            ["tokenize", "load", "warm_up", "score_old", "train update 1/2", "train update 2/2"],
+        )
+
+    def test_cap_default_and_flags(self):
+        from tsarena import epoch
+        from tsarena.pod import run_pod
+
+        parser = run_pod._build_arena_parser()
+        a = parser.parse_args(
+            [
+                "--base",
+                "b",
+                "--master",
+                "m",
+                "--out",
+                "o",
+                "--batches",
+                "ba",
+                "--tasks",
+                "t",
+                "--contract",
+                "c",
+            ]
+        )
+        self.assertEqual(a.train_cap_s, 3600)
+        self.assertEqual(a.train_gpus_per_lora, 1)
+        self.assertFalse(a.force_pack)
+
+        captured = {}
+        with patch.object(epoch, "run", side_effect=lambda args: captured.update(a=args)):
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "epoch",
+                    "--dry-run",
+                    "--skip-boot",
+                    "--seats-dir",
+                    str(self.dir),
+                    "--contract",
+                    str(self.dir / "c.json"),
+                    "--out",
+                    str(self.dir / "out"),
+                    "--pod",
+                    "root@127.0.0.1:22",
+                ],
+            ):
+                epoch.main()
+        self.assertEqual(captured["a"].train_cap_s, 3600)
+        self.assertEqual(captured["a"].train_gpus_per_lora, 1)
+        self.assertFalse(captured["a"].force_pack)
+
+    def test_make_job_pack_and_rows_limit(self):
+        seats = self.dir / "seats"
+        d = self._make_seat(seats, "s4", 1, version=4)
+        job, recipe = make_job(d, Path("model"), self.params, 7, pack=1, rows_limit=2)
+        self.assertEqual(recipe.pack, 1)
+        self.assertEqual(job["recipe"]["pack"], 1)
+        self.assertTrue(all(st["recipe"]["pack"] == 1 for st in job["stages"]))
+        self.assertEqual(sum(len(st["rows"]) for st in job["stages"]), 2)
+
+    def test_bench_batches_synthetic(self):
+        from tsarena.pod.run_pod import format_batches_table, inspect_batches
+
+        seats = self.dir / "seats"
+        self._make_seat(seats, "s_v2", 1, version=2)
+        self._make_seat(seats, "s_v4", 2, version=4)
+        contract_path = self.dir / "mining.json"
+        contract_path.write_bytes(self.params.to_json())
+
+        rows = inspect_batches(seats, contract_path, Path("model"), tokenizer=_StubTokenizer())
+        self.assertEqual([r["seat"] for r in rows], ["s_v2", "s_v4"])
+        v2, v4 = rows
+        self.assertEqual(v2["version"], "affine-batch-v2")
+        self.assertEqual(v2["rows"], 2)
+        self.assertEqual(v2["active_rows"], 2)
+        self.assertGreater(v2["tokens"], 0)
+        self.assertGreater(v2["longest_tokens"], 0)
+        self.assertEqual(v2["minibatches"], 2)
+        self.assertEqual(v2["steps"], 1)
+        self.assertEqual(v2["stages"], 0)
+
+        self.assertEqual(v4["version"], "affine-batch-v4")
+        self.assertEqual(v4["rows"], 4)
+        self.assertEqual(v4["active_rows"], 4)
+        self.assertEqual(v4["stages"], 2)
+        self.assertEqual(v4["steps"], 3)
+        self.assertEqual(v4["minibatches"], [2, 1])
+
+        table = format_batches_table(rows)
+        self.assertIn("s_v2", table)
+        self.assertIn("s_v4", table)
+        self.assertIn("affine-batch-v4", table)

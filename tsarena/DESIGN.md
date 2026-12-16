@@ -37,7 +37,7 @@ full         base + venv ┬→ train 0..7 ─→ load each on all servers ─�
 2. Use the local reserve named by SN120_RESERVE_DIR or v2's packaged reserve. LiveCatalog or its underlying read-only load_reserve supplies the admission catalog. Exclude archive-only base rows using pool_for_draw and sample uniformly without replacement via uniform_draw. This samples the eligible catalog independently of production round rotation. SWE requires external sealed rooms and is excluded. IF requires mixed_grader. Record exclusions. A private 32-byte random seed in private.seed determines the draw, common training seed and per-task rollout_seed at sample 0. Only derived seeds travel with tasks.json, which snapshots task_id, kind, problem and answer so reserve changes cannot alter grading.
 3. The controller creates a private directory under /root/ts/runs on the pod. It rsyncs code, selected batches, contract, tasks and freeze. Detached nohup/setsid jobs use launch guards and atomic done files. Polling appends log deltas to pod.log and retries SSH transport loss. remote.txt records the remote directory. Polling is bounded. A controller crash requires manual inspection of that directory.
 4. Run `bash tsarena/tsarena/pod/boot.sh FREEZE_FILE` on the pod for standalone bootstrap. It builds /root/ts/venv and downloads both sets concurrently from one https://affine.io/public/read_links.json snapshot. Verify the canonical file-set ID and every size and SHA-256 under /root/ts/models/ID. Check contract head IDs where supplied. Stacked heads without a folded base are unsupported. Full mode can proceed after base.ready and venv.ready in the job directory. Master transfer continues until /root/ts/boot.ok. The expected model is Qwen3_5ForConditionalGeneration, bf16 with a separate fp32 master. IDs are discovered afresh.
-5. Each GPU gets one job. Reuse admitted groups, frozen_stages, training_rows and staged_rows. v1–v3 use rows, v4 uses ordered stages of resolved recipe and rows, including SFT. job.json also carries base_dir, base_hash, dtype, recipe and seed. LoraTrainer itself expects a store and removes local artifacts, so the arena builds its input and calls train_job.main in a child with job_env. A timeout terminates its process group. Failed jobs and load failures are recorded and removed without replacement. train/SEAT contains log, report.json and lora/. Only reports return.
+5. Each GPU gets one job by default (`--train-gpus-per-lora 1`). When an epoch has fewer seats than GPUs, `--train-gpus-per-lora N` gives each LoRA `N` GPUs via `CUDA_VISIBLE_DEVICES` (`train_job` runs data-parallel replicas over the GPUs it sees; this runs the exact same recipe with a different gradient reduction order across replicas). Reuse admitted groups, frozen_stages, training_rows and staged_rows. v1–v3 use rows, v4 uses ordered stages of resolved recipe and rows, including SFT. job.json also carries base_dir, base_hash, dtype, recipe and seed. LoraTrainer itself expects a store and removes local artifacts, so the arena builds its input and launches `train_wrap.py` in a child with `job_env`. `train_wrap.py` optionally applies `TSARENA_TRAIN_FRAC`, monkeypatches v2 training entry points in memory (without modifying `v2/`) to append phase boundaries and ~20 s ticks to `progress.jsonl`, and calls `train_job.main` unchanged for bit-identical results. `--force-pack` (default off, recorded in `timings.json`) forces `pack=1` across arena training jobs. A timeout terminates the child process group. Failed jobs and load failures are recorded and removed without replacement. `train/SEAT` contains `log`, `progress.jsonl`, `report.json` and `lora/`. Only reports return.
 6. Each loopback server uses evaluator.server_argv and server_env with merged=False, runtime adapter loading, nine slots and max rank 64. chat_body and read_reply use contract sampling, dtype, KV dtype (fp8 when published), context, output cap and thinking template. Task i goes to GPU i mod 8 for every player. Each player submits its whole draw with 256 concurrent HTTP connections per GPU shared across players. GradePool uses 16 processes by default, with mixed routing when present. Strict mode queues replies in RAM until all generation ends. Full mode streams batches to the grader. SIGTERM and SIGINT cancel the pod runner and trigger child cleanup. Disconnecting SSH intentionally leaves detached work running.
 7. Full mode reserves `--mem-frac` (default 0.40) for vLLM. The trainer wrapper overrides train_job.torch_share before its own CUDA allocator setup. Default training share is 0.95 minus the server share. `--train-frac` can lower it. These allocator targets need B300 profiling, including non-Torch memory and startup peaks.
 8. Merge uses gpu.merged.build_candidate_base with its default fixed-order kernel, fp32 master plus scaled adapter and one final cast. Standalone use on the pod is `python run_pod.py merge --code CODE --master MASTER --base BASE --lora LORA --out NEW_DIR`. Alternatively use `--merge-winner-from rating.json` beside train/. The merged model stays in result/next-base. Only merge.json with base_hash returns. This creates a candidate for a subsequent epoch. Dry runs never advance a head.
@@ -51,14 +51,14 @@ All submitted train keys must pass Recipe.for_miner and its contract-specific bo
 | rank, alpha | 8, 16, 32 or 64 and 0 < alpha ≤ min(128, 2×rank), stock alpha ≥ 8 | Bound adapter memory and scaling |
 | target_modules | Nonempty subset of q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj, in_proj_qkv, in_proj_z, out_proj | Match trainer projections. in_proj_z requires in_proj_qkv |
 | lora_lr, adam_eps | 1e−6…5e−4 (stock LR max 1e−4), 1e−10…1e−4 | Bound optimizer extremes |
-| steps, minibatches | 1…2 per stage, 1…64 | Bound passes and update overhead |
+| steps, minibatches | Contract `steps` miner bound when present (fallback 1…2), 1…64 | Bound passes and update overhead |
 | stages, batch bytes | 1…params.max_stages for v4, ≤ params.max_batch_bytes | Respect admission capacity |
 | target_len, length_penalty | 1…40960, 0…1 | Bound shaping. Inactive inherited 65536 sentinel allowed with zero penalty |
 | warmup_steps, lr_decay, min_lr_ratio | 0…10, constant/cosine/linear, 0…1 | v2 spells no decay constant |
 | sft_weight, pack | 0…1, integer 0 or 1 | Control supervised loss and packing |
-| global_norm_cap | (0,10], stock 0.01…6 and admission floor | Bound total change |
+| global_norm_cap | (0,10] or contract uncapped default (≥ contract default), stock 0.01…6 | Bound total change while accepting contract defaults |
 | group_size, sample_temperature | Contract bounds, stock 2…64 and 0.5…1.5 when supplied | Preserve group and sampling semantics |
-| wall time | --train-cap-s defaults to 900 per seat | Avoid a single straggler blocking the epoch |
+| wall time | --train-cap-s defaults to 3600 per seat | Avoid a single straggler blocking the epoch |
 
 Verify multi-LoRA loading and numerical behavior for in_proj_qkv, in_proj_z and out_proj on the actual pod before relying on them.
 
@@ -125,7 +125,7 @@ Pass `--tasks-limit N` (or `--k N`) to override task count on either command, an
 
 ### Monitoring
 
-- Progress log (timestamped per-GPU training, server readiness, LoRA loads, per-player generation counts, grading counts, merge):
+- Progress log (timestamped per-GPU training with latest `progress.jsonl` phase/row/token/throughput/memory telemetry, server readiness, LoRA loads, per-player generation counts, grading counts, merge):
   ```sh
   tail -f runs/dryrun-e4-01/pod.log
   ```
@@ -134,6 +134,28 @@ Pass `--tasks-limit N` (or `--k N`) to override task count on either command, an
   ssh -p "$PORT" -o UserKnownHostsFile=/home/const/sn120-liquid/known_hosts_tsarena -o BatchMode=yes root@"$HOST" \
     "cat $(cat runs/dryrun-e4-01/remote.txt)/result/heartbeat.json"
   ```
+
+### Benchmarking training
+
+1. **Inspect staged batches (CPU only)** — tokenizes every seat with `train_job`'s encode path and prints version, rows, active rows, prompt+output tokens, longest row tokens, minibatches, steps and stages:
+   ```sh
+   /root/liq/venv/bin/python -u /root/ts/code/tsarena/tsarena/pod/run_pod.py bench-batches \
+     --batches /root/ts/runs/<run>/batches \
+     --contract /root/ts/runs/<run>/mining.json \
+     --base /root/liq/fleet/shared/cache/<base_hash> \
+     --code /root/ts/runs/<run>/code
+   ```
+2. **Benchmark one seat on 1 or more GPUs** — builds the same job via `make_job`, runs `train_wrap.py` with full phase telemetry, and writes `<out>/bench.json` (plus `progress.jsonl` and `report.json`). Use `--pack 1` to test packed micro-batches (same math within float tolerance), `--gpus 0,1,2,3` to test multi-GPU data-parallel replicas (same recipe, different gradient reduction order), and `--rows-limit N` for a quick partial timing probe:
+   ```sh
+   /root/liq/venv/bin/python -u /root/ts/code/tsarena/tsarena/pod/run_pod.py bench-train \
+     --batch /root/ts/runs/<run>/batches/<seat> \
+     --base /root/liq/fleet/shared/cache/<base_hash> \
+     --contract /root/ts/runs/<run>/mining.json \
+     --code /root/ts/runs/<run>/code \
+     --gpus 0 \
+     --pack 1 \
+     --out /root/ts/bench/<seat>-pack1
+   ```
 
 ## Boundary before live use
 

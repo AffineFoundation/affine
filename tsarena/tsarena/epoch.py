@@ -288,6 +288,11 @@ def run(a):
             cmd.extend(["--swe-refs", swe_refs])
         if getattr(a, "max_tokens", None) is not None:
             cmd.extend(["--max-tokens", str(a.max_tokens)])
+        train_gpus_per_lora = getattr(a, "train_gpus_per_lora", 1)
+        if train_gpus_per_lora != 1:
+            cmd.extend(["--train-gpus-per-lora", str(train_gpus_per_lora)])
+        if getattr(a, "force_pack", False):
+            cmd.append("--force-pack")
         heartbeat_s = getattr(a, "heartbeat_s", 30.0)
         if heartbeat_s != 30.0:
             cmd.extend(["--heartbeat-s", str(heartbeat_s)])
@@ -391,7 +396,9 @@ def main():
     parser.add_argument("--heartbeat-s", type=float, default=30.0)
     parser.add_argument("--ssh-opts", default="")
     parser.add_argument("--overlap", choices=["none", "full"], default="none")
-    parser.add_argument("--train-cap-s", type=float, default=900)
+    parser.add_argument("--train-cap-s", type=float, default=3600)
+    parser.add_argument("--train-gpus-per-lora", type=int, default=1)
+    parser.add_argument("--force-pack", action="store_true")
     parser.add_argument("--mem-frac", type=float, default=0.40)
     parser.add_argument("--train-frac", type=float)
     parser.add_argument("--usd-per-hour", type=float, default=0)
