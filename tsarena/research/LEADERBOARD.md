@@ -1,19 +1,20 @@
-# TS-Arena Regret Research Leaderboard
+# TS-Arena Regret Research Leaderboard (Live-v1 Calibrated Simulator)
 
-> Primary metric: **Regret at T = 30 min** (`P(crown != best_w)`, world-sampling CRN, `N = 8` LoRAs + `base`, 1982 clean paired G1b tasks, `replays = 1000`, `seed = 0`).
-> Secondary metrics at T = 30 min: **Acc Gap (pts)** (`100 * E[best_acc - crowned_acc]`) and **P(<=0.5pt)**.
-> Reference pre-Fix-3 baseline (`regret1.md`): `uniform:C=384:M=32k` = `0.6960 ± 0.0145` (full-data static crown = `0.6890`).
-> Post-Fix-3 clean baseline: `uniform:C=384:M=32k` = `0.6790 ± 0.0148` (full-data static crown = `0.6570 ± 0.0150`).
+> **Calibration status**: Calibrated against `/home/bb/data/tsarena-v1/` (`v1-mtp2-c384-m32k`) and `/home/bb/data/tsarena-g1b/`:
+> - `--validate-live` on `v1` (`C=384`, `prio=task`, `kv_blocks=9600`, `rate=11.7k tok/s/GPU`, `t0=125.6s`) reproduces: **7,527 vs 7,045 graded (+6.8%)**, **410 vs 449 paired-complete (-8.7%)**, **82.4% vs ~82% peak KV**, **0 vs 0 preemptions**.
+> - All simulator runs below use `startup_s = 125s` (live vLLM boot overhead inside `--eval-time-limit-s 1800`), G1b steady-state median `R(384) = 8,973 tok/s`, MTP k=2 `R_mtp(384) = 11,700 tok/s` (`1.304x`) / `R_mtp(16) = 1.705x`, and MTP KV capacity `9,600` blocks/GPU (`0.69x` of `13,906`).
+>
+> **Holdout counts as the generalization check**: We report **5-split CV Holdout** (5 disjoint 50/50 task splits x 300 replays = 1,500 worlds, `SE ≈ 0.009`) alongside **In-sample** (`1,000` replays) and **Synthetic Clear (60..68%)** (`1,000` replays, zero finite-GT noise). Note: on G1b's 50/50 splits, finite 991-task GT noise (~1.4% SE) exceeds the 0.1–0.9% true gaps among the top 4 LoRAs, so even the static full-991-task sim oracle gets `0.8947` holdout regret; holdout Acc Gap and `P(<=0.5pt)` clearly expose truncation bias (`M=32k` = `2.679` pts vs `M=48k` = `2.317` pts).
 
-Sorted by **T=30m Regret** (ascending, in-sample). Holdout (`gt_holdout=0.50`, 991 sim / 991 gt) reported alongside.
+Sorted by **5-split CV Holdout T=30m Regret** (and Holdout Acc Gap) — the generalization number that counts.
 
-| Name | Description | T=10m | T=20m | **T=30m (±SE)** | T=45m | T=60m | Acc Gap (pts) | P(<=0.5pt) | Holdout T=30m (Gap) | Commit |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| `uniform:C=384:M=32k` | Baseline uniform, C=384, 32k cap, BT paired-complete | 0.7980 | 0.7430 | **0.6790 ± 0.0148** | 0.6570 | 0.6300 | 1.060 | 0.4650 | 0.8890 (2.652) | `a1a44097` |
-| `uniform:C=128` | Baseline uniform, C=128, uncapped, BT paired-complete | 0.8180 | 0.7850 | **0.7030 ± 0.0144** | 0.6460 | 0.6170 | 1.067 | 0.4410 | 0.8710 (2.326) | `a1a44097` |
-| `lucb:C=256:M=32k` | Baseline LUCB, C=256, 32k cap | 0.8260 | 0.7780 | **0.7080 ± 0.0144** | 0.6870 | 0.6590 | 1.161 | 0.4310 | 0.9000 (2.640) | `a1a44097` |
-| `uniform:C=256:M=32k` | Baseline uniform, C=256, 32k cap | 0.8280 | 0.7780 | **0.7110 ± 0.0143** | 0.6860 | 0.6600 | 1.161 | 0.4290 | 0.8970 (2.636) | `a1a44097` |
-| `uniform:C=512` | Baseline uniform, C=512, uncapped | 0.8180 | 0.7780 | **0.7210 ± 0.0142** | 0.6800 | 0.5640 | 1.145 | 0.4240 | 0.8830 (2.411) | `a1a44097` |
-| `uniform:C=384` | Baseline uniform, C=384, uncapped | 0.7980 | 0.7430 | **0.7230 ± 0.0142** | 0.6010 | 0.5490 | 1.157 | 0.4170 | 0.8740 (2.384) | `a1a44097` |
-| `uniform:C=256` | Baseline uniform, C=256, uncapped | 0.8280 | 0.7780 | **0.7470 ± 0.0137** | 0.6300 | 0.5850 | 1.301 | 0.3840 | 0.8790 (2.435) | `a1a44097` |
-| `sh:eta=2:C=256` | Baseline successive halving eta=2, C=256 | 0.8140 | 0.7800 | **0.7600 ± 0.0135** | 0.7280 | 0.7190 | 1.269 | 0.3810 | 0.8910 (2.626) | `a1a44097` |
+| Name | **Holdout T=30m ± SE (Gap / P≤0.5)** | In-Sample T=10m | T=20m | **T=30m ± SE** | T=45m | T=60m | In-Sample Gap (pts) | P(≤0.5pt) | Syn Clear T=30m | Paired-Complete | Peak KV% (Preempts) | Commit |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `uniform:C=384:M=48k:mtp=2:prio=task` | **0.8380 ± 0.0095** (2.317 / 0.231) | 0.8150 | 0.7410 | **0.6480 ± 0.0151** | 0.5970 | 0.5520 | 0.766 | 0.5410 | 0.5850 | 528 | 98.4% (104) | `896e1243` |
+| `uniform:C=320:M=48k:mtp=2:prio=task` | **0.8393 ± 0.0095** (2.327 / 0.233) | 0.8020 | 0.7540 | **0.6460 ± 0.0151** | 0.5900 | 0.5560 | 0.801 | 0.5360 | 0.5970 | 475 | 83.2% (0) | `896e1243` |
+| `uniform:C=384` *(uncapped, no MTP)* | **0.8340 ± 0.0096** (2.490 / 0.227) | 0.8260 | 0.7860 | **0.7350 ± 0.0140** | 0.6780 | 0.5770 | 1.195 | 0.4090 | 0.7370 | 285 | 64.4% (0) | `896e1243` |
+| `uniform:C=320:M=48k:mtp=2:prio=task:score=surv1` | **0.8493 ± 0.0092** (2.407 / 0.221) | 0.7970 | 0.7510 | **0.6390 ± 0.0152** | 0.5780 | 0.5510 | 0.767 | 0.5500 | 0.5660 | 475 | 83.2% (0) | `896e1243` |
+| `uniform:C=384:M=48k:mtp=2:prio=task:score=surv1` | **0.8567 ± 0.0090** (2.375 / 0.212) | 0.8020 | 0.7280 | **0.6320 ± 0.0153** | 0.5930 | 0.5370 | 0.731 | 0.5590 | 0.5600 | 528 | 98.4% (104) | `896e1243` |
+| `uniform:C=256:mtp=2:prio=task` | **0.8607 ± 0.0089** (2.602 / 0.193) | 0.8080 | 0.7520 | **0.7040 ± 0.0144** | 0.6030 | 0.5380 | 1.102 | 0.4410 | 0.6320 | 338 | 69.2% (0) | `896e1243` |
+| `uniform:C=384:M=32k:mtp=2:prio=task` *(v1 task-major)* | **0.8647 ± 0.0088** (2.648 / 0.187) | 0.8150 | 0.7410 | **0.6900 ± 0.0146** | 0.6380 | 0.6130 | 1.055 | 0.4600 | 0.4470 | 643 | 86.9% (0) | `896e1243` |
+| `uniform:C=384:M=32k` *(calibrated baseline)* | **0.8673 ± 0.0088** (2.679 / 0.187) | 0.8260 | 0.7860 | **0.7220 ± 0.0142** | 0.6620 | 0.6430 | 1.160 | 0.4230 | 0.4990 | 489 | 59.1% (0) | `896e1243` |

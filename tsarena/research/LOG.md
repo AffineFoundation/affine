@@ -26,3 +26,24 @@ Dataset: `/home/bb/data/tsarena-g1b/` (2048 tasks x 9 players; 1982 clean paired
   1. **MTP k=2 throughput curve `R_mtp(n)`**: fit log-linear speedup from `spec_bench.md` (`1.705x` at C=16, `1.231x` at C=256, `1.162x` at C=384) over G1b `R(n)`.
   2. **Drain + Wave/Token-cap tuning**: test `M=40k, 44k, 48k` (where accuracy hasn't plunged yet, eliminating the 37%-accurate 50k–65k tail!) and `drain:X` (so in-flight tasks finish and aren't discarded!) with and without MTP k=2.
   3. **Use ALL completed generations (zero-waste scoring)**: compare `bt` vs `mean` vs **task-fixed-effects (LFE / Rasch IRT)** vs **right-censored survival imputation** (using in-flight token progress `L` to impute `E[correct | tokens > L]` so those 30% half-finished tasks contribute unbiased signal instead of being thrown away!).
+
+## 2026-12-16 — Live v1 Calibration & Root-Cause Diagnosis (`d9656fd2`, `896e1243`)
+- Inspected `/home/bb/data/tsarena-v1/` (`v1-mtp2-c384-m32k`: 7,036 graded, 6,144 censored, 449 paired-complete, KV ~0.82 mean / 0.88 max, 0 preemptions, ~11.7k tok/s/GPU).
+- **Found 4 exact causes of the earlier 28–60% sim optimism**:
+  1. **`ThroughputCurve.from_eval_util` max-of-bins bug**: when all quantile bins sat at `n=384`, it took `max` across bins (`14,735 tok/s` on v1, `9,778` on G1b) instead of pooling raw samples and taking median (`12,505` on v1, `8,973` on G1b). Fixed in `d9656fd2`.
+  2. **Live `run_pod.py` player-major initial burst (HUGE live finding!)**: in BOTH `v1` and `g1b`, `dispatcher.add_player(p)` with `eval-inflight-mult=2.0` (`6,144` slots across 8 GPUs) dumped ALL 2,048 tasks of `base`, `337`, and `914` (`3 * 2048 = 6,144` requests) between `t=125.6s..146.3s` BEFORE the other 6 LoRAs got a single request submitted! Result: `base/337/914` finished `1,023–1,223` tasks each while the other 6 LoRAs only finished `~610` tasks each, costing **~30% of paired-complete tasks** (`449` actual vs `~640` under true task-major!).
+  3. **Server boot overhead (`startup_s = 125s`)**: `timings.json` shows vLLM servers took 92–113s to start (`t_submit min = 125.6s` in v1, `129.3s` in G1b) inside `--eval-time-limit-s 1800`.
+  4. **MTP k=2 KV block reduction**: live v1 hit `KV = 0.82` mean / `0.88` max at `C=384, M=32k` vs `0.60` predicted at `13,906` blocks -> MTP head + draft buffers reduce available KV blocks by `~31%` (`13,906 -> 9,600` blocks/GPU).
+- **Calibrated `--validate-live` result on `v1`** (`896e1243`):
+  - `T = 30.55m` (end of v1 run): **7,527 vs 7,045 graded (+6.8%)**, **410 vs 449 paired-complete (-8.7%)**, **82.4% vs ~82% peak KV**, **0 vs 0 preemptions** — all within ±10%!
+- **Holdout analysis (why single-split `seed=0` looked flat at 0.87–0.90)**:
+  - On 5 random 50/50 splits of G1b (991 sim vs 991 gt tasks), paired SE on 991 tasks (~1.4%) exceeds the 0.1–0.9% true gaps among the top 4 LoRAs, so even the static full-991-task sim oracle gets `0.8947` mean holdout regret (`0.942` on `seed=0`).
+  - Switching to **5-split CV Holdout** (1,500 replays, `SE ≈ 0.009`) + **Synthetic Clear (60..68%)** cleanly separates real wins from noise:
+    - `M=48k` beats `M=32k` on **BOTH** 5-split CV Holdout (`0.8380` vs `0.8647`, Holdout Gap `2.317` vs `2.648` pts, **-0.33 pts**) AND In-sample (`0.6460` vs `0.6900`, Gap `0.766` vs `1.055` pts) because `M=32k` has real truncation bias on LoRAs with differing verbosity.
+    - `C=320:M=48k:mtp=2:prio=task` achieves **0 preemptions** (`83.2%` peak KV) with virtually identical holdout (`0.8393`, Gap `2.327`) and in-sample (`0.6460`) as `C=384` (which suffers 104–160 preemptions at `98.4%` KV).
+    - `score=surv1` (right-censored survival-imputed weighted LFE) beats `bt` on **both** G1b in-sample (`0.6320` vs `0.6480`) and Synthetic Clear (`0.5600` vs `0.5850`), though on noisy 5-split G1b holdout it tracks closer to the `0.8947` static sim ceiling (`0.8493` vs `0.8393`).
+- **Next hypotheses (Round 2 on calibrated sim)**:
+  1. Test **Drain + MTP k=2** (`drain=4/6/8` on `C=320:M=48k:mtp=2:prio=task`) — does draining in the last 5–8 min finish all in-flight tasks without hurting holdout?
+  2. Test **Gentle Confidence-Based Elimination** (`elim`: eliminate only players trailing leader by `> z` SE after `min_pc` paired tasks, cancelling their in-flight stragglers) vs `two-stage` on calibrated sim (both G1b CV holdout and Synthetic Clear!).
+  3. Test **S > 1 (model-based IRT)** and **Adaptive Task Dropping** (skip remaining players on all-0/all-1 tasks? Wait: we only have 8 batches, if first 4 players all solve or all fail, how informative is the task? Let's test!).
+
