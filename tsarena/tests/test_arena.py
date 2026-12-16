@@ -1878,3 +1878,23 @@ class SingleLayoutSchedule(unittest.IsolatedAsyncioTestCase):
         # Stopped well before full 3 * 64 = 192 requests
         self.assertLess(stats["completed"], 3 * 64)
         self.assertEqual(source.winner(), "strong")
+
+    def test_compare_update_metrics(self):
+        from tsarena.pod.run_pod import compare_update_metrics
+
+        w0 = {"a": [1.0, 2.0], "b": [0.0, 0.0]}
+        w_ref = {"a": [1.0 + 3e-4, 2.0 + 4e-4], "b": [0.0, 0.0]}
+        # Update norm on "a" is 5e-4; perturb "a" by (3e-5, 4e-5) -> 5e-5 error -> 0.10 rel error
+        w_dp = {"a": [1.0 + 3.3e-4, 2.0 + 4.4e-4], "b": [0.0, 0.0]}
+        g_ref = {"a": [0.3, 0.4], "b": [0.0, 0.0]}
+        g_dp = {"a": [0.303, 0.404], "b": [0.0, 0.0]}
+
+        m = compare_update_metrics(w0, w_ref, w_dp, g_ref_src=g_ref, g_test_src=g_dp)
+        self.assertAlmostEqual(m["overall_rel_update_err"], 0.10, places=5)
+        self.assertAlmostEqual(m["overall_rel_grad_err"], 0.01, places=5)
+        self.assertAlmostEqual(m["max_abs_delta"], 4e-5, places=8)
+        self.assertEqual(m["top_tensors"][0]["tensor"], "a")
+
+        same = compare_update_metrics(w0, w_ref, w_ref, g_ref_src=g_ref, g_test_src=g_ref)
+        self.assertEqual(same["overall_rel_update_err"], 0.0)
+        self.assertEqual(same["overall_rel_grad_err"], 0.0)

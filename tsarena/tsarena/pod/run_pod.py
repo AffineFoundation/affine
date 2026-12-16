@@ -1806,46 +1806,140 @@ async def _run_verify_persistent_locked(a, gpu_ids, contract):
     return result
 
 
-def _compare_safetensors_max_delta(path_a, path_b):
-    """Compare two LoRA adapter_model.safetensors files and return max/mean |delta|."""
+def _load_tensor_dict(src):
+    """Load safetensors file into {name: flat float list or numpy array} (or pass through dict)."""
+    if isinstance(src, dict):
+        return src
     try:
         from safetensors.torch import load_file
 
-        ta = load_file(str(path_a))
-        tb = load_file(str(path_b))
-        keys = sorted(ta.keys())
-        if keys != sorted(tb.keys()):
-            raise ValueError("adapter tensor keys differ between 1-GPU and DP2")
-        max_delta = 0.0
-        sum_delta = 0.0
-        n_elem = 0
-        for k in keys:
-            diff = (ta[k].float() - tb[k].float()).abs()
-            max_delta = max(max_delta, float(diff.max().item()))
-            sum_delta += float(diff.sum().item())
-            n_elem += int(diff.numel())
-        return max_delta, (sum_delta / n_elem if n_elem else 0.0), len(keys)
+        return {k: v.float().cpu().numpy() for k, v in load_file(str(src)).items()}
     except ImportError:
         from safetensors.numpy import load_file
 
-        ta = load_file(str(path_a))
-        tb = load_file(str(path_b))
-        keys = sorted(ta.keys())
-        if keys != sorted(tb.keys()):
-            raise ValueError("adapter tensor keys differ between 1-GPU and DP2")
-        max_delta = 0.0
-        sum_delta = 0.0
-        n_elem = 0
-        for k in keys:
-            diff = abs(ta[k].astype("float32") - tb[k].astype("float32"))
-            max_delta = max(max_delta, float(diff.max()))
-            sum_delta += float(diff.sum())
-            n_elem += int(diff.size)
-        return max_delta, (sum_delta / n_elem if n_elem else 0.0), len(keys)
+        return {k: v.astype("float64") for k, v in load_file(str(src)).items()}
+
+
+def _l2_and_abs(a, b):
+    """Return (sum_sq_diff, sum_abs_diff, max_abs_diff, n_elem) for two array-likes."""
+    if hasattr(a, "ravel"):
+        diff = (a.astype("float64") - b.astype("float64")).ravel()
+        abs_d = abs(diff)
+        return (
+            float((diff * diff).sum()),
+            float(abs_d.sum()),
+            float(abs_d.max()) if diff.size else 0.0,
+            int(diff.size),
+        )
+    s_sq = 0.0
+    s_abs = 0.0
+    mx = 0.0
+    n = 0
+    for x, y in zip(a, b):
+        d = float(x) - float(y)
+        ad = abs(d)
+        s_sq += d * d
+        s_abs += ad
+        if ad > mx:
+            mx = ad
+        n += 1
+    return s_sq, s_abs, mx, n
+
+
+def _l2_sq(a):
+    if hasattr(a, "ravel"):
+        arr = a.astype("float64").ravel()
+        return float((arr * arr).sum())
+    return sum(float(x) * float(x) for x in a)
+
+
+def compare_update_metrics(w0_src, w_ref_src, w_test_src, *, g_ref_src=None, g_test_src=None):
+    """Compute per-tensor and overall relative update error ||(W_test - W0) - (W_ref - W0)|| / ||W_ref - W0||
+    plus optional pre-step summed gradient relative error ||g_test - g_ref|| / ||g_ref||.
+    """
+    w0 = _load_tensor_dict(w0_src)
+    w_ref = _load_tensor_dict(w_ref_src)
+    w_test = _load_tensor_dict(w_test_src)
+    keys = sorted(w_ref.keys())
+    if keys != sorted(w_test.keys()):
+        raise ValueError("adapter tensor keys differ")
+
+    tot_err_sq = 0.0
+    tot_ref_sq = 0.0
+    tot_abs = 0.0
+    tot_elem = 0
+    max_abs = 0.0
+    per_tensor = []
+
+    for k in keys:
+        if hasattr(w_ref[k], "ravel"):
+            d_ref = w_ref[k].astype("float64") - w0[k].astype("float64")
+            d_test = w_test[k].astype("float64") - w0[k].astype("float64")
+        else:
+            d_ref = [float(a) - float(b) for a, b in zip(w_ref[k], w0[k])]
+            d_test = [float(a) - float(b) for a, b in zip(w_test[k], w0[k])]
+        err_sq, err_abs, err_max, n_el = _l2_and_abs(d_test, d_ref)
+        ref_sq = _l2_sq(d_ref)
+        rel_k = math.sqrt(err_sq / ref_sq) if ref_sq > 0 else (0.0 if err_sq == 0 else float("inf"))
+        tot_err_sq += err_sq
+        tot_ref_sq += ref_sq
+        tot_abs += err_abs
+        tot_elem += n_el
+        if err_max > max_abs:
+            max_abs = err_max
+        per_tensor.append(
+            {
+                "tensor": k,
+                "rel_update_err": rel_k,
+                "max_abs_delta": err_max,
+                "ref_update_norm": math.sqrt(ref_sq),
+            }
+        )
+
+    rel_vals = sorted(t["rel_update_err"] for t in per_tensor if math.isfinite(t["rel_update_err"]))
+    overall_rel = math.sqrt(tot_err_sq / tot_ref_sq) if tot_ref_sq > 0 else 0.0
+    median_rel = rel_vals[len(rel_vals) // 2] if rel_vals else 0.0
+    top5 = sorted(per_tensor, key=lambda t: (-t["rel_update_err"], t["tensor"]))[:5]
+
+    out = {
+        "tensors_compared": len(keys),
+        "overall_rel_update_err": overall_rel,
+        "median_tensor_rel_update_err": median_rel,
+        "max_tensor_rel_update_err": rel_vals[-1] if rel_vals else 0.0,
+        "ref_update_norm": math.sqrt(tot_ref_sq),
+        "max_abs_delta": max_abs,
+        "mean_abs_delta": (tot_abs / tot_elem) if tot_elem else 0.0,
+        "top_tensors": top5,
+    }
+
+    if g_ref_src is not None and g_test_src is not None:
+        g_ref = _load_tensor_dict(g_ref_src)
+        g_test = _load_tensor_dict(g_test_src)
+        g_keys = sorted(g_ref.keys())
+        g_err_sq = 0.0
+        g_ref_sq = 0.0
+        g_max_abs = 0.0
+        g_rel_list = []
+        for k in g_keys:
+            e_sq, _, e_mx, _ = _l2_and_abs(g_test[k], g_ref[k])
+            r_sq = _l2_sq(g_ref[k])
+            g_err_sq += e_sq
+            g_ref_sq += r_sq
+            if e_mx > g_max_abs:
+                g_max_abs = e_mx
+            if r_sq > 0:
+                g_rel_list.append(math.sqrt(e_sq / r_sq))
+        out["overall_rel_grad_err"] = math.sqrt(g_err_sq / g_ref_sq) if g_ref_sq > 0 else 0.0
+        out["max_tensor_rel_grad_err"] = max(g_rel_list) if g_rel_list else 0.0
+        out["max_abs_grad_delta"] = g_max_abs
+    return out
 
 
 async def run_dp_check(a):
-    """GPU check mode: train one small real batch single-GPU vs DP2 and report max |delta| of LoRA weights."""
+    """GPU check mode: run single-GPU twice (nondeterminism floor + warm cache) vs warm DP2,
+    comparing relative update error ||(W_dp - W0) - (W_single - W0)|| / ||W_single - W0||
+    and pre-step summed step-0 gradients.
+    """
     from tsarena.hparams import contract
     from tsarena.pod.gpu_lock import DEFAULT_GPU_WAIT_S, GpuLockPool
 
@@ -1866,58 +1960,76 @@ async def run_dp_check(a):
             rows_limit=a.rows_limit,
         )
         cache_root = getattr(a, "vllm_cache_dir", DEFAULT_VLLM_CACHE_DIR)
-        d1 = a.out / "dp-check-1gpu"
-        d2 = a.out / "dp-check-dp2"
-        for d in (d1, d2):
+        d_s1 = a.out / "dp-check-single-1"
+        d_s2 = a.out / "dp-check-single-2"
+        d_dp = a.out / "dp-check-dp2"
+        for d in (d_s1, d_s2, d_dp):
             (d / "lora").mkdir(parents=True, exist_ok=True)
             (d / "job.json").write_text(json.dumps(job))
 
-        env1 = build_train_env(gpu_ids[:1], a.out, cache_root)
-        env2 = build_train_env(gpu_ids[:2], a.out, cache_root)
-        if a.train_frac is not None:
-            env1["TSARENA_TRAIN_FRAC"] = str(a.train_frac)
-            env2["TSARENA_TRAIN_FRAC"] = str(a.train_frac)
+        def _make_env(glist, diag_dir):
+            env = build_train_env(glist, a.out, cache_root)
+            if a.train_frac is not None:
+                env["TSARENA_TRAIN_FRAC"] = str(a.train_frac)
+            env["TSARENA_DUMP_DIAG_DIR"] = str(diag_dir)
+            return env
+
+        async def _run_one(label, glist, d):
+            t0 = time.monotonic()
+            proc = await spawn([sys.executable, str(TRAIN_WRAP), str(d)], _make_env(glist, d), d / "log")
+            try:
+                rc = await asyncio.wait_for(proc.wait(), a.train_cap_s)
+            finally:
+                await stop(proc)
+            if rc != 0:
+                raise RuntimeError(f"dp-check {label} failed (rc={rc})")
+            return round(time.monotonic() - t0, 3)
 
         log(f"dp-check start seat={a.batch.name} gpus={gpu_ids[:2]} rows_limit={a.rows_limit}")
-        t0 = time.monotonic()
-        p1 = await spawn([sys.executable, str(TRAIN_WRAP), str(d1)], env1, d1 / "log")
-        try:
-            rc1 = await asyncio.wait_for(p1.wait(), a.train_cap_s)
-        finally:
-            await stop(p1)
-        if rc1 != 0:
-            raise RuntimeError(f"dp-check 1-GPU training failed (rc={rc1})")
-        s1 = round(time.monotonic() - t0, 3)
+        # Run 1: single-GPU (warms Triton/Inductor cache on train-gpu{gpu_ids[0]})
+        s1_s = await _run_one("single-1", gpu_ids[:1], d_s1)
+        # Run 2: single-GPU warm repeat (nondeterminism floor + warm single timing)
+        s2_s = await _run_one("single-2", gpu_ids[:1], d_s2)
+        # Run 3: DP2 on the same warm cache
+        dp2_s = await _run_one("dp2", gpu_ids[:2], d_dp)
 
-        t1 = time.monotonic()
-        p2 = await spawn([sys.executable, str(TRAIN_WRAP), str(d2)], env2, d2 / "log")
-        try:
-            rc2 = await asyncio.wait_for(p2.wait(), a.train_cap_s)
-        finally:
-            await stop(p2)
-        if rc2 != 0:
-            raise RuntimeError(f"dp-check DP2 training failed (rc={rc2})")
-        s2 = round(time.monotonic() - t1, 3)
-
-        max_delta, mean_delta, n_tensors = _compare_safetensors_max_delta(
-            d1 / "lora" / "adapter_model.safetensors",
-            d2 / "lora" / "adapter_model.safetensors",
+        s_vs_s = compare_update_metrics(
+            d_s1 / "w0.safetensors",
+            d_s1 / "lora" / "adapter_model.safetensors",
+            d_s2 / "lora" / "adapter_model.safetensors",
+            g_ref_src=(d_s1 / "grad_step0.safetensors") if (d_s1 / "grad_step0.safetensors").exists() else None,
+            g_test_src=(d_s2 / "grad_step0.safetensors") if (d_s2 / "grad_step0.safetensors").exists() else None,
         )
+        dp_vs_s = compare_update_metrics(
+            d_s2 / "w0.safetensors",
+            d_s2 / "lora" / "adapter_model.safetensors",
+            d_dp / "lora" / "adapter_model.safetensors",
+            g_ref_src=(d_s2 / "grad_step0.safetensors") if (d_s2 / "grad_step0.safetensors").exists() else None,
+            g_test_src=(d_dp / "grad_step0.safetensors") if (d_dp / "grad_step0.safetensors").exists() else None,
+        )
+        floor = s_vs_s["overall_rel_update_err"]
+        dp_err = dp_vs_s["overall_rel_update_err"]
+        ratio = (dp_err / floor) if floor > 0 else (0.0 if dp_err == 0 else float("inf"))
+
         result = {
             "seat": a.batch.name,
             "gpus": gpu_ids[:2],
             "pack": getattr(recipe, "pack", 0),
             "rows_limit": a.rows_limit,
-            "single_gpu_s": s1,
-            "dp2_s": s2,
-            "tensors_compared": n_tensors,
-            "max_abs_delta": max_delta,
-            "mean_abs_delta": mean_delta,
+            "single_1_cold_s": s1_s,
+            "single_2_warm_s": s2_s,
+            "dp2_warm_s": dp2_s,
+            "warm_speedup": round(s2_s / dp2_s, 3) if dp2_s > 0 else 0.0,
+            "single_vs_single": s_vs_s,
+            "dp2_vs_single": dp_vs_s,
+            "ratio_dp_over_floor": round(ratio, 3) if math.isfinite(ratio) else None,
         }
         (a.out / "dp_check.json").write_text(json.dumps(result, indent=2))
         log(
-            f"dp-check done seat={a.batch.name} single_s={s1} dp2_s={s2} "
-            f"max_abs_delta={max_delta:.3e} mean_abs_delta={mean_delta:.3e}"
+            f"dp-check done seat={a.batch.name} single_warm={s2_s}s dp2_warm={dp2_s}s "
+            f"speedup={result['warm_speedup']}x "
+            f"rel_upd(s2s={floor:.3e}, dp2={dp_err:.3e}, ratio={result['ratio_dp_over_floor']}) "
+            f"rel_grad(s2s={s_vs_s.get('overall_rel_grad_err', 0):.3e}, dp2={dp_vs_s.get('overall_rel_grad_err', 0):.3e})"
         )
         return result
     finally:

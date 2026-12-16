@@ -731,6 +731,57 @@ def apply_memory_fraction(train_job_mod: Any) -> float | None:
     return frac
 
 
+def install_diag_dump_hooks(train_job_mod: Any, diag_dir: Path) -> None:
+    """When TSARENA_DUMP_DIAG_DIR is set (--dp-check), dump W0 and step-0 summed grads."""
+    import torch
+    from safetensors.torch import save_file
+
+    diag_dir.mkdir(parents=True, exist_ok=True)
+    state: dict[str, Any] = {"first_replica": None, "dumped_w0": False, "dumped_grad": False}
+
+    replica_cls = getattr(train_job_mod, "Replica", None)
+    if replica_cls is not None:
+        orig_init = replica_cls.__init__
+
+        @functools.wraps(orig_init)
+        def wrapped_init(self, *args, **kwargs):
+            res = orig_init(self, *args, **kwargs)
+            if not state["dumped_w0"]:
+                state["first_replica"] = self
+                state["dumped_w0"] = True
+                tensors = {}
+                for path, layer in self.layers.items():
+                    for name, weight in (("lora_A", layer.lora_A), ("lora_B", layer.lora_B)):
+                        tensors[f"base_model.model.{path}.{name}.weight"] = (
+                            weight.detach().to("cpu", torch.float32).contiguous()
+                        )
+                save_file(tensors, str(diag_dir / "w0.safetensors"))
+            return res
+
+        replica_cls.__init__ = wrapped_init
+
+    orig_clip = torch.nn.utils.clip_grad_norm_
+
+    @functools.wraps(orig_clip)
+    def wrapped_clip(parameters, *args, **kwargs):
+        if not state["dumped_grad"] and state["first_replica"] is not None:
+            state["dumped_grad"] = True
+            rep = state["first_replica"]
+            grads = {}
+            for path, layer in rep.layers.items():
+                for name, weight in (("lora_A", layer.lora_A), ("lora_B", layer.lora_B)):
+                    g = weight.grad
+                    grads[f"base_model.model.{path}.{name}.weight"] = (
+                        torch.zeros_like(weight, device="cpu", dtype=torch.float32)
+                        if g is None
+                        else g.detach().to("cpu", torch.float32).contiguous()
+                    )
+            save_file(grads, str(diag_dir / "grad_step0.safetensors"))
+        return orig_clip(parameters, *args, **kwargs)
+
+    torch.nn.utils.clip_grad_norm_ = wrapped_clip
+
+
 def main(job_dir: Path) -> None:
     fast_cfg = _prepare_fast_env()
 
@@ -746,6 +797,9 @@ def main(job_dir: Path) -> None:
         staged = None
 
     apply_memory_fraction(train_job)
+    diag_dir_raw = os.environ.get("TSARENA_DUMP_DIAG_DIR")
+    if diag_dir_raw:
+        install_diag_dump_hooks(train_job, Path(diag_dir_raw))
     fast_rt = None
     if fast_cfg.is_enabled():
         from tsarena.pod.fast import apply_fast_patches
