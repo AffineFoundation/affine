@@ -47,3 +47,17 @@ Dataset: `/home/bb/data/tsarena-g1b/` (2048 tasks x 9 players; 1982 clean paired
   2. Test **Gentle Confidence-Based Elimination** (`elim`: eliminate only players trailing leader by `> z` SE after `min_pc` paired tasks, cancelling their in-flight stragglers) vs `two-stage` on calibrated sim (both G1b CV holdout and Synthetic Clear!).
   3. Test **S > 1 (model-based IRT)** and **Adaptive Task Dropping** (skip remaining players on all-0/all-1 tasks? Wait: we only have 8 batches, if first 4 players all solve or all fail, how informative is the task? Let's test!).
 
+## 2026-12-16 — Rounds 2–4 (Calibrated) & Plateau Reached (`99a4023e`)
+- **Round 2 (Plateau Check 1)**: Implemented `ElimPolicy` (`elim:z=1.5/1.8/2.0`, McNemar z-elimination on paired-complete tasks with in-flight cancellation), `nobase=1` contract ablation, and `M=44k/56k`, `C=288/352` sweep on `C=320:M=48k:mtp=2:prio=task`.
+  - `elim:z=2.0` boosted paired-complete on survivors (`475 -> 634`) and dropped peak KV (`83.2% -> 74.2%`), improving G1b in-sample (`0.646 -> 0.630`, `elim:z=1.8:surv1` `0.625`), but did **not** beat `uniform:C=320:M=48k:mtp=2:prio=task` on 5-split CV Holdout (`0.8413` vs `0.8393`) or Synthetic Clear (`0.6060` vs `0.5970`).
+  - `nobase=1` gave only `+12%` paired-complete (`475 -> 534`) and `< 0.5 SE` change on both holdout (`0.8420` vs `0.8393`) and in-sample (`0.6490` vs `0.6460`), confirming keeping `base` in the arena contract is nearly free.
+  - `M=44k/48k/56k` and `C=288/320/352` confirmed a broad, clean optimum at `M=48k, C=320` (`0` preemptions, `83.2%` KV; `M=56k` degraded sharply to `0.704` in-sample / `0.855` holdout).
+- **Round 3 (Plateau Check 2)**: Tested `drain=5/8`, model-based 1PL IRT `S=1/2/4`, and synthetic scaling `N=16, 32`.
+  - `drain=8` gained only +13 paired-complete (`475 -> 488`), `-0.006` in-sample (`<0.4 SE`), `+0.005` holdout (`0.8440` vs `0.8393`).
+  - **Model-based IRT `S=1/2/4`**: `S=1` strictly dominated `S=2` and `S=4` in both tight (`0.720` vs `0.722/0.748`) and clearer (`0.628` vs `0.648/0.706`) regimes because repeating tasks increases `Var_task / K` at fixed budget.
+  - **Synthetic `N=16, 32`**: `score=surv1` beat `bt` by `-0.036` (`N=16`) and `-0.034` (`N=32`, Acc Gap `-0.416` pts) because strict paired-complete collapses as `N` grows (`93` tasks at `N=32`).
+- **Round 4 (Plateau Check 3)**: Tested `mean`, Bayes-optimal Dirichlet `pbest`, Fisher `info_w`, and difficulty `hard_w` on paired-complete tasks.
+  - All within `< 0.5 SE` of `bt` (`0.8393`) on 5-split CV Holdout (`mean` `0.8407`, `pbest` `0.8413`, `info_w` `0.8480`, `hard_w` `0.8527`).
+- **Plateau Rule Triggered**: 3 consecutive rounds of new levers each improved T=30 regret by `< 1 SE` (`< 0.01`). Final summary written to `tsarena/research/LEADERBOARD.md`.
+
+

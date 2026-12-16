@@ -25,5 +25,8 @@ Experiments that would most validate or unlock the next regret reduction on 8xB3
 2. Peak KV stays `~80–85%` with `0` preemptions at `C=320, M=48k, mtp:2`.
 3. Refit `R_mtp(320)` directly from `eval_util`.
 
-## 2. [PENDING ROUND 3 MODEL CHECK] Multi-Sample `S=2` Measurement
-Will be updated with exact args if model-based IRT analysis in Round 3 shows `S=2` beats `S=1` at fixed `T=30m` (currently G1b only has `S=1`, so within-task vs across-task variance is model-estimated).
+## 2. [CLOSED BY MODEL CHECK] Multi-Sample `S=2` — NOT Recommended
+Under a 1PL IRT generative model calibrated to G1b (`sigma_b=1.45`), `S=1` strictly dominated `S=2` and `S=4` at fixed `T=30m` in both tight (`0.720` vs `0.722/0.748`) and clearer (`0.628` vs `0.648/0.706`) regimes because repeating tasks shrinks unique task count `K` and raises `Var_task / K`. **Do not spend B300 time on `S > 1`; keep `--samples-per-task 1`.**
+
+## 3. [SECOND PRIORITY] Independent Epoch / Wider-Gap LoRA Set (for Clean Holdout)
+**Why**: G1b has a 4-way tie within 0.9% (`65.1–66.0%`), which is smaller than the ~1.4% paired SE of a 991-task 50/50 holdout split (causing even the full-991-task sim oracle to get `0.895` holdout regret). A second full 2048-task eval run on a different epoch's LoRAs (or with `N=16` LoRAs to validate `score=surv1` live) will give a high-SNR out-of-sample benchmark.
