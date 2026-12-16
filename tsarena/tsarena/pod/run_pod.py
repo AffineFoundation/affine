@@ -2465,8 +2465,9 @@ async def _run_bench_train_locked(a, gpu_ids, contract, parse_progress_summary):
     return bench
 
 
-def resolve_train_many_seats(batches_dir, seats_spec, out_dir):
-    """Resolve seat directories to train and skip any already completed (status==ok) in out_dir/train."""
+def resolve_train_many_seats(batches_dir, seats_spec, out_dir, *, skip_seats=None):
+    """Resolve seat directories to train, skipping non-dirs, --skip-seats, and completed (status==ok) seats."""
+    skip_set = {s.strip() for s in str(skip_seats or "").split(",") if s.strip()}
     candidates = []
     seen = set()
     if seats_spec:
@@ -2479,14 +2480,17 @@ def resolve_train_many_seats(batches_dir, seats_spec, out_dir):
                 p = Path(batches_dir) / s
             if not p.is_dir():
                 raise ValueError(f"seat directory not found: {s}")
-            if p.name not in seen:
+            if p.name not in seen and p.name not in skip_set:
                 seen.add(p.name)
                 candidates.append(p)
     elif batches_dir is not None:
         for p in sorted(Path(batches_dir).iterdir()):
-            if p.is_dir() and p.name not in seen:
-                seen.add(p.name)
-                candidates.append(p)
+            if not p.is_dir():
+                continue
+            if p.name in seen or p.name in skip_set:
+                continue
+            seen.add(p.name)
+            candidates.append(p)
     else:
         raise ValueError("supply --batches or --seats")
 
@@ -2515,6 +2519,7 @@ def _build_train_many_parser():
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--batches", type=Path)
     parser.add_argument("--seats", help="Comma-separated seat directories (or seat names under --batches).")
+    parser.add_argument("--skip-seats", help="Comma-separated seat names to skip.")
     parser.add_argument("--gpus", default="0,1,2,3,4,5,6,7")
     parser.add_argument("--code", type=Path, default=Path("/root/ts/code"))
     parser.add_argument("--seed", type=int, default=0)
@@ -2549,7 +2554,9 @@ async def run_train_many(a):
     fast_cfg = FastConfig.from_args(a)
     cap_s = float(a.train_cap_s) if a.train_cap_s is not None else float(a.train_cap_min) * 60.0
 
-    todo, already_done = resolve_train_many_seats(a.batches, a.seats, a.out)
+    todo, already_done = resolve_train_many_seats(
+        a.batches, a.seats, a.out, skip_seats=getattr(a, "skip_seats", None)
+    )
     log(
         f"train-many start total={len(todo) + len(already_done)} todo={len(todo)} "
         f"reused={len(already_done)} gpus={gpu_ids} schedule={a.train_schedule} "

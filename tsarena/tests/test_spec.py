@@ -9,7 +9,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import torch
+try:
+    import torch
+except ImportError as exc:
+    raise unittest.SkipTest("torch not installed") from exc
 
 ROOT = Path(__file__).resolve().parents[2]
 for p in (ROOT / "v2", ROOT / "tsarena"):

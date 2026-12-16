@@ -2105,8 +2105,11 @@ class SingleLayoutSchedule(unittest.IsolatedAsyncioTestCase):
             d = Path(tmp)
             batches = d / "batches"
             out = d / "out"
-            for name in ("s1", "s2", "s3"):
+            for name in ("s1", "s2", "s3", "s4"):
                 (batches / name).mkdir(parents=True)
+            # Plain files inside --batches must be skipped cleanly
+            (batches / "README.txt").write_text("notes")
+            (batches / "manifest.json").write_text("{}")
             # Mark s1 as already completed (status == ok); s2 failed (should re-run)
             (out / "train" / "s1" / "lora").mkdir(parents=True)
             (out / "train" / "s1" / "lora" / "adapter_config.json").write_text(json.dumps({"r": 16}))
@@ -2115,7 +2118,7 @@ class SingleLayoutSchedule(unittest.IsolatedAsyncioTestCase):
             (out / "train" / "s2" / "lora" / "adapter_config.json").write_text(json.dumps({"r": 16}))
             (out / "train" / "s2" / "report.json").write_text(json.dumps({"status": "failed"}))
 
-            todo, done = resolve_train_many_seats(batches, None, out)
+            todo, done = resolve_train_many_seats(batches, None, out, skip_seats="s4")
             self.assertEqual([x.name for x in done], ["s1"])
             self.assertEqual([x.name for x in todo], ["s2", "s3"])
 
