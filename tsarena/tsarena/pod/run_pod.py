@@ -6,6 +6,7 @@ import dataclasses
 import json
 import math
 import os
+import shlex
 import signal
 import sys
 import time
@@ -15,6 +16,59 @@ from pathlib import Path
 
 GPUS = range(8)
 TRAIN_WRAP = Path(__file__).resolve().with_name("train_wrap.py")
+DEFAULT_VLLM_CACHE_DIR = Path("/root/ts/cache")
+
+
+def build_server_argv(
+    model_dir,
+    port,
+    params,
+    *,
+    model_name="base",
+    merged=False,
+    max_loras=9,
+    max_num_seqs=None,
+    max_num_batched_tokens=None,
+    mem_frac=None,
+    vllm_extra="",
+):
+    from sn120_v2.gpu.evaluator import server_argv
+
+    eff_params = dataclasses.replace(params, eval_merged=True) if merged else params
+    argv = server_argv(
+        str(model_dir),
+        port,
+        eff_params,
+        max_seqs=max_num_seqs,
+        max_loras=None if merged else max_loras,
+        model_name=model_name,
+        merged=merged,
+    )
+    if not merged and "--max-lora-rank" in argv:
+        argv[argv.index("--max-lora-rank") + 1] = "64"
+    if mem_frac is not None:
+        argv += ["--gpu-memory-utilization", str(mem_frac)]
+    if max_num_batched_tokens is not None:
+        argv += ["--max-num-batched-tokens", str(max_num_batched_tokens)]
+    if vllm_extra:
+        argv += shlex.split(vllm_extra)
+    return argv
+
+
+def build_server_env(gpu, work_dir, cache_root=DEFAULT_VLLM_CACHE_DIR):
+    from sn120_v2.gpu.evaluator import server_env
+
+    env = server_env(gpu, work_dir)
+    gpu_cache = Path(cache_root) / f"gpu{gpu}"
+    for key, sub in (
+        ("VLLM_CACHE_ROOT", "vllm"),
+        ("TORCHINDUCTOR_CACHE_DIR", "inductor"),
+        ("TRITON_CACHE_DIR", "triton"),
+    ):
+        d = gpu_cache / sub
+        d.mkdir(parents=True, exist_ok=True)
+        env[key] = str(d)
+    return env
 
 
 def log(msg):
@@ -169,6 +223,12 @@ class Arena:
 
         self.params = contract(a.contract)
         self.full = a.overlap == "full"
+        self.serve_layout = getattr(a, "serve_layout", "multi")
+        self.single_mode = getattr(a, "single_mode", "merged")
+        self.vllm_extra = getattr(a, "vllm_extra", "") or ""
+        self.max_num_seqs = getattr(a, "max_num_seqs", None)
+        self.max_num_batched_tokens = getattr(a, "max_num_batched_tokens", None)
+        self.vllm_cache_dir = Path(getattr(a, "vllm_cache_dir", DEFAULT_VLLM_CACHE_DIR))
         self.grade_workers = getattr(a, "grade_workers", 16)
         self.heartbeat_s = getattr(a, "heartbeat_s", 30.0)
         self.max_tokens = getattr(a, "max_tokens", None) or self.params.max_output_tokens
@@ -180,6 +240,7 @@ class Arena:
         self.queue = asyncio.Queue()
         self.tokens = Counter()
         self.gpu_tokens = Counter()
+        self.gpu_timings = {}
         self.longest = {}
         self.started_mono = time.monotonic()
         self.servers_ready = 0
@@ -302,43 +363,102 @@ class Arena:
             finally:
                 (d / "job.json").unlink(missing_ok=True)
 
-    async def server(self, gpu):
+    def _gpu_timing(self, gpu, player=None):
+        entry = self.gpu_timings.setdefault(
+            gpu,
+            {"player": player, "merge_s": 0.0, "server_start_s": 0.0, "generate_s": 0.0},
+        )
+        if player is not None and entry.get("player") is None:
+            entry["player"] = player
+        return entry
+
+    async def merge_seat(self, gpu, p):
+        from sn120_v2.gpu.merged import build_candidate_base
+        from tsarena.timing import phase
+
+        lora = self.a.out / "train" / p / "lora"
+        merged_dir = self.a.out / "merged" / p
+        t0 = time.monotonic()
+        log(f"merge start gpu={gpu} seat={p} out={merged_dir}")
+        with phase(self.phases, "merge/" + p):
+            try:
+                rank = read(lora / "adapter_config.json")["r"]
+                await asyncio.to_thread(
+                    build_candidate_base, self.a.master, self.a.base, lora, rank, merged_dir
+                )
+            except Exception as exc:  # noqa: BLE001 - isolate individual seat failures
+                self.failed[p] = "merge " + type(exc).__name__
+                self.grade_expected = max(0, self.grade_expected - len(self.tasks))
+                log(
+                    f"merge failed gpu={gpu} seat={p} elapsed={time.monotonic() - t0:.1f}s "
+                    f"reason={self.failed[p]}"
+                )
+                return None
+        elapsed = time.monotonic() - t0
+        self._gpu_timing(gpu, p)["merge_s"] = round(elapsed, 3)
+        log(f"merge done gpu={gpu} seat={p} elapsed={elapsed:.1f}s")
+        return merged_dir
+
+    async def server(
+        self,
+        gpu,
+        *,
+        model_dir=None,
+        model_name="base",
+        merged=False,
+        max_loras=9,
+        player=None,
+        log_name=None,
+    ):
         import aiohttp
-        from sn120_v2.gpu.evaluator import server_argv, server_env
 
         port = 8100 + gpu
         t0 = time.monotonic()
-        log(f"server start gpu={gpu} port={port}")
-        argv = server_argv(
-            str(self.a.base), port, self.params, max_loras=9, model_name="base", merged=False
+        model_path = self.a.base if model_dir is None else model_dir
+        mode_tag = "merged" if merged else f"lora(max={max_loras})"
+        log(f"server start gpu={gpu} port={port} model={model_name} mode={mode_tag}")
+        argv = build_server_argv(
+            model_path,
+            port,
+            self.params,
+            model_name=model_name,
+            merged=merged,
+            max_loras=max_loras,
+            max_num_seqs=getattr(self, "max_num_seqs", None),
+            max_num_batched_tokens=getattr(self, "max_num_batched_tokens", None),
+            mem_frac=self.a.mem_frac if (self.full and self.serve_layout == "multi") else None,
+            vllm_extra=getattr(self, "vllm_extra", ""),
         )
-        argv[argv.index("--max-lora-rank") + 1] = "64"
-        if self.full:
-            argv += ["--gpu-memory-utilization", str(self.a.mem_frac)]
-        proc = await spawn(argv, server_env(gpu, self.a.out), self.a.out / f"server-{gpu}.log")
+        env = build_server_env(gpu, self.a.out, getattr(self, "vllm_cache_dir", DEFAULT_VLLM_CACHE_DIR))
+        log_file = self.a.out / (log_name or f"server-{gpu}.log")
+        proc = await spawn(argv, env, log_file)
         self.servers.append(proc)
         async with asyncio.timeout(1200):
             while proc.returncode is None:
                 try:
                     async with self.http.get(f"http://127.0.0.1:{port}/health", timeout=3) as r:
                         if r.status == 200:
+                            elapsed = time.monotonic() - t0
                             self.servers_ready += 1
+                            entry = self._gpu_timing(gpu, player)
+                            entry["server_start_s"] = round(entry["server_start_s"] + elapsed, 3)
                             log(
-                                f"server ready gpu={gpu} port={port} "
+                                f"server ready gpu={gpu} port={port} model={model_name} "
                                 f"ready={self.servers_ready}/{len(GPUS)} "
-                                f"elapsed={time.monotonic() - t0:.1f}s"
+                                f"server_start_s={elapsed:.1f}s"
                             )
-                            return
+                            return proc
                 except (aiohttp.ClientError, TimeoutError):
                     pass
                 await asyncio.sleep(1)
         raise RuntimeError(f"server {gpu} exited")
 
-    async def load(self, p):
+    async def load(self, p, *, gpus=None):
         from tsarena.timing import end, start
 
+        target_gpus = list(GPUS) if gpus is None else list(gpus)
         t0 = time.monotonic()
-        log(f"lora load start seat={p}")
+        log(f"lora load start seat={p} gpus={len(target_gpus)}")
         start(self.phases, "load")
 
         async def one(g):
@@ -349,7 +469,7 @@ class Arena:
                 r.raise_for_status()
 
         try:
-            replies = await asyncio.gather(*(one(g) for g in GPUS), return_exceptions=True)
+            replies = await asyncio.gather(*(one(g) for g in target_gpus), return_exceptions=True)
             for reply in replies:
                 if isinstance(reply, Exception):
                     raise reply
@@ -364,14 +484,14 @@ class Arena:
         finally:
             end(self.phases, "load")
         self.loras_loaded.append(p)
-        log(f"lora loaded seat={p} gpus={len(GPUS)} elapsed={time.monotonic() - t0:.1f}s")
+        log(f"lora loaded seat={p} gpus={len(target_gpus)} elapsed={time.monotonic() - t0:.1f}s")
         return p
 
-    async def answer(self, p, i, task, seed):
+    async def answer(self, p, i, task, seed, *, gpu=None):
         from sn120_v2.gpu.evaluator import chat_body, read_reply
         from tsarena.timing import end, start
 
-        g = i % 8
+        g = i % 8 if gpu is None else gpu
         row = {
             "task_id": task.task_id,
             "kind": task.slice,
@@ -427,20 +547,30 @@ class Arena:
             }
         self.queue.put_nowait((row, task, text))
 
-    async def generate(self, p):
+    async def generate(self, p, *, gpu=None, task_indices=None):
         from tsarena.timing import end, start
 
         if p is None:
             return
+        items = (
+            [(i, self.tasks[i][0], self.tasks[i][1]) for i in task_indices]
+            if task_indices is not None
+            else [(i, t, s) for i, (t, s) in enumerate(self.tasks)]
+        )
         t0 = time.monotonic()
-        log(f"generate start player={p} total={len(self.tasks)}")
+        gpu_tag = f" gpu={gpu}" if gpu is not None else ""
+        log(f"generate start player={p}{gpu_tag} total={len(items)}")
         start(self.phases, "generate")
-        await asyncio.gather(*(self.answer(p, i, t, s) for i, (t, s) in enumerate(self.tasks)))
+        await asyncio.gather(*(self.answer(p, i, t, s, gpu=gpu) for i, t, s in items))
         end(self.phases, "generate")
+        elapsed = time.monotonic() - t0
+        if gpu is not None:
+            entry = self._gpu_timing(gpu, p)
+            entry["generate_s"] = round(entry["generate_s"] + elapsed, 3)
         log(
-            f"generate done player={p} done={self.gen_done[p]}/{len(self.tasks)} "
+            f"generate done player={p}{gpu_tag} done={self.gen_done[p]}/{len(self.tasks)} "
             f"errors={self.gen_errors[p]} tokens={self.tokens[p]} "
-            f"elapsed={time.monotonic() - t0:.1f}s"
+            f"elapsed={elapsed:.1f}s"
         )
 
     async def grade(self):
@@ -487,7 +617,188 @@ class Arena:
             f"elapsed={time.monotonic() - t0:.1f}s"
         )
 
+    async def pipeline_single(self):
+        """One player per GPU: train -> (merge) -> serve -> generate all K tasks with no cross-GPU barrier."""
+        from tsarena.timing import phase
+
+        n_seats = len(self.seats)
+        n_per = getattr(self, "train_gpus_per_lora", 1)
+        single_mode = getattr(self, "single_mode", "merged")
+        use_free_gpu_for_base = n_seats < len(GPUS)
+        first_free_gpu = asyncio.get_running_loop().create_future() if (not use_free_gpu_for_base and single_mode == "merged") else None
+
+        async def _stop_proc(proc):
+            if proc is not None:
+                await stop(proc)
+
+        async def run_seat_on_gpu(gpu, path, trained_slot=None):
+            p = await self.train(trained_slot if trained_slot is not None else gpu, path)
+            proc = None
+            server_started = False
+            try:
+                if p is not None:
+                    if single_mode == "merged":
+                        merged_dir = await self.merge_seat(gpu, p)
+                        if merged_dir is not None:
+                            proc = await self.server(
+                                gpu,
+                                model_dir=merged_dir,
+                                model_name=p,
+                                merged=True,
+                                player=p,
+                                log_name=f"server-{gpu}-{p}.log",
+                            )
+                            server_started = True
+                            await self.generate(p, gpu=gpu)
+                    else:
+                        proc = await self.server(
+                            gpu,
+                            model_dir=self.a.base,
+                            model_name="base",
+                            merged=False,
+                            max_loras=1,
+                            player=p,
+                            log_name=f"server-{gpu}-{p}.log",
+                        )
+                        server_started = True
+                        loaded = await self.load(p, gpus=[gpu])
+                        if loaded is not None:
+                            await self.generate(loaded, gpu=gpu)
+
+                # Base time-sharing in lora mode when all 8 GPUs hold seats:
+                # reuse the already-running base+LoRA server on this GPU (zero restart)
+                # for this GPU's 1/8 shard of base tasks.
+                if not use_free_gpu_for_base and single_mode == "lora":
+                    shard = [i for i in range(len(self.tasks)) if i % len(GPUS) == gpu]
+                    if shard:
+                        if not server_started:
+                            proc = await self.server(
+                                gpu,
+                                model_dir=self.a.base,
+                                model_name="base",
+                                merged=True,
+                                player="base",
+                                log_name=f"server-{gpu}-base.log",
+                            )
+                            server_started = True
+                        await self.generate("base", gpu=gpu, task_indices=shard)
+            finally:
+                await _stop_proc(proc)
+                if first_free_gpu is not None and not first_free_gpu.done():
+                    first_free_gpu.set_result(gpu)
+
+        async def run_base_on_gpu(gpu):
+            proc = await self.server(
+                gpu,
+                model_dir=self.a.base,
+                model_name="base",
+                merged=True,
+                player="base",
+                log_name=f"server-{gpu}-base.log",
+            )
+            try:
+                await self.generate("base", gpu=gpu)
+            finally:
+                await _stop_proc(proc)
+
+        async with asyncio.TaskGroup() as group:
+            group.create_task(self.grade())
+            tasks = []
+            if n_per <= 1:
+                for g, path in enumerate(self.seats):
+                    tasks.append(group.create_task(run_seat_on_gpu(g, path)))
+                if use_free_gpu_for_base:
+                    tasks.append(group.create_task(run_base_on_gpu(n_seats)))
+                elif first_free_gpu is not None:
+                    async def run_base_after_first():
+                        free_g = await first_free_gpu
+                        await run_base_on_gpu(free_g)
+
+                    tasks.append(group.create_task(run_base_after_first()))
+            else:
+                # Multi-GPU training slots: train all seats first, then serve 1 player per GPU.
+                with phase(self.phases, "train"):
+                    gpu_slots = asyncio.Queue()
+                    for k in range(len(GPUS) // n_per):
+                        gpu_slots.put_nowait(list(range(k * n_per, (k + 1) * n_per)))
+
+                    async def train_with_slot(path):
+                        slot = await gpu_slots.get()
+                        try:
+                            return await self.train(slot, path)
+                        finally:
+                            gpu_slots.put_nowait(slot)
+
+                    trained_seats = await asyncio.gather(*(train_with_slot(path) for path in self.seats))
+
+                async def serve_only(gpu, p):
+                    proc = None
+                    server_started = False
+                    try:
+                        if p is not None:
+                            if single_mode == "merged":
+                                merged_dir = await self.merge_seat(gpu, p)
+                                if merged_dir is not None:
+                                    proc = await self.server(
+                                        gpu,
+                                        model_dir=merged_dir,
+                                        model_name=p,
+                                        merged=True,
+                                        player=p,
+                                        log_name=f"server-{gpu}-{p}.log",
+                                    )
+                                    server_started = True
+                                    await self.generate(p, gpu=gpu)
+                            else:
+                                proc = await self.server(
+                                    gpu,
+                                    model_dir=self.a.base,
+                                    model_name="base",
+                                    merged=False,
+                                    max_loras=1,
+                                    player=p,
+                                    log_name=f"server-{gpu}-{p}.log",
+                                )
+                                server_started = True
+                                loaded = await self.load(p, gpus=[gpu])
+                                if loaded is not None:
+                                    await self.generate(loaded, gpu=gpu)
+                        if not use_free_gpu_for_base and single_mode == "lora":
+                            shard = [i for i in range(len(self.tasks)) if i % len(GPUS) == gpu]
+                            if shard:
+                                if not server_started:
+                                    proc = await self.server(
+                                        gpu,
+                                        model_dir=self.a.base,
+                                        model_name="base",
+                                        merged=True,
+                                        player="base",
+                                        log_name=f"server-{gpu}-base.log",
+                                    )
+                                    server_started = True
+                                await self.generate("base", gpu=gpu, task_indices=shard)
+                    finally:
+                        await _stop_proc(proc)
+                        if first_free_gpu is not None and not first_free_gpu.done():
+                            first_free_gpu.set_result(gpu)
+
+                for g, p in enumerate(trained_seats):
+                    tasks.append(group.create_task(serve_only(g, p)))
+                if use_free_gpu_for_base:
+                    tasks.append(group.create_task(run_base_on_gpu(n_seats)))
+                elif first_free_gpu is not None:
+                    async def run_base_after_first():
+                        free_g = await first_free_gpu
+                        await run_base_on_gpu(free_g)
+
+                    tasks.append(group.create_task(run_base_after_first()))
+
+            await asyncio.gather(*tasks)
+            self.queue.put_nowait(None)
+
     async def pipeline(self):
+        if getattr(self, "serve_layout", "multi") == "single":
+            return await self.pipeline_single()
         from tsarena.timing import phase
 
         async def servers():
@@ -546,7 +857,9 @@ class Arena:
             loop.add_signal_handler(sig, main.cancel)
         log(
             f"arena start seats={len(self.seats)} tasks={len(self.tasks)} "
-            f"overlap={self.a.overlap} max_tokens={self.max_tokens} base={self.a.base.name}"
+            f"overlap={self.a.overlap} serve_layout={self.serve_layout} "
+            f"single_mode={self.single_mode if self.serve_layout == 'single' else '-'} "
+            f"max_tokens={self.max_tokens} base={self.a.base.name}"
         )
         hb_task = asyncio.create_task(self._heartbeat_loop())
         status = "done"
@@ -572,11 +885,30 @@ class Arena:
                 g: n / max(self.phases[f"gpu/{g}"]["seconds"], 1e-9)
                 for g, n in self.gpu_tokens.items()
             }
+            per_gpu = {}
+            for g in sorted(set(self.gpu_timings) | set(self.gpu_tokens)):
+                entry = dict(
+                    self.gpu_timings.get(
+                        g,
+                        {"player": None, "merge_s": 0.0, "server_start_s": 0.0, "generate_s": 0.0},
+                    )
+                )
+                toks = int(self.gpu_tokens.get(g, 0))
+                gen_s = float(entry.get("generate_s") or 0.0)
+                if not gen_s and f"gpu/{g}" in self.phases:
+                    gen_s = round(float(self.phases[f"gpu/{g}"]["seconds"]), 3)
+                    entry["generate_s"] = gen_s
+                entry["tokens"] = toks
+                entry["tokens_s"] = round(toks / gen_s, 1) if gen_s > 0 else 0.0
+                per_gpu[str(g)] = entry
             timings = {
+                "serve_layout": self.serve_layout,
+                "single_mode": self.single_mode if self.serve_layout == "single" else None,
                 "phases": self.phases,
                 "failed": self.failed,
                 "tokens": self.tokens,
                 "gpu_tokens_s": throughput,
+                "per_gpu": per_gpu,
                 "longest": self.longest,
                 "force_pack": self.force_pack,
                 "train_gpus_per_lora": self.train_gpus_per_lora,
@@ -831,6 +1163,12 @@ def _build_arena_parser():
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--code", type=Path, default=Path("/root/ts/code"))
     parser.add_argument("--overlap", choices=["none", "full"], default="none")
+    parser.add_argument("--serve-layout", choices=["multi", "single"], default="multi")
+    parser.add_argument("--single-mode", choices=["merged", "lora"], default="merged")
+    parser.add_argument("--vllm-extra", default="")
+    parser.add_argument("--max-num-seqs", type=int)
+    parser.add_argument("--max-num-batched-tokens", type=int)
+    parser.add_argument("--vllm-cache-dir", type=Path, default=DEFAULT_VLLM_CACHE_DIR)
     parser.add_argument("--train-cap-s", type=float, default=3600)
     parser.add_argument(
         "--train-gpus-per-lora",
@@ -957,6 +1295,10 @@ def main():
         parser.error("invalid tasks-limit")
     if a.max_tokens is not None and a.max_tokens < 1:
         parser.error("invalid max-tokens")
+    if a.max_num_seqs is not None and a.max_num_seqs < 1:
+        parser.error("invalid max-num-seqs")
+    if a.max_num_batched_tokens is not None and a.max_num_batched_tokens < 1:
+        parser.error("invalid max-num-batched-tokens")
     if not math.isfinite(a.heartbeat_s) or a.heartbeat_s <= 0:
         parser.error("invalid heartbeat-s")
     a.out.mkdir(parents=True, exist_ok=True)

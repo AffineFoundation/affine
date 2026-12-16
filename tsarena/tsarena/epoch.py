@@ -293,6 +293,18 @@ def run(a):
             cmd.extend(["--train-gpus-per-lora", str(train_gpus_per_lora)])
         if getattr(a, "force_pack", False):
             cmd.append("--force-pack")
+        serve_layout = getattr(a, "serve_layout", "multi")
+        if serve_layout != "multi":
+            cmd.extend(["--serve-layout", serve_layout])
+            cmd.extend(["--single-mode", getattr(a, "single_mode", "merged")])
+        if getattr(a, "vllm_extra", ""):
+            cmd.extend(["--vllm-extra", a.vllm_extra])
+        if getattr(a, "max_num_seqs", None) is not None:
+            cmd.extend(["--max-num-seqs", str(a.max_num_seqs)])
+        if getattr(a, "max_num_batched_tokens", None) is not None:
+            cmd.extend(["--max-num-batched-tokens", str(a.max_num_batched_tokens)])
+        if getattr(a, "vllm_cache_dir", None) is not None:
+            cmd.extend(["--vllm-cache-dir", str(a.vllm_cache_dir)])
         heartbeat_s = getattr(a, "heartbeat_s", 30.0)
         if heartbeat_s != 30.0:
             cmd.extend(["--heartbeat-s", str(heartbeat_s)])
@@ -396,6 +408,12 @@ def main():
     parser.add_argument("--heartbeat-s", type=float, default=30.0)
     parser.add_argument("--ssh-opts", default="")
     parser.add_argument("--overlap", choices=["none", "full"], default="none")
+    parser.add_argument("--serve-layout", choices=["multi", "single"], default="multi")
+    parser.add_argument("--single-mode", choices=["merged", "lora"], default="merged")
+    parser.add_argument("--vllm-extra", default="")
+    parser.add_argument("--max-num-seqs", type=int)
+    parser.add_argument("--max-num-batched-tokens", type=int)
+    parser.add_argument("--vllm-cache-dir")
     parser.add_argument("--train-cap-s", type=float, default=3600)
     parser.add_argument("--train-gpus-per-lora", type=int, default=1)
     parser.add_argument("--force-pack", action="store_true")

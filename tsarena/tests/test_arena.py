@@ -931,3 +931,244 @@ class TrainTelemetryAndBench(unittest.TestCase):
         self.assertIn("s_v2", table)
         self.assertIn("s_v4", table)
         self.assertIn("affine-batch-v4", table)
+
+    def test_build_server_argv_and_env(self):
+        from tsarena.pod.run_pod import build_server_argv, build_server_env
+
+        # Multi layout (LoRA enabled, max_loras=9, max_lora_rank=64)
+        argv_multi = build_server_argv(
+            "/base",
+            8100,
+            self.params,
+            model_name="base",
+            merged=False,
+            max_loras=9,
+            max_num_seqs=64,
+            max_num_batched_tokens=32768,
+            vllm_extra="--enforce-eager --disable-log-requests",
+        )
+        self.assertIn("--enable-lora", argv_multi)
+        self.assertEqual(argv_multi[argv_multi.index("--max-loras") + 1], "9")
+        self.assertEqual(argv_multi[argv_multi.index("--max-lora-rank") + 1], "64")
+        self.assertEqual(argv_multi[argv_multi.index("--max-num-seqs") + 1], "64")
+        self.assertEqual(argv_multi[argv_multi.index("--max-num-batched-tokens") + 1], "32768")
+        self.assertIn("--enforce-eager", argv_multi)
+        self.assertIn("--disable-log-requests", argv_multi)
+
+        # Single merged mode (no --enable-lora, even when params.eval_merged is False)
+        argv_merged = build_server_argv(
+            "/merged/s1",
+            8101,
+            self.params,
+            model_name="s1",
+            merged=True,
+        )
+        self.assertNotIn("--enable-lora", argv_merged)
+        self.assertNotIn("--max-loras", argv_merged)
+        self.assertEqual(argv_merged[argv_merged.index("--served-model-name") + 1], "s1")
+
+        # Single lora mode (--enable-lora --max-loras 1)
+        argv_lora = build_server_argv(
+            "/base",
+            8102,
+            self.params,
+            model_name="base",
+            merged=False,
+            max_loras=1,
+        )
+        self.assertIn("--enable-lora", argv_lora)
+        self.assertEqual(argv_lora[argv_lora.index("--max-loras") + 1], "1")
+
+        # Persistent per-GPU cache dirs
+        cache_root = self.dir / "persistent-cache"
+        env = build_server_env(3, self.dir / "run", cache_root=cache_root)
+        self.assertEqual(env["VLLM_CACHE_ROOT"], str(cache_root / "gpu3" / "vllm"))
+        self.assertEqual(env["TORCHINDUCTOR_CACHE_DIR"], str(cache_root / "gpu3" / "inductor"))
+        self.assertEqual(env["TRITON_CACHE_DIR"], str(cache_root / "gpu3" / "triton"))
+        self.assertTrue((cache_root / "gpu3" / "vllm").is_dir())
+        self.assertTrue((cache_root / "gpu3" / "inductor").is_dir())
+        self.assertTrue((cache_root / "gpu3" / "triton").is_dir())
+
+    def test_report_records_layout_and_masks_per_gpu(self):
+        players, rows = simulate([0.5, 0.6], 12)
+        result = rating.rate(rows, players)
+        result.update(winner="p1", stability=rating.stability(rows, players, splits=2, bootstrap=2))
+        timings = {
+            "serve_layout": "single",
+            "single_mode": "merged",
+            "phases": {
+                "epoch": {"seconds": 120},
+                "train/p1": {"seconds": 20},
+                "merge/p1": {"seconds": 10},
+            },
+            "per_gpu": {
+                "0": {"player": "p1", "merge_s": 10.0, "server_start_s": 30.0, "generate_s": 40.0, "tokens": 4000, "tokens_s": 100.0},
+                "1": {"player": "base", "merge_s": 0.0, "server_start_s": 25.0, "generate_s": 35.0, "tokens": 3500, "tokens_s": 100.0},
+            },
+            "longest": {"player": "p1"},
+            "failed": {},
+        }
+        report.build(
+            self.dir,
+            result,
+            timings,
+            [{"seat": "p1", "uid": 1, "hotkey": "secret-long"}],
+            {},
+            10,
+            "hash",
+        )
+        doc = json.loads((self.dir / "report.json").read_text())
+        self.assertEqual(doc["serve_layout"], "single")
+        self.assertEqual(doc["single_mode"], "merged")
+        self.assertEqual(doc["timings"]["per_gpu"]["0"]["player"], "1-secr…")
+        self.assertEqual(doc["timings"]["per_gpu"]["1"]["player"], "base")
+        self.assertIn("merge/1-secr…", doc["timings"]["phases"])
+        self.assertNotIn("secret-long", (self.dir / "report.json").read_text())
+
+
+class SingleLayoutSchedule(unittest.IsolatedAsyncioTestCase):
+    async def test_single_merged_under_8_seats_no_barrier(self):
+        arena = object.__new__(Arena)
+        arena.a = SimpleNamespace(base=Path("/base"), out=Path("/out"))
+        arena.serve_layout = "single"
+        arena.single_mode = "merged"
+        arena.full = False
+        arena.train_gpus_per_lora = 1
+        arena.phases = {}
+        arena.queue = asyncio.Queue()
+        arena.seats = [Path("fast"), Path("slow")]
+        arena.tasks = [(f"t{i}", 100 + i) for i in range(4)]
+
+        events = []
+        generated = {}
+
+        async def train(g, path):
+            await asyncio.sleep(0.05 if path.name == "slow" else 0.005)
+            events.append(("train_done", g, path.name))
+            return path.name
+
+        async def merge_seat(g, p):
+            events.append(("merge", g, p))
+            return Path(f"/merged/{p}")
+
+        async def server(g, **kw):
+            events.append(("server", g, kw.get("model_name"), kw.get("merged")))
+            return None
+
+        async def generate(p, *, gpu=None, task_indices=None):
+            idxs = list(range(len(arena.tasks))) if task_indices is None else list(task_indices)
+            generated.setdefault(p, []).extend((gpu, i, arena.tasks[i][1]) for i in idxs)
+            events.append(("gen_done", gpu, p))
+
+        async def grade():
+            await arena.queue.get()
+            events.append(("grade_done",))
+
+        arena.train, arena.merge_seat, arena.server, arena.generate, arena.grade = (
+            train,
+            merge_seat,
+            server,
+            generate,
+            grade,
+        )
+        await arena.pipeline()
+
+        # Fast seat finished generating BEFORE slow seat finished training (no cross-GPU barrier).
+        self.assertLess(
+            events.index(("gen_done", 0, "fast")),
+            events.index(("train_done", 1, "slow")),
+        )
+        # Base got free GPU 2 with merged=True (plain server, no --enable-lora).
+        self.assertIn(("server", 2, "base", True), events)
+        # Paired seeds across all players for all K tasks.
+        for p in ("base", "fast", "slow"):
+            self.assertEqual([(i, s) for _, i, s in generated[p]], [(i, 100 + i) for i in range(4)])
+
+    async def test_single_8_seats_lora_and_merged_base_timeshare(self):
+        # 1) 8 seats in lora mode: base sharded across the 8 already-running servers (no restart).
+        arena = object.__new__(Arena)
+        arena.a = SimpleNamespace(base=Path("/base"), out=Path("/out"))
+        arena.serve_layout = "single"
+        arena.single_mode = "lora"
+        arena.full = False
+        arena.train_gpus_per_lora = 1
+        arena.phases = {}
+        arena.queue = asyncio.Queue()
+        arena.seats = [Path(f"s{i}") for i in range(8)]
+        arena.tasks = [(f"t{i}", 200 + i) for i in range(16)]
+
+        server_calls = []
+        base_shards = []
+
+        async def train(g, path):
+            return path.name
+
+        async def server(g, **kw):
+            server_calls.append((g, kw.get("merged"), kw.get("max_loras")))
+            return None
+
+        async def load(p, *, gpus=None):
+            self.assertEqual(len(gpus), 1)
+            return p
+
+        async def generate(p, *, gpu=None, task_indices=None):
+            if p == "base":
+                base_shards.append((gpu, list(task_indices)))
+
+        async def grade():
+            await arena.queue.get()
+
+        arena.train, arena.server, arena.load, arena.generate, arena.grade = (
+            train,
+            server,
+            load,
+            generate,
+            grade,
+        )
+        await arena.pipeline()
+        # Only 8 server starts total (zero restarts for base) and all 16 base tasks covered.
+        self.assertEqual(len(server_calls), 8)
+        self.assertTrue(all(merged is False and max_loras == 1 for _, merged, max_loras in server_calls))
+        covered = sorted(i for _, idxs in base_shards for i in idxs)
+        self.assertEqual(covered, list(range(16)))
+
+        # 2) 8 seats in merged mode: base runs on the first GPU whose seat finishes.
+        arena2 = object.__new__(Arena)
+        arena2.a = SimpleNamespace(base=Path("/base"), out=Path("/out"))
+        arena2.serve_layout = "single"
+        arena2.single_mode = "merged"
+        arena2.full = False
+        arena2.train_gpus_per_lora = 1
+        arena2.phases = {}
+        arena2.queue = asyncio.Queue()
+        arena2.seats = [Path(f"s{i}") for i in range(8)]
+        arena2.tasks = [(f"t{i}", 300 + i) for i in range(8)]
+
+        base_gpus = []
+
+        async def train2(g, path):
+            await asyncio.sleep(0.002 if g == 5 else 0.03)
+            return path.name
+
+        async def merge2(g, p):
+            return Path(f"/merged/{p}")
+
+        async def server2(g, **kw):
+            return None
+
+        async def generate2(p, *, gpu=None, task_indices=None):
+            if p == "base":
+                base_gpus.append(gpu)
+
+        async def grade2():
+            await arena2.queue.get()
+
+        arena2.train, arena2.merge_seat, arena2.server, arena2.generate, arena2.grade = (
+            train2,
+            merge2,
+            server2,
+            generate2,
+            grade2,
+        )
+        await arena2.pipeline()
+        self.assertEqual(base_gpus, [5])
