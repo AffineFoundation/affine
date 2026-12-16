@@ -540,5 +540,118 @@ class TestTrainManyWorkersPerGpu(unittest.TestCase):
             self.assertTrue(all(f and float(f) <= 0.46 for f in seen_fracs))
 
 
+@unittest.skipIf(torch is None, "torch not installed")
+class TestLinearAttnFla(unittest.TestCase):
+    def test_fla_flag_binds_and_matches_torch_parity_and_reports_fast_meta(self) -> None:
+        from test_fast import _make_recipe, _make_two_rows
+        from tsarena.pod.fast import FastConfig, add_fast_args
+        from tsarena.pod.fast.linear_attn import install_linear_attn
+
+        # Default OFF
+        p = argparse.ArgumentParser()
+        add_fast_args(p)
+        a_def = p.parse_args([])
+        self.assertEqual(FastConfig.from_args(a_def).linear_attn, "off")
+        self.assertFalse(FastConfig.from_args(a_def).is_enabled())
+
+        # Create a mock transformers-style linear-attn module with torch_chunk_gated_delta_rule
+        def _ref_gdr(q, k, v, g=None, beta=None, initial_state=None, output_final_state=False, use_qk_l2norm_in_kernel=True, cu_seqlens=None):
+            # Simple differentiable gated delta-like op
+            out = (q * k).sum(dim=-1, keepdim=True) * v
+            return out, None
+
+        fla_called = {"n": 0}
+
+        def _mock_fla_gdr(q, k, v, g=None, beta=None, initial_state=None, output_final_state=False, use_qk_l2norm_in_kernel=True, cu_seqlens=None):
+            fla_called["n"] += 1
+            return _ref_gdr(q, k, v, g=g, beta=beta, initial_state=initial_state, output_final_state=output_final_state, use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel, cu_seqlens=cu_seqlens)
+
+        class _GdnBlock(nn.Module):
+            def __init__(self, dim: int = 32):
+                super().__init__()
+                self.q_proj = nn.Linear(dim, dim, bias=False)
+                self.k_proj = nn.Linear(dim, dim, bias=False)
+                self.v_proj = nn.Linear(dim, dim, bias=False)
+                self.o_proj = nn.Linear(dim, dim, bias=False)
+                self.mlp = nn.Module()
+                self.mlp.gate_proj = nn.Linear(dim, 64, bias=False)
+                self.mlp.up_proj = nn.Linear(dim, 64, bias=False)
+                self.mlp.down_proj = nn.Linear(64, dim, bias=False)
+                self.torch_chunk_gated_delta_rule = _ref_gdr
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                q = self.q_proj(x).unsqueeze(2)
+                k = self.k_proj(x).unsqueeze(2)
+                v = self.v_proj(x).unsqueeze(2)
+                out, _ = self.torch_chunk_gated_delta_rule(q, k, v, cu_seqlens=None, extra_unused=123)
+                h = x + self.o_proj(out.squeeze(2))
+                return h + self.mlp.down_proj(torch.nn.functional.silu(self.mlp.gate_proj(h)) * self.mlp.up_proj(h))
+
+        class _GdnLM(nn.Module):
+            def __init__(self):
+                super().__init__()
+                torch.manual_seed(42)
+                self.config = types.SimpleNamespace(model_type="qwen3_5")
+                self.embed = nn.Embedding(64, 32)
+                self.layers = nn.ModuleList([_GdnBlock(32), _GdnBlock(32)])
+                self.lm_head = nn.Linear(32, 64, bias=False)
+                parent = self
+
+                class _Base(nn.Module):
+                    def __init__(self):
+                        super().__init__()
+                        self.embed = parent.embed
+                        self.layers = parent.layers
+
+                    def forward(self, input_ids, use_cache=False):
+                        h = self.embed(input_ids)
+                        for blk in self.layers:
+                            h = blk(h)
+                        return types.SimpleNamespace(last_hidden_state=h)
+
+                self.base_model = _Base()
+
+            def get_output_embeddings(self):
+                return self.lm_head
+
+        base_m = _GdnLM()
+        recipe = _make_recipe(pack=0)
+        rows = _make_two_rows()
+
+        # Run pure torch
+        tj_ref, _ = _build_sandbox(base_m)
+        st_ref = install_linear_attn(tj_ref, mode="torch", fla_chunk_fn=_mock_fla_gdr, require_cuda_for_fast=False)
+        rep_ref = tj_ref.Replica("fake", "cpu", "float32", recipe, seed=3)
+        rows_ref = copy.deepcopy(rows)
+        tj_ref.score_old(rep_ref, rows_ref)
+        ref_loss, _ = rep_ref.train_rows(rows_ref, len(rows_ref))
+        ref_grads = {k: (v.lora_A.grad.clone(), v.lora_B.grad.clone()) for k, v in rep_ref.layers.items()}
+        self.assertEqual(fla_called["n"], 0)
+        self.assertGreater(st_ref.to_dict()["kernels_ran"].get("torch_chunk_gated_delta_rule", 0), 0)
+
+        # Run fla
+        tj_fla, _ = _build_sandbox(base_m)
+        st_fla = install_linear_attn(tj_fla, mode="fla", fla_chunk_fn=_mock_fla_gdr, require_cuda_for_fast=False)
+        rep_fla = tj_fla.Replica("fake", "cpu", "float32", recipe, seed=3)
+        rows_fla = copy.deepcopy(rows)
+        tj_fla.score_old(rep_fla, rows_fla)
+        fla_loss, _ = rep_fla.train_rows(rows_fla, len(rows_fla))
+
+        self.assertGreater(fla_called["n"], 0)
+        self.assertAlmostEqual(fla_loss, ref_loss, places=6)
+        for rf, rr in zip(rows_fla, rows_ref):
+            self.assertLess((rf["old"] - rr["old"]).abs().max().item(), 1e-6)
+        for name, layer in rep_fla.layers.items():
+            rga, rgb = ref_grads[name]
+            self.assertLess((layer.lora_A.grad - rga).abs().max().item(), 1e-6)
+            self.assertLess((layer.lora_B.grad - rgb).abs().max().item(), 1e-6)
+
+        meta = st_fla.to_dict()
+        self.assertTrue(meta["active"])
+        self.assertTrue(meta["applied"].startswith("fla"))
+        self.assertGreater(meta["kernels_ran"].get("fla_chunk_gated_delta_rule", 0), 0)
+        self.assertEqual(meta["kernels_ran"].get("torch_chunk_gated_delta_rule", 0), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

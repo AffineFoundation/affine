@@ -18,6 +18,13 @@ from .attention import AttentionStatus, VALID_ATTN_BACKENDS, install_attention, 
 from .bucketing import BucketStats, bucket_length, enumerate_buckets, install_bucketing, parse_bucket_spec
 from .caches import AutotuneDiskCache, DEFAULT_SHARED_CACHE_DIR, apply_cache_env, build_shared_cache_env, install_autotune_disk_cache
 from .fusion import FusionStatus, VALID_FUSION_MODES, install_fusion, parse_fusion_mode, probe_liger_support
+from .linear_attn import (
+    LinearAttnStatus,
+    VALID_LINEAR_ATTN_MODES,
+    install_linear_attn,
+    parse_linear_attn_mode,
+    probe_linear_attn_kernels,
+)
 from .recompute import RecomputeStatus, VALID_RECOMPUTE_MODES, install_recompute, parse_recompute_mode
 from .varlen_pack import (
     DEFAULT_VARLEN_MAX_TOKENS,
@@ -35,6 +42,7 @@ ENV_SHARED_CACHE = "TSARENA_FAST_SHARED_CACHE"
 ENV_CACHE_DIR = "TSARENA_FAST_CACHE_DIR"
 ENV_FUSION = "TSARENA_FAST_FUSION"
 ENV_ATTN = "TSARENA_FAST_ATTN"
+ENV_LINEAR_ATTN = "TSARENA_FAST_LINEAR_ATTN"
 ENV_RECOMPUTE = "TSARENA_FAST_RECOMPUTE"
 ENV_VARLEN_PACK = "TSARENA_FAST_VARLEN_PACK"
 ENV_VARLEN_MAX_TOKENS = "TSARENA_FAST_VARLEN_MAX_TOKENS"
@@ -50,6 +58,7 @@ class FastConfig:
     cache_dir: Path = DEFAULT_SHARED_CACHE_DIR
     fusion: str = "off"
     attn: str = "off"
+    linear_attn: str = "off"
     recompute: str = "on"
     varlen_pack: bool = False
     varlen_max_tokens: int = DEFAULT_VARLEN_MAX_TOKENS
@@ -60,6 +69,7 @@ class FastConfig:
             or self.shared_cache
             or self.fusion != "off"
             or self.attn != "off"
+            or self.linear_attn != "off"
             or self.recompute != "on"
             or self.varlen_pack
         )
@@ -77,6 +87,8 @@ class FastConfig:
             env[ENV_FUSION] = self.fusion
         if self.attn != "off":
             env[ENV_ATTN] = self.attn
+        if self.linear_attn != "off":
+            env[ENV_LINEAR_ATTN] = self.linear_attn
         if self.recompute != "on":
             env[ENV_RECOMPUTE] = self.recompute
         if self.varlen_pack:
@@ -92,6 +104,7 @@ class FastConfig:
             "cache_dir": str(self.cache_dir),
             "fusion": self.fusion,
             "attn": self.attn,
+            "linear_attn": self.linear_attn,
             "recompute": self.recompute,
             "varlen_pack": self.varlen_pack,
             "varlen_max_tokens": self.varlen_max_tokens,
@@ -109,6 +122,7 @@ class FastConfig:
         cache_dir = Path(raw_cache_dir) if raw_cache_dir else DEFAULT_SHARED_CACHE_DIR
         fusion = parse_fusion_mode(src.get(ENV_FUSION))
         attn = parse_attn_backend(src.get(ENV_ATTN))
+        linear_attn = parse_linear_attn_mode(src.get(ENV_LINEAR_ATTN))
         recompute = parse_recompute_mode(src.get(ENV_RECOMPUTE))
         varlen_pack = (src.get(ENV_VARLEN_PACK) or "").strip().lower() in ("1", "true", "yes", "on")
         raw_vl_max = src.get(ENV_VARLEN_MAX_TOKENS)
@@ -120,6 +134,7 @@ class FastConfig:
             cache_dir=cache_dir,
             fusion=fusion,
             attn=attn,
+            linear_attn=linear_attn,
             recompute=recompute,
             varlen_pack=varlen_pack,
             varlen_max_tokens=varlen_max_tokens,
@@ -134,6 +149,7 @@ class FastConfig:
         cache_dir = Path(raw_cache_dir) if raw_cache_dir else DEFAULT_SHARED_CACHE_DIR
         fusion = parse_fusion_mode(getattr(args, "fast_fusion", "off"))
         attn = parse_attn_backend(getattr(args, "fast_attn", "off"))
+        linear_attn = parse_linear_attn_mode(getattr(args, "fast_linear_attn", "off"))
         recompute = parse_recompute_mode(getattr(args, "recompute", getattr(args, "fast_recompute", "on")))
         varlen_pack = bool(getattr(args, "fast_varlen_pack", False))
         varlen_max_tokens = int(getattr(args, "fast_varlen_max_tokens", DEFAULT_VARLEN_MAX_TOKENS))
@@ -144,6 +160,7 @@ class FastConfig:
             cache_dir=cache_dir,
             fusion=fusion,
             attn=attn,
+            linear_attn=linear_attn,
             recompute=recompute,
             varlen_pack=varlen_pack,
             varlen_max_tokens=varlen_max_tokens,
@@ -186,6 +203,12 @@ def add_fast_args(parser: argparse.ArgumentParser) -> None:
         help=f"Force full-attention backend: {', '.join(VALID_ATTN_BACKENDS)} (default: off).",
     )
     parser.add_argument(
+        "--fast-linear-attn",
+        choices=list(VALID_LINEAR_ATTN_MODES),
+        default="off",
+        help="Linear-attention (GatedDeltaNet) backend: off (default), fla (force FLA Triton + causal_conv1d), torch, auto.",
+    )
+    parser.add_argument(
         "--recompute",
         "--fast-recompute",
         dest="recompute",
@@ -213,6 +236,7 @@ class FastRuntime:
     config: FastConfig
     autotune_cache: AutotuneDiskCache | None = None
     attention_status: AttentionStatus | None = None
+    linear_attn_status: LinearAttnStatus | None = None
     fusion_status: FusionStatus | None = None
     recompute_status: RecomputeStatus | None = None
     varlen_pack_status: VarlenPackStatus | None = None
@@ -223,6 +247,7 @@ class FastRuntime:
             "config": self.config.to_dict(),
             "autotune_cache": self.autotune_cache.to_dict() if self.autotune_cache else None,
             "attention": self.attention_status.to_dict() if self.attention_status else None,
+            "linear_attn": self.linear_attn_status.to_dict() if self.linear_attn_status else None,
             "fusion": self.fusion_status.to_dict() if self.fusion_status else None,
             "recompute": self.recompute_status.to_dict() if self.recompute_status else None,
             "varlen_pack": self.varlen_pack_status.to_dict() if self.varlen_pack_status else None,
@@ -268,6 +293,12 @@ def apply_fast_patches(
             train_job_mod,
             packing_mod=packing_mod,
             backend=config.attn,
+        )
+
+    if config.linear_attn != "off":
+        rt.linear_attn_status = install_linear_attn(
+            train_job_mod,
+            mode=config.linear_attn,
         )
 
     if config.fusion != "off":
