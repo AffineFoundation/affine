@@ -205,6 +205,49 @@ Pass `--tasks-limit N` (or `--k N`) to override task count on either command, an
      --est-score-tok-s 13600 --est-train-tok-s 6400 --train-overhead-s 70
    ```
 
+## Adaptive sampling
+
+The canonical crowning mechanism lives in `tsarena/tsarena/duel.py` (pure Python, stdlib only). `rating.py` retains TrueSkill only as an optional leaderboard field; `epoch.py` crowns via `duel.paired_advantage_winner`.
+
+1. **Discordant pairs only.** Surviving models in a wave answer the exact same `(task_id, seed)` pairs. A both-right `(1, 1)` or both-wrong `(0, 0)` outcome is a draw and carries zero information; only discordant pairs `(1, 0)` and `(0, 1)` enter the likelihood, elimination bounds, and stopping rule.
+2. **Posterior & TTTS allocation.** `bt_laplace` fits a regularized discordant-only Bradley-Terry MAP $\hat\theta$ via Newton-Raphson and computes the task-clustered Godambe sandwich covariance $\Sigma = H^{-1}(\lambda I + \sum_t g_t g_t^\top) H^{-1}$ so shared answers on the same task do not artificially shrink posterior variance. After `min_waves` warmup waves (default 2), each wave of `wave_size` tasks (default 64, sized to fill all 8 GPUs) uses Top-Two Thompson Sampling (TTTS) over surviving batch players to focus generation on the sampled leader, sampled challenger, empirical leader, LUCB most-threatening challenger, and any contender still close in top-2 posterior frequency. `base` remains a reference player only (never crowned, never the leader for elimination).
+3. **LUCB elimination & anytime-valid GLR stop.** Against the empirical batch leader $L$, each surviving contender $c$ is scored by the exact Beta(1, 1) mixture sequential log-likelihood ratio over discordant counts $(w_{L,c}, w_{c,L})$:
+   $$\Lambda_{L,c} = n \log 2 + \mathrm{lgamma}(w_{L,c}+1) + \mathrm{lgamma}(w_{c,L}+1) - \mathrm{lgamma}(n+2), \quad n = w_{L,c} + w_{c,L}.$$
+   By Ville's inequality, $P_{H_0}(\exists n \ge 1 : \Lambda_{L,c} \ge \log((M-1)/\delta)) \le \delta/(M-1)$ for all $n \ge 1$. Contenders crossing this threshold (paired advantage confidently below 0; KL-LUCB upper bound $< 0.5$) are retired and their LoRAs can be unloaded. The epoch stops early (`glr_stop`) once `waves >= min_waves` and every surviving contender is separated at error $\delta$ (default 0.05), or at the max task budget $K$ (default 1024).
+4. **Split-the-field task selection.** Candidate tasks unanswered by the wave's players are ranked by $4r(1-r)$ using solve rates estimated from prior metadata or non-wave players (keeping selection symmetric and unbiased between wave players), skipping tasks that look all-solve or none-solve.
+5. **Large pools ($N > 8$).** When more than 8 batches enter an epoch, `DuelScheduler` starts with successive-halving wave(s) (all surviving batches + `base`, keeping the top $\max(8, \lceil N/2 \rceil)$ by discordant BT MAP) before entering the TTTS + LUCB + GLR duel phase.
+
+### Simulation results (`K=1024`, `wave_size=64`, `delta=0.05`, `min_waves=2`, 500 epochs)
+
+```sh
+python3.12 -B -m tsarena.sim --suite --epochs 500 --k 1024 --workers 8 --seed 0
+```
+
+| Scenario | Accuracies (`base`, batches...) | Mean gens / Full | Saved | P(duel correct) | P(full correct) | Agree w/ full |
+|---|---|---:|---:|---:|---:|---:|
+| `close-9` (N=8) | `0.60`, `0.60, 0.61, 0.62, 0.63, 0.64, 0.65, 0.66, 0.67` | 6574.2 / 9216 | 28.7% | 0.596 | 0.602 | 0.914 |
+| `spread-9` (N=8) | `0.55`, `0.50, 0.52, 0.55, 0.58, 0.60, 0.62, 0.66, 0.70` | 4860.2 / 9216 | 47.3% | 0.962 | 0.964 | 0.978 |
+| `batch-16` (N=16) | `0.55`, `0.500, 0.512, ..., 0.680` | 6927.4 / 17408 | 60.2% | 0.584 | 0.610 | 0.816 |
+
+### Replaying finished runs
+
+```sh
+python3.12 -B -m tsarena.replay runs/dryrun-e4-01/outcomes.jsonl --bootstrap 200 --splits 200
+```
+
+Reports generations and output-token-proportional GPU-minutes to crown vs full `players × K`, agreement with full-data argmax of paired advantage, 200 random-order bootstrap winner-flip rate, and 200 split-half stability.
+
+### Wiring into `run_pod.py`
+
+Two integration surfaces are provided in `tsarena.duel`:
+
+- **Saturating work-queue adapter (`DuelRequestSource`)** — for `run_pod.py`'s shared work queue keeping each vLLM server's in-flight count at target `S`:
+  1. Construct `src = DuelRequestSource(sched, task_seeds=..., wave_requests=S, on_retire=schedule_unload)`.
+  2. Whenever in-flight drops below `S` and `not src.done()`, call `src.pull(S - in_flight)` to get `(task_id, seed, player)` tuples. `pull()` prefetches the next wave before stragglers drain, keeps wave size in requests constant (`~wave_requests`) as contenders shrink, and issues every task to all current survivors + `base` with the same seed.
+  3. As each request finishes grading, call `src.record(outcome)` for incremental posterior updates; `on_retire(retired_players)` triggers `POST http://127.0.0.1:{8100 + g}/v1/unload_lora_adapter` with `{"lora_name": p}` on all 8 servers and prunes unsent queued requests for retired LoRAs.
+  4. Simulate/replay saturating dispatch with `python3.12 -B -m tsarena.sim --suite --saturating --slots 128` or `python3.12 -B -m tsarena.replay outcomes.jsonl --saturating --slots 64` (achieves `idle_slot_fraction = 0.0000` until stop/budget exhaustion).
+- **Wave-barrier helper (`run_duel_waves`)** — for synchronous wave-by-wave execution: `await run_duel_waves(sched, run_wave, on_retire=on_retire, on_wave=log_wave)`.
+
 ## Boundary before live use
 
 Without --dry-run the controller exits 2. It writes local run artifacts only under --out. The dry run spends pod time and reads public downloads. It makes no queue, ledger, crown, R2, website or chain updates. The private pod remains disposable. No automatic promotion, credential handling or production recovery is implemented.
