@@ -457,6 +457,8 @@ class Arena:
         self.phases = {}
         self.failed = {}
         self.servers = []
+        self.server_http = {}
+        self.http = None
         self.queue = asyncio.Queue()
         self.tokens = Counter()
         self.gpu_tokens = Counter()
@@ -702,6 +704,9 @@ class Arena:
         log(f"merge done gpu={gpu} seat={p} elapsed={elapsed:.1f}s")
         return merged_dir
 
+    def _http_for(self, gpu):
+        return getattr(self, "server_http", {}).get(gpu, getattr(self, "http", None))
+
     async def server(
         self,
         gpu,
@@ -750,7 +755,7 @@ class Arena:
         async with asyncio.timeout(1200):
             while proc.returncode is None:
                 try:
-                    async with self.http.get(f"http://127.0.0.1:{port}/health", timeout=3) as r:
+                    async with self._http_for(gpu).get(f"http://127.0.0.1:{port}/health", timeout=3) as r:
                         if r.status == 200:
                             elapsed = time.monotonic() - t0
                             self.servers_ready += 1
@@ -777,7 +782,7 @@ class Arena:
 
         async def one(g):
             body = {"lora_name": p, "lora_path": str(self.a.out / "train" / p / "lora")}
-            async with self.http.post(
+            async with self._http_for(g).post(
                 f"http://127.0.0.1:{8100 + g}/v1/load_lora_adapter", json=body, timeout=300
             ) as r:
                 r.raise_for_status()
@@ -802,14 +807,17 @@ class Arena:
         return p
 
     async def unload_lora(self, p, *, gpus=None):
-        if p == "base" or getattr(self, "http", None) is None:
+        if p == "base" or (not getattr(self, "server_http", None) and getattr(self, "http", None) is None):
             return
         target_gpus = list(getattr(self, "eval_gpus", GPUS)) if gpus is None else list(gpus)
 
         async def one(g):
             body = {"lora_name": p}
+            sess = self._http_for(g)
+            if sess is None:
+                return
             with suppress(Exception):
-                async with self.http.post(
+                async with sess.post(
                     f"http://127.0.0.1:{8100 + g}/v1/unload_lora_adapter", json=body, timeout=30
                 ) as r:
                     await r.read()
@@ -840,7 +848,7 @@ class Arena:
             body = chat_body(p, task.messages(), seed, self.params)
             if getattr(self.a, "max_tokens", None) is not None:
                 body["max_tokens"] = self.a.max_tokens
-            async with self.http.post(
+            async with self._http_for(g).post(
                 f"http://127.0.0.1:{8100 + g}/v1/chat/completions", json=body
             ) as r:
                 r.raise_for_status()
@@ -1407,6 +1415,12 @@ class Arena:
             group.create_task(self.grade())
             await dispatcher.add_player("base")
             enqueued_players.add("base")
+            soft_fd, hard_fd = resource.getrlimit(resource.RLIMIT_NOFILE)
+            log(
+                f"eval start gpus={eval_gpus} target_inflight_per_gpu={target_inflight} "
+                f"max_num_seqs={getattr(self, 'max_num_seqs', None)} sampler={sampler_mode} "
+                f"nofile={soft_fd}/{hard_fd}"
+            )
             eval_task = group.create_task(dispatcher.run())
 
             immediate_eval = list(eval_gpus) if self.full else [g for g in eval_gpus if g not in set(train_gpus)]
@@ -1437,7 +1451,7 @@ class Arena:
     async def run(self):
         import aiohttp
 
-        _raise_nofile()
+        soft_fd, hard_fd = _raise_nofile()
         loop = asyncio.get_running_loop()
         main = asyncio.current_task()
         for sig in (signal.SIGTERM, signal.SIGINT):
@@ -1446,16 +1460,24 @@ class Arena:
             f"arena start seats={len(self.seats)} tasks={len(self.tasks)} "
             f"overlap={self.a.overlap} serve_layout={self.serve_layout} "
             f"single_mode={self.single_mode if self.serve_layout == 'single' else '-'} "
-            f"max_tokens={self.max_tokens} base={self.a.base.name}"
+            f"max_tokens={self.max_tokens} max_num_seqs={self.max_num_seqs} "
+            f"target_inflight_per_gpu={self.target_inflight} nofile={soft_fd}/{hard_fd} "
+            f"base={self.a.base.name}"
         )
         hb_task = asyncio.create_task(self._heartbeat_loop())
         status = "done"
+        conn_limit = max(32, int(self.target_inflight) + 16)
+        timeout = aiohttp.ClientTimeout(total=7200)
+        self.server_http = {
+            g: aiohttp.ClientSession(
+                connector=aiohttp.TCPConnector(limit=conn_limit, limit_per_host=conn_limit),
+                timeout=timeout,
+            )
+            for g in set(self.eval_gpus) | set(GPUS)
+        }
+        self.http = next(iter(self.server_http.values()))
         try:
-            connector = aiohttp.TCPConnector(limit=16384, limit_per_host=4096)
-            async with aiohttp.ClientSession(
-                connector=connector, timeout=aiohttp.ClientTimeout(total=7200)
-            ) as self.http:
-                await self.pipeline()
+            await self.pipeline()
         except BaseException:
             status = "error"
             raise
@@ -1465,6 +1487,9 @@ class Arena:
                 await hb_task
             for sig in (signal.SIGTERM, signal.SIGINT):
                 signal.signal(sig, signal.SIG_IGN)
+            await asyncio.gather(*(s.close() for s in self.server_http.values()), return_exceptions=True)
+            self.server_http.clear()
+            self.http = None
             await asyncio.gather(*(w.close() for w in self._train_workers.values()))
             await asyncio.gather(*(stop(p) for p in self.servers))
             if getattr(self, "gpu_locks", None) is not None:
