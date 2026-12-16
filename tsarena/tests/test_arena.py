@@ -2087,3 +2087,34 @@ class SingleLayoutSchedule(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(arena.seats), 96)
             self.assertEqual(arena.max_loras, 97)
             self.assertEqual(arena.max_lora_rank, 32)
+
+    def test_train_many_resumable_and_defaults(self):
+        from tsarena.pod.run_pod import _build_train_many_parser, resolve_train_many_seats
+
+        p = _build_train_many_parser()
+        a = p.parse_args(["--base", "b", "--contract", "c", "--out", "o", "--batches", "ba"])
+        self.assertEqual(a.train_schedule, "parallel-lpt")
+        self.assertTrue(a.persistent_trainers)
+        self.assertTrue(a.warm_train)
+        self.assertEqual(a.fast_bucket, "geom")
+        self.assertTrue(a.fast_shared_cache)
+        self.assertEqual(a.fast_fusion, "off")
+        self.assertEqual(a.fast_attn, "off")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            batches = d / "batches"
+            out = d / "out"
+            for name in ("s1", "s2", "s3"):
+                (batches / name).mkdir(parents=True)
+            # Mark s1 as already completed (status == ok); s2 failed (should re-run)
+            (out / "train" / "s1" / "lora").mkdir(parents=True)
+            (out / "train" / "s1" / "lora" / "adapter_config.json").write_text(json.dumps({"r": 16}))
+            (out / "train" / "s1" / "report.json").write_text(json.dumps({"status": "ok"}))
+            (out / "train" / "s2" / "lora").mkdir(parents=True)
+            (out / "train" / "s2" / "lora" / "adapter_config.json").write_text(json.dumps({"r": 16}))
+            (out / "train" / "s2" / "report.json").write_text(json.dumps({"status": "failed"}))
+
+            todo, done = resolve_train_many_seats(batches, None, out)
+            self.assertEqual([x.name for x in done], ["s1"])
+            self.assertEqual([x.name for x in todo], ["s2", "s3"])

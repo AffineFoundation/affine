@@ -2367,6 +2367,316 @@ async def _run_bench_train_locked(a, gpu_ids, contract, parse_progress_summary):
     return bench
 
 
+def resolve_train_many_seats(batches_dir, seats_spec, out_dir):
+    """Resolve seat directories to train and skip any already completed (status==ok) in out_dir/train."""
+    candidates = []
+    seen = set()
+    if seats_spec:
+        for item in str(seats_spec).split(","):
+            s = item.strip()
+            if not s:
+                continue
+            p = Path(s)
+            if not p.is_dir() and batches_dir is not None and (Path(batches_dir) / s).is_dir():
+                p = Path(batches_dir) / s
+            if not p.is_dir():
+                raise ValueError(f"seat directory not found: {s}")
+            if p.name not in seen:
+                seen.add(p.name)
+                candidates.append(p)
+    elif batches_dir is not None:
+        for p in sorted(Path(batches_dir).iterdir()):
+            if p.is_dir() and p.name not in seen:
+                seen.add(p.name)
+                candidates.append(p)
+    else:
+        raise ValueError("supply --batches or --seats")
+
+    todo = []
+    already_done = []
+    for p in candidates:
+        dst = Path(out_dir) / "train" / p.name
+        rep_path = dst / "report.json"
+        lora_cfg = dst / "lora" / "adapter_config.json"
+        if lora_cfg.is_file() and rep_path.is_file():
+            try:
+                if read(rep_path).get("status") == "ok":
+                    already_done.append(p)
+                    continue
+            except Exception:
+                pass
+        todo.append(p)
+    return todo, already_done
+
+
+def _build_train_many_parser():
+    from tsarena.pod.fast import add_fast_args
+
+    parser = argparse.ArgumentParser(prog="run_pod.py train-many")
+    for name in ("base", "contract", "out"):
+        parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--batches", type=Path)
+    parser.add_argument("--seats", help="Comma-separated seat directories (or seat names under --batches).")
+    parser.add_argument("--gpus", default="0,1,2,3,4,5,6,7")
+    parser.add_argument("--code", type=Path, default=Path("/root/ts/code"))
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--train-schedule", choices=["parallel-lpt", "serial-dp8", "hybrid"], default="parallel-lpt")
+    parser.add_argument("--dp-slack", type=float, default=1.20)
+    parser.add_argument("--dp-eff", type=float, default=0.85)
+    parser.add_argument("--train-overhead-s", type=float, default=70.0)
+    parser.add_argument("--train-cap-min", type=float, default=20.0)
+    parser.add_argument("--train-cap-s", type=float)
+    parser.add_argument("--gpu-wait-s", type=float, default=600.0)
+    parser.add_argument("--vllm-cache-dir", type=Path, default=DEFAULT_VLLM_CACHE_DIR)
+    parser.add_argument("--force-pack", action="store_true")
+    parser.add_argument("--persistent-trainers", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--warm-train", action=argparse.BooleanOptionalAction, default=True)
+    add_fast_args(parser)
+    # Measured B300 defaults: geom buckets + shared cache; fusion/attn left off.
+    parser.set_defaults(fast_bucket="geom", fast_shared_cache=True, fast_fusion="off", fast_attn="off")
+    return parser
+
+
+async def run_train_many(a):
+    from sn120_v2.gpu.trainer import LoraTrainer
+    from tsarena.budget import load_model_spec
+    from tsarena.hparams import contract
+    from tsarena.pod.fast import FastConfig
+    from tsarena.pod.gpu_lock import GpuLockPool
+    from tsarena.pod.train_schedule import plan_train_schedule, seat_compute_size
+
+    gpu_ids = _parse_gpus(a.gpus)
+    params = contract(a.contract)
+    a.out.mkdir(parents=True, exist_ok=True)
+    fast_cfg = FastConfig.from_args(a)
+    cap_s = float(a.train_cap_s) if a.train_cap_s is not None else float(a.train_cap_min) * 60.0
+
+    todo, already_done = resolve_train_many_seats(a.batches, a.seats, a.out)
+    log(
+        f"train-many start total={len(todo) + len(already_done)} todo={len(todo)} "
+        f"reused={len(already_done)} gpus={gpu_ids} schedule={a.train_schedule} "
+        f"persistent={a.persistent_trainers} fast={fast_cfg.to_dict()}"
+    )
+
+    records = {}
+    for p in already_done:
+        rep = read(a.out / "train" / p.name / "report.json")
+        records[p.name] = {
+            "seat": p.name,
+            "status": "ok",
+            "reused": True,
+            "gpus": [],
+            "seconds": 0.0,
+            "tokens": int(rep.get("tokens", 0)),
+            "forward_tokens": int(rep.get("forward_tokens", 0)),
+            "flops": 0.0,
+            "weighted_tokens": 0.0,
+            "step_norm": rep.get("step_norm"),
+        }
+
+    t_all = time.monotonic()
+
+    def _write_summary(failed_map):
+        doc = {
+            "elapsed_s": round(time.monotonic() - t_all, 2),
+            "gpus": gpu_ids,
+            "schedule": a.train_schedule,
+            "persistent_trainers": bool(a.persistent_trainers),
+            "fast_config": fast_cfg.to_dict(),
+            "reused": [p.name for p in already_done],
+            "failed": dict(failed_map),
+            "seats": [records[k] for k in sorted(records)],
+        }
+        tmp = a.out / "train-many.json.tmp"
+        tmp.write_text(json.dumps(doc, indent=2))
+        os.replace(tmp, a.out / "train-many.json")
+        return doc
+
+    failed = {}
+    if not todo:
+        doc = _write_summary(failed)
+        log("train-many done: all seats already completed")
+        return doc
+
+    gpu_locks = GpuLockPool(wait_s=a.gpu_wait_s, log_fn=log)
+    await gpu_locks.acquire(gpu_ids)
+    workers = {}
+    try:
+        # One-time warm-train on gpu_ids[0] into shared NVMe cache before starting trainers.
+        if a.warm_train and fast_cfg.bucket:
+            warm_out = a.out / "warm-train.json"
+            warm_argv = [
+                sys.executable,
+                "-u",
+                __file__,
+                "warm-train",
+                "--base",
+                str(a.base),
+                "--code",
+                str(a.code),
+                "--gpu",
+                str(gpu_ids[0]),
+                "--fast-bucket",
+                str(fast_cfg.bucket),
+                "--fast-cache-dir",
+                str(fast_cfg.cache_dir),
+                "--fast-fusion",
+                str(fast_cfg.fusion),
+                "--fast-attn",
+                str(fast_cfg.attn),
+                "--out",
+                str(warm_out),
+            ]
+            log(f"train-many warm-train start gpu={gpu_ids[0]} bucket={fast_cfg.bucket} cache={fast_cfg.cache_dir}")
+            t_w = time.monotonic()
+            proc = await spawn(warm_argv, os.environ.copy(), a.out / "warm-train.log")
+            try:
+                rc = await asyncio.wait_for(proc.wait(), 1800)
+            finally:
+                await stop(proc)
+            if rc != 0:
+                log(f"WARNING train-many warm-train exited rc={rc} after {time.monotonic() - t_w:.1f}s; continuing")
+            else:
+                log(f"train-many warm-train done elapsed={time.monotonic() - t_w:.1f}s")
+
+        # Estimate FLOPs and plan schedule
+        tok = None
+        with suppress(Exception):
+            import transformers
+
+            tok = transformers.AutoTokenizer.from_pretrained(str(a.base), local_files_only=True)
+        model_spec = None
+        with suppress(Exception):
+            model_spec = load_model_spec(a.base)
+        by_name = {p.name: p for p in todo}
+        jobs_spec = []
+        for p in todo:
+            try:
+                sz = seat_compute_size(p, params, a.base, tokenizer=tok, model_spec=model_spec)
+            except Exception:
+                sz = {"flops": 0.0, "weighted_tokens": 0.0}
+            jobs_spec.append({"seat": p.name, "flops": sz["flops"], "weighted_tokens": sz["weighted_tokens"]})
+        plan = plan_train_schedule(
+            jobs_spec,
+            gpu_ids,
+            mode=a.train_schedule,
+            dp_slack=a.dp_slack,
+            dp_eff=a.dp_eff,
+            overhead_s=a.train_overhead_s,
+        )
+        planned = [(by_name[e["seat"]], e) for e in plan["seats"]]
+        free_gpus = set(gpu_ids)
+        cond = asyncio.Condition()
+        next_idx = [0]
+
+        async def run_one(idx, path, entry):
+            k = max(1, min(int(entry["n_gpus"]), len(gpu_ids)))
+            async with cond:
+                while next_idx[0] != idx or len(free_gpus) < k:
+                    await cond.wait()
+                chosen = sorted(free_gpus)[:k]
+                for g in chosen:
+                    free_gpus.remove(g)
+                next_idx[0] += 1
+                cond.notify_all()
+            p_name = path.name
+            d = a.out / "train" / p_name
+            (d / "lora").mkdir(parents=True, exist_ok=True)
+            t0 = time.monotonic()
+            log(f"train-many seat start gpu={chosen} seat={p_name}")
+            try:
+                async with asyncio.timeout(cap_s):
+                    pack = 1 if a.force_pack else None
+                    job, recipe = await asyncio.to_thread(make_job, path, a.base, params, a.seed, pack=pack)
+                    await asyncio.to_thread(lambda: (d / "job.json").write_text(json.dumps(job)))
+                    env = build_train_env(chosen, a.out, a.vllm_cache_dir)
+                    env.update(fast_cfg.to_env())
+                    if a.persistent_trainers:
+                        key = tuple(chosen)
+                        worker = workers.get(key)
+                        if worker is None:
+                            tag = "_".join(str(g) for g in chosen)
+                            worker = PersistentTrainer(chosen, env, a.out / "train" / f"worker-gpu{tag}.log")
+                            workers[key] = worker
+                        await worker.run_job(d, p_name, t0)
+                    else:
+                        proc = await spawn([sys.executable, str(TRAIN_WRAP), str(d)], env, d / "log")
+                        try:
+                            rc = await proc.wait()
+                            if rc:
+                                raise RuntimeError(f"training exited rc={rc}")
+                        finally:
+                            await stop(proc)
+                    rep = LoraTrainer._check(read(d / "report.json"), recipe)
+                    elapsed = round(time.monotonic() - t0, 2)
+                    records[p_name] = {
+                        "seat": p_name,
+                        "status": "ok",
+                        "reused": False,
+                        "gpus": chosen,
+                        "seconds": elapsed,
+                        "tokens": int(rep.get("tokens", 0)),
+                        "forward_tokens": int(rep.get("forward_tokens", 0)),
+                        "flops": float(entry["flops"]),
+                        "weighted_tokens": float(entry["weighted_tokens"]),
+                        "step_norm": rep.get("step_norm"),
+                    }
+                    log(f"train-many seat done gpu={chosen} seat={p_name} elapsed={elapsed:.1f}s")
+            except TimeoutError:
+                elapsed = round(time.monotonic() - t0, 2)
+                failed[p_name] = "timed_out"
+                (d / "report.json").write_text(
+                    json.dumps({"status": "timed_out", "reason": "timed_out", "ineligible": True})
+                )
+                records[p_name] = {
+                    "seat": p_name,
+                    "status": "timed_out",
+                    "reused": False,
+                    "gpus": chosen,
+                    "seconds": elapsed,
+                    "tokens": 0,
+                    "forward_tokens": 0,
+                    "flops": float(entry["flops"]),
+                    "weighted_tokens": float(entry["weighted_tokens"]),
+                    "step_norm": None,
+                }
+                log(f"train-many seat timed_out gpu={chosen} seat={p_name} elapsed={elapsed:.1f}s")
+            except Exception as exc:  # noqa: BLE001 - isolate seat failures
+                elapsed = round(time.monotonic() - t0, 2)
+                failed[p_name] = type(exc).__name__
+                if not (d / "report.json").exists():
+                    (d / "report.json").write_text(json.dumps({"status": "failed", "reason": failed[p_name]}))
+                records[p_name] = {
+                    "seat": p_name,
+                    "status": "failed",
+                    "reason": failed[p_name],
+                    "reused": False,
+                    "gpus": chosen,
+                    "seconds": elapsed,
+                    "tokens": 0,
+                    "forward_tokens": 0,
+                    "flops": float(entry["flops"]),
+                    "weighted_tokens": float(entry["weighted_tokens"]),
+                    "step_norm": None,
+                }
+                log(f"train-many seat failed gpu={chosen} seat={p_name} reason={failed[p_name]}")
+            finally:
+                (d / "job.json").unlink(missing_ok=True)
+                _write_summary(failed)
+                async with cond:
+                    for g in chosen:
+                        free_gpus.add(g)
+                    cond.notify_all()
+
+        await asyncio.gather(*(run_one(i, path, entry) for i, (path, entry) in enumerate(planned)))
+        doc = _write_summary(failed)
+        log(f"train-many done ok={len(records) - len(failed)} failed={len(failed)} elapsed={doc['elapsed_s']}s")
+        return doc
+    finally:
+        await asyncio.gather(*(w.close() for w in workers.values()), return_exceptions=True)
+        gpu_locks.release_all()
+
+
 def _build_arena_parser():
     parser = argparse.ArgumentParser()
     for name in ("base", "master", "out", "tasks", "contract"):
@@ -2537,6 +2847,12 @@ def main():
             parser.error("invalid --train-cap-s")
         _setup_code_path(a.code)
         asyncio.run(run_bench_fast(a))
+        return
+    if cmd == "train-many":
+        parser = _build_train_many_parser()
+        a = parser.parse_args(sys.argv[2:])
+        _setup_code_path(a.code)
+        asyncio.run(run_train_many(a))
         return
     if cmd == "bench-train":
         from tsarena.pod.fast import add_fast_args
