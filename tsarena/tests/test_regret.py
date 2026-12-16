@@ -109,50 +109,78 @@ class RegretTests(unittest.TestCase):
         self.assertEqual((c2, w2), (1, 4000))
 
     def test_all_algorithms_and_cancellation(self):
-        """Part C: uniform, uniform_glr, ttts, lucb, sh all crown clear winner with 0 idle slots."""
+        """Part C: uniform, uniform:M=.., uniform_glr, ttts:S=.., lucb:delta=.., sh:eta=2|3, two-stage."""
         rows = regret.make_synthetic_outcomes(
             [0.50, 0.25, 0.30, 0.35, 0.88], n_tasks=128, samples_per_task=2, mean_tokens=2048, seed=7
         )
         pool = regret.OutcomePool.from_rows(rows)
         for spec in [
             "uniform:C=256",
+            "uniform:M=16k:C=256",
             "uniform_glr:C=256",
-            "ttts:C=256",
-            "lucb:C=256",
-            "sh:C=256",
-            "uniform:S=2:M=16k:C=256",
+            "ttts:S=1:C=256",
+            "ttts:S=2:C=256",
+            "lucb:delta=0.1:C=256",
+            "sh:eta=2:C=256",
+            "sh:eta=3:C=256",
+            "two-stage:f=0.4:k=2:C=256",
         ]:
             cfg = regret.AlgoConfig.parse(spec)
             res = regret.simulate_fixed_time(pool, cfg, time_limit_s=120.0, n_gpus=8, seed=7)
             self.assertEqual(res["crowned"], "p4", msg=f"failed on {spec}")
             self.assertGreater(res["gens_used"], 0)
             self.assertAlmostEqual(res["idle_slot_fraction"], 0.0, places=6)
-            if cfg.algo in ("lucb", "sh"):
+            if cfg.algo in ("lucb", "sh", "two_stage"):
                 self.assertGreater(res["cancelled"], 0)
 
-    def test_benchmark_driver_and_not_available(self):
-        """Part D: leaderboard, regret-vs-T curves, Markdown output, and N > avail handling."""
+    def test_world_sampling_crn_monotonicity_extra_samples_and_holdout(self):
+        """World-sampling regret, SE, oracle floor, CRN monotonicity, extra-S flag, and gt-holdout."""
         rows = regret.make_synthetic_outcomes(
-            [0.50, 0.30, 0.45, 0.60, 0.85], n_tasks=64, samples_per_task=1, mean_tokens=2048, seed=9
+            [0.50, 0.30, 0.45, 0.60, 0.82], n_tasks=128, samples_per_task=2, mean_tokens=2048, seed=9
         )
         pool = regret.OutcomePool.from_rows(rows)
         rep = regret.run_benchmark(
             pool,
-            pool,
             n_list=[4, 16],
-            t_list=[1.0, 2.0],
-            opt_t=2.0,
-            algos=[regret.AlgoConfig.parse("uniform:C=128"), regret.AlgoConfig.parse("lucb:C=128")],
-            replays=8,
+            t_list=[1.0, 3.0, 6.0],
+            opt_t=3.0,
+            algos=[
+                regret.AlgoConfig.parse("uniform:C=128"),
+                regret.AlgoConfig.parse("uniform:S=4:C=128"),
+                regret.AlgoConfig.parse("two-stage:f=0.4:k=2:C=128"),
+            ],
+            replays=30,
             gt_bootstrap=200,
+            gt_holdout=0.5,
             seed=9,
             workers=1,
         )
-        self.assertEqual(rep["results"]["4"]["status"], "ok")
+        r4 = rep["results"]["4"]
+        self.assertEqual(r4["status"], "ok")
         self.assertEqual(rep["results"]["16"]["status"], "not-available")
-        self.assertEqual(len(rep["results"]["4"]["leaderboard"]), 2)
+        self.assertIn("oracle_floor", r4)
+        self.assertIn("oracle_floor_se", r4)
+
+        # Holdout split is also present and disjoint.
+        h4 = rep["holdout_results"]["4"]
+        self.assertEqual(h4["status"], "ok")
+        self.assertEqual(h4["sim_tasks"] + h4["gt_tasks"], 128)
+
+        # Extra-sample resampling flag: S=1 -> False, S=4 on 2-sample data -> True.
+        by_algo = {row["algo"]: row for row in r4["leaderboard"]}
+        self.assertFalse(by_algo["uniform:C=128"]["resampled_extra_samples"])
+        self.assertTrue(by_algo["uniform:S=4:C=128"]["resampled_extra_samples"])
+        self.assertIn("regret", by_algo["uniform:C=128"])
+        self.assertIn("regret_se", by_algo["uniform:C=128"])
+        self.assertIn("posterior_regret", by_algo["uniform:C=128"])
+
+        # Monotonicity sanity: uniform regret at T=6m <= regret at T=1m (+ small MC tolerance).
+        u_curve = r4["curves"]["uniform:C=128"]
+        self.assertLessEqual(u_curve[-1]["regret"], u_curve[0]["regret"] + 0.05)
+
         md = regret.format_markdown(rep)
-        self.assertIn("N = 4 LoRAs", md)
+        self.assertIn("Oracle floor", md)
+        self.assertIn("Holdout split", md)
         self.assertIn("not-available", md)
 
     def test_validate_live_run_exact_match(self):
