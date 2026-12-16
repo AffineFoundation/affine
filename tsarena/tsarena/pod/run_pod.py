@@ -360,6 +360,9 @@ class Arena:
         self.full = a.overlap == "full"
         self.serve_layout = getattr(a, "serve_layout", "multi")
         self.single_mode = getattr(a, "single_mode", "merged")
+        self.sampler = getattr(a, "sampler", "full")
+        self._graded_hook = None
+        self.duel_state = None
         self.vllm_extra = getattr(a, "vllm_extra", "") or ""
         self.max_num_seqs = getattr(a, "max_num_seqs", None)
         self.max_num_batched_tokens = getattr(a, "max_num_batched_tokens", 16384)
@@ -760,6 +763,22 @@ class Arena:
         log(f"lora loaded seat={p} gpus={len(target_gpus)} elapsed={time.monotonic() - t0:.1f}s")
         return p
 
+    async def unload_lora(self, p, *, gpus=None):
+        if p == "base" or getattr(self, "http", None) is None:
+            return
+        target_gpus = list(getattr(self, "eval_gpus", GPUS)) if gpus is None else list(gpus)
+
+        async def one(g):
+            body = {"lora_name": p}
+            with suppress(Exception):
+                async with self.http.post(
+                    f"http://127.0.0.1:{8100 + g}/v1/unload_lora_adapter", json=body, timeout=30
+                ) as r:
+                    await r.read()
+
+        await asyncio.gather(*(one(g) for g in target_gpus), return_exceptions=True)
+        log(f"lora unloaded seat={p} gpus={len(target_gpus)}")
+
     async def answer(self, p, i, task, seed, *, gpu=None):
         from sn120_v2.gpu.evaluator import chat_body, read_reply
         from tsarena.timing import end, start
@@ -882,6 +901,8 @@ class Arena:
                         else:
                             row["correct"] = int(grade.reward)
                     f.write(json.dumps(row) + "\n")
+                    if getattr(self, "_graded_hook", None) is not None:
+                        self._graded_hook(row)
                 f.flush()
                 self.grade_done += len(batch)
                 log(f"grade progress done={self.grade_done}/{self.grade_expected}")
@@ -1078,15 +1099,22 @@ class Arena:
         by_name = {p.name: p for p in self.seats}
         mode = getattr(self, "train_schedule", "hybrid")
         if hasattr(self, "params") and hasattr(self, "a") and getattr(self.a, "base", None) is not None:
+            from tsarena.budget import load_model_spec
+
             tok = None
             with suppress(Exception):
                 import transformers
 
                 tok = transformers.AutoTokenizer.from_pretrained(str(self.a.base), local_files_only=True)
+            model_spec = None
+            with suppress(Exception):
+                model_spec = load_model_spec(self.a.base)
             jobs = []
             for p in self.seats:
                 try:
-                    sz = seat_compute_size(p, self.params, tokenizer=tok)
+                    sz = seat_compute_size(
+                        p, self.params, self.a.base, tokenizer=tok, model_spec=model_spec
+                    )
                 except Exception:
                     sz = {"flops": 0.0, "weighted_tokens": 0.0}
                 jobs.append({"seat": p.name, "flops": sz["flops"], "weighted_tokens": sz["weighted_tokens"]})
@@ -1127,7 +1155,12 @@ class Arena:
     async def pipeline(self):
         if getattr(self, "serve_layout", "multi") == "single":
             return await self.pipeline_single()
-        from tsarena.pod.eval_dispatch import EvalDispatcher, EvalUtilSampler, FullKRequestSource
+        from tsarena.pod.eval_dispatch import (
+            DuelDispatcherSource,
+            EvalDispatcher,
+            EvalUtilSampler,
+            FullKRequestSource,
+        )
         from tsarena.pod.train_schedule import finalize_train_plan_metrics
         from tsarena.timing import phase
 
@@ -1237,7 +1270,31 @@ class Arena:
                     await self.grade()
             return
 
-        source = getattr(self, "request_source", None) or FullKRequestSource(self.tasks)
+        sampler_mode = getattr(self, "sampler", "full")
+        duel_source = None
+        if getattr(self, "request_source", None) is not None:
+            source = self.request_source
+        elif sampler_mode == "duel":
+            positions = {}
+            for idx, sp in enumerate(self.seats):
+                try:
+                    positions[sp.name] = int(read(sp / "seat.json").get("position", idx))
+                except Exception:
+                    positions[sp.name] = idx
+            unload_tasks: list[asyncio.Task] = []
+
+            def _on_retire(retired):
+                for p in retired:
+                    if p != "base":
+                        unload_tasks.append(
+                            asyncio.create_task(self.unload_lora(p, gpus=sorted(ready_eval_gpus) or eval_gpus))
+                        )
+
+            duel_source = DuelDispatcherSource(self.tasks, positions=positions, on_retire=_on_retire)
+            source = duel_source
+            self._graded_hook = duel_source.record_outcome
+        else:
+            source = FullKRequestSource(self.tasks)
         target_inflight = getattr(self, "target_inflight", 40)
 
         async def _dispatch_answer(req, gpu):
@@ -1251,6 +1308,8 @@ class Arena:
             low_water=target_inflight * max(1, len(eval_gpus)),
             wave_size=target_inflight * max(1, len(eval_gpus)),
         )
+        if duel_source is not None:
+            duel_source.on_update = lambda retired: asyncio.create_task(dispatcher.notify_update(retired))
         util_sampler = None
         if hasattr(self, "a") and getattr(self.a, "out", None) is not None:
             util_sampler = EvalUtilSampler(
@@ -1330,6 +1389,9 @@ class Arena:
                 with phase(self.phases, "generate"):
                     self.dispatch_stats = await eval_task
             finally:
+                if duel_source is not None:
+                    self.duel_state = duel_source.state()
+                    self._graded_hook = None
                 if util_sampler is not None:
                     await util_sampler.stop()
             self.queue.put_nowait(None)
@@ -1402,6 +1464,8 @@ class Arena:
             timings = {
                 "serve_layout": self.serve_layout,
                 "single_mode": self.single_mode if self.serve_layout == "single" else None,
+                "sampler": getattr(self, "sampler", "full"),
+                "duel_state": getattr(self, "duel_state", None),
                 "phases": self.phases,
                 "failed": self.failed,
                 "tokens": self.tokens,
@@ -1967,6 +2031,7 @@ def _build_arena_parser():
     parser.add_argument("--overlap", choices=["none", "full"], default="none")
     parser.add_argument("--serve-layout", choices=["multi", "single"], default="multi")
     parser.add_argument("--single-mode", choices=["merged", "lora"], default="merged")
+    parser.add_argument("--sampler", choices=["full", "duel"], default="full")
     parser.add_argument("--vllm-extra", default="")
     parser.add_argument("--max-num-seqs", type=int)
     parser.add_argument("--max-num-batched-tokens", type=int, default=16384)

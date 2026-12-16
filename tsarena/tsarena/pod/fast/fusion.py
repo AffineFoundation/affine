@@ -23,7 +23,10 @@ import functools
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-import torch
+try:
+    import torch
+except ImportError:  # pragma: no cover - CPU-only controller without torch
+    torch = None  # type: ignore[assignment]
 
 VALID_FUSION_MODES = ("off", "auto", "liger", "compile-blocks", "compile-all")
 MLP_ATTR_NAMES = ("mlp", "feed_forward")

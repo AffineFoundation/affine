@@ -12,9 +12,12 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
+try:
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+except ImportError as exc:
+    raise unittest.SkipTest("torch not installed") from exc
 
 ROOT = Path(__file__).resolve().parents[2]
 for p in (ROOT / "v2", ROOT / "tsarena"):

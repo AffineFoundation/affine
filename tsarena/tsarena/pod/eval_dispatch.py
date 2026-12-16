@@ -73,6 +73,122 @@ class FullKRequestSource:
         return self._players_finished and not self._pending
 
 
+class DuelDispatcherSource:
+    """Adapter wiring tsarena.duel.DuelRequestSource into EvalDispatcher's RequestSource protocol."""
+
+    def __init__(
+        self,
+        tasks: Sequence[tuple[Any, int]],
+        positions: dict[str, int] | None = None,
+        *,
+        on_retire: Callable[[list[str]], None] | None = None,
+        wave_size: int = 16,
+        min_waves: int = 2,
+        delta: float = 0.05,
+        wave_requests: int | None = None,
+    ):
+        self.tasks = list(tasks)
+        self._task_by_id: dict[Any, tuple[int, Any, int]] = {}
+        self._task_ids: list[Any] = []
+        self._task_seeds: dict[Any, int] = {}
+        for i, (task, seed) in enumerate(self.tasks):
+            tid = getattr(task, "task_id", f"t{i}")
+            self._task_by_id[tid] = (i, task, seed)
+            self._task_ids.append(tid)
+            self._task_seeds[tid] = seed
+        self._positions = dict(positions or {})
+        self._on_retire = on_retire
+        self._wave_size = wave_size
+        self._min_waves = min_waves
+        self._delta = delta
+        self._wave_requests = wave_requests
+
+        self._players: list[str] = []
+        self._players_finished = False
+        self._duel_src: Any = None
+        self._recorded_keys: set[tuple[Any, str]] = set()
+        self.on_update: Callable[[list[str]], None] | None = None
+
+    def add_player(self, player: str) -> None:
+        if player not in self._players:
+            self._players.append(player)
+
+    def _init_duel(self) -> None:
+        if self._duel_src is not None or not self._players:
+            return
+        from tsarena.duel import DuelRequestSource, DuelScheduler
+
+        pos = {
+            p: self._positions.get(p, idx)
+            for idx, p in enumerate(self._players)
+            if p != "base"
+        }
+        sched = DuelScheduler(
+            self._task_ids,
+            self._players,
+            positions=pos,
+            wave_size=self._wave_size,
+            delta=self._delta,
+            min_waves=self._min_waves,
+        )
+
+        def _handle_retire(retired: list[str]) -> None:
+            if self._on_retire is not None:
+                self._on_retire(retired)
+            if self.on_update is not None:
+                self.on_update(retired)
+
+        self._duel_src = DuelRequestSource(
+            sched,
+            task_seeds=self._task_seeds,
+            wave_requests=self._wave_requests,
+            on_retire=_handle_retire,
+        )
+
+    def finish_players(self) -> None:
+        self._players_finished = True
+        self._init_duel()
+
+    def on_result(self, req: EvalRequest, row: dict) -> None:
+        # Record immediately if already graded (e.g. length-capped or errored or unit tests).
+        if row and (row.get("correct") is not None or row.get("error")):
+            self.record_outcome(row)
+
+    def record_outcome(self, row: dict) -> None:
+        if self._duel_src is None:
+            return
+        key = (row.get("task_id"), row.get("player"))
+        if key in self._recorded_keys:
+            return
+        self._recorded_keys.add(key)
+        self._duel_src.record(row)
+        if self.on_update is not None:
+            self.on_update([])
+
+    def next_wave(self, want: int) -> list[EvalRequest]:
+        if self._duel_src is None:
+            return []
+        pulled = self._duel_src.pull(max(1, int(want)))
+        out: list[EvalRequest] = []
+        for tid, seed, player in pulled:
+            idx, task, _ = self._task_by_id[tid]
+            out.append(EvalRequest(player=player, task_index=idx, task=task, seed=seed))
+        return out
+
+    def is_exhausted(self) -> bool:
+        if not self._players_finished:
+            return False
+        if self._duel_src is None:
+            return True
+        return self._duel_src.done() or not self._duel_src.has_budget()
+
+    def state(self) -> dict[str, Any]:
+        return self._duel_src.state() if self._duel_src is not None else {}
+
+    def winner(self) -> str | None:
+        return self._duel_src.winner() if self._duel_src is not None else None
+
+
 class EvalDispatcher:
     """Dynamic shared-queue dispatcher keeping every eval GPU saturated."""
 
@@ -135,6 +251,15 @@ class EvalDispatcher:
     async def finish_players(self) -> None:
         async with self._cond:
             self.source.finish_players()
+            self._refill_locked()
+            self._cond.notify_all()
+
+    async def notify_update(self, retired: Sequence[str] = ()) -> None:
+        """Prune retired players from the shared queue, refill waves, and wake GPU workers."""
+        ret_set = set(retired)
+        async with self._cond:
+            if ret_set and self._queue:
+                self._queue = deque(req for req in self._queue if req.player not in ret_set)
             self._refill_locked()
             self._cond.notify_all()
 

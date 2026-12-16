@@ -21,7 +21,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import torch
+try:
+    import torch
+except ImportError:  # pragma: no cover - CPU-only controller without torch
+    torch = None  # type: ignore[assignment]
 
 ATTN_ALIASES = {
     "": "off",

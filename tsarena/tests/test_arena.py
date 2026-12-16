@@ -1721,12 +1721,16 @@ class SingleLayoutSchedule(unittest.IsolatedAsyncioTestCase):
             seat_compute_size,
         )
 
-        # 1) seat_compute_size calls tsarena.budget.batch_flops when present
-        fake_budget = SimpleNamespace(
-            batch_flops=lambda seat_dir, params: {"flops": 1.23e16, "weighted_tokens": 650_000}
-        )
-        with patch.dict(sys.modules, {"tsarena.budget": fake_budget}):
-            sz = seat_compute_size(Path("dummy"), Params())
+        # 1) seat_compute_size calls real tsarena.budget.batch_flops with base_dir
+        from tsarena import budget
+
+        with patch.object(
+            budget,
+            "batch_flops",
+            return_value={"flops": 1.23e16, "weighted_tokens": 650_000},
+        ) as mock_bf:
+            sz = seat_compute_size(Path("dummy"), Params(), Path("base_model"))
+        mock_bf.assert_called_once()
         self.assertEqual(sz["flops"], 1.23e16)
         self.assertEqual(sz["weighted_tokens"], 650_000)
 
@@ -1832,3 +1836,45 @@ class SingleLayoutSchedule(unittest.IsolatedAsyncioTestCase):
             max(abs(B1[o][r] - B2[o][r]) for o in range(d_out) for r in range(rank)),
         )
         self.assertLess(max_delta, 1e-6)
+
+    async def test_duel_sampler_wiring_and_unload(self):
+        from tsarena.pod.eval_dispatch import DuelDispatcherSource, EvalDispatcher
+
+        tasks = [(SimpleNamespace(task_id=f"t{i}"), i) for i in range(64)]
+        unloaded = []
+
+        def on_retire(retired):
+            unloaded.extend(retired)
+
+        source = DuelDispatcherSource(
+            tasks,
+            positions={"strong": 1, "weak": 2},
+            on_retire=on_retire,
+            wave_size=8,
+            min_waves=1,
+            delta=0.2,
+            wave_requests=12,
+        )
+
+        async def answer_fn(req, gpu):
+            # strong always wins, weak always loses -> weak retires early
+            correct = 1 if req.player == "strong" else 0
+            return {
+                "task_id": req.task.task_id,
+                "player": req.player,
+                "correct": correct,
+                "error": None,
+            }
+
+        disp = EvalDispatcher([0, 1], source, answer_fn, target_inflight=4, low_water=8, wave_size=8)
+        source.on_update = lambda retired: asyncio.create_task(disp.notify_update(retired))
+        await disp.add_player("base")
+        await disp.add_player("strong")
+        await disp.add_player("weak")
+        await disp.finish_players()
+        stats = await disp.run()
+
+        self.assertIn("weak", unloaded)
+        # Stopped well before full 3 * 64 = 192 requests
+        self.assertLess(stats["completed"], 3 * 64)
+        self.assertEqual(source.winner(), "strong")

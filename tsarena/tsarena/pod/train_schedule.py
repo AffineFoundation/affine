@@ -16,32 +16,42 @@ DEFAULT_GPU_FLOPS = 1.15e14
 _FALLBACK_FLOPS_PER_WEIGHTED_TOKEN = 1.8e10
 
 
-def seat_compute_size(seat_dir: Path, params: Any, *, tokenizer: Any = None) -> dict[str, float]:
-    """Return ``{'flops': ..., 'weighted_tokens': ...}`` via tsarena.budget.batch_flops (or fallback)."""
-    try:
-        from tsarena import budget
+def seat_compute_size(
+    seat_dir: Path,
+    params: Any,
+    base_dir: Path | str | None = None,
+    *,
+    tokenizer: Any = None,
+    model_spec: Any = None,
+) -> dict[str, float]:
+    """Return ``{'flops': ..., 'weighted_tokens': ...}`` via real ``tsarena.budget.batch_flops``."""
+    from tsarena import budget
 
-        res = budget.batch_flops(seat_dir, params)
+    try:
+        res = budget.batch_flops(
+            seat_dir,
+            params,
+            base_dir if base_dir is not None else Path("model"),
+            tokenizer=tokenizer,
+            model_spec=model_spec,
+        )
         return {
             "flops": float(res["flops"]),
             "weighted_tokens": float(res["weighted_tokens"]),
         }
-    except ImportError:
-        pass
+    except FileNotFoundError:
+        import json
 
-    import json
+        from tsarena.train_cap import estimate_batch_tokens
 
-    from tsarena.train_cap import estimate_batch_tokens
-
-    meta = json.loads((Path(seat_dir) / "seat.json").read_bytes())
-    raw = (Path(seat_dir) / "batch.json").read_bytes()
-    score_tok, train_tok = estimate_batch_tokens(raw, meta["hotkey"], params, tokenizer=tokenizer)
-    # 1x forward for score_old, 3x (fwd+bwd) for train updates
-    weighted_tokens = float(score_tok) + 3.0 * float(train_tok)
-    return {
-        "flops": weighted_tokens * _FALLBACK_FLOPS_PER_WEIGHTED_TOKEN,
-        "weighted_tokens": weighted_tokens,
-    }
+        meta = json.loads((Path(seat_dir) / "seat.json").read_bytes())
+        raw = (Path(seat_dir) / "batch.json").read_bytes()
+        score_tok, train_tok = estimate_batch_tokens(raw, meta["hotkey"], params, tokenizer=tokenizer)
+        weighted_tokens = float(score_tok) + 3.0 * float(train_tok)
+        return {
+            "flops": weighted_tokens * _FALLBACK_FLOPS_PER_WEIGHTED_TOKEN,
+            "weighted_tokens": weighted_tokens,
+        }
 
 
 def dp_speedup(k: int, dp_eff: float = DEFAULT_DP_EFF) -> float:

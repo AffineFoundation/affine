@@ -28,7 +28,10 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Sequence
 
-import torch
+try:
+    import torch
+except ImportError:  # pragma: no cover - CPU-only controller without torch
+    torch = None  # type: ignore[assignment]
 
 DEFAULT_PAD_ID = 0
 DEFAULT_GEOM_BASE = 2048
