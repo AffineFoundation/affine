@@ -2156,3 +2156,126 @@ class SingleLayoutSchedule(unittest.IsolatedAsyncioTestCase):
                 self.assertAlmostEqual(pg["mean_running"], 512.0 + g)
                 self.assertAlmostEqual(pg["mean_waiting"], 64.0)
                 self.assertGreater(pg["mean_gen_tokens_s"], 0.0)
+
+    async def test_priority_modes_time_limit_censoring_and_paired_crown(self):
+        from tsarena.pod.eval_dispatch import (
+            EvalDispatcher,
+            FullKRequestSource,
+            paired_complete_crown,
+        )
+        from tsarena.pod.run_pod import build_server_argv
+
+        # 1) vLLM --scheduling-policy priority flag
+        params = Params()
+        argv_none = build_server_argv("/base", 8100, params, priority_mode="none")
+        argv_task = build_server_argv("/base", 8100, params, priority_mode="task")
+        argv_submit = build_server_argv("/base", 8100, params, priority_mode="submit")
+        self.assertNotIn("--scheduling-policy", argv_none)
+        self.assertEqual(argv_task[argv_task.index("--scheduling-policy") + 1], "priority")
+        self.assertEqual(argv_submit[argv_submit.index("--scheduling-policy") + 1], "priority")
+
+        # 2) priority_mode="task": same priority per (task, sample) across all players; lower = earlier
+        tasks = [(SimpleNamespace(task_id=f"t{i}"), 10 + i) for i in range(4)]
+        src_t = FullKRequestSource(tasks, samples_per_task=2)
+        seen_task_prio = []
+
+        async def rec_prio(req, gpu, priority=None):
+            seen_task_prio.append((req.task_index, req.sample, req.player, priority))
+            return {"task_id": req.task.task_id, "sample": req.sample, "player": req.player, "correct": 1}
+
+        disp_t = EvalDispatcher([0, 1], src_t, rec_prio, target_inflight=4, priority_mode="task")
+        for p in ("base", "p1", "p2"):
+            await disp_t.add_player(p)
+        await disp_t.finish_players()
+        await disp_t.run()
+
+        by_unit = {}
+        for ti, sa, pl, pr in seen_task_prio:
+            by_unit.setdefault((ti, sa), set()).add(pr)
+        # Every (task, sample) unit has exactly one shared priority across all 3 players
+        self.assertEqual(len(by_unit), 8)
+        for u, prs in by_unit.items():
+            self.assertEqual(len(prs), 1, f"unit {u} had mixed priorities {prs}")
+        self.assertLess(next(iter(by_unit[(0, 0)])), next(iter(by_unit[(1, 0)])))
+
+        # 3) priority_mode="submit": strictly increasing 0..N-1
+        src_s = FullKRequestSource(tasks[:2], samples_per_task=1)
+        seen_sub_prio = []
+
+        async def rec_sub(req, gpu, priority=None):
+            seen_sub_prio.append(priority)
+            return {"task_id": req.task.task_id, "sample": req.sample, "player": req.player, "correct": 1}
+
+        disp_s = EvalDispatcher([0, 1], src_s, rec_sub, target_inflight=4, priority_mode="submit")
+        for p in ("base", "p1"):
+            await disp_s.add_player(p)
+        await disp_s.finish_players()
+        await disp_s.run()
+        self.assertEqual(sorted(seen_sub_prio), [0, 1, 2, 3])
+
+        # 4) time_limit_s: fast tasks finish paired-complete, slow in-flight tasks are aborted & censored,
+        #    and paired_complete_crown uses ONLY paired-complete (task, sample) units
+        tasks_tl = [(SimpleNamespace(task_id=f"t{i}"), 100 + i) for i in range(6)]
+        src_tl = FullKRequestSource(tasks_tl, samples_per_task=1)
+        recorded_rows = []
+        logs = []
+        timed_out_flag = [False]
+
+        async def slow_tail_answer(req, gpu, priority=None):
+            # Tasks 0 and 1 finish immediately; tasks 2..5 sleep past the 0.08s deadline
+            try:
+                if req.task_index >= 2:
+                    await asyncio.sleep(5.0)
+                else:
+                    await asyncio.sleep(0.002)
+                correct = 1 if req.player == "p1" else 0
+                row = {
+                    "task_id": req.task.task_id,
+                    "sample": req.sample,
+                    "player": req.player,
+                    "finish_reason": "stop",
+                    "correct": correct,
+                    "error": None,
+                }
+            except asyncio.CancelledError:
+                if not timed_out_flag[0]:
+                    raise
+                row = {
+                    "task_id": req.task.task_id,
+                    "sample": req.sample,
+                    "player": req.player,
+                    "finish_reason": "censored",
+                    "correct": None,
+                    "error": None,
+                }
+            recorded_rows.append(row)
+            return row
+
+        disp_tl = EvalDispatcher(
+            [0, 1],
+            src_tl,
+            slow_tail_answer,
+            target_inflight=4,
+            expected_players=3,
+            priority_mode="task",
+            time_limit_s=0.08,
+            on_time_limit=lambda: timed_out_flag.__setitem__(0, True),
+            log_interval_s=0.03,
+            log_fn=logs.append,
+        )
+        for p in ("base", "p1", "p2"):
+            await disp_tl.add_player(p)
+        await disp_tl.finish_players()
+        st = await disp_tl.run()
+
+        self.assertTrue(st["timed_out"])
+        self.assertEqual(st["paired_complete_tasks"], 2)
+        self.assertGreater(st["censored"], 0)
+        self.assertTrue(any("paired_complete_tasks=" in line for line in logs))
+
+        crown = paired_complete_crown(recorded_rows, ["base", "p1", "p2"], positions={"p1": 1, "p2": 2})
+        self.assertEqual(crown["winner"], "p1")
+        self.assertEqual(crown["paired_complete_units"], 2)
+        self.assertEqual(crown["paired_complete_tasks"], 2)
+        self.assertGreater(crown["censored_rows"], 0)
+        self.assertEqual(crown["completed_rows"], 6)

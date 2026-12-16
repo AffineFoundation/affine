@@ -33,6 +33,7 @@ class EvalRequest:
     task: Any
     seed: int
     sample: int = 0
+    issue_rank: int = 0
 
 
 def sample_seed(base_seed: int | str, task_id: Any, sample: int, samples_per_task: int = 1) -> int:
@@ -100,7 +101,16 @@ class FullKRequestSource:
                 if self._cursor[p] == min_c:
                     idx, task, seed, samp = self._slots[min_c]
                     self._cursor[p] = min_c + 1
-                    out.append(EvalRequest(player=p, task_index=idx, task=task, seed=seed, sample=samp))
+                    out.append(
+                        EvalRequest(
+                            player=p,
+                            task_index=idx,
+                            task=task,
+                            seed=seed,
+                            sample=samp,
+                            issue_rank=min_c,
+                        )
+                    )
         return out
 
     def is_exhausted(self) -> bool:
@@ -146,6 +156,7 @@ class DuelDispatcherSource:
         self._players_finished = False
         self._duel_src: Any = None
         self._recorded_keys: set[tuple[Any, str]] = set()
+        self._unit_ranks: dict[tuple[Any, int], int] = {}
         self.on_update: Callable[[list[str]], None] | None = None
 
     def add_player(self, player: str) -> None:
@@ -211,7 +222,21 @@ class DuelDispatcherSource:
         out: list[EvalRequest] = []
         for tid, seed, player in pulled:
             idx, task, _ = self._task_by_id[tid]
-            out.append(EvalRequest(player=player, task_index=idx, task=task, seed=seed))
+            unit_key = (tid, 0)
+            rank = self._unit_ranks.get(unit_key)
+            if rank is None:
+                rank = len(self._unit_ranks)
+                self._unit_ranks[unit_key] = rank
+            out.append(
+                EvalRequest(
+                    player=player,
+                    task_index=idx,
+                    task=task,
+                    seed=seed,
+                    sample=0,
+                    issue_rank=rank,
+                )
+            )
         return out
 
     def is_exhausted(self) -> bool:
@@ -235,24 +260,34 @@ class EvalDispatcher:
         self,
         eval_gpus: Sequence[int],
         source: RequestSource,
-        answer_fn: Callable[[EvalRequest, int], Awaitable[dict | None]],
+        answer_fn: Callable[..., Awaitable[dict | None]],
         *,
         target_inflight: int = 32,
         expected_gpus: int | None = None,
+        expected_players: int | None = None,
         low_water: int | None = None,
         wave_size: int | None = None,
+        priority_mode: str = "none",
+        time_limit_s: float | None = None,
+        on_time_limit: Callable[[], None] | None = None,
         watchdog_s: float = 20.0,
         log_interval_s: float = 30.0,
         log_fn: Callable[[str], None] | None = None,
     ):
         self.eval_gpus = list(eval_gpus)
         self.expected_gpus = max(len(self.eval_gpus), int(expected_gpus) if expected_gpus is not None else len(self.eval_gpus), 1)
+        self.expected_players = int(expected_players) if expected_players is not None else 0
         self.source = source
         self.answer_fn = answer_fn
         self.target_inflight = max(1, int(target_inflight))
         total_cap = self.target_inflight * self.expected_gpus
         self.low_water = max(1, total_cap if low_water is None else int(low_water))
         self.wave_size = max(1, total_cap if wave_size is None else int(wave_size))
+        if priority_mode not in ("none", "task", "submit"):
+            raise ValueError(f"invalid priority_mode: {priority_mode!r}")
+        self.priority_mode = priority_mode
+        self.time_limit_s = float(time_limit_s) if time_limit_s is not None else None
+        self.on_time_limit = on_time_limit
         self.watchdog_s = max(0.05, float(watchdog_s))
         self.log_interval_s = max(0.1, float(log_interval_s))
         self.log_fn = log_fn
@@ -260,7 +295,12 @@ class EvalDispatcher:
         self._queue: deque[EvalRequest] = deque()
         self._cond = asyncio.Condition()
         self._inflight: dict[int, int] = {g: 0 for g in self.eval_gpus}
+        self._players_seen: set[str] = set()
+        self._unit_players: dict[tuple[int, int], set[str]] = {}
         self._completed = 0
+        self._censored = 0
+        self._submit_seq = 0
+        self._timed_out = False
         self._started_t: float | None = None
         self._finished_t: float | None = None
         self._gpu_last_done: dict[int, float] = {}
@@ -272,6 +312,8 @@ class EvalDispatcher:
         self.watchdog_respawns = 0
 
     def _refill_locked(self) -> int:
+        if self._timed_out:
+            return 0
         added = 0
         if len(self._queue) < self.low_water and not self.source.is_exhausted():
             want = max(self.wave_size, self.low_water - len(self._queue))
@@ -316,14 +358,17 @@ class EvalDispatcher:
 
     async def add_player(self, player: str) -> None:
         async with self._cond:
+            self._players_seen.add(player)
             self.source.add_player(player)
-            self._refill_locked()
+            if self._running:
+                self._refill_locked()
             self._cond.notify_all()
 
     async def finish_players(self) -> None:
         async with self._cond:
             self.source.finish_players()
-            self._refill_locked()
+            if self._running:
+                self._refill_locked()
             self._cond.notify_all()
 
     async def notify_update(self, retired: Sequence[str] = ()) -> None:
@@ -353,11 +398,34 @@ class EvalDispatcher:
             self._rr_cursor = (self.eval_gpus.index(best_gpu) + 1) % n
         return best_gpu
 
-    def _spawn_request(self, req: EvalRequest, gpu: int) -> None:
+    def _priority_for_locked(self, req: EvalRequest) -> int | None:
+        if self.priority_mode == "none":
+            return None
+        if self.priority_mode == "task":
+            return int(req.issue_rank)
+        val = self._submit_seq
+        self._submit_seq += 1
+        return val
+
+    def _paired_counts_locked(self) -> tuple[int, int]:
+        n_players = max(self.expected_players, len(self._players_seen))
+        if n_players <= 0:
+            return 0, 0
+        complete_units = [u for u, ps in self._unit_players.items() if len(ps) >= n_players]
+        return len(complete_units), len({u[0] for u in complete_units})
+
+    def _spawn_request(self, req: EvalRequest, gpu: int, priority: int | None) -> None:
         async def run_one() -> None:
             row: dict | None = None
             try:
-                row = await self.answer_fn(req, gpu)
+                if priority is None:
+                    row = await self.answer_fn(req, gpu)
+                else:
+                    row = await self.answer_fn(req, gpu, priority)
+            except asyncio.CancelledError:
+                if not self._timed_out:
+                    raise
+                row = {"player": req.player, "task_index": req.task_index, "sample": req.sample, "finish_reason": "censored"}
             except Exception as exc:  # noqa: BLE001 - never kill dispatcher on single request error
                 if self.log_fn:
                     self.log_fn(f"ERROR eval answer failed gpu={gpu} player={req.player}: {type(exc).__name__}: {exc}")
@@ -367,10 +435,16 @@ class EvalDispatcher:
                     self._inflight[gpu] -= 1
                     if self._inflight[gpu] == 0:
                         self._gpu_zero_since[gpu] = now
-                    self._completed += 1
+                    is_censored = bool(row and row.get("finish_reason") == "censored")
+                    if is_censored:
+                        self._censored += 1
+                    else:
+                        self._completed += 1
+                        self._unit_players.setdefault((req.task_index, req.sample), set()).add(req.player)
                     self._gpu_last_done[gpu] = now
-                    self.source.on_result(req, row or {})
-                    self._refill_locked()
+                    if not is_censored:
+                        self.source.on_result(req, row or {})
+                        self._refill_locked()
                     self._cond.notify_all()
 
         t = asyncio.create_task(run_one())
@@ -379,29 +453,55 @@ class EvalDispatcher:
 
     async def _dispatch_loop(self) -> None:
         while True:
-            to_spawn: list[tuple[EvalRequest, int]] = []
+            to_spawn: list[tuple[EvalRequest, int, int | None]] = []
             async with self._cond:
+                if self._timed_out:
+                    self._queue.clear()
+                    break
                 self._refill_locked()
                 # Dispatch in balanced least-loaded order across all active GPUs.
-                while self._queue:
+                while self._queue and not self._timed_out:
                     gpu = self._pick_gpu_locked()
                     if gpu is None:
                         break
                     req = self._queue.popleft()
+                    prio = self._priority_for_locked(req)
                     self._inflight[gpu] += 1
                     self._gpu_zero_since.pop(gpu, None)
-                    to_spawn.append((req, gpu))
+                    to_spawn.append((req, gpu, prio))
                     self._refill_locked()
                 if to_spawn:
                     pass
-                elif not self._queue and self.source.is_exhausted():
+                elif self._timed_out or (not self._queue and self.source.is_exhausted()):
                     break
                 else:
                     await self._cond.wait()
-            for req, gpu in to_spawn:
-                self._spawn_request(req, gpu)
+            for req, gpu, prio in to_spawn:
+                self._spawn_request(req, gpu, prio)
             if to_spawn:
                 await asyncio.sleep(0)
+
+    async def _time_limit_loop(self) -> None:
+        assert self.time_limit_s is not None
+        await asyncio.sleep(max(0.0, self.time_limit_s))
+        async with self._cond:
+            if not self._running or self._timed_out:
+                return
+            self._timed_out = True
+            self._queue.clear()
+            if self.on_time_limit is not None:
+                self.on_time_limit()
+            in_flight_count = len(self._in_flight_tasks)
+            paired_units, paired_tasks = self._paired_counts_locked()
+            if self.log_fn:
+                self.log_fn(
+                    f"eval time limit reached ({self.time_limit_s:.1f}s): stopping issue and aborting "
+                    f"{in_flight_count} in-flight requests (completed={self._completed}, "
+                    f"paired_complete_units={paired_units}, paired_complete_tasks={paired_tasks})"
+                )
+            for t in list(self._in_flight_tasks):
+                t.cancel()
+            self._cond.notify_all()
 
     async def _watchdog_loop(self) -> None:
         poll = min(5.0, max(0.05, self.watchdog_s / 4.0))
@@ -409,6 +509,8 @@ class EvalDispatcher:
             await asyncio.sleep(poll)
             now = time.monotonic()
             async with self._cond:
+                if self._timed_out:
+                    return
                 has_work = bool(self._queue) or not self.source.is_exhausted()
                 if not has_work:
                     continue
@@ -434,10 +536,14 @@ class EvalDispatcher:
         while self._running:
             await asyncio.sleep(self.log_interval_s)
             if self.log_fn:
-                snapshot = {g: self._inflight.get(g, 0) for g in sorted(self.eval_gpus)}
+                async with self._cond:
+                    snapshot = {g: self._inflight.get(g, 0) for g in sorted(self.eval_gpus)}
+                    paired_units, paired_tasks = self._paired_counts_locked()
+                    completed = self._completed
+                    qlen = len(self._queue)
                 self.log_fn(
-                    f"eval inflight completed={self._completed} queue={len(self._queue)} "
-                    f"per_gpu={snapshot}"
+                    f"eval inflight completed={completed} paired_complete_tasks={paired_tasks} "
+                    f"paired_complete_units={paired_units} queue={qlen} per_gpu={snapshot}"
                 )
 
     async def run(self) -> dict[str, Any]:
@@ -448,10 +554,15 @@ class EvalDispatcher:
             self._gpu_zero_since.setdefault(g, now)
         watchdog_task = asyncio.create_task(self._watchdog_loop())
         logger_task = asyncio.create_task(self._inflight_log_loop())
+        timer_task = (
+            asyncio.create_task(self._time_limit_loop())
+            if self.time_limit_s is not None
+            else None
+        )
         try:
             await self._dispatch_loop()
             if self._in_flight_tasks:
-                await asyncio.gather(*list(self._in_flight_tasks))
+                await asyncio.gather(*list(self._in_flight_tasks), return_exceptions=self._timed_out)
             done_t = time.monotonic()
             for g in self.eval_gpus:
                 self._gpu_idle_at[g] = self._gpu_last_done.get(g, done_t)
@@ -465,10 +576,15 @@ class EvalDispatcher:
             self._running = False
             watchdog_task.cancel()
             logger_task.cancel()
+            if timer_task is not None:
+                timer_task.cancel()
             with suppress(asyncio.CancelledError):
                 await watchdog_task
             with suppress(asyncio.CancelledError):
                 await logger_task
+            if timer_task is not None:
+                with suppress(asyncio.CancelledError):
+                    await timer_task
             self._finished_t = time.monotonic()
         return self.stats()
 
@@ -484,8 +600,15 @@ class EvalDispatcher:
             if self._started_t is not None and self._finished_t is not None
             else 0.0
         )
+        paired_units, paired_tasks = self._paired_counts_locked()
         return {
             "completed": self._completed,
+            "censored": self._censored,
+            "paired_complete_units": paired_units,
+            "paired_complete_tasks": paired_tasks,
+            "timed_out": self._timed_out,
+            "time_limit_s": self.time_limit_s,
+            "priority_mode": self.priority_mode,
             "elapsed_s": round(elapsed_s, 3),
             "tail_s": round(tail_s, 3),
             "target_inflight_per_gpu": self.target_inflight,
@@ -750,4 +873,66 @@ def summarize_eval_util(
         "tail_s": round(float(tail_s), 3),
         "eval_elapsed_s": round(float(eval_elapsed_s), 3),
         "per_gpu": per_gpu,
+    }
+
+
+def paired_complete_crown(
+    rows: Sequence[dict],
+    players: Sequence[str],
+    *,
+    positions: dict[str, int] | None = None,
+    base_player: str = "base",
+) -> dict[str, Any]:
+    """Compute crown using ONLY paired-complete (task_id, sample) units across all players."""
+    player_list = list(players)
+    player_set = set(player_list)
+    total_rows = len(rows)
+    censored_rows = 0
+    completed_rows = 0
+    units: dict[tuple[Any, int], dict[str, dict]] = {}
+
+    for row in rows:
+        if row.get("finish_reason") == "censored":
+            censored_rows += 1
+            continue
+        completed_rows += 1
+        p = row.get("player")
+        if p not in player_set:
+            continue
+        key = (row["task_id"], int(row.get("sample", 0)))
+        units.setdefault(key, {})[p] = row
+
+    complete_keys = [k for k, by_p in units.items() if len(by_p) == len(player_set)]
+    complete_tasks = len({k[0] for k in complete_keys})
+
+    unit_rows: list[dict] = []
+    for k in complete_keys:
+        unit_tid = f"{k[0]}#s{k[1]}"
+        for p in player_list:
+            r = dict(units[k][p])
+            r["task_id"] = unit_tid
+            unit_rows.append(r)
+
+    batch_players = [p for p in player_list if p != base_player]
+    winner: str | None = None
+    details: dict[str, Any] = {}
+    if unit_rows and batch_players:
+        from tsarena.duel import paired_advantage_winner
+
+        winner, details = paired_advantage_winner(
+            unit_rows,
+            player_list,
+            positions=positions,
+            base_player=base_player,
+        )
+
+    return {
+        "winner": winner,
+        "players": player_list,
+        "total_rows": total_rows,
+        "completed_rows": completed_rows,
+        "censored_rows": censored_rows,
+        "paired_complete_units": len(complete_keys),
+        "paired_complete_tasks": complete_tasks,
+        "details": details,
     }

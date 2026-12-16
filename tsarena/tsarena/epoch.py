@@ -366,6 +366,11 @@ def run(a):
         sampler = getattr(a, "sampler", "full")
         if sampler != "full":
             cmd.extend(["--sampler", sampler])
+        priority = getattr(a, "priority", "none")
+        if priority != "none":
+            cmd.extend(["--priority", priority])
+        if getattr(a, "eval_time_limit_s", None) is not None:
+            cmd.extend(["--eval-time-limit-s", str(a.eval_time_limit_s)])
         if getattr(a, "vllm_extra", ""):
             cmd.extend(["--vllm-extra", a.vllm_extra])
         if getattr(a, "max_num_seqs", None) is not None:
@@ -412,12 +417,13 @@ def run(a):
                 "--include=/timings.json",
                 "--include=/heartbeat.json",
                 "--include=/eval_util.jsonl",
+                "--include=/crown.json",
                 "--include=/train/",
                 "--include=/train/*/",
                 "--include=/train/*/report.json",
                 "--exclude=*",
             ],
-            tar_paths=("outcomes.jsonl", "timings.json", "heartbeat.json", "eval_util.jsonl", "train/*/report.json"),
+            tar_paths=("outcomes.jsonl", "timings.json", "heartbeat.json", "eval_util.jsonl", "crown.json", "train/*/report.json"),
         )
         timings = json.loads((out / "timings.json").read_bytes())
         rows = [json.loads(line) for line in (out / "outcomes.jsonl").read_bytes().splitlines()]
@@ -425,7 +431,7 @@ def run(a):
         players = ["base", *positions]
         expected = {r["task_id"] for r in json.loads((out / "tasks.json").read_bytes())["tasks"]}
         samples_per_task = getattr(a, "samples_per_task", 1)
-        if getattr(a, "sampler", "full") == "full":
+        if getattr(a, "sampler", "full") == "full" and getattr(a, "eval_time_limit_s", None) is None:
             if len(rows) != len(players) * a.k * samples_per_task or {r["task_id"] for r in rows} != expected:
                 raise ValueError("incomplete pod outcomes")
         elif not rows or not {r["task_id"] for r in rows} <= expected:
@@ -523,6 +529,8 @@ def main():
     parser.add_argument("--serve-layout", choices=["multi", "single"], default="multi")
     parser.add_argument("--single-mode", choices=["merged", "lora"], default="merged")
     parser.add_argument("--sampler", choices=["full", "duel"], default="full")
+    parser.add_argument("--priority", choices=["none", "task", "submit"], default="none")
+    parser.add_argument("--eval-time-limit-s", type=float)
     parser.add_argument("--vllm-extra", default="")
     parser.add_argument("--max-num-seqs", type=int)
     parser.add_argument("--max-num-batched-tokens", type=int)

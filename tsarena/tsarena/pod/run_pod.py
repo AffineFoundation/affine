@@ -152,6 +152,7 @@ def build_server_argv(
     enable_chunked_prefill=True,
     kv_cache_dtype=None,
     enforce_eager=False,
+    priority_mode="none",
     mem_frac=None,
     vllm_extra="",
 ):
@@ -179,6 +180,8 @@ def build_server_argv(
         argv.append("--enable-chunked-prefill")
     if enforce_eager and "--enforce-eager" not in argv:
         argv.append("--enforce-eager")
+    if priority_mode != "none" and "--scheduling-policy" not in argv:
+        argv += ["--scheduling-policy", "priority"]
     if mem_frac is not None:
         argv += ["--gpu-memory-utilization", str(mem_frac)]
     if max_num_batched_tokens is not None:
@@ -464,6 +467,9 @@ class Arena:
         self.serve_layout = getattr(a, "serve_layout", "multi")
         self.single_mode = getattr(a, "single_mode", "merged")
         self.sampler = getattr(a, "sampler", "full")
+        self.priority_mode = getattr(a, "priority", "none") or "none"
+        self.eval_time_limit_s = getattr(a, "eval_time_limit_s", None)
+        self._eval_timed_out = False
         self._graded_hook = None
         self.duel_state = None
         self.vllm_extra = getattr(a, "vllm_extra", "") or ""
@@ -864,6 +870,7 @@ class Arena:
             enable_chunked_prefill=getattr(self, "enable_chunked_prefill", True),
             kv_cache_dtype=getattr(self, "kv_cache_dtype", None),
             enforce_eager=getattr(self, "enforce_eager", False),
+            priority_mode=getattr(self, "priority_mode", "none"),
             mem_frac=self.a.mem_frac
             if (self.full and self.serve_layout == "multi" and gpu in train_set)
             else None,
@@ -947,7 +954,7 @@ class Arena:
         await asyncio.gather(*(one(g) for g in target_gpus), return_exceptions=True)
         log(f"lora unloaded seat={p} gpus={len(target_gpus)}")
 
-    async def answer(self, p, i, task, seed, *, gpu=None, sample=0):
+    async def answer(self, p, i, task, seed, *, gpu=None, sample=0, priority=None):
         from sn120_v2.gpu.evaluator import chat_body, read_reply
         from tsarena.timing import end, start
 
@@ -982,6 +989,8 @@ class Arena:
             "server_running_at_submit": srv_running,
             "error": None,
         }
+        if priority is not None:
+            row["priority"] = int(priority)
         start(self.phases, f"gpu/{g}")
         t = t_submit_abs
         text = None
@@ -993,6 +1002,8 @@ class Arena:
                 body["temperature"] = self.temperature_override
             if getattr(self, "top_p_override", None) is not None:
                 body["top_p"] = self.top_p_override
+            if priority is not None:
+                body["priority"] = int(priority)
             async with self._http_for(g).post(
                 f"http://127.0.0.1:{8100 + g}/v1/chat/completions", json=body
             ) as r:
@@ -1011,6 +1022,17 @@ class Arena:
             )
             if capped:
                 row["correct"] = 0
+        except asyncio.CancelledError:
+            if not getattr(self, "_eval_timed_out", False):
+                raise
+            row["finish_reason"] = "censored"
+            row["correct"] = None
+            t_done_abs = time.monotonic()
+            row["t_done"] = round(t_done_abs - eval_t0, 4)
+            row["latency_s"] = t_done_abs - t
+            end(self.phases, f"gpu/{g}")
+            self.queue.put_nowait((row, task, None))
+            return row
         except Exception as exc:  # noqa: BLE001 - isolate individual job or rollout failures
             row["error"] = type(exc).__name__
         t_done_abs = time.monotonic()
@@ -1494,11 +1516,26 @@ class Arena:
                 self.tasks, samples_per_task=getattr(self, "samples_per_task", 1)
             )
         target_inflight = getattr(self, "target_inflight", 40)
+        priority_mode = getattr(self, "priority_mode", "none")
+        eval_time_limit_s = getattr(self, "eval_time_limit_s", None)
 
-        async def _dispatch_answer(req, gpu):
+        async def _dispatch_answer(req, gpu, priority=None):
+            if priority is None:
+                return await self.answer(
+                    req.player, req.task_index, req.task, req.seed, gpu=gpu, sample=req.sample
+                )
             return await self.answer(
-                req.player, req.task_index, req.task, req.seed, gpu=gpu, sample=req.sample
+                req.player,
+                req.task_index,
+                req.task,
+                req.seed,
+                gpu=gpu,
+                sample=req.sample,
+                priority=priority,
             )
+
+        def _mark_eval_timed_out():
+            self._eval_timed_out = True
 
         dispatcher = EvalDispatcher(
             [],
@@ -1506,8 +1543,12 @@ class Arena:
             _dispatch_answer,
             target_inflight=target_inflight,
             expected_gpus=len(eval_gpus),
+            expected_players=1 + len(self.seats),
             low_water=target_inflight * max(1, len(eval_gpus)),
             wave_size=target_inflight * max(1, len(eval_gpus)),
+            priority_mode=priority_mode,
+            time_limit_s=eval_time_limit_s,
+            on_time_limit=_mark_eval_timed_out,
             watchdog_s=20.0,
             log_interval_s=30.0,
             log_fn=log,
@@ -1677,7 +1718,7 @@ class Arena:
                 entry["tokens"] = toks
                 entry["tokens_s"] = round(toks / gen_s, 1) if gen_s > 0 else 0.0
                 per_gpu[str(g)] = entry
-            from tsarena.pod.eval_dispatch import summarize_eval_util
+            from tsarena.pod.eval_dispatch import paired_complete_crown, summarize_eval_util
 
             eval_util = summarize_eval_util(
                 self.a.out / "eval_util.jsonl",
@@ -1686,10 +1727,53 @@ class Arena:
                 gpu_tokens=self.gpu_tokens,
                 eval_elapsed_s=self.dispatch_stats.get("elapsed_s", 0.0),
             )
+            crown_doc = None
+            outcomes_path = self.a.out / "outcomes.jsonl"
+            if outcomes_path.is_file():
+                try:
+                    out_rows = [
+                        json.loads(line)
+                        for line in outcomes_path.read_text(encoding="utf-8").splitlines()
+                        if line.strip()
+                    ]
+                    active_players = ["base", *(p.name for p in self.seats if p.name not in self.failed)]
+                    positions = {}
+                    for idx, sp in enumerate(self.seats):
+                        if sp.name in self.failed:
+                            continue
+                        try:
+                            positions[sp.name] = int(read(sp / "seat.json").get("position", idx))
+                        except Exception:
+                            positions[sp.name] = idx
+                    crown_doc = paired_complete_crown(out_rows, active_players, positions=positions)
+                    (self.a.out / "crown.json").write_text(json.dumps(crown_doc, indent=2))
+                    log(
+                        f"crown winner={crown_doc['winner']} completed={crown_doc['completed_rows']} "
+                        f"censored={crown_doc['censored_rows']} "
+                        f"paired_complete_units={crown_doc['paired_complete_units']} "
+                        f"paired_complete_tasks={crown_doc['paired_complete_tasks']}"
+                    )
+                except Exception as exc:  # noqa: BLE001 - never fail cleanup on crown write
+                    log(f"WARNING crown computation failed: {type(exc).__name__}: {exc}")
             timings = {
                 "serve_layout": self.serve_layout,
                 "single_mode": self.single_mode if self.serve_layout == "single" else None,
                 "sampler": getattr(self, "sampler", "full"),
+                "priority": getattr(self, "priority_mode", "none"),
+                "eval_time_limit_s": getattr(self, "eval_time_limit_s", None),
+                "crown": {
+                    k: crown_doc[k]
+                    for k in (
+                        "winner",
+                        "total_rows",
+                        "completed_rows",
+                        "censored_rows",
+                        "paired_complete_units",
+                        "paired_complete_tasks",
+                    )
+                }
+                if crown_doc is not None
+                else None,
                 "sampling_overrides": {
                     "samples_per_task": self.samples_per_task,
                     "temperature": self.temperature_override,
@@ -2695,6 +2779,8 @@ def _build_arena_parser():
     parser.add_argument("--serve-layout", choices=["multi", "single"], default="multi")
     parser.add_argument("--single-mode", choices=["merged", "lora"], default="merged")
     parser.add_argument("--sampler", choices=["full", "duel"], default="full")
+    parser.add_argument("--priority", choices=["none", "task", "submit"], default="none")
+    parser.add_argument("--eval-time-limit-s", type=float)
     parser.add_argument("--vllm-extra", default="")
     parser.add_argument("--max-num-seqs", type=int)
     parser.add_argument("--max-num-batched-tokens", type=int, default=16384)
@@ -2995,6 +3081,8 @@ def main():
         parser.error("invalid --temperature")
     if a.top_p is not None and not (0.0 < a.top_p <= 1.0):
         parser.error("invalid --top-p")
+    if a.eval_time_limit_s is not None and (not math.isfinite(a.eval_time_limit_s) or a.eval_time_limit_s <= 0):
+        parser.error("invalid --eval-time-limit-s")
     if a.max_num_seqs is not None and a.max_num_seqs < 1:
         parser.error("invalid max-num-seqs")
     if a.max_num_batched_tokens is not None and a.max_num_batched_tokens < 1:
