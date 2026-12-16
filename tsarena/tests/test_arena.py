@@ -1937,3 +1937,9 @@ class SingleLayoutSchedule(unittest.IsolatedAsyncioTestCase):
         same = compare_update_metrics(w0, w_ref, w_ref, g_ref_src=g_ref, g_test_src=g_ref)
         self.assertEqual(same["overall_rel_update_err"], 0.0)
         self.assertEqual(same["overall_rel_grad_err"], 0.0)
+
+        from tsarena.pod.run_pod import _raise_nofile
+
+        soft, hard = _raise_nofile()
+        self.assertIsNotNone(soft)
+        self.assertEqual(soft, hard)

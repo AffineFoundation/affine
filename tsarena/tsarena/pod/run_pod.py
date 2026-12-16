@@ -6,6 +6,7 @@ import dataclasses
 import json
 import math
 import os
+import resource
 import shlex
 import signal
 import sys
@@ -1436,6 +1437,7 @@ class Arena:
     async def run(self):
         import aiohttp
 
+        _raise_nofile()
         loop = asyncio.get_running_loop()
         main = asyncio.current_task()
         for sig in (signal.SIGTERM, signal.SIGINT):
@@ -2253,7 +2255,21 @@ def _setup_code_path(code_dir):
     os.environ["PYTHONPATH"] = os.pathsep.join(paths)
 
 
+def _raise_nofile(target=65536):
+    """Raise RLIMIT_NOFILE soft limit up to hard limit (or target) to avoid EMFILE under high concurrency."""
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        desired = hard if hard != resource.RLIM_INFINITY else max(soft, target)
+        if desired > soft:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (desired, hard))
+            return desired, hard
+        return soft, hard
+    except (OSError, ValueError):
+        return None, None
+
+
 def main():
+    _raise_nofile()
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     if cmd == "train":
         from tsarena.pod import train_wrap
