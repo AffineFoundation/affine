@@ -72,6 +72,9 @@ class FullKRequestSource:
     def is_exhausted(self) -> bool:
         return self._players_finished and not self._pending
 
+    def pending_estimate(self) -> int:
+        return len(self._pending)
+
 
 class DuelDispatcherSource:
     """Adapter wiring tsarena.duel.DuelRequestSource into EvalDispatcher's RequestSource protocol."""
@@ -199,16 +202,24 @@ class EvalDispatcher:
         answer_fn: Callable[[EvalRequest, int], Awaitable[dict | None]],
         *,
         target_inflight: int = 32,
+        expected_gpus: int | None = None,
         low_water: int | None = None,
         wave_size: int | None = None,
+        watchdog_s: float = 20.0,
+        log_interval_s: float = 30.0,
+        log_fn: Callable[[str], None] | None = None,
     ):
         self.eval_gpus = list(eval_gpus)
+        self.expected_gpus = max(len(self.eval_gpus), int(expected_gpus) if expected_gpus is not None else len(self.eval_gpus), 1)
         self.source = source
         self.answer_fn = answer_fn
         self.target_inflight = max(1, int(target_inflight))
-        total_cap = self.target_inflight * max(1, len(self.eval_gpus))
+        total_cap = self.target_inflight * self.expected_gpus
         self.low_water = max(1, total_cap if low_water is None else int(low_water))
         self.wave_size = max(1, total_cap if wave_size is None else int(wave_size))
+        self.watchdog_s = max(0.05, float(watchdog_s))
+        self.log_interval_s = max(0.1, float(log_interval_s))
+        self.log_fn = log_fn
 
         self._queue: deque[EvalRequest] = deque()
         self._cond = asyncio.Condition()
@@ -218,8 +229,11 @@ class EvalDispatcher:
         self._finished_t: float | None = None
         self._gpu_last_done: dict[int, float] = {}
         self._gpu_idle_at: dict[int, float] = {}
-        self._worker_tasks: dict[int, asyncio.Task] = {}
+        self._gpu_zero_since: dict[int, float] = {}
+        self._in_flight_tasks: set[asyncio.Task] = set()
+        self._rr_cursor = 0
         self._running = False
+        self.watchdog_respawns = 0
 
     def _refill_locked(self) -> int:
         added = 0
@@ -231,6 +245,23 @@ class EvalDispatcher:
                 added = len(wave)
         return added
 
+    def _effective_gpu_cap_locked(self) -> int:
+        """While servers are still starting up, cap early GPUs to their fair share of remaining work
+        so they cannot drain the entire queue before slower-starting GPUs join.
+        """
+        n_active = len(self.eval_gpus)
+        if n_active >= self.expected_gpus:
+            return self.target_inflight
+        pending_src = 0
+        est_fn = getattr(self.source, "pending_estimate", None)
+        if callable(est_fn):
+            pending_src = int(est_fn())
+        total_work = len(self._queue) + pending_src + sum(self._inflight.values())
+        if total_work <= 0:
+            return self.target_inflight
+        fair_share = max(1, math.ceil(total_work / self.expected_gpus))
+        return min(self.target_inflight, fair_share)
+
     async def add_gpu(self, gpu: int) -> None:
         """Dynamically attach an eval GPU to the shared queue (no barrier on other GPUs)."""
         g = int(gpu)
@@ -238,8 +269,13 @@ class EvalDispatcher:
             if g not in self._inflight:
                 self.eval_gpus.append(g)
                 self._inflight[g] = 0
-                if self._running and g not in self._worker_tasks:
-                    self._worker_tasks[g] = asyncio.create_task(self._gpu_worker(g))
+                self._gpu_zero_since[g] = time.monotonic()
+            self._cond.notify_all()
+
+    async def mark_gpu_unavailable(self) -> None:
+        """Decrement expected_gpus if a server fails to start so remaining GPUs take its share."""
+        async with self._cond:
+            self.expected_gpus = max(len(self.eval_gpus), self.expected_gpus - 1, 1)
             self._cond.notify_all()
 
     async def add_player(self, player: str) -> None:
@@ -255,7 +291,7 @@ class EvalDispatcher:
             self._cond.notify_all()
 
     async def notify_update(self, retired: Sequence[str] = ()) -> None:
-        """Prune retired players from the shared queue, refill waves, and wake GPU workers."""
+        """Prune retired players from the shared queue, refill waves, and wake dispatcher."""
         ret_set = set(retired)
         async with self._cond:
             if ret_set and self._queue:
@@ -263,76 +299,140 @@ class EvalDispatcher:
             self._refill_locked()
             self._cond.notify_all()
 
-    async def _gpu_worker(self, gpu: int) -> None:
-        in_flight_tasks: set[asyncio.Task] = set()
+    def _pick_gpu_locked(self) -> int | None:
+        """Pick the active GPU with the fewest in-flight requests below the effective cap."""
+        if not self.eval_gpus:
+            return None
+        cap = self._effective_gpu_cap_locked()
+        n = len(self.eval_gpus)
+        best_gpu = None
+        best_load = cap
+        for offset in range(n):
+            g = self.eval_gpus[(self._rr_cursor + offset) % n]
+            load = self._inflight[g]
+            if load < best_load:
+                best_load = load
+                best_gpu = g
+        if best_gpu is not None:
+            self._rr_cursor = (self.eval_gpus.index(best_gpu) + 1) % n
+        return best_gpu
 
-        async def run_one(req: EvalRequest) -> None:
+    def _spawn_request(self, req: EvalRequest, gpu: int) -> None:
+        async def run_one() -> None:
             row: dict | None = None
             try:
                 row = await self.answer_fn(req, gpu)
+            except Exception as exc:  # noqa: BLE001 - never kill dispatcher on single request error
+                if self.log_fn:
+                    self.log_fn(f"ERROR eval answer failed gpu={gpu} player={req.player}: {type(exc).__name__}: {exc}")
             finally:
                 now = time.monotonic()
                 async with self._cond:
                     self._inflight[gpu] -= 1
+                    if self._inflight[gpu] == 0:
+                        self._gpu_zero_since[gpu] = now
                     self._completed += 1
                     self._gpu_last_done[gpu] = now
                     self.source.on_result(req, row or {})
                     self._refill_locked()
                     self._cond.notify_all()
 
-        try:
-            while True:
-                async with self._cond:
+        t = asyncio.create_task(run_one())
+        self._in_flight_tasks.add(t)
+        t.add_done_callback(self._in_flight_tasks.discard)
+
+    async def _dispatch_loop(self) -> None:
+        while True:
+            to_spawn: list[tuple[EvalRequest, int]] = []
+            async with self._cond:
+                self._refill_locked()
+                # Dispatch in balanced least-loaded order across all active GPUs.
+                while self._queue:
+                    gpu = self._pick_gpu_locked()
+                    if gpu is None:
+                        break
+                    req = self._queue.popleft()
+                    self._inflight[gpu] += 1
+                    self._gpu_zero_since.pop(gpu, None)
+                    to_spawn.append((req, gpu))
                     self._refill_locked()
-                    while True:
-                        if self._inflight[gpu] < self.target_inflight and self._queue:
-                            req = self._queue.popleft()
-                            self._inflight[gpu] += 1
-                            self._refill_locked()
-                            break
-                        if not self._queue and self.source.is_exhausted():
-                            req = None
-                            break
-                        await self._cond.wait()
-                if req is None:
+                if to_spawn:
+                    pass
+                elif not self._queue and self.source.is_exhausted():
                     break
-                t = asyncio.create_task(run_one(req))
-                in_flight_tasks.add(t)
-                t.add_done_callback(in_flight_tasks.discard)
-            if in_flight_tasks:
-                await asyncio.gather(*in_flight_tasks)
-            self._gpu_idle_at[gpu] = time.monotonic()
-        except BaseException:
-            for t in list(in_flight_tasks):
-                t.cancel()
-            if in_flight_tasks:
-                await asyncio.gather(*in_flight_tasks, return_exceptions=True)
-            raise
+                else:
+                    await self._cond.wait()
+            for req, gpu in to_spawn:
+                self._spawn_request(req, gpu)
+            if to_spawn:
+                await asyncio.sleep(0)
+
+    async def _watchdog_loop(self) -> None:
+        poll = min(5.0, max(0.05, self.watchdog_s / 4.0))
+        while self._running:
+            await asyncio.sleep(poll)
+            now = time.monotonic()
+            async with self._cond:
+                has_work = bool(self._queue) or not self.source.is_exhausted()
+                if not has_work:
+                    continue
+                for g in list(self.eval_gpus):
+                    if self._inflight.get(g, 0) == 0:
+                        since = self._gpu_zero_since.setdefault(g, now)
+                        idle_s = now - since
+                        if idle_s > self.watchdog_s:
+                            self.watchdog_respawns += 1
+                            self._gpu_zero_since[g] = now
+                            if self.log_fn:
+                                self.log_fn(
+                                    f"ERROR eval watchdog: gpu={g} had 0 in-flight for {idle_s:.1f}s "
+                                    f"with queue={len(self._queue)} active_gpus={len(self.eval_gpus)}; "
+                                    f"re-spawning feeder"
+                                )
+                            self._refill_locked()
+                            self._cond.notify_all()
+                    else:
+                        self._gpu_zero_since.pop(g, None)
+
+    async def _inflight_log_loop(self) -> None:
+        while self._running:
+            await asyncio.sleep(self.log_interval_s)
+            if self.log_fn:
+                snapshot = {g: self._inflight.get(g, 0) for g in sorted(self.eval_gpus)}
+                self.log_fn(
+                    f"eval inflight completed={self._completed} queue={len(self._queue)} "
+                    f"per_gpu={snapshot}"
+                )
 
     async def run(self) -> dict[str, Any]:
         self._started_t = time.monotonic()
-        async with self._cond:
-            self._running = True
-            for g in list(self.eval_gpus):
-                if g not in self._worker_tasks:
-                    self._worker_tasks[g] = asyncio.create_task(self._gpu_worker(g))
+        self._running = True
+        now = self._started_t
+        for g in self.eval_gpus:
+            self._gpu_zero_since.setdefault(g, now)
+        watchdog_task = asyncio.create_task(self._watchdog_loop())
+        logger_task = asyncio.create_task(self._inflight_log_loop())
         try:
-            while True:
-                async with self._cond:
-                    pending = [t for t in self._worker_tasks.values() if not t.done()]
-                    done_all = not pending and not self._queue and self.source.is_exhausted()
-                    if done_all:
-                        break
-                    if not pending:
-                        # No GPUs have joined yet; wait for add_gpu() or finish_players().
-                        await self._cond.wait()
-                        continue
-                await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-            # Propagate any worker exception
-            for t in self._worker_tasks.values():
-                t.result()
+            await self._dispatch_loop()
+            if self._in_flight_tasks:
+                await asyncio.gather(*list(self._in_flight_tasks))
+            done_t = time.monotonic()
+            for g in self.eval_gpus:
+                self._gpu_idle_at[g] = self._gpu_last_done.get(g, done_t)
+        except BaseException:
+            for t in list(self._in_flight_tasks):
+                t.cancel()
+            if self._in_flight_tasks:
+                await asyncio.gather(*list(self._in_flight_tasks), return_exceptions=True)
+            raise
         finally:
             self._running = False
+            watchdog_task.cancel()
+            logger_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await watchdog_task
+            with suppress(asyncio.CancelledError):
+                await logger_task
             self._finished_t = time.monotonic()
         return self.stats()
 

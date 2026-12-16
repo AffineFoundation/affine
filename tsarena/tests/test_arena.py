@@ -1943,3 +1943,49 @@ class SingleLayoutSchedule(unittest.IsolatedAsyncioTestCase):
         soft, hard = _raise_nofile()
         self.assertIsNotNone(soft)
         self.assertEqual(soft, hard)
+
+    async def test_eval_dispatcher_8_gpus_staggered_all_fed_and_watchdog(self):
+        from tsarena.pod.eval_dispatch import EvalDispatcher, FullKRequestSource
+
+        # Reproduces the exact B300 failure ratio:
+        # 9 players x 128 tasks = 1152 total requests, target_inflight = 256 per GPU
+        # (so 5 GPUs * 256 = 1280 > 1152 would starve GPUs 1, 3, 6 under greedy drain!).
+        tasks = [(SimpleNamespace(task_id=f"t{i}"), i) for i in range(128)]
+        source = FullKRequestSource(tasks)
+        per_gpu = {g: 0 for g in range(8)}
+        logs = []
+
+        async def answer_fn(req, gpu):
+            await asyncio.sleep(0.005)
+            per_gpu[gpu] += 1
+            return {"player": req.player, "task_id": req.task.task_id, "correct": 1}
+
+        disp = EvalDispatcher(
+            [],
+            source,
+            answer_fn,
+            target_inflight=256,
+            expected_gpus=8,
+            watchdog_s=0.1,
+            log_interval_s=0.05,
+            log_fn=logs.append,
+        )
+        for p in ("base", "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7"):
+            await disp.add_player(p)
+        await disp.finish_players()
+
+        run_task = asyncio.create_task(disp.run())
+        # First 5 GPUs come online immediately (0, 2, 4, 5, 7); GPUs 1, 3, 6 join 30ms later.
+        for g in (0, 2, 4, 5, 7):
+            await disp.add_gpu(g)
+        await asyncio.sleep(0.03)
+        for g in (1, 3, 6):
+            await disp.add_gpu(g)
+
+        stats = await run_task
+        self.assertEqual(stats["completed"], 9 * 128)
+        # Every single GPU 0..7 MUST receive requests (no GPU starved to 0!)
+        for g in range(8):
+            self.assertGreater(per_gpu[g], 0, f"GPU {g} received 0 requests: {per_gpu}")
+        # Periodic in-flight log emitted
+        self.assertTrue(any("eval inflight" in line for line in logs))

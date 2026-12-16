@@ -1351,8 +1351,12 @@ class Arena:
             source,
             _dispatch_answer,
             target_inflight=target_inflight,
+            expected_gpus=len(eval_gpus),
             low_water=target_inflight * max(1, len(eval_gpus)),
             wave_size=target_inflight * max(1, len(eval_gpus)),
+            watchdog_s=20.0,
+            log_interval_s=30.0,
+            log_fn=log,
         )
         if duel_source is not None:
             duel_source.on_update = lambda retired: asyncio.create_task(dispatcher.notify_update(retired))
