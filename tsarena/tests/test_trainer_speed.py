@@ -217,5 +217,94 @@ class TestAdaptiveRecompute(unittest.TestCase):
         self.assertEqual(cfg_rt.recompute, "auto")
 
 
+@unittest.skipIf(torch is None, "torch not installed")
+class TestFusionAndChunkedLmHead(unittest.TestCase):
+    def setUp(self) -> None:
+        from test_fast import TinyCausalLM, _make_recipe, _make_two_rows
+
+        self.base_model = TinyCausalLM(vocab=64, dim=32, hidden_dim=64, n_layers=2)
+        self.recipe = _make_recipe(pack=0)
+        self.rows = _make_two_rows()
+
+    def test_fusion_auto_activates_without_liger_and_reports_kernels_ran(self) -> None:
+        from tsarena.pod.fast import FastConfig, apply_fast_patches
+
+        # Baseline
+        tj_ref, pk_ref = _build_sandbox(self.base_model)
+        rep_ref = tj_ref.Replica("fake", "cpu", "float32", self.recipe, seed=11)
+        rows_ref = copy.deepcopy(self.rows)
+        tj_ref.score_old(rep_ref, rows_ref)
+        ref_loss, ref_trained = rep_ref.train_rows(rows_ref, len(rows_ref))
+        ref_grads = {k: (v.lora_A.grad.clone(), v.lora_B.grad.clone()) for k, v in rep_ref.layers.items()}
+
+        # Fused auto with small lm_head_chunk=4 (rows have up to 14 output tokens)
+        tj_f, pk_f = _build_sandbox(self.base_model)
+        rt = apply_fast_patches(
+            FastConfig(fusion="auto"),
+            tj_f,
+            packing_mod=pk_f,
+            compile_fn=lambda fn: fn,  # fast identity compiler on CPU unit test
+            lm_head_chunk=4,
+        )
+        rep_f = tj_f.Replica("fake", "cpu", "float32", self.recipe, seed=11)
+
+        # Hook lm_head.forward to assert full [T, V] is NEVER materialised
+        max_seen = {"t": 0}
+        orig_head_fwd = rep_f.model.lm_head.forward
+
+        def checked_head_fwd(x):
+            max_seen["t"] = max(max_seen["t"], int(x.shape[0]))
+            self.assertLessEqual(int(x.shape[0]), 4, "lm_head received chunk larger than lm_head_chunk=4")
+            return orig_head_fwd(x)
+
+        rep_f.model.lm_head.forward = checked_head_fwd
+
+        rows_f = copy.deepcopy(self.rows)
+        tj_f.score_old(rep_f, rows_f)
+        f_loss, f_trained = rep_f.train_rows(rows_f, len(rows_f))
+
+        # Exact numerical parity
+        self.assertEqual(f_trained, ref_trained)
+        self.assertAlmostEqual(f_loss, ref_loss, places=6)
+        for rf, rr in zip(rows_f, rows_ref):
+            self.assertLess((rf["old"] - rr["old"]).abs().max().item(), 1e-6)
+            self.assertTrue(torch.equal(rf["mask"], rr["mask"]))
+        for name, layer in rep_f.layers.items():
+            rga, rgb = ref_grads[name]
+            self.assertLess((layer.lora_A.grad - rga).abs().max().item(), 1e-6)
+            self.assertLess((layer.lora_B.grad - rgb).abs().max().item(), 1e-6)
+
+        # fast_meta reporting
+        meta = rt.to_dict()["fusion"]
+        self.assertIsNotNone(meta)
+        self.assertTrue(meta["active"])
+        self.assertEqual(meta["lm_head_chunk_size"], 4)
+        self.assertEqual(meta["lm_head_max_chunk_seen"], 4)
+        self.assertEqual(max_seen["t"], 4)
+        ran = meta["kernels_ran"]
+        self.assertGreater(ran.get("fused_lm_head_score_old", 0), 0)
+        self.assertGreater(ran.get("fused_lm_head_train", 0), 0)
+        self.assertGreater(ran.get("compiled_mlp", 0), 0)
+        self.assertGreater(ran.get("compiled_norm", 0), 0)
+        self.assertGreater(ran.get("compiled_token_scores", 0), 0)
+        self.assertEqual(meta["liger_info"]["recommended_install"], "pip install --no-deps liger-kernel")
+
+    def test_fusion_persistent_model_reuse_idempotent(self) -> None:
+        from tsarena.pod.fast import FastConfig, apply_fast_patches
+        from tsarena.pod.train_wrap import capture_block_forwards, strip_lora_and_replay
+
+        tj, pk = _build_sandbox(self.base_model)
+        rt = apply_fast_patches(FastConfig(fusion="auto"), tj, packing_mod=pk, compile_fn=lambda fn: fn)
+        model = copy.deepcopy(self.base_model)
+        orig_fwds = capture_block_forwards(model)
+        tj.add_lora(model, self.recipe, seed=1)
+        mlps_1, norms_1 = rt.fusion_status.compiled_mlps, rt.fusion_status.compiled_norms
+        strip_lora_and_replay(model, orig_fwds, lora_cls=tj.LoraLinear)
+        tj.add_lora(model, self.recipe, seed=2)
+        self.assertEqual(rt.fusion_status.compiled_mlps, mlps_1)
+        self.assertEqual(rt.fusion_status.compiled_norms, norms_1)
+        self.assertTrue(rt.fusion_status.active)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -202,6 +202,7 @@ def apply_fast_patches(
     compile_backend: str = "inductor",
     compile_fn: Any = None,
     recompute_budget_bytes: int | None = None,
+    lm_head_chunk: int | None = None,
 ) -> FastRuntime:
     """Install all enabled fast patches in safe composition order (before train_wrap telemetry).
 
@@ -229,14 +230,16 @@ def apply_fast_patches(
         )
 
     if config.fusion != "off":
-        rt.fusion_status = install_fusion(
-            train_job_mod,
-            packing_mod=packing_mod,
-            staged_mod=staged_mod,
-            mode=config.fusion,
-            compile_backend=compile_backend,
-            compile_fn=compile_fn,
-        )
+        fusion_kwargs: dict[str, Any] = {
+            "packing_mod": packing_mod,
+            "staged_mod": staged_mod,
+            "mode": config.fusion,
+            "compile_backend": compile_backend,
+            "compile_fn": compile_fn,
+        }
+        if lm_head_chunk is not None:
+            fusion_kwargs["lm_head_chunk"] = lm_head_chunk
+        rt.fusion_status = install_fusion(train_job_mod, **fusion_kwargs)
 
     if config.recompute != "on":
         rt.recompute_status = install_recompute(
