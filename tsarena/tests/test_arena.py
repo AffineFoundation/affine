@@ -174,7 +174,7 @@ class Files(unittest.TestCase):
             {"rank": 8},
             {"rank": 20},
             {"lora_lr": 0.0002},
-            {"steps": 3},
+            {"steps": 5},
             {"global_norm_cap": 0},
             {"extra": True},
             {"target_modules": ["bad"]},
@@ -185,6 +185,27 @@ class Files(unittest.TestCase):
             {"warmup_steps": 11},
         ]:
             self.assertFalse(validate({"train": bad}, params)[0], bad)
+        # Contract steps bound (DEFAULT_MINER_BOUNDS allows 1..4) is respected.
+        self.assertTrue(validate({"train": {"steps": 4}}, params)[0])
+        # Contract defaults alone always pass validate, including uncapped global_norm_cap=1e6.
+        gnc_bounds = tuple(
+            api.MinerBound("global_norm_cap", 0.01, 1000000.0, decided=True)
+            if b.key == "global_norm_cap"
+            else b
+            for b in DEFAULT_MINER_BOUNDS
+        )
+        uncapped_params = Params(
+            recipe=Recipe(
+                global_norm_cap=1000000.0,
+                steps=3,
+                minibatches=128,
+                miner_bounds=gnc_bounds + options,
+            )
+        )
+        self.assertTrue(validate({}, uncapped_params)[0])
+        self.assertTrue(validate({"train": {"global_norm_cap": 1000000.0}}, uncapped_params)[0])
+        self.assertTrue(validate({"train": {"global_norm_cap": 5.0}}, uncapped_params)[0])
+        self.assertFalse(validate({"train": {"global_norm_cap": 50.0}}, uncapped_params)[0])
         self.assertFalse(validate({"stages": [{"train": {"rank": 16}}]})[0])
         self.assertFalse(validate({"stages": [{}] * 6})[0])
 

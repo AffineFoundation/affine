@@ -35,6 +35,8 @@ def contract(path):
 def validate(batch, params=None, *, size=None):
     params = params or Params()
     reasons = []
+    default_recipe = params.recipe
+    miner_bounds = {b.key: b for b in getattr(default_recipe, "miner_bounds", ())}
 
     def check(recipe, overrides, where):
         for key, bound in LIMITS.items():
@@ -42,14 +44,27 @@ def validate(batch, params=None, *, size=None):
             if not hasattr(recipe, key):
                 continue
             x = getattr(recipe, key)
-            if key == "target_modules":
+            default_val = getattr(default_recipe, key, None)
+            if key == "alpha":
+                if "alpha" not in overrides and "rank" not in overrides and x == default_val:
+                    continue
+                ok = 0 < x <= min(bound[1], 2 * recipe.rank)
+            elif key not in overrides and x == default_val:
+                continue  # inherited contract default is always accepted
+            elif key == "target_modules":
                 ok = bool(x) and set(x) <= bound
             elif key == "target_len" and key not in overrides and not recipe.length_penalty:
                 continue  # unused 65536 sentinel on older contracts
             elif key == "global_norm_cap":
-                ok = x is not None and 0 < x <= bound[1]
-            elif key == "alpha":
-                ok = 0 < x <= min(bound[1], 2 * recipe.rank)
+                if x is None:
+                    ok = default_val is None
+                elif default_val is not None and default_val > bound[1] and x >= default_val:
+                    ok = True  # contract default sentinel (e.g. 1e6) means uncapped / off
+                else:
+                    ok = 0 < x <= bound[1]
+            elif key == "steps" and "steps" in miner_bounds:
+                mb = miner_bounds["steps"]
+                ok = mb.low <= x <= mb.high
             elif isinstance(bound, set):
                 ok = x in bound
             else:
