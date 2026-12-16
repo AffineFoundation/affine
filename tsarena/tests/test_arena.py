@@ -2118,3 +2118,41 @@ class SingleLayoutSchedule(unittest.IsolatedAsyncioTestCase):
             todo, done = resolve_train_many_seats(batches, None, out)
             self.assertEqual([x.name for x in done], ["s1"])
             self.assertEqual([x.name for x in todo], ["s2", "s3"])
+
+    async def test_eval_util_all_8_gpus_running_waiting_gen_tok_s(self):
+        from tsarena.pod.eval_dispatch import EvalUtilSampler, summarize_eval_util
+
+        with tempfile.TemporaryDirectory() as tmp:
+            up = Path(tmp) / "eval_util.jsonl"
+            sampler = EvalUtilSampler(up, list(range(8)), http_session=None, interval_s=2.0)
+            step = [0]
+
+            async def fake_fetch(g):
+                return {
+                    "num_requests_running": 512.0 + g,
+                    "num_requests_waiting": 64.0,
+                    "generation_tokens_total": float(1000 * (step[0] + 1) + g * 10),
+                }
+
+            sampler._fetch_metrics = fake_fetch
+            smi_doc = {g: {"sm_pct": 98.0, "mem_pct": 60.0, "power_w": 620.0} for g in range(8)}
+            with patch("tsarena.pod.eval_dispatch._query_nvidia_smi", return_value=smi_doc):
+                await sampler.sample_once()
+                step[0] = 1
+                await asyncio.sleep(0.05)
+                rec2 = await sampler.sample_once()
+
+            for g in range(8):
+                gd = rec2["gpus"][str(g)]
+                self.assertEqual(gd["num_requests_running"], 512.0 + g)
+                self.assertEqual(gd["num_requests_waiting"], 64.0)
+                self.assertGreater(gd["gen_tokens_s"], 0.0)
+
+            summ = summarize_eval_util(up, interval_s=2.0)
+            self.assertEqual(len(summ["per_gpu"]), 8)
+            for g in range(8):
+                pg = summ["per_gpu"][str(g)]
+                self.assertEqual(pg["metrics_samples"], 2)
+                self.assertAlmostEqual(pg["mean_running"], 512.0 + g)
+                self.assertAlmostEqual(pg["mean_waiting"], 64.0)
+                self.assertGreater(pg["mean_gen_tokens_s"], 0.0)

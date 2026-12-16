@@ -732,11 +732,18 @@ def summarize_eval_util(
         idle_s = round(idle_count * step_s, 2)
         toks = int((gpu_tokens or {}).get(int(g), 0)) if g.isdigit() else 0
         tok_s = round(toks / eval_elapsed_s, 1) if eval_elapsed_s > 0 and toks > 0 else 0.0
+        runnings = [float(r["num_requests_running"]) for r in rows if "num_requests_running" in r]
+        waitings = [float(r["num_requests_waiting"]) for r in rows if "num_requests_waiting" in r]
+        gen_rates = [float(r["gen_tokens_s"]) for r in rows if "gen_tokens_s" in r]
         per_gpu[g] = {
             "samples": len(rows),
+            "metrics_samples": len(runnings),
             "mean_sm_pct": mean_sm,
             "p10_sm_pct": p10_sm,
             "idle_s": idle_s,
+            "mean_running": round(sum(runnings) / len(runnings), 1) if runnings else 0.0,
+            "mean_waiting": round(sum(waitings) / len(waitings), 1) if waitings else 0.0,
+            "mean_gen_tokens_s": round(sum(gen_rates) / len(gen_rates), 1) if gen_rates else 0.0,
             "tokens_s": tok_s,
         }
     return {
