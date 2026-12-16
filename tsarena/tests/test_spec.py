@@ -366,6 +366,40 @@ vllm:generation_tokens_total{engine="0",model_name="base"} 590.0
         self.assertIn("3.34", table)
         self.assertIn("0.625", table)
 
+    def test_grade_replies_uses_grade_many(self) -> None:
+        from types import SimpleNamespace
+        from tsarena.pod.spec_bench import grade_replies
+
+        calls: list[list[tuple[object, str, bool]]] = []
+
+        class FakeGradePool:
+            # Deliberately has grade_many and NOT grade().
+            def grade_many(self, jobs):
+                calls.append(list(jobs))
+                return [
+                    SimpleNamespace(code="C", reward=1),
+                    SimpleNamespace(code="W", reward=0),
+                    SimpleNamespace(code="E", reward=0),
+                ]
+
+        to_grade = [
+            {"task": {"task_id": "t1"}, "text": "ans1"},
+            {"task": {"task_id": "t2"}, "text": "ans2"},
+            {"task": {"task_id": "t3"}, "text": "ans3"},
+        ]
+        verdicts = grade_replies(FakeGradePool(), to_grade)
+        self.assertEqual(verdicts, [True, False, None])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(
+            calls[0],
+            [
+                ({"task_id": "t1"}, "ans1", False),
+                ({"task_id": "t2"}, "ans2", False),
+                ({"task_id": "t3"}, "ans3", False),
+            ],
+        )
+        self.assertEqual(grade_replies(FakeGradePool(), []), [])
+
 
 if __name__ == "__main__":
     unittest.main()
