@@ -314,6 +314,12 @@ def run(a):
             cmd.extend(["--swe-refs", swe_refs])
         if getattr(a, "max_tokens", None) is not None:
             cmd.extend(["--max-tokens", str(a.max_tokens)])
+        if getattr(a, "samples_per_task", 1) != 1:
+            cmd.extend(["--samples-per-task", str(a.samples_per_task)])
+        if getattr(a, "temperature", None) is not None:
+            cmd.extend(["--temperature", str(a.temperature)])
+        if getattr(a, "top_p", None) is not None:
+            cmd.extend(["--top-p", str(a.top_p)])
         if getattr(a, "train_gpus", None):
             cmd.extend(["--train-gpus", str(a.train_gpus)])
         if getattr(a, "eval_gpus", None):
@@ -414,8 +420,9 @@ def run(a):
         positions = {s["seat"]: s["position"] for s in seats if s["seat"] not in timings["failed"]}
         players = ["base", *positions]
         expected = {r["task_id"] for r in json.loads((out / "tasks.json").read_bytes())["tasks"]}
+        samples_per_task = getattr(a, "samples_per_task", 1)
         if getattr(a, "sampler", "full") == "full":
-            if len(rows) != len(players) * a.k or {r["task_id"] for r in rows} != expected:
+            if len(rows) != len(players) * a.k * samples_per_task or {r["task_id"] for r in rows} != expected:
                 raise ValueError("incomplete pod outcomes")
         elif not rows or not {r["task_id"] for r in rows} <= expected:
             raise ValueError("incomplete pod outcomes")
@@ -486,6 +493,9 @@ def main():
     parser.add_argument("--k", type=int)
     parser.add_argument("--tasks-limit", type=int)
     parser.add_argument("--max-tokens", type=int)
+    parser.add_argument("--samples-per-task", type=int, default=1)
+    parser.add_argument("--temperature", type=float)
+    parser.add_argument("--top-p", type=float)
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--pod", required=True)
     parser.add_argument("--v2-dir", type=Path, default=ROOT / "v2")

@@ -32,6 +32,16 @@ class EvalRequest:
     task_index: int
     task: Any
     seed: int
+    sample: int = 0
+
+
+def sample_seed(base_seed: int | str, task_id: Any, sample: int, samples_per_task: int = 1) -> int:
+    """Paired per-sample rollout seed: preserves tasks.json seed when S==1, uses v2 rollout_seed for S>1."""
+    if samples_per_task <= 1 and sample == 0 and isinstance(base_seed, int):
+        return base_seed
+    from sn120_v2.sampling import rollout_seed
+
+    return rollout_seed(str(base_seed), str(task_id), int(sample))
 
 
 class RequestSource(Protocol):
@@ -45,16 +55,25 @@ class RequestSource(Protocol):
 
 
 class FullKRequestSource:
-    """Default request source: every added player answers all K tasks with paired seeds."""
+    """Default request source: task-major (task, sample) interleaving across all players."""
 
-    def __init__(self, tasks: Sequence[tuple[Any, int]]):
+    def __init__(self, tasks: Sequence[tuple[Any, int]], *, samples_per_task: int = 1):
         self.tasks = list(tasks)
-        self._pending: deque[EvalRequest] = deque()
+        self.samples_per_task = max(1, int(samples_per_task))
+        self._slots: list[tuple[int, Any, int, int]] = []
+        for i, (task, base_seed) in enumerate(self.tasks):
+            tid = getattr(task, "task_id", str(i))
+            for s in range(self.samples_per_task):
+                seed = sample_seed(base_seed, tid, s, self.samples_per_task)
+                self._slots.append((i, task, seed, s))
+        self._players: list[str] = []
+        self._cursor: dict[str, int] = {}
         self._players_finished = False
 
     def add_player(self, player: str) -> None:
-        for i, (task, seed) in enumerate(self.tasks):
-            self._pending.append(EvalRequest(player=player, task_index=i, task=task, seed=seed))
+        if player not in self._cursor:
+            self._players.append(player)
+            self._cursor[player] = 0
 
     def finish_players(self) -> None:
         self._players_finished = True
@@ -64,16 +83,33 @@ class FullKRequestSource:
 
     def next_wave(self, want: int) -> list[EvalRequest]:
         n = max(1, int(want))
+        total = len(self._slots)
+        if total == 0 or not self._players:
+            return []
         out: list[EvalRequest] = []
-        while len(out) < n and self._pending:
-            out.append(self._pending.popleft())
+        while len(out) < n:
+            # Always advance the player(s) at the lowest (task, sample) cursor so
+            # requests interleave task-major across all players and hot-loaded players catch up.
+            active = [p for p in self._players if self._cursor[p] < total]
+            if not active:
+                break
+            min_c = min(self._cursor[p] for p in active)
+            for p in active:
+                if len(out) >= n:
+                    break
+                if self._cursor[p] == min_c:
+                    idx, task, seed, samp = self._slots[min_c]
+                    self._cursor[p] = min_c + 1
+                    out.append(EvalRequest(player=p, task_index=idx, task=task, seed=seed, sample=samp))
         return out
 
     def is_exhausted(self) -> bool:
-        return self._players_finished and not self._pending
+        total = len(self._slots)
+        return self._players_finished and all(self._cursor[p] >= total for p in self._players)
 
     def pending_estimate(self) -> int:
-        return len(self._pending)
+        total = len(self._slots)
+        return sum(max(0, total - self._cursor[p]) for p in self._players)
 
 
 class DuelDispatcherSource:
@@ -561,6 +597,7 @@ class EvalUtilSampler:
         self._t0 = time.monotonic()
         self._prev_elapsed: float | None = None
         self._prev_gen_tokens: dict[int, float] = {}
+        self.latest_running: dict[int, int] = {}
 
     async def _get_http(self) -> Any:
         if self.http is not None:
@@ -598,6 +635,8 @@ class EvalUtilSampler:
                 entry.update(smi[g])
             metrics = await metric_tasks[g]
             entry.update(metrics)
+            if "num_requests_running" in metrics:
+                self.latest_running[g] = int(round(metrics["num_requests_running"]))
             if "generation_tokens_total" in metrics:
                 cur_tok = metrics["generation_tokens_total"]
                 if g in self._prev_gen_tokens and dt > 0:

@@ -1732,7 +1732,7 @@ class SingleLayoutSchedule(unittest.IsolatedAsyncioTestCase):
             events.append(("load", p, list(gpus)))
             return p
 
-        async def mock_answer(p, i, task, seed, *, gpu=None):
+        async def mock_answer(p, i, task, seed, *, gpu=None, sample=0):
             events.append(("answer", gpu, p, i))
             await asyncio.sleep(0.002)
             return {"player": p, "task_index": i}
@@ -1993,3 +1993,33 @@ class SingleLayoutSchedule(unittest.IsolatedAsyncioTestCase):
             self.assertGreater(per_gpu[g], 0, f"GPU {g} received 0 requests: {per_gpu}")
         # Periodic in-flight log emitted
         self.assertTrue(any("eval inflight" in line for line in logs))
+
+    async def test_samples_per_task_task_major_and_rich_outcomes(self):
+        from sn120_v2.sampling import rollout_seed
+        from tsarena.pod.eval_dispatch import FullKRequestSource
+
+        tasks = [(SimpleNamespace(task_id=f"t{i}", slice="math", messages=lambda: [{"role": "user", "content": "1+1"}]), 100 + i) for i in range(3)]
+        src = FullKRequestSource(tasks, samples_per_task=2)
+        for p in ("base", "p1", "p2"):
+            src.add_player(p)
+        src.finish_players()
+
+        wave = src.next_wave(18)
+        self.assertEqual(len(wave), 18)
+        # Task-major (task, sample) interleaving across all players:
+        # first 3 are (t0, s0) for base, p1, p2; next 3 are (t0, s1) for base, p1, p2!
+        self.assertEqual([(r.task_index, r.sample, r.player) for r in wave[:6]], [
+            (0, 0, "base"),
+            (0, 0, "p1"),
+            (0, 0, "p2"),
+            (0, 1, "base"),
+            (0, 1, "p1"),
+            (0, 1, "p2"),
+        ])
+        # Seeds match rollout_seed(seed, task_id, s) and are identical across players
+        self.assertEqual(wave[0].seed, rollout_seed("100", "t0", 0))
+        self.assertEqual(wave[0].seed, wave[1].seed)
+        self.assertEqual(wave[0].seed, wave[2].seed)
+        self.assertEqual(wave[3].seed, rollout_seed("100", "t0", 1))
+        self.assertNotEqual(wave[0].seed, wave[3].seed)
+        self.assertTrue(src.is_exhausted())

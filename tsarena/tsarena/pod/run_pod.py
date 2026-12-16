@@ -419,6 +419,12 @@ class Arena:
         self.grade_workers = getattr(a, "grade_workers", 16)
         self.heartbeat_s = getattr(a, "heartbeat_s", 30.0)
         self.max_tokens = getattr(a, "max_tokens", None) or self.params.max_output_tokens
+        self.samples_per_task = int(getattr(a, "samples_per_task", 1) or 1)
+        self.temperature_override = getattr(a, "temperature", None)
+        self.top_p_override = getattr(a, "top_p", None)
+        self._eval_t0 = None
+        self._util_sampler = None
+        self._active_dispatcher = None
         train_gpus_spec = getattr(a, "train_gpus", None)
         eval_gpus_spec = getattr(a, "eval_gpus", None)
         self.train_gpus = _parse_gpus(train_gpus_spec) if train_gpus_spec else list(GPUS)
@@ -514,7 +520,7 @@ class Arena:
             if self.eval_inflight_per_gpu is not None
             else max(1, int(round(eff_seqs * self.eval_inflight_mult)))
         )
-        self.grade_expected = (1 + len(self.seats)) * len(self.tasks)
+        self.grade_expected = (1 + len(self.seats)) * len(self.tasks) * self.samples_per_task
         self.grader_factory = lambda: build_grader(
             lambda: GradePool(workers=self.grade_workers, timeout_s=60)
         )
@@ -533,7 +539,7 @@ class Arena:
             "loras_loaded": list(self.loras_loaded),
             "gen_done": dict(self.gen_done),
             "gen_errors": dict(self.gen_errors),
-            "gen_total": len(self.tasks),
+            "gen_total": len(self.tasks) * getattr(self, "samples_per_task", 1),
             "grade_done": self.grade_done,
             "grade_expected": self.grade_expected,
         }
@@ -825,54 +831,82 @@ class Arena:
         await asyncio.gather(*(one(g) for g in target_gpus), return_exceptions=True)
         log(f"lora unloaded seat={p} gpus={len(target_gpus)}")
 
-    async def answer(self, p, i, task, seed, *, gpu=None):
+    async def answer(self, p, i, task, seed, *, gpu=None, sample=0):
         from sn120_v2.gpu.evaluator import chat_body, read_reply
         from tsarena.timing import end, start
 
         eval_gpus = getattr(self, "eval_gpus", list(GPUS))
         g = eval_gpus[i % len(eval_gpus)] if gpu is None else gpu
+        eval_t0 = getattr(self, "_eval_t0", None)
+        if eval_t0 is None:
+            eval_t0 = self.started_mono
+        t_submit_abs = time.monotonic()
+        t_submit = round(t_submit_abs - eval_t0, 4)
+        sampler = getattr(self, "_util_sampler", None)
+        disp = getattr(self, "_active_dispatcher", None)
+        srv_running = None
+        if sampler is not None and g in sampler.latest_running:
+            srv_running = sampler.latest_running[g]
+        elif disp is not None:
+            srv_running = disp._inflight.get(g)
         row = {
             "task_id": task.task_id,
             "kind": task.slice,
             "gpu": g,
             "player": p,
+            "sample": int(sample),
+            "seed": int(seed),
             "correct": None,
             "finish_reason": None,
+            "prompt_tokens": 0,
             "output_tokens": 0,
+            "t_submit": t_submit,
+            "t_first": None,
+            "t_done": None,
+            "server_running_at_submit": srv_running,
             "error": None,
         }
         start(self.phases, f"gpu/{g}")
-        t = time.monotonic()
+        t = t_submit_abs
         text = None
         try:
             body = chat_body(p, task.messages(), seed, self.params)
             if getattr(self.a, "max_tokens", None) is not None:
                 body["max_tokens"] = self.a.max_tokens
+            if getattr(self, "temperature_override", None) is not None:
+                body["temperature"] = self.temperature_override
+            if getattr(self, "top_p_override", None) is not None:
+                body["top_p"] = self.top_p_override
             async with self._http_for(g).post(
                 f"http://127.0.0.1:{8100 + g}/v1/chat/completions", json=body
             ) as r:
+                row["t_first"] = round(time.monotonic() - eval_t0, 4)
                 r.raise_for_status()
                 doc = await r.json()
             if doc["choices"][0]["finish_reason"] == "length":
                 text, capped = "", True
             else:
                 text, capped = read_reply(doc)
+            usage = doc.get("usage") or {}
             row.update(
                 finish_reason="length" if capped else "stop",
-                output_tokens=doc["usage"]["completion_tokens"],
+                prompt_tokens=int(usage.get("prompt_tokens", 0)),
+                output_tokens=int(usage.get("completion_tokens", 0)),
             )
             if capped:
                 row["correct"] = 0
         except Exception as exc:  # noqa: BLE001 - isolate individual job or rollout failures
             row["error"] = type(exc).__name__
-        row["latency_s"] = time.monotonic() - t
+        t_done_abs = time.monotonic()
+        row["t_done"] = round(t_done_abs - eval_t0, 4)
+        row["latency_s"] = t_done_abs - t
         end(self.phases, f"gpu/{g}")
         self.tokens[p] += row["output_tokens"]
         self.gpu_tokens[g] += row["output_tokens"]
         self.gen_done[p] += 1
         if row["error"]:
             self.gen_errors[p] += 1
-        total = len(self.tasks)
+        total = len(self.tasks) * getattr(self, "samples_per_task", 1)
         step = max(1, min(64, total // 4))
         done = self.gen_done[p]
         if done % step == 0 or done == total:
@@ -1340,11 +1374,15 @@ class Arena:
             source = duel_source
             self._graded_hook = duel_source.record_outcome
         else:
-            source = FullKRequestSource(self.tasks)
+            source = FullKRequestSource(
+                self.tasks, samples_per_task=getattr(self, "samples_per_task", 1)
+            )
         target_inflight = getattr(self, "target_inflight", 40)
 
         async def _dispatch_answer(req, gpu):
-            return await self.answer(req.player, req.task_index, req.task, req.seed, gpu=gpu)
+            return await self.answer(
+                req.player, req.task_index, req.task, req.seed, gpu=gpu, sample=req.sample
+            )
 
         dispatcher = EvalDispatcher(
             [],
@@ -1358,6 +1396,7 @@ class Arena:
             log_interval_s=30.0,
             log_fn=log,
         )
+        self._active_dispatcher = dispatcher
         if duel_source is not None:
             duel_source.on_update = lambda retired: asyncio.create_task(dispatcher.notify_update(retired))
         util_sampler = None
@@ -1368,6 +1407,7 @@ class Arena:
                 http_session=None,
                 interval_s=getattr(self, "util_sample_s", 2.0),
             )
+            self._util_sampler = util_sampler
 
         sync_lock = asyncio.Lock()
         ready_eval_gpus: set[int] = set()
@@ -1417,6 +1457,7 @@ class Arena:
 
         async with asyncio.TaskGroup() as group:
             group.create_task(self.grade())
+            self._eval_t0 = time.monotonic()
             await dispatcher.add_player("base")
             enqueued_players.add("base")
             soft_fd, hard_fd = resource.getrlimit(resource.RLIMIT_NOFILE)
@@ -1533,6 +1574,12 @@ class Arena:
                 "serve_layout": self.serve_layout,
                 "single_mode": self.single_mode if self.serve_layout == "single" else None,
                 "sampler": getattr(self, "sampler", "full"),
+                "sampling_overrides": {
+                    "samples_per_task": self.samples_per_task,
+                    "temperature": self.temperature_override,
+                    "top_p": self.top_p_override,
+                    "max_tokens": self.max_tokens,
+                },
                 "duel_state": getattr(self, "duel_state", None),
                 "phases": self.phases,
                 "failed": self.failed,
@@ -2268,6 +2315,9 @@ def _build_arena_parser():
     parser.add_argument("--train-frac", type=float)
     parser.add_argument("--tasks-limit", type=int)
     parser.add_argument("--max-tokens", type=int)
+    parser.add_argument("--samples-per-task", type=int, default=1)
+    parser.add_argument("--temperature", type=float)
+    parser.add_argument("--top-p", type=float)
     parser.add_argument("--reserve-dir", type=Path)
     parser.add_argument("--swe-refs", type=Path)
     parser.add_argument("--heartbeat-s", type=float, default=30.0)
@@ -2497,6 +2547,12 @@ def main():
         parser.error("invalid tasks-limit")
     if a.max_tokens is not None and a.max_tokens < 1:
         parser.error("invalid max-tokens")
+    if a.samples_per_task < 1:
+        parser.error("invalid --samples-per-task")
+    if a.temperature is not None and (not math.isfinite(a.temperature) or a.temperature < 0):
+        parser.error("invalid --temperature")
+    if a.top_p is not None and not (0.0 < a.top_p <= 1.0):
+        parser.error("invalid --top-p")
     if a.max_num_seqs is not None and a.max_num_seqs < 1:
         parser.error("invalid max-num-seqs")
     if a.max_num_batched_tokens is not None and a.max_num_batched_tokens < 1:
