@@ -1,0 +1,1037 @@
+"""Standalone single-GPU PyTorch profiler for v2 GRPO LoRA training.
+
+Usage (on pod):
+    python profile_train.py \\
+      --batch SEATDIR --base DIR --contract mining.json \\
+      --code DIR --gpu 0 --rows 4 --out DIR
+
+Builds the job via ``run_pod.make_job``, encodes rows like ``train_job``,
+constructs one ``Replica`` on ``--gpu``, warms up Triton/CUDA handles, and
+measures both unprofiled wall time and ``torch.profiler`` (CPU + CUDA,
+``record_shapes=False``) breakdowns for:
+  (a) ``score_old`` on the selected rows
+  (b) one ``train_rows`` call on the same rows
+
+Outputs under ``--out``:
+  - ``profile.txt``: runtime/kernel diagnostics + top-40 key_averages tables
+    sorted by self CUDA time for (a) and (b)
+  - ``trace_score_old.json`` and ``trace_train_rows.json``: Chrome traces
+  - ``summary.json``: tokens/s, TF32/attention/FLA/causal_conv1d diagnostics,
+    per-component CUDA time shares, and idle/gap time
+"""
+
+from __future__ import annotations
+
+import argparse
+import functools
+import importlib
+import json
+import os
+import sys
+import time
+from collections import Counter
+from contextlib import nullcontext
+from pathlib import Path
+from typing import Any, Callable, Sequence
+
+COMPONENTS = (
+    "lm_head",
+    "token_scores",
+    "attention",
+    "linear_attention",
+    "dense_gemm",
+    "lora_gemm",
+    "elementwise",
+    "memcpy",
+    "other",
+)
+
+SCOPE_LM_HEAD = "tsarena::lm_head"
+SCOPE_TOKEN_SCORES = "tsarena::token_scores"
+SCOPE_LORA_GEMM = "tsarena::lora_gemm"
+SCOPE_LINEAR_ATTN = "tsarena::linear_attention"
+
+_MEMCPY_PATTERNS = (
+    "memcpy",
+    "memset",
+    "cudamemcpy",
+    "cudamemset",
+)
+
+_LINEAR_ATTN_PATTERNS = (
+    "chunk_gated_delta",
+    "gated_delta",
+    "fused_recurrent_gated_delta",
+    "causal_conv1d",
+    "l2norm_fwd",
+    "l2norm_bwd",
+    "solve_tril",
+    "recompute_w_u",
+    "prepare_wy",
+    "chunk_scaled_dot_kkt",
+    "chunk_local_cumsum",
+    "fused_gdn_gating",
+    "fused_rms_norm_gated",
+    "chunk_fwd_h",
+    "chunk_bwd_dh",
+    "chunk_fwd_o",
+    "chunk_bwd_dqkwg",
+    "chunk_bwd_dv",
+    "fla::",
+    "fla_",
+)
+
+_ATTENTION_PATTERNS = (
+    "flash_fwd",
+    "flash_bwd",
+    "flash_att",
+    "flashattention",
+    "pytorch_flash",
+    "fmha",
+    "sdpa",
+    "scaled_dot_product",
+    "efficient_attention",
+    "cutlassf",
+    "cutlassb",
+    "cudnn_generated_fort_native_sdpa",
+)
+
+_TOKEN_SCORES_PATTERNS = (
+    "topk",
+    "radix_sort",
+    "deviceradixsort",
+    "devicesegmentedradixsort",
+    "bitonic_sort",
+    "aten::sort",
+    "softmax",
+    "log_softmax",
+    "cumsum",
+    "devicescan",
+    "inclusive_scan",
+    "logsumexp",
+    "aten::gather",
+    "gather_kernel",
+)
+
+_GEMM_OP_PATTERNS = (
+    "aten::mm",
+    "aten::addmm",
+    "aten::bmm",
+    "aten::linear",
+    "aten::matmul",
+    "mmbackward",
+    "addmmbackward",
+    "bmmbackward",
+)
+
+_GEMM_KERNEL_PATTERNS = (
+    "gemm",
+    "nvjet",
+    "cutlass",
+    "cublas",
+    "xmma",
+    "splitk",
+    "tcgen05",
+    "sgemm",
+    "hgemm",
+    "dgemm",
+    "bf16gemm",
+    "cublaslt",
+    "wgrad",
+    "dgrad",
+)
+
+_ELEMENTWISE_PATTERNS = (
+    "elementwise",
+    "reduce_kernel",
+    "rms_norm",
+    "layer_norm",
+    "norm_kernel",
+    "silu",
+    "gelu",
+    "rotary",
+    "rope",
+    "catarray",
+    "masked_fill",
+    "index_",
+    "scatter",
+    "aten::to",
+    "aten::_to_copy",
+    "aten::copy_",
+    "aten::mul",
+    "aten::add",
+    "aten::sub",
+    "aten::div",
+    "aten::exp",
+    "aten::clamp",
+    "aten::maximum",
+    "aten::pow",
+    "aten::sqrt",
+    "aten::sum",
+    "aten::mean",
+    "aten::where",
+    "aten::cat",
+    "aten::fill",
+    "copy_kernel",
+    "cast",
+    "fill_kernel",
+)
+
+
+def _log(msg: str) -> None:
+    ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    print(f"[{ts}] {msg}", flush=True)
+
+
+def _setup_code_path(code_dir: Path) -> None:
+    paths = [str(code_dir / "v2"), str(code_dir / "tsarena")]
+    for p in reversed(paths):
+        if p not in sys.path:
+            sys.path.insert(0, p)
+    existing = os.environ.get("PYTHONPATH", "")
+    parts = [p for p in existing.split(os.pathsep) if p] if existing else []
+    merged = paths + [p for p in parts if p not in paths]
+    os.environ["PYTHONPATH"] = os.pathsep.join(merged)
+
+
+def _matches_any(text: str, patterns: Sequence[str]) -> bool:
+    return any(p in text for p in patterns)
+
+
+def _is_gemm(kernel_low: str, op_low: str) -> bool:
+    return _matches_any(op_low, _GEMM_OP_PATTERNS) or _matches_any(kernel_low, _GEMM_KERNEL_PATTERNS)
+
+
+def classify_kernel(kernel_name: str, cpu_op_name: str = "", scopes: Sequence[str] = ()) -> str:
+    """Classify one CUDA kernel execution into a named component bucket."""
+    k = (kernel_name or "").lower()
+    op = (cpu_op_name or "").lower()
+    scope_set = set(scopes)
+
+    if _matches_any(k, _MEMCPY_PATTERNS):
+        return "memcpy"
+    if SCOPE_LM_HEAD in scope_set:
+        return "lm_head"
+    if SCOPE_LORA_GEMM in scope_set:
+        return "lora_gemm" if _is_gemm(k, op) else "elementwise"
+    if SCOPE_TOKEN_SCORES in scope_set:
+        return "token_scores"
+    if SCOPE_LINEAR_ATTN in scope_set or _matches_any(k, _LINEAR_ATTN_PATTERNS) or _matches_any(op, _LINEAR_ATTN_PATTERNS):
+        return "linear_attention"
+    if _matches_any(k, _ATTENTION_PATTERNS) or _matches_any(op, _ATTENTION_PATTERNS):
+        return "attention"
+    if _matches_any(k, _TOKEN_SCORES_PATTERNS) or _matches_any(op, _TOKEN_SCORES_PATTERNS):
+        return "token_scores"
+    if _is_gemm(k, op):
+        return "dense_gemm"
+    if _matches_any(k, _ELEMENTWISE_PATTERNS) or _matches_any(op, _ELEMENTWISE_PATTERNS):
+        return "elementwise"
+    return "other"
+
+
+def _self_cuda_us(evt: Any) -> float:
+    for attr in ("self_device_time_total", "self_cuda_time_total"):
+        val = getattr(evt, attr, None)
+        if val is not None:
+            return float(val)
+    return 0.0
+
+
+def _cuda_total_us(evt: Any) -> float:
+    for attr in ("device_time_total", "cuda_time_total"):
+        val = getattr(evt, attr, None)
+        if val is not None:
+            return float(val)
+    return 0.0
+
+
+def _is_cuda_event(evt: Any) -> bool:
+    dev = getattr(evt, "device_type", None)
+    if dev is None:
+        return False
+    name = getattr(dev, "name", str(dev)).upper()
+    return "CUDA" in name
+
+
+def _ancestor_scopes(evt: Any) -> tuple[str, ...]:
+    scopes: list[str] = []
+    cur = evt
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        name = getattr(cur, "name", "") or ""
+        if name.startswith("tsarena::"):
+            scopes.append(name)
+        cur = getattr(cur, "cpu_parent", None)
+    return tuple(scopes)
+
+
+def _format_key_averages_table(key_avgs: Any, row_limit: int = 40) -> str:
+    for sort_key in ("self_device_time_total", "self_cuda_time_total"):
+        try:
+            return key_avgs.table(sort_by=sort_key, row_limit=row_limit)
+        except Exception:
+            continue
+    return key_avgs.table(row_limit=row_limit)
+
+
+def summarize_profiler(
+    prof: Any,
+    wall_s: float,
+    total_tokens: int,
+    output_tokens: int,
+    trained_tokens: int | None = None,
+    row_limit: int = 40,
+) -> tuple[dict[str, Any], str]:
+    """Summarize a finished torch.profiler.profile object into component shares + top table."""
+    key_avgs = prof.key_averages()
+    table_str = _format_key_averages_table(key_avgs, row_limit=row_limit)
+
+    cuda_avgs = [e for e in key_avgs if _is_cuda_event(e)]
+    cpu_avgs = [e for e in key_avgs if not _is_cuda_event(e)]
+
+    scope_us: dict[str, float] = {}
+    for e in cpu_avgs:
+        name = getattr(e, "key", None) or getattr(e, "name", "") or ""
+        if name.startswith("tsarena::"):
+            scope_us[name] = scope_us.get(name, 0.0) + _cuda_total_us(e)
+
+    total_cuda_from_avgs_us = sum(_self_cuda_us(e) for e in cuda_avgs)
+    if total_cuda_from_avgs_us <= 0.0:
+        total_cuda_from_avgs_us = sum(_self_cuda_us(e) for e in cpu_avgs)
+
+    buckets_us: dict[str, float] = {k: 0.0 for k in COMPONENTS}
+    attribution_mode = "key_averages"
+
+    # Prefer event-tree attribution so GEMMs launched inside tsarena::lm_head /
+    # tsarena::lora_gemm / tsarena::token_scores are attributed directly.
+    raw_events = None
+    try:
+        raw_events = prof.events()
+    except Exception:
+        raw_events = None
+
+    tree_buckets: dict[str, float] = {k: 0.0 for k in COMPONENTS}
+    tree_total_us = 0.0
+    if raw_events:
+        for evt in raw_events:
+            if _is_cuda_event(evt):
+                continue
+            kernels = getattr(evt, "kernels", None) or ()
+            if not kernels:
+                continue
+            scopes = _ancestor_scopes(evt)
+            op_name = getattr(evt, "name", "") or ""
+            for k in kernels:
+                dur = float(getattr(k, "duration", 0.0) or 0.0)
+                if dur <= 0.0:
+                    continue
+                bucket = classify_kernel(getattr(k, "name", "") or "", op_name, scopes)
+                tree_buckets[bucket] += dur
+                tree_total_us += dur
+
+    use_tree = (
+        tree_total_us > 0.0
+        and (
+            total_cuda_from_avgs_us <= 0.0
+            or 0.90 <= (tree_total_us / total_cuda_from_avgs_us) <= 1.10
+        )
+    )
+    if use_tree:
+        buckets_us = tree_buckets
+        total_cuda_us = tree_total_us
+        attribution_mode = "event_tree"
+    else:
+        source = cuda_avgs if cuda_avgs else cpu_avgs
+        for e in source:
+            dur = _self_cuda_us(e)
+            if dur <= 0.0:
+                continue
+            name = getattr(e, "key", None) or getattr(e, "name", "") or ""
+            bucket = classify_kernel(name, "" if cuda_avgs else name)
+            buckets_us[bucket] += dur
+        total_cuda_us = sum(buckets_us.values())
+        # Carve out lm_head and lora_gemm from dense_gemm using scope totals if available.
+        for scope_key, bucket_key in ((SCOPE_LM_HEAD, "lm_head"), (SCOPE_LORA_GEMM, "lora_gemm")):
+            scoped = scope_us.get(scope_key, 0.0)
+            if scoped > 0.0 and buckets_us[bucket_key] == 0.0:
+                take = min(scoped, buckets_us["dense_gemm"])
+                buckets_us["dense_gemm"] -= take
+                buckets_us[bucket_key] += take
+
+    total_cuda_s = total_cuda_us / 1e6
+    idle_gap_s = max(0.0, wall_s - total_cuda_s)
+    wall_denom = wall_s if wall_s > 0 else 1e-12
+    cuda_denom = total_cuda_s if total_cuda_s > 0 else 1e-12
+
+    components: dict[str, dict[str, float]] = {}
+    for comp in COMPONENTS:
+        comp_s = buckets_us[comp] / 1e6
+        components[comp] = {
+            "time_ms": round(comp_s * 1e3, 3),
+            "share_of_wall": round(comp_s / wall_denom, 6),
+            "share_of_cuda": round(comp_s / cuda_denom, 6) if total_cuda_s > 0 else 0.0,
+        }
+    components["idle_gap"] = {
+        "time_ms": round(idle_gap_s * 1e3, 3),
+        "share_of_wall": round(idle_gap_s / wall_denom, 6),
+        "share_of_cuda": 0.0,
+    }
+
+    sorted_avgs = sorted(key_avgs, key=_self_cuda_us, reverse=True)[:row_limit]
+    top_ops = [
+        {
+            "name": getattr(e, "key", None) or getattr(e, "name", ""),
+            "device_type": str(getattr(e, "device_type", "")),
+            "count": int(getattr(e, "count", 0)),
+            "self_cuda_ms": round(_self_cuda_us(e) / 1e3, 3),
+            "cuda_total_ms": round(_cuda_total_us(e) / 1e3, 3),
+            "self_cpu_ms": round(float(getattr(e, "self_cpu_time_total", 0.0) or 0.0) / 1e3, 3),
+        }
+        for e in sorted_avgs
+    ]
+
+    summary: dict[str, Any] = {
+        "wall_s": round(wall_s, 4),
+        "total_cuda_kernel_s": round(total_cuda_s, 4),
+        "idle_gap_s": round(idle_gap_s, 4),
+        "idle_gap_share": round(idle_gap_s / wall_denom, 6),
+        "attribution_mode": attribution_mode,
+        "total_tokens": int(total_tokens),
+        "output_tokens": int(output_tokens),
+        "tokens_s": round(total_tokens / wall_denom, 2),
+        "output_tokens_s": round(output_tokens / wall_denom, 2),
+        "components": components,
+        "scopes_cuda_ms": {k: round(v / 1e3, 3) for k, v in sorted(scope_us.items())},
+        "top_ops": top_ops,
+    }
+    if trained_tokens is not None:
+        summary["trained_tokens"] = int(trained_tokens)
+        summary["trained_tokens_s"] = round(trained_tokens / wall_denom, 2)
+    return summary, table_str
+
+
+class KernelInstrumentation:
+    """Wrap FLA chunk_gated_delta_rule and causal_conv1d functions with call counters."""
+
+    _TARGET_SPECS = (
+        ("fla.ops.gated_delta_rule", "chunk_gated_delta_rule"),
+        ("fla.ops.gated_delta_rule.chunk", "chunk_gated_delta_rule"),
+        ("fla.ops.gated_delta_rule", "fused_recurrent_gated_delta_rule"),
+        ("causal_conv1d", "causal_conv1d_fn"),
+        ("causal_conv1d", "causal_conv1d_update"),
+        ("causal_conv1d.causal_conv1d_interface", "causal_conv1d_fn"),
+        ("causal_conv1d.causal_conv1d_interface", "causal_conv1d_update"),
+    )
+
+    _MODEL_ATTRS = (
+        "chunk_gated_delta_rule",
+        "recurrent_gated_delta_rule",
+        "fused_recurrent_gated_delta_rule",
+        "causal_conv1d_fn",
+        "causal_conv1d_update",
+        "torch_chunk_gated_delta_rule",
+        "torch_recurrent_gated_delta_rule",
+        "torch_causal_conv1d_update",
+    )
+
+    def __init__(self, profiler_record_fn: Callable[[str], Any] | None = None) -> None:
+        self._record_fn = profiler_record_fn
+        self.counts: Counter[str] = Counter()
+        self.imports: dict[str, dict[str, Any]] = {}
+        self.resolved_bindings: dict[str, list[str]] = {}
+        self._wrapped_by_id: dict[int, Callable[..., Any]] = {}
+
+    def _classify_fn(self, attr_name: str, fn: Callable[..., Any]) -> str:
+        mod = (getattr(fn, "__module__", "") or "").lower()
+        qual = (getattr(fn, "__qualname__", "") or getattr(fn, "__name__", "") or "").lower()
+        if "conv1d" in attr_name or "conv1d" in qual:
+            if mod.startswith("causal_conv1d"):
+                return "causal_conv1d_update" if "update" in attr_name or "update" in qual else "causal_conv1d_fn"
+            return "torch_fallback_causal_conv1d"
+        if mod.startswith("fla"):
+            if "recurrent" in attr_name or "recurrent" in qual:
+                return "fla_fused_recurrent_gated_delta_rule"
+            return "fla_chunk_gated_delta_rule"
+        return "torch_fallback_gated_delta_rule"
+
+    def _wrap_fn(self, attr_name: str, fn: Callable[..., Any]) -> Callable[..., Any]:
+        if getattr(fn, "_tsarena_prof_wrapped", False):
+            return fn
+        orig_id = id(fn)
+        if orig_id in self._wrapped_by_id:
+            return self._wrapped_by_id[orig_id]
+        bucket = self._classify_fn(attr_name, fn)
+        record_fn = self._record_fn
+        counts = self.counts
+
+        @functools.wraps(fn)
+        def wrapped(*args: Any, **kwargs: Any) -> Any:
+            counts[bucket] += 1
+            ctx = record_fn(SCOPE_LINEAR_ATTN) if record_fn is not None else nullcontext()
+            with ctx:
+                return fn(*args, **kwargs)
+
+        wrapped._tsarena_prof_wrapped = True  # type: ignore[attr-defined]
+        wrapped._tsarena_prof_orig = fn  # type: ignore[attr-defined]
+        self._wrapped_by_id[orig_id] = wrapped
+        return wrapped
+
+    def wrap_imports(self) -> None:
+        """Import and wrap fla and causal_conv1d before transformers loads the model."""
+        for pkg in ("fla", "causal_conv1d"):
+            try:
+                mod = importlib.import_module(pkg)
+                self.imports[pkg] = {"available": True, "version": getattr(mod, "__version__", "unknown")}
+            except Exception as exc:
+                self.imports[pkg] = {"available": False, "error": f"{type(exc).__name__}: {exc}"}
+
+        for mod_name, attr in self._TARGET_SPECS:
+            try:
+                mod = importlib.import_module(mod_name)
+            except Exception:
+                continue
+            fn = getattr(mod, attr, None)
+            if callable(fn):
+                setattr(mod, attr, self._wrap_fn(attr, fn))
+
+    def wrap_model(self, model: Any) -> None:
+        """Inspect and wrap loaded transformers model modules and instance bindings."""
+        # 1. Wrap module-level references in loaded transformers.models.* modules.
+        for mod_name, mod in list(sys.modules.items()):
+            if mod is None or not mod_name.startswith("transformers.models."):
+                continue
+            for attr in self._MODEL_ATTRS:
+                fn = getattr(mod, attr, None)
+                if callable(fn):
+                    setattr(mod, attr, self._wrap_fn(attr, fn))
+
+        # 2. Inspect and wrap instance-level bindings on decoder modules.
+        bindings: dict[str, set[str]] = {}
+        for submod in model.modules():
+            for attr in self._MODEL_ATTRS:
+                if attr not in getattr(submod, "__dict__", {}):
+                    continue
+                fn = submod.__dict__[attr]
+                if not callable(fn):
+                    if fn is None:
+                        bindings.setdefault(attr, set()).add("None")
+                    continue
+                orig = getattr(fn, "_tsarena_prof_orig", fn)
+                desc = f"{getattr(orig, '__module__', '?')}.{getattr(orig, '__qualname__', getattr(orig, '__name__', '?'))}"
+                bindings.setdefault(attr, set()).add(desc)
+                submod.__dict__[attr] = self._wrap_fn(attr, fn)
+
+        self.resolved_bindings = {k: sorted(v) for k, v in sorted(bindings.items())}
+
+    def reset(self) -> None:
+        self.counts.clear()
+
+    def snapshot(self) -> dict[str, Any]:
+        c = dict(self.counts)
+        return {
+            "counts": c,
+            "fla_chunk_gated_delta_rule_used": c.get("fla_chunk_gated_delta_rule", 0) > 0,
+            "fla_fused_recurrent_gated_delta_rule_used": c.get("fla_fused_recurrent_gated_delta_rule", 0) > 0,
+            "causal_conv1d_used": (c.get("causal_conv1d_fn", 0) + c.get("causal_conv1d_update", 0)) > 0,
+            "torch_fallback_gated_delta_rule_used": c.get("torch_fallback_gated_delta_rule", 0) > 0,
+            "torch_fallback_causal_conv1d_used": c.get("torch_fallback_causal_conv1d", 0) > 0,
+        }
+
+
+def install_profiler_scopes(replica: Any, train_job_mod: Any, packing_mod: Any, torch_mod: Any) -> Callable[[], None]:
+    """Wrap lm_head, token_scores, and LoraLinear with torch.profiler.record_function."""
+    record_fn = torch_mod.profiler.record_function
+    head = replica.model.get_output_embeddings()
+    orig_head_forward = head.forward
+    orig_token_scores = train_job_mod.token_scores
+    orig_packing_token_scores = getattr(packing_mod, "token_scores", None)
+    orig_lora_forward = train_job_mod.LoraLinear.forward
+    bwd_stack: list[Any] = []
+    hook_handles: list[Any] = []
+
+    @functools.wraps(orig_head_forward)
+    def wrapped_head_forward(*args: Any, **kwargs: Any) -> Any:
+        with record_fn(SCOPE_LM_HEAD):
+            return orig_head_forward(*args, **kwargs)
+
+    @functools.wraps(orig_token_scores)
+    def wrapped_token_scores(*args: Any, **kwargs: Any) -> Any:
+        with record_fn(SCOPE_TOKEN_SCORES):
+            return orig_token_scores(*args, **kwargs)
+
+    @functools.wraps(orig_lora_forward)
+    def wrapped_lora_forward(self: Any, x: Any) -> Any:
+        with record_fn(SCOPE_LORA_GEMM):
+            low = torch_mod.nn.functional.linear(
+                torch_mod.nn.functional.linear(x, self.lora_A.to(x.dtype)),
+                self.lora_B.to(x.dtype),
+            )
+        return self.base(x) + low * self.scale
+
+    def _head_bwd_pre(_mod: Any, _grad_output: Any) -> None:
+        ctx = record_fn(SCOPE_LM_HEAD)
+        ctx.__enter__()
+        bwd_stack.append(ctx)
+
+    def _head_bwd_post(_mod: Any, _grad_input: Any, _grad_output: Any) -> None:
+        if bwd_stack:
+            ctx = bwd_stack.pop()
+            ctx.__exit__(None, None, None)
+
+    head.forward = wrapped_head_forward
+    train_job_mod.token_scores = wrapped_token_scores
+    if orig_packing_token_scores is not None:
+        packing_mod.token_scores = wrapped_token_scores
+    train_job_mod.LoraLinear.forward = wrapped_lora_forward
+    try:
+        hook_handles.append(head.register_full_backward_pre_hook(_head_bwd_pre))
+        hook_handles.append(head.register_full_backward_hook(_head_bwd_post))
+    except Exception:
+        pass
+
+    def restore() -> None:
+        head.forward = orig_head_forward
+        train_job_mod.token_scores = orig_token_scores
+        if orig_packing_token_scores is not None:
+            packing_mod.token_scores = orig_packing_token_scores
+        train_job_mod.LoraLinear.forward = orig_lora_forward
+        for h in hook_handles:
+            h.remove()
+        while bwd_stack:
+            ctx = bwd_stack.pop()
+            try:
+                ctx.__exit__(None, None, None)
+            except Exception:
+                pass
+
+    return restore
+
+
+def inspect_runtime_config(model: Any, torch_mod: Any, transformers_mod: Any) -> dict[str, Any]:
+    """Report TF32 settings, attention implementation, SDPA flags, and device info."""
+    cfg = getattr(model, "config", None)
+    text_cfg = getattr(cfg, "text_config", None) if cfg is not None else None
+
+    def _attn_fields(c: Any) -> dict[str, Any]:
+        if c is None:
+            return {}
+        return {
+            "_attn_implementation": getattr(c, "_attn_implementation", None),
+            "attn_implementation": getattr(c, "attn_implementation", None),
+            "model_type": getattr(c, "model_type", None),
+            "vocab_size": getattr(c, "vocab_size", None),
+        }
+
+    sdpa = {}
+    for flag in (
+        "flash_sdp_enabled",
+        "mem_efficient_sdp_enabled",
+        "math_sdp_enabled",
+        "cudnn_sdp_enabled",
+    ):
+        fn = getattr(torch_mod.backends.cuda, flag, None)
+        if callable(fn):
+            try:
+                sdpa[flag] = bool(fn())
+            except Exception:
+                sdpa[flag] = None
+
+    matmul_cfg = {
+        "cuda_matmul_allow_tf32": bool(torch_mod.backends.cuda.matmul.allow_tf32),
+        "cudnn_allow_tf32": bool(torch_mod.backends.cudnn.allow_tf32),
+        "allow_bf16_reduced_precision_reduction": getattr(
+            torch_mod.backends.cuda.matmul, "allow_bf16_reduced_precision_reduction", None
+        ),
+        "allow_fp16_reduced_precision_reduction": getattr(
+            torch_mod.backends.cuda.matmul, "allow_fp16_reduced_precision_reduction", None
+        ),
+        "float32_matmul_precision": (
+            torch_mod.get_float32_matmul_precision()
+            if hasattr(torch_mod, "get_float32_matmul_precision")
+            else None
+        ),
+    }
+
+    gpu_info: dict[str, Any] = {"cuda_available": bool(torch_mod.cuda.is_available())}
+    if torch_mod.cuda.is_available():
+        props = torch_mod.cuda.get_device_properties(0)
+        gpu_info.update(
+            device_name=torch_mod.cuda.get_device_name(0),
+            total_memory_gib=round(props.total_memory / (1024**3), 2),
+            capability=f"{props.major}.{props.minor}",
+            cuda_version=torch_mod.version.cuda,
+        )
+
+    return {
+        "torch_version": torch_mod.__version__,
+        "transformers_version": transformers_mod.__version__,
+        "gpu": gpu_info,
+        "matmul_precision": matmul_cfg,
+        "attention_implementation": {
+            "top_config": _attn_fields(cfg),
+            "text_config": _attn_fields(text_cfg),
+            "effective": (
+                getattr(text_cfg, "_attn_implementation", None)
+                or getattr(cfg, "_attn_implementation", None)
+            ),
+            "sdpa_backends": sdpa,
+        },
+    }
+
+
+def select_rows(
+    job: dict[str, Any],
+    tokenizer: Any,
+    n_rows: int,
+    encode_fn: Callable[..., tuple[list[dict[str, Any]], int]],
+    recipe_cls: Any,
+    stage_index: int = 0,
+) -> tuple[list[dict[str, Any]], Any, dict[str, Any]]:
+    """Encode job rows like train_job and return the top n_rows active rows (longest first)."""
+    if "stages" in job:
+        stages = job["stages"]
+        if not stages:
+            raise ValueError("staged job has no stages")
+        chosen_idx = min(stage_index, len(stages) - 1)
+        stage = stages[chosen_idx]
+        recipe = recipe_cls.from_dict(stage["recipe"])
+        rows, dropped = encode_fn(tokenizer, stage["rows"], recipe)
+        active = sorted(
+            (r for r in rows if r.get("kind", "grpo") == "grpo" and r["advantage"] != 0),
+            key=lambda r: -len(r["tokens"]),
+        )
+        if not active:
+            active = sorted(
+                (r for r in rows if r["advantage"] != 0),
+                key=lambda r: -len(r["tokens"]),
+            )
+        source_meta = {"staged": True, "stage_index": chosen_idx, "total_stages": len(stages)}
+    else:
+        recipe = recipe_cls.from_dict(job["recipe"])
+        rows, dropped = encode_fn(tokenizer, job["rows"], recipe)
+        active = sorted((r for r in rows if r["advantage"] != 0), key=lambda r: -len(r["tokens"]))
+        source_meta = {"staged": False}
+
+    if not active:
+        raise ValueError("no active rows with nonzero advantage available to profile")
+    selected = active[:n_rows]
+    meta = {
+        **source_meta,
+        "total_encoded_rows": len(rows),
+        "dropped_rows": dropped,
+        "active_rows": len(active),
+        "selected_rows": len(selected),
+        "row_lengths": [
+            {
+                "prompt_tokens": len(r["prompt_ids"]),
+                "output_tokens": len(r["tokens"]),
+                "total_tokens": len(r["prompt_ids"]) + len(r["tokens"]),
+                "advantage": r["advantage"],
+                "capped": bool(r["capped"]),
+            }
+            for r in selected
+        ],
+    }
+    return selected, recipe, meta
+
+
+def _fresh_rows(rows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {k: v for k, v in r.items() if k not in ("old", "mask", "count")}
+        for r in rows
+    ]
+
+
+def _zero_grads(replica: Any) -> None:
+    for w in replica.weights:
+        w.grad = None
+
+
+def _format_profile_txt(summary: dict[str, Any], table_score_old: str, table_train_rows: str) -> str:
+    lines: list[str] = []
+    rt = summary["runtime"]
+    lines.append("=== TSARENA TRAINING PROFILER ===")
+    lines.append(f"seat: {summary['seat']}")
+    lines.append(f"gpu: {summary['gpu']} ({rt['gpu'].get('device_name', 'unknown')}, {rt['gpu'].get('total_memory_gib', '?')} GiB)")
+    lines.append(f"torch: {rt['torch_version']}  transformers: {rt['transformers_version']}  cuda: {rt['gpu'].get('cuda_version')}")
+    lines.append(f"matmul_precision: {json.dumps(rt['matmul_precision'])}")
+    lines.append(f"attention_implementation: {json.dumps(rt['attention_implementation'])}")
+    lines.append(f"kernel_imports: {json.dumps(summary['kernels']['imports'])}")
+    lines.append(f"kernel_bindings: {json.dumps(summary['kernels']['resolved_bindings'])}")
+    lines.append(
+        f"rows: {summary['rows']['selected_rows']}/{summary['rows']['active_rows']} active "
+        f"(total_tokens={summary['total_tokens']}, output_tokens={summary['output_tokens']}, pack={summary['pack']})"
+    )
+    lines.append(f"row_total_tokens: {[r['total_tokens'] for r in summary['rows']['row_lengths']]}")
+    lines.append("")
+
+    for label in ("score_old", "train_rows"):
+        unp = summary["unprofiled"][label]
+        pro = summary["profiled"][label]
+        kern = summary["kernels"][label]
+        lines.append(f"--- {label} ---")
+        lines.append(
+            f"unprofiled: wall={unp['wall_s']:.3f}s  tokens/s={unp['tokens_s']:.1f}  "
+            f"output_tokens/s={unp['output_tokens_s']:.1f}"
+        )
+        lines.append(
+            f"profiled:   wall={pro['wall_s']:.3f}s  tokens/s={pro['tokens_s']:.1f}  "
+            f"cuda_kernel={pro['total_cuda_kernel_s']:.3f}s  idle_gap={pro['idle_gap_s']:.3f}s "
+            f"({pro['idle_gap_share'] * 100:.1f}% wall)  mode={pro['attribution_mode']}"
+        )
+        lines.append(
+            f"kernels:    fla_chunk_gdr={kern['fla_chunk_gated_delta_rule_used']} "
+            f"causal_conv1d={kern['causal_conv1d_used']} counts={json.dumps(kern['counts'])}"
+        )
+        lines.append("component shares (wall% / cuda% / ms):")
+        for comp in (*COMPONENTS, "idle_gap"):
+            c = pro["components"][comp]
+            lines.append(
+                f"  {comp:18s}  wall={c['share_of_wall'] * 100:5.1f}%  "
+                f"cuda={c['share_of_cuda'] * 100:5.1f}%  time={c['time_ms']:9.2f} ms"
+            )
+        lines.append("")
+
+    lines.append("=== TOP 40 OPS BY SELF CUDA TIME: (a) score_old ===")
+    lines.append(table_score_old)
+    lines.append("")
+    lines.append("=== TOP 40 OPS BY SELF CUDA TIME: (b) train_rows ===")
+    lines.append(table_train_rows)
+    lines.append("")
+    return "\n".join(lines)
+
+
+def run_profile(args: argparse.Namespace) -> dict[str, Any]:
+    # Isolate to the requested GPU before importing torch.
+    os.environ["CUDA_VISIBLE_DEVICES"] = str(args.gpu)
+    _setup_code_path(args.code)
+
+    import torch
+    import transformers
+    from sn120_v2.gpu import packing, train_job
+    from sn120_v2.params import Recipe
+    from tsarena.hparams import contract
+    from tsarena.pod.run_pod import make_job
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA is not available on this host")
+
+    args.out.mkdir(parents=True, exist_ok=True)
+    device = "cuda:0"
+
+    _log(f"building job seat={args.batch.name} gpu={args.gpu} rows={args.rows}")
+    params = contract(args.contract)
+    job, _ = make_job(args.batch, args.base, params, args.seed, pack=args.pack)
+
+    _log("tokenizing and selecting active rows")
+    tokenizer = transformers.AutoTokenizer.from_pretrained(job["base_dir"], local_files_only=True)
+    selected, recipe, row_meta = select_rows(
+        job, tokenizer, args.rows, train_job.encode, Recipe, stage_index=args.stage
+    )
+    total_tokens = sum(len(r["prompt_ids"]) + len(r["tokens"]) for r in selected)
+    output_tokens = sum(len(r["tokens"]) for r in selected)
+    _log(
+        f"selected {len(selected)} rows total_tokens={total_tokens} output_tokens={output_tokens} "
+        f"lengths={[r['total_tokens'] for r in row_meta['row_lengths']]}"
+    )
+
+    # Instrument FLA / causal_conv1d before loading the model so imports are wrapped.
+    kern_inst = KernelInstrumentation(profiler_record_fn=torch.profiler.record_function)
+    kern_inst.wrap_imports()
+
+    torch.manual_seed(job["seed"])
+    train_job.one_thread_in_the_tuner()
+    t_load0 = time.monotonic()
+    replica = train_job.Replica(job["base_dir"], device, job["dtype"], recipe, job["seed"])
+    load_s = time.monotonic() - t_load0
+    kern_inst.wrap_model(replica.model)
+    runtime_info = inspect_runtime_config(replica.model, torch, transformers)
+    _log(
+        f"loaded Replica in {load_s:.1f}s attn={runtime_info['attention_implementation']['effective']!r} "
+        f"tf32={runtime_info['matmul_precision']['cuda_matmul_allow_tf32']}"
+    )
+
+    t_warm0 = time.monotonic()
+    warm_ids = (selected[0]["prompt_ids"] + selected[0]["tokens"])[: train_job.WARM_UP_TOKENS]
+    replica.warm_up(warm_ids)
+    torch.cuda.synchronize()
+    warm_s = time.monotonic() - t_warm0
+    _log(f"warm_up done in {warm_s:.2f}s")
+
+    score_fn = packing.score_old if getattr(recipe, "pack", 0) else train_job.score_old
+    train_fn = packing.train_rows if getattr(recipe, "pack", 0) else (lambda rep, rows, n: rep.train_rows(rows, n))
+
+    # 1. Clean unprofiled timing pass (no torch.profiler overhead, TF32 unchanged).
+    unprof_rows = _fresh_rows(selected)
+    kern_inst.reset()
+    torch.cuda.synchronize()
+    t0 = time.monotonic()
+    score_fn(replica, unprof_rows)
+    torch.cuda.synchronize()
+    unp_score_s = time.monotonic() - t0
+    _log(f"unprofiled score_old: {unp_score_s:.3f}s ({total_tokens / max(unp_score_s, 1e-9):.1f} tok/s)")
+
+    torch.cuda.synchronize()
+    t0 = time.monotonic()
+    unp_loss, unp_trained = train_fn(replica, unprof_rows, len(unprof_rows))
+    torch.cuda.synchronize()
+    unp_train_s = time.monotonic() - t0
+    _zero_grads(replica)
+    del unprof_rows
+    _log(
+        f"unprofiled train_rows: {unp_train_s:.3f}s ({total_tokens / max(unp_train_s, 1e-9):.1f} tok/s) "
+        f"trained_tokens={unp_trained} loss={unp_loss:.4f}"
+    )
+
+    # 2. Profiled passes with torch.profiler (CPU + CUDA, record_shapes=False).
+    restore_scopes = install_profiler_scopes(replica, train_job, packing, torch)
+    activities = [torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
+    try:
+        # (a) score_old
+        prof_rows = _fresh_rows(selected)
+        kern_inst.reset()
+        torch.cuda.reset_peak_memory_stats()
+        torch.cuda.synchronize()
+        t0 = time.monotonic()
+        with torch.profiler.profile(activities=activities, record_shapes=False) as prof_score:
+            score_fn(replica, prof_rows)
+            torch.cuda.synchronize()
+        prof_score_s = time.monotonic() - t0
+        peak_mem_score = int(torch.cuda.max_memory_allocated())
+        kern_score = kern_inst.snapshot()
+        score_summary, table_score = summarize_profiler(
+            prof_score, prof_score_s, total_tokens, output_tokens
+        )
+        score_summary["peak_memory_bytes"] = peak_mem_score
+        score_summary["peak_memory_gib"] = round(peak_mem_score / (1024**3), 3)
+        trace_score_path = args.out / "trace_score_old.json"
+        try:
+            prof_score.export_chrome_trace(str(trace_score_path))
+            score_summary["chrome_trace"] = trace_score_path.name
+        except Exception as exc:
+            score_summary["chrome_trace_error"] = f"{type(exc).__name__}: {exc}"
+        _log(
+            f"profiled score_old: {prof_score_s:.3f}s ({score_summary['tokens_s']:.1f} tok/s) "
+            f"cuda={score_summary['total_cuda_kernel_s']:.3f}s idle={score_summary['idle_gap_share']*100:.1f}%"
+        )
+
+        # (b) train_rows
+        kern_inst.reset()
+        torch.cuda.reset_peak_memory_stats()
+        torch.cuda.synchronize()
+        t0 = time.monotonic()
+        with torch.profiler.profile(activities=activities, record_shapes=False) as prof_train:
+            prof_loss, prof_trained = train_fn(replica, prof_rows, len(prof_rows))
+            torch.cuda.synchronize()
+        prof_train_s = time.monotonic() - t0
+        peak_mem_train = int(torch.cuda.max_memory_allocated())
+        kern_train = kern_inst.snapshot()
+        _zero_grads(replica)
+        train_summary, table_train = summarize_profiler(
+            prof_train, prof_train_s, total_tokens, output_tokens, trained_tokens=prof_trained
+        )
+        train_summary["loss"] = round(float(prof_loss), 6)
+        train_summary["peak_memory_bytes"] = peak_mem_train
+        train_summary["peak_memory_gib"] = round(peak_mem_train / (1024**3), 3)
+        trace_train_path = args.out / "trace_train_rows.json"
+        try:
+            prof_train.export_chrome_trace(str(trace_train_path))
+            train_summary["chrome_trace"] = trace_train_path.name
+        except Exception as exc:
+            train_summary["chrome_trace_error"] = f"{type(exc).__name__}: {exc}"
+        _log(
+            f"profiled train_rows: {prof_train_s:.3f}s ({train_summary['tokens_s']:.1f} tok/s) "
+            f"cuda={train_summary['total_cuda_kernel_s']:.3f}s idle={train_summary['idle_gap_share']*100:.1f}%"
+        )
+    finally:
+        restore_scopes()
+
+    summary: dict[str, Any] = {
+        "seat": args.batch.name,
+        "base_dir": str(args.base),
+        "contract": str(args.contract),
+        "gpu": int(args.gpu),
+        "seed": int(args.seed),
+        "pack": int(getattr(recipe, "pack", 0)),
+        "logit_chunk": int(train_job.LOGIT_CHUNK),
+        "load_s": round(load_s, 3),
+        "warm_up_s": round(warm_s, 3),
+        "total_tokens": total_tokens,
+        "output_tokens": output_tokens,
+        "rows": row_meta,
+        "runtime": runtime_info,
+        "kernels": {
+            "imports": kern_inst.imports,
+            "resolved_bindings": kern_inst.resolved_bindings,
+            "score_old": kern_score,
+            "train_rows": kern_train,
+            "fla_chunk_gated_delta_rule_used": bool(
+                kern_score["fla_chunk_gated_delta_rule_used"] or kern_train["fla_chunk_gated_delta_rule_used"]
+            ),
+            "causal_conv1d_used": bool(
+                kern_score["causal_conv1d_used"] or kern_train["causal_conv1d_used"]
+            ),
+        },
+        "unprofiled": {
+            "score_old": {
+                "wall_s": round(unp_score_s, 4),
+                "total_tokens": total_tokens,
+                "output_tokens": output_tokens,
+                "tokens_s": round(total_tokens / max(unp_score_s, 1e-12), 2),
+                "output_tokens_s": round(output_tokens / max(unp_score_s, 1e-12), 2),
+            },
+            "train_rows": {
+                "wall_s": round(unp_train_s, 4),
+                "total_tokens": total_tokens,
+                "output_tokens": output_tokens,
+                "trained_tokens": int(unp_trained),
+                "loss": round(float(unp_loss), 6),
+                "tokens_s": round(total_tokens / max(unp_train_s, 1e-12), 2),
+                "output_tokens_s": round(output_tokens / max(unp_train_s, 1e-12), 2),
+                "trained_tokens_s": round(int(unp_trained) / max(unp_train_s, 1e-12), 2),
+            },
+        },
+        "profiled": {
+            "score_old": score_summary,
+            "train_rows": train_summary,
+        },
+    }
+
+    (args.out / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    (args.out / "profile.txt").write_text(
+        _format_profile_txt(summary, table_score, table_train), encoding="utf-8"
+    )
+    _log(f"wrote {args.out / 'summary.json'} and {args.out / 'profile.txt'}")
+    return summary
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Profile v2 GRPO LoRA training on one GPU.")
+    parser.add_argument("--batch", type=Path, required=True, help="Seat directory containing seat.json and batch.json")
+    parser.add_argument("--base", type=Path, required=True, help="Base model directory")
+    parser.add_argument("--contract", type=Path, required=True, help="Contract JSON (mining.json)")
+    parser.add_argument("--code", type=Path, default=Path("/root/ts/code"), help="Code root containing v2/ and tsarena/")
+    parser.add_argument("--gpu", type=int, default=0, help="Physical GPU index to profile on")
+    parser.add_argument("--rows", type=int, default=4, help="Number of active rows to profile")
+    parser.add_argument("--out", type=Path, required=True, help="Output directory for profile.txt, traces, summary.json")
+    parser.add_argument("--seed", type=int, default=0, help="Job seed (default 0)")
+    parser.add_argument("--pack", type=int, choices=[0, 1], default=None, help="Optional pack override (0 or 1)")
+    parser.add_argument("--stage", type=int, default=0, help="Stage index for v4 staged batches (default 0)")
+    args = parser.parse_args(argv)
+    if args.rows < 1:
+        parser.error("--rows must be >= 1")
+    if args.gpu < 0:
+        parser.error("--gpu must be >= 0")
+    if args.stage < 0:
+        parser.error("--stage must be >= 0")
+    return args
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    args = parse_args(argv)
+    run_profile(args)
+
+
+if __name__ == "__main__":
+    main()
