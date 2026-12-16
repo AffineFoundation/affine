@@ -1,0 +1,49 @@
+# TS-Arena Regret Research Log
+
+Goal: minimize regret = `P(crown != true best batch)` at fixed eval-only time budget `T = 30 min` on 1x 8xB300 node (`N = 8` LoRAs + `base`).
+Secondary metrics: Expected Accuracy Gap (points = `100 * (best_acc - crowned_acc)`), `P(crowned within 0.5 pts of best)`.
+Dataset: `/home/bb/data/tsarena-g1b/` (2048 tasks x 9 players; 1982 clean paired tasks after dropping 66 tasks with any `correct=None` error/timeout).
+
+## 2026-12-16 — Setup & Three Required Fixes
+- Branched `bb/tsarena-research` off `bb/tsarena-adaptive` (`c525e36a`), cherry-picked `cecd2f9e` (`spec_bench.py` + `--spec-config` passthrough) as `445e9d82`.
+- **Fix 1** (`ad9dbfb6`): `tsarena/tsarena/pod/spec_bench.py` now calls `grader.grade_many([(task, text, False), ...])` via `grade_replies()` and maps `g.code == "E"` to `None` else `bool(g.reward)`. Added unit test in `tsarena/tests/test_spec.py`.
+- **Fix 2** (`3cedda41`): Fixed `_KVGPUServer` peak KV tracking bug in `tsarena/tsarena/regret.py`. Root cause: `safe_blocks_per_seq = (free_b / n_running) * 0.85` had no upper cap, so at `C=128` `kv_step` was ~95.7k tokens and `_sync_kv_and_preempt()` never fired during a 30-min episode, leaving `peak_kv` stuck at prompt-only `1.8%`. Fixed by capping sync interval at `2.0` blocks/seq and calling `s.sync_kv(mark_t)` at snapshots. Added regression test in `tsarena/tests/test_regret.py` and `.jsonl.gz` support. `uniform:C=128` peak KV now reads `24.9%` (vs `46.1%` at C=256, `67.7%` at C=384, `81.8%` at C=512).
+- **Fix 3** (`4651a2b9`): Added explicit `none_policy` (`drop_task` default vs `wrong`) to `OutcomePool.from_rows`, enforced non-`None` in `_PairedStatsMixin._paired_complete_keys`, added `--none-policy` CLI flag, and added `grade_jobs_with_timeout_retry` in `tsarena/tsarena/pod/run_pod.py` to retry grader timeouts once before recording an error. Added unit tests in `tsarena/tests/test_regret.py`.
+- **Secondary metrics** (`a1a44097`): Stored `player_acc` on `SampledWorld` and added `expected_acc_gap_pts` and `p_within_05_pts` to `regret.py` outputs and markdown tables.
+
+## 2026-12-16 — G1b EDA & Round 0 Re-Baseline (`replays=1000`, `gt_holdout=0.5`)
+- **EDA findings on 1982 clean paired tasks**:
+  - Batch accuracies: `681` (65.99%), `157` (65.89%), `337` (65.54%), `914` (65.09%), `140` (64.33%), `197` (64.13%), `475` (63.37%), `586` (63.02%); `base` (64.03%).
+  - Solve count distribution: 3.6% all-0 (`0/8`), 19.0% all-1 (`8/8`), 77.4% split (`1..7/8`). All-1 tasks average 19.2k tokens; 1/8-solve tasks average 35.7k tokens.
+  - Accuracy vs output_tokens: flat ~68–73% from 0 to 49k tokens, then plunges to **37.3%** in `(49k, 65.5k]` (16.6% of gens, 42.1% capped). Overall `corr(toks, correct) = -0.2133`; within-task on split tasks `-0.2062`.
+  - Truncation bias of `M=32k`: at 32k cap, `586` (worst batch at 64k, 63.0%) jumps to 4th place (46.1%), beating `914`, `140`, `197`. This explains why `M=32k` wins at `T=30m` (more paired-complete tasks: 579 vs 350) but loses badly at `T=45m` (`0.657` vs `0.601`), `T=60m` (`0.630` vs `0.549`), and on holdout (`0.889` vs `0.874`).
+  - **Key bottleneck discovered**: `uniform:C=384` completes `4483` gens by `T=30m` (~498 tasks/player) but only `350.1` are paired-complete — **~30% of completed generations are discarded** because 341 tasks are smeared in-flight simultaneously and per-seq decode rate is only 25.5 tok/s (`v_work = 45.9k` in 30m, so long answers never finish!).
+- **Round 0 Baseline (re-run with Fixes 2+3, 1000 replays, seed=0)**:
+  - Best baseline at `T=30m` (in-sample): `uniform:C=384:M=32k` -> **`0.6790 ± 0.0148`**, Acc Gap `1.060` pts, `P(<=0.5pt) = 0.4650` (holdout: `0.8890`, gap `2.652` pts).
+  - Uncapped `uniform:C=384` -> `0.7230 ± 0.0142` at T=30m, `0.6010` at T=45m, `0.5490` at T=60m (holdout T=30m: `0.8740`, gap `2.384` pts).
+  - `uniform:C=128` -> `0.7030 ± 0.0144` at T=30m, Peak KV `24.9%` (holdout T=30m: `0.8710`, gap `2.326` pts).
+- **Next hypotheses (Round 1)**:
+  1. **MTP k=2 throughput curve `R_mtp(n)`**: fit log-linear speedup from `spec_bench.md` (`1.705x` at C=16, `1.231x` at C=256, `1.162x` at C=384) over G1b `R(n)`.
+  2. **Drain + Wave/Token-cap tuning**: test `M=40k, 44k, 48k` (where accuracy hasn't plunged yet, eliminating the 37%-accurate 50k–65k tail!) and `drain:X` (so in-flight tasks finish and aren't discarded!) with and without MTP k=2.
+  3. **Use ALL completed generations (zero-waste scoring)**: compare `bt` vs `mean` vs **task-fixed-effects (LFE / Rasch IRT)** vs **right-censored survival imputation** (using in-flight token progress `L` to impute `E[correct | tokens > L]` so those 30% half-finished tasks contribute unbiased signal instead of being thrown away!).
+
+## 2026-12-16 — Live v1 Calibration & Root-Cause Diagnosis (`d9656fd2`, `896e1243`)
+- Inspected `/home/bb/data/tsarena-v1/` (`v1-mtp2-c384-m32k`: 7,036 graded, 6,144 censored, 449 paired-complete, KV ~0.82 mean / 0.88 max, 0 preemptions, ~11.7k tok/s/GPU).
+- **Found 4 exact causes of the earlier 28–60% sim optimism**:
+  1. **`ThroughputCurve.from_eval_util` max-of-bins bug**: when all quantile bins sat at `n=384`, it took `max` across bins (`14,735 tok/s` on v1, `9,778` on G1b) instead of pooling raw samples and taking median (`12,505` on v1, `8,973` on G1b). Fixed in `d9656fd2`.
+  2. **Live `run_pod.py` player-major initial burst (HUGE live finding!)**: in BOTH `v1` and `g1b`, `dispatcher.add_player(p)` with `eval-inflight-mult=2.0` (`6,144` slots across 8 GPUs) dumped ALL 2,048 tasks of `base`, `337`, and `914` (`3 * 2048 = 6,144` requests) between `t=125.6s..146.3s` BEFORE the other 6 LoRAs got a single request submitted! Result: `base/337/914` finished `1,023–1,223` tasks each while the other 6 LoRAs only finished `~610` tasks each, costing **~30% of paired-complete tasks** (`449` actual vs `~640` under true task-major!).
+  3. **Server boot overhead (`startup_s = 125s`)**: `timings.json` shows vLLM servers took 92–113s to start (`t_submit min = 125.6s` in v1, `129.3s` in G1b) inside `--eval-time-limit-s 1800`.
+  4. **MTP k=2 KV block reduction**: live v1 hit `KV = 0.82` mean / `0.88` max at `C=384, M=32k` vs `0.60` predicted at `13,906` blocks -> MTP head + draft buffers reduce available KV blocks by `~31%` (`13,906 -> 9,600` blocks/GPU).
+- **Calibrated `--validate-live` result on `v1`** (`896e1243`):
+  - `T = 30.55m` (end of v1 run): **7,527 vs 7,045 graded (+6.8%)**, **410 vs 449 paired-complete (-8.7%)**, **82.4% vs ~82% peak KV**, **0 vs 0 preemptions** — all within ±10%!
+- **Holdout analysis (why single-split `seed=0` looked flat at 0.87–0.90)**:
+  - On 5 random 50/50 splits of G1b (991 sim vs 991 gt tasks), paired SE on 991 tasks (~1.4%) exceeds the 0.1–0.9% true gaps among the top 4 LoRAs, so even the static full-991-task sim oracle gets `0.8947` mean holdout regret (`0.942` on `seed=0`).
+  - Switching to **5-split CV Holdout** (1,500 replays, `SE ≈ 0.009`) + **Synthetic Clear (60..68%)** cleanly separates real wins from noise:
+    - `M=48k` beats `M=32k` on **BOTH** 5-split CV Holdout (`0.8380` vs `0.8647`, Holdout Gap `2.317` vs `2.648` pts, **-0.33 pts**) AND In-sample (`0.6460` vs `0.6900`, Gap `0.766` vs `1.055` pts) because `M=32k` has real truncation bias on LoRAs with differing verbosity.
+    - `C=320:M=48k:mtp=2:prio=task` achieves **0 preemptions** (`83.2%` peak KV) with virtually identical holdout (`0.8393`, Gap `2.327`) and in-sample (`0.6460`) as `C=384` (which suffers 104–160 preemptions at `98.4%` KV).
+    - `score=surv1` (right-censored survival-imputed weighted LFE) beats `bt` on **both** G1b in-sample (`0.6320` vs `0.6480`) and Synthetic Clear (`0.5600` vs `0.5850`), though on noisy 5-split G1b holdout it tracks closer to the `0.8947` static sim ceiling (`0.8493` vs `0.8393`).
+- **Next hypotheses (Round 2 on calibrated sim)**:
+  1. Test **Drain + MTP k=2** (`drain=4/6/8` on `C=320:M=48k:mtp=2:prio=task`) — does draining in the last 5–8 min finish all in-flight tasks without hurting holdout?
+  2. Test **Gentle Confidence-Based Elimination** (`elim`: eliminate only players trailing leader by `> z` SE after `min_pc` paired tasks, cancelling their in-flight stragglers) vs `two-stage` on calibrated sim (both G1b CV holdout and Synthetic Clear!).
+  3. Test **S > 1 (model-based IRT)** and **Adaptive Task Dropping** (skip remaining players on all-0/all-1 tasks? Wait: we only have 8 batches, if first 4 players all solve or all fail, how informative is the task? Let's test!).
+

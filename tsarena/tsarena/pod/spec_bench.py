@@ -330,6 +330,18 @@ def format_spec_table(rows: Sequence[Mapping[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def grade_replies(grader: Any, to_grade: Sequence[dict[str, Any]]) -> list[bool | None]:
+    """Grade non-capped, non-error replies via ``grader.grade_many``.
+
+    Maps each ``Grade`` to ``None`` if ``g.code == "E"`` else ``bool(g.reward)``.
+    """
+    if not to_grade:
+        return []
+    jobs = [(r["task"], r["text"], False) for r in to_grade]
+    grades = grader.grade_many(jobs)
+    return [None if g.code == "E" else bool(g.reward) for g in grades]
+
+
 async def _fetch_metrics(http: Any, port: int) -> dict[str, Any]:
     try:
         async with http.get(f"http://127.0.0.1:{port}/metrics", timeout=10) as r:
@@ -538,10 +550,7 @@ async def run_bench_spec(a: Any) -> dict[str, Any]:
                                 correct = 0
                                 valid = sum(1 for r in replies if r["error"] is None and r["capped"])
                                 if to_grade:
-                                    verdicts = await asyncio.to_thread(
-                                        grader.grade,
-                                        [(r["task"], r["text"]) for r in to_grade],
-                                    )
+                                    verdicts = await asyncio.to_thread(grade_replies, grader, to_grade)
                                     for verdict in verdicts:
                                         if verdict is None:
                                             continue
