@@ -323,6 +323,24 @@ def _apply_rows_limit(job, limit):
         job["rows"] = _limit_rows(job["rows"], limit, lp)
 
 
+def _is_grader_timeout(grade) -> bool:
+    return getattr(grade, "code", None) == "E" and "timeout" in str(getattr(grade, "rule", "") or "").lower()
+
+
+def grade_jobs_with_timeout_retry(grader, jobs):
+    """Run ``grader.grade_many(jobs)``, retrying any grader-timeout items once."""
+    if not jobs:
+        return []
+    grades = list(grader.grade_many(jobs))
+    retry_idxs = [i for i, g in enumerate(grades) if _is_grader_timeout(g)]
+    if retry_idxs:
+        retry_jobs = [jobs[i] for i in retry_idxs]
+        retry_grades = list(grader.grade_many(retry_jobs))
+        for i, rg in zip(retry_idxs, retry_grades):
+            grades[i] = rg
+    return grades
+
+
 def make_job(path, base, params, seed, *, pack=None, rows_limit=None):
     from sn120_v2.admission import check_batch
     from sn120_v2.gpu.batch import staged_rows, training_rows
@@ -951,7 +969,11 @@ class Arena:
                     for row, task, text in batch
                     if not row["error"] and row["finish_reason"] == "stop"
                 ]
-                grades = iter(await asyncio.to_thread(self.grader.grade_many, jobs) if jobs else [])
+                grades = iter(
+                    await asyncio.to_thread(grade_jobs_with_timeout_retry, self.grader, jobs)
+                    if jobs
+                    else []
+                )
                 for row, _, _ in batch:
                     if not row["error"] and row["finish_reason"] == "stop":
                         grade = next(grades)

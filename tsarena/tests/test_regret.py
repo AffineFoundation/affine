@@ -299,6 +299,66 @@ class RegretTests(unittest.TestCase):
         self.assertEqual([m["simulated_completed"] for m in marks], [0, 2, 4])
         self.assertTrue(all(m["abs_error"] == 0 for m in marks))
 
+    def test_none_policy_drop_task_vs_wrong(self):
+        rows = [
+            {"task_id": "t0", "player": "base", "sample": 0, "correct": 1, "output_tokens": 100},
+            {"task_id": "t0", "player": "p1", "sample": 0, "correct": 1, "output_tokens": 100},
+            {"task_id": "t0", "player": "p2", "sample": 0, "correct": 0, "output_tokens": 100},
+            # t1 has a grader timeout (correct=None) for p2
+            {"task_id": "t1", "player": "base", "sample": 0, "correct": 1, "output_tokens": 100},
+            {"task_id": "t1", "player": "p1", "sample": 0, "correct": 1, "output_tokens": 100},
+            {"task_id": "t1", "player": "p2", "sample": 0, "correct": None, "error": "grader-timeout", "output_tokens": 100},
+        ]
+        pool_drop = regret.OutcomePool.from_rows(rows)  # default = drop_task
+        self.assertEqual(pool_drop.none_policy, "drop_task")
+        self.assertEqual(pool_drop.dropped_none_tasks, 1)
+        self.assertEqual(pool_drop.task_ids, ["t0"])
+
+        pool_wrong = regret.OutcomePool.from_rows(rows, none_policy="wrong")
+        self.assertEqual(pool_wrong.dropped_none_tasks, 0)
+        self.assertEqual(pool_wrong.task_ids, ["t0", "t1"])
+        self.assertEqual(pool_wrong.task_records[1]["p2"][0][1], 0)
+
+        # Policy-level paired-complete also drops units where any active candidate has None.
+        pol = regret.UniformPolicy(["base", "p1", "p2"], base_player="base", seed=0)
+        pol.record(0, 0, "p1", 1)
+        pol.record(0, 0, "p2", 0)
+        pol.record(1, 0, "p1", 1)
+        pol.record(1, 0, "p2", None)
+        self.assertEqual(pol.paired_complete_count(), 1)
+
+    def test_grade_jobs_with_timeout_retry(self):
+        from types import SimpleNamespace
+        from tsarena.pod.run_pod import grade_jobs_with_timeout_retry
+
+        calls = []
+
+        class FakeGrader:
+            def grade_many(self, jobs):
+                calls.append(len(jobs))
+                if len(calls) == 1:
+                    return [
+                        SimpleNamespace(code="C", reward=1, rule="ok"),
+                        SimpleNamespace(code="E", reward=0, rule="grader-timeout"),
+                        SimpleNamespace(code="E", reward=0, rule="grader-error"),
+                        SimpleNamespace(code="E", reward=0, rule="grader-timeout"),
+                    ]
+                # Retry returns one recovered grade and one persistent timeout.
+                return [
+                    SimpleNamespace(code="C", reward=1, rule="ok"),
+                    SimpleNamespace(code="E", reward=0, rule="grader-timeout"),
+                ]
+
+        jobs = [("t0", "a0", False), ("t1", "a1", False), ("t2", "a2", False), ("t3", "a3", False)]
+        out = grade_jobs_with_timeout_retry(FakeGrader(), jobs)
+        self.assertEqual(calls, [4, 2])
+        self.assertEqual([(g.code, g.reward, g.rule) for g in out], [
+            ("C", 1, "ok"),
+            ("C", 1, "ok"),
+            ("E", 0, "grader-error"),
+            ("E", 0, "grader-timeout"),
+        ])
+
 
 if __name__ == "__main__":
     unittest.main()

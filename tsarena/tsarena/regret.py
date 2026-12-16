@@ -86,7 +86,14 @@ def parse_tokens_spec(val: str | int | None) -> int | None:
 
 @dataclass(frozen=True)
 class OutcomePool:
-    """Task-paired pool of recorded (task_id, sample, player) outcomes."""
+    """Task-paired pool of recorded (task_id, sample, player) outcomes.
+
+    ``none_policy`` controls explicit handling of ``correct=None`` outcomes
+    (grader timeouts/errors or eval request timeouts):
+    - ``"drop_task"`` (default): drop any task where any player has ``correct=None``
+      so task pairing is preserved without selection bias.
+    - ``"wrong"``: count ``correct=None`` as ``0`` (incorrect).
+    """
 
     players: list[str]
     batch_players: list[str]
@@ -95,6 +102,8 @@ class OutcomePool:
     # task_records[task_idx][player] -> list of (sample_id, correct_or_None, output_tokens)
     task_records: list[dict[str, list[tuple[int, int | None, int]]]]
     max_samples_per_task: int
+    none_policy: str = "drop_task"
+    dropped_none_tasks: int = 0
 
     @classmethod
     def from_rows(
@@ -103,7 +112,10 @@ class OutcomePool:
         *,
         base_player: str = "base",
         players_subset: Sequence[str] | None = None,
+        none_policy: str = "drop_task",
     ) -> "OutcomePool":
+        if none_policy not in ("drop_task", "wrong"):
+            raise ValueError(f"unknown none_policy: {none_policy!r} (expected 'drop_task' or 'wrong')")
         seen_tasks: dict = {}
         seen_players: set[str] = set()
         for row in rows:
@@ -114,6 +126,8 @@ class OutcomePool:
             tid = row["task_id"]
             sample = int(row.get("sample", 0))
             corr = _valid_correct(row)
+            if corr is None and none_policy == "wrong":
+                corr = 0
             toks = int(row.get("output_tokens") or 0)
             if toks <= 0:
                 toks = 1
@@ -125,17 +139,27 @@ class OutcomePool:
         else:
             players = sorted(seen_players)
         batch_players = [p for p in players if p != base_player]
-        task_ids = list(seen_tasks.keys())
+        task_ids: list = []
         task_records: list[dict[str, list[tuple[int, int | None, int]]]] = []
         max_s = 1
-        for tid in task_ids:
-            tdict = seen_tasks[tid]
+        dropped_none = 0
+        for tid, tdict in seen_tasks.items():
+            if none_policy == "drop_task":
+                has_none = any(
+                    corr is None
+                    for entries in tdict.values()
+                    for _, corr, _ in entries
+                )
+                if has_none:
+                    dropped_none += 1
+                    continue
             clean: dict[str, list[tuple[int, int | None, int]]] = {}
             for p, entries in tdict.items():
                 entries_sorted = sorted(entries, key=lambda x: x[0])
                 clean[p] = entries_sorted
                 if len(entries_sorted) > max_s:
                     max_s = len(entries_sorted)
+            task_ids.append(tid)
             task_records.append(clean)
         return cls(
             players=players,
@@ -144,6 +168,8 @@ class OutcomePool:
             task_ids=task_ids,
             task_records=task_records,
             max_samples_per_task=max_s,
+            none_policy=none_policy,
+            dropped_none_tasks=dropped_none,
         )
 
     def subset_batches(self, n_batches: int, *, seed: int = 0) -> "OutcomePool | None":
@@ -1287,12 +1313,12 @@ class _PairedStatsMixin:
         return best_p
 
     def _paired_complete_keys(self, active: Sequence[str], obs_map: dict | None = None) -> list[tuple[int, int]]:
-        """Return (task_idx, sample_idx) keys completed by EVERY still-active batch player."""
+        """Return (task_idx, sample_idx) keys with valid (non-None) outcomes for EVERY still-active batch player."""
         cands = [p for p in active if p != self.base_player]
         if not cands:
             return []
         src = self._pair_obs if obs_map is None else obs_map
-        return [key for key, obs in src.items() if all(p in obs for p in cands)]
+        return [key for key, obs in src.items() if all(obs.get(p) is not None for p in cands)]
 
     def _crown_bt(self, candidates: Sequence[str], obs_map: dict | None = None) -> str:
         """Paired-complete crowning: only (task, sample) units completed by EVERY still-active
@@ -2997,6 +3023,12 @@ def main() -> None:
     parser.add_argument("--kv-blocks", type=int, default=13906, help="Per-GPU KV blocks (B300 fp8 default: 13906)")
     parser.add_argument("--kv-block-size", type=int, default=1056, help="Tokens per KV block (default: 1056)")
     parser.add_argument("--no-kv", action="store_true", help="Disable KV-capacity preemption modeling")
+    parser.add_argument(
+        "--none-policy",
+        choices=["drop_task", "wrong"],
+        default="drop_task",
+        help="How to handle correct=None (grader timeout/error): drop_task (default, preserves pairing) or wrong (count as 0)",
+    )
     parser.add_argument("--synthetic", action="store_true", help="Run on synthetic 9-player data")
     parser.add_argument(
         "--synthetic-real",
@@ -3036,9 +3068,11 @@ def main() -> None:
     else:
         if not args.outcomes:
             parser.error("supply --outcomes FILES (or --synthetic / --validate-live)")
-        outcomes_pool = OutcomePool.from_rows(load_outcomes(args.outcomes))
+        outcomes_pool = OutcomePool.from_rows(
+            load_outcomes(args.outcomes), none_policy=args.none_policy
+        )
         gt_pool = (
-            OutcomePool.from_rows(load_outcomes(args.gt))
+            OutcomePool.from_rows(load_outcomes(args.gt), none_policy=args.none_policy)
             if args.gt
             else outcomes_pool
         )
