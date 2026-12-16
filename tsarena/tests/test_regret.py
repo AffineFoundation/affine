@@ -1,0 +1,251 @@
+"""CPU unit tests for tsarena.regret (ground truth, 8xB300 PS simulator, algorithms, validation)."""
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from tsarena import regret
+
+
+class RegretTests(unittest.TestCase):
+    def test_ground_truth_bootstrap_and_ties(self):
+        """Part A: paired Bayesian bootstrap P(best), CIs, tie flagging, base excluded."""
+        # Clear winner case: p2 >> p1, base=1.0 (base must never be crowned).
+        rows = regret.make_synthetic_outcomes(
+            [1.00, 0.25, 0.85], n_tasks=128, samples_per_task=2, mean_tokens=2048, seed=1
+        )
+        gt = regret.compute_ground_truth(rows, bootstrap=500, seed=1)
+        self.assertEqual(gt["best_player"], "p2")
+        self.assertNotIn("base", gt["p_best"])
+        self.assertAlmostEqual(sum(gt["p_best"].values()), 1.0, places=6)
+        self.assertGreater(gt["p_best"]["p2"], 0.95)
+        self.assertFalse(gt["is_tie"])
+        self.assertAlmostEqual(regret.crown_regret("p2", gt["p_best"]), 1.0 - gt["p_best"]["p2"], places=9)
+        ci = gt["players"]["p2"]["ci95"]
+        self.assertLessEqual(ci[0], gt["players"]["p2"]["accuracy"])
+        self.assertGreaterEqual(ci[1], gt["players"]["p2"]["accuracy"])
+
+        # Tie case: identical accuracies -> both p1 and p2 have P(best) > 0.10.
+        tie_rows = regret.make_synthetic_outcomes(
+            [0.50, 0.65, 0.65], n_tasks=128, samples_per_task=1, mean_tokens=2048, seed=2
+        )
+        gt_tie = regret.compute_ground_truth(tie_rows, bootstrap=500, seed=2)
+        self.assertTrue(gt_tie["is_tie"])
+        self.assertGreaterEqual(len(gt_tie["ties"]), 2)
+
+    def test_throughput_curve_default_and_fit(self):
+        """Part B: default knots, interpolation, saturation, and eval_util.jsonl fitting."""
+        c = regret.ThroughputCurve()
+        self.assertEqual(c.total_rate(0), 0.0)
+        self.assertAlmostEqual(c.total_rate(256), 7500.0)
+        self.assertAlmostEqual(c.total_rate(1024), 14500.0)
+        self.assertAlmostEqual(c.total_rate(2048), 14500.0)  # saturates
+        self.assertAlmostEqual(c.total_rate(640), 11000.0)  # midpoint between 256 and 1024
+        self.assertAlmostEqual(c.per_seq_rate(256), 7500.0 / 256.0)
+
+        # Fit from synthetic eval_util.jsonl matching EvalUtilSampler format.
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "eval_util.jsonl"
+            lines = []
+            for running, tps in [(64, 3000), (128, 5000), (256, 7500), (512, 11000), (1024, 14500)] * 4:
+                lines.append(
+                    json.dumps(
+                        {
+                            "ts": "2026-12-16T00:00:00Z",
+                            "elapsed_s": 10.0,
+                            "gpus": {"0": {"running": running, "gen_tokens_s": tps}},
+                        }
+                    )
+                )
+            p.write_text("\n".join(lines) + "\n")
+            fitted = regret.ThroughputCurve.from_eval_util([p])
+            self.assertGreater(fitted.total_rate(1024), fitted.total_rate(128))
+            self.assertAlmostEqual(fitted.total_rate(2048), fitted.total_rate(1024))
+
+    def test_processor_sharing_exact_physics_and_cancellation(self):
+        """Part B: exact PS completion times and in-flight cancellation."""
+        # Constant aggregate throughput R(n) = 1000 tok/s for n >= 1.
+        curve = regret.ThroughputCurve([(0, 0.0), (1, 1000.0)])
+        srv = regret._GPUServer(0, capacity=16, curve=curve)
+        r1 = regret._RunningReq(0.0, 1, 0, 0, "p1", 1, 1000)
+        r2 = regret._RunningReq(0.0, 2, 0, 0, "p2", 1, 2000)
+        srv.add(r1, 0.0)
+        srv.add(r2, 0.0)
+
+        # Both decode at 500 tok/s -> r1 finishes at t=2.0s.
+        t1 = srv.next_completion_time(0.0)
+        self.assertAlmostEqual(t1, 2.0, places=6)
+        done1 = srv.pop_completed(t1)
+        self.assertEqual(done1.player, "p1")
+
+        # r2 has 1000 tok left, now decodes alone at 1000 tok/s -> finishes at t=3.0s.
+        t2 = srv.next_completion_time(t1)
+        self.assertAlmostEqual(t2, 3.0, places=6)
+
+        # Cancellation test: add two requests, cancel p1 at t=3.5s -> frees slot immediately.
+        r3 = regret._RunningReq(0.0, 3, 1, 0, "p1", 0, 1000)
+        r4 = regret._RunningReq(0.0, 4, 1, 0, "p2", 1, 1000)
+        srv.pop_completed(t2)
+        srv.add(r3, 3.0)
+        srv.add(r4, 3.0)
+        freed = srv.cancel_player("p1", 3.5)
+        self.assertEqual(freed, 1)
+        self.assertEqual(srv.n_running, 1)
+        # r4 decoded 250 tok during [3.0, 3.5], 750 tok left at 1000 tok/s -> finishes at 4.25s.
+        self.assertAlmostEqual(srv.next_completion_time(3.5), 4.25, places=6)
+
+    def test_max_tokens_cap_simulation(self):
+        """Part B: output_tokens > M turns answer wrong (0) and caps work at M."""
+        rows = [
+            {"task_id": "t0", "sample": 0, "player": "p1", "correct": 1, "output_tokens": 20000},
+            {"task_id": "t0", "sample": 0, "player": "p2", "correct": 1, "output_tokens": 4000},
+        ]
+        pool = regret.OutcomePool.from_rows(rows)
+        ep = regret.ResampledEpisode(pool, seed=0, max_tokens=8192)
+        c1, w1 = ep.lookup(0, 0, "p1")
+        c2, w2 = ep.lookup(0, 0, "p2")
+        self.assertEqual((c1, w1), (0, 8192))
+        self.assertEqual((c2, w2), (1, 4000))
+
+    def test_all_algorithms_and_cancellation(self):
+        """Part C: uniform, uniform:M=.., uniform_glr, ttts:S=.., lucb:delta=.., sh:eta=2|3, two-stage, drain, prio:long."""
+        rows = regret.make_synthetic_outcomes(
+            [0.50, 0.25, 0.30, 0.35, 0.88], n_tasks=128, samples_per_task=2, mean_tokens=2048, seed=7
+        )
+        pool = regret.OutcomePool.from_rows(rows)
+        for spec in [
+            "uniform:C=256",
+            "uniform:M=16k:C=256",
+            "uniform:C=256:drain=0.5",
+            "uniform:C=256:prio=long",
+            "uniform:C=256:drain:0.5:prio:long",
+            "uniform_glr:C=256",
+            "ttts:S=1:C=256",
+            "ttts:S=2:C=256",
+            "lucb:delta=0.1:C=256",
+            "sh:eta=2:C=256",
+            "sh:eta=3:C=256",
+            "two-stage:f=0.4:k=2:C=256",
+        ]:
+            cfg = regret.AlgoConfig.parse(spec)
+            res = regret.simulate_fixed_time(pool, cfg, time_limit_s=120.0, n_gpus=8, seed=7)
+            self.assertEqual(res["crowned"], "p4", msg=f"failed on {spec}")
+            self.assertGreater(res["gens_used"], 0)
+            self.assertGreater(res["paired_complete_tasks"], 0)
+            if cfg.drain_min == 0.0:
+                self.assertAlmostEqual(res["idle_slot_fraction"], 0.0, places=6)
+            if cfg.algo in ("lucb", "sh", "two_stage"):
+                self.assertGreater(res["cancelled"], 0)
+
+    def test_paired_complete_crowning_ignores_unpaired_short_bias(self):
+        """Paired-complete crowning ignores tasks not yet finished by all active players."""
+        pol = regret.UniformPolicy(["base", "p1", "p2"], seed=0)
+        # Task 0 & 1: paired-complete for both p1 and p2 -> p2 wins 2-0.
+        for tid in (0, 1):
+            pol.record(tid, 0, "p1", 0)
+            pol.record(tid, 0, "p2", 1)
+        # Tasks 2..9: ONLY p1 finished (short answers, all correct=1); p2 still in-flight.
+        for tid in range(2, 10):
+            pol.record(tid, 0, "p1", 1)
+        self.assertEqual(pol.paired_complete_count(), 2)
+        self.assertEqual(pol.crown(), "p2")
+
+    def test_fcfs_prio_long_oldest_first(self):
+        """prio=long (_FCFSServer) completes older requests ahead of newer shorter ones."""
+        # Curve with R(1)=1000, R(2)=1000 -> r_max=1000 -> only oldest 1 request active at a time.
+        curve = regret.ThroughputCurve([(0, 0.0), (1, 1000.0), (2, 1000.0)])
+        srv = regret._FCFSServer(0, capacity=4, curve=curve)
+        r_old = regret._RunningReq(0.0, 1, 0, 0, "p1", 1, 2000)
+        r_new = regret._RunningReq(0.0, 2, 1, 0, "p2", 1, 500)
+        srv.add(r_old, 0.0)
+        srv.add(r_new, 0.0)
+        # Oldest request (2000 tok) gets full 1000 tok/s and finishes first at t=2.0s.
+        t1 = srv.next_completion_time(0.0)
+        self.assertAlmostEqual(t1, 2.0, places=6)
+        done1 = srv.pop_completed(t1)
+        self.assertEqual(done1.req_id, 1)
+        # Now r_new (500 tok) runs at 1000 tok/s and finishes at t=2.5s.
+        t2 = srv.next_completion_time(t1)
+        self.assertAlmostEqual(t2, 2.5, places=6)
+        done2 = srv.pop_completed(t2)
+        self.assertEqual(done2.req_id, 2)
+
+    def test_world_sampling_crn_monotonicity_extra_samples_and_holdout(self):
+        """World-sampling regret, SE, floors, paired-complete, CRN monotonicity, extra-S, holdout."""
+        rows = regret.make_synthetic_outcomes(
+            [0.50, 0.30, 0.45, 0.60, 0.82], n_tasks=128, samples_per_task=2, mean_tokens=2048, seed=9
+        )
+        pool = regret.OutcomePool.from_rows(rows)
+        rep = regret.run_benchmark(
+            pool,
+            n_list=[4, 16],
+            t_list=[1.0, 3.0, 6.0],
+            opt_t=3.0,
+            algos=[
+                regret.AlgoConfig.parse("uniform:C=128"),
+                regret.AlgoConfig.parse("uniform:S=4:C=128"),
+                regret.AlgoConfig.parse("two-stage:f=0.4:k=2:C=128"),
+            ],
+            replays=30,
+            gt_bootstrap=200,
+            gt_holdout=0.5,
+            seed=9,
+            workers=1,
+        )
+        r4 = rep["results"]["4"]
+        self.assertEqual(r4["status"], "ok")
+        self.assertEqual(rep["results"]["16"]["status"], "not-available")
+        self.assertEqual(r4["infinite_data_floor"], 0.0)
+        self.assertIn("unweighted_full_data_regret", r4)
+        self.assertIn("unweighted_full_data_regret_se", r4)
+
+        # Holdout split is also present and disjoint.
+        h4 = rep["holdout_results"]["4"]
+        self.assertEqual(h4["status"], "ok")
+        self.assertEqual(h4["sim_tasks"] + h4["gt_tasks"], 128)
+
+        # Extra-sample resampling flag: S=1 -> False, S=4 on 2-sample data -> True.
+        by_algo = {row["algo"]: row for row in r4["leaderboard"]}
+        self.assertFalse(by_algo["uniform:C=128"]["resampled_extra_samples"])
+        self.assertTrue(by_algo["uniform:S=4:C=128"]["resampled_extra_samples"])
+        self.assertIn("regret", by_algo["uniform:C=128"])
+        self.assertIn("regret_se", by_algo["uniform:C=128"])
+        self.assertIn("posterior_regret", by_algo["uniform:C=128"])
+        self.assertGreater(by_algo["uniform:C=128"]["mean_paired_complete_tasks"], 0.0)
+
+        # Monotonicity sanity: uniform regret at T=6m <= regret at T=1m (+ small MC tolerance).
+        u_curve = r4["curves"]["uniform:C=128"]
+        self.assertLessEqual(u_curve[-1]["regret"], u_curve[0]["regret"] + 0.05)
+
+        md = regret.format_markdown(rep)
+        self.assertIn("Infinite-data floor", md)
+        self.assertIn("Unweighted full-data crown regret", md)
+        self.assertIn("Paired-Complete Tasks", md)
+        self.assertIn("Holdout split", md)
+        self.assertIn("not-available", md)
+
+    def test_validate_live_run_exact_match(self):
+        """Part E: validate_live_run reproduces exact completed counts on a PS-generated trace."""
+        curve = regret.ThroughputCurve([(0, 0.0), (1, 1000.0)])
+        # Build a synthetic live trace with 1 GPU, C=2, 4 requests of 1000 tokens each:
+        # Req 0 & 1 run at 500 tok/s -> finish at t=2s; Req 2 & 3 finish at t=4s.
+        live_rows = [
+            {"task_id": f"t{i}", "player": "p1", "output_tokens": 1000, "t_submit": 100.0, "t_done": 102.0 if i < 2 else 104.0}
+            for i in range(4)
+        ]
+        val = regret.validate_live_run(
+            live_rows,
+            t_marks_min=[1.0 / 60.0, 2.5 / 60.0, 5.0 / 60.0],
+            curve=curve,
+            concurrency=2,
+            n_gpus=1,
+        )
+        marks = val["marks"]
+        self.assertEqual([m["actual_completed"] for m in marks], [0, 2, 4])
+        self.assertEqual([m["simulated_completed"] for m in marks], [0, 2, 4])
+        self.assertTrue(all(m["abs_error"] == 0 for m in marks))
+
+
+if __name__ == "__main__":
+    unittest.main()
