@@ -441,6 +441,34 @@ class TestVarlenPacking(unittest.TestCase):
         # Without cu_seqlens support -> safely falls back without leaking state
         self._run_compare(_VarlenTestLM(with_linear_attn=True, supports_cu=False), expect_packed=False)
 
+    def test_varlen_pack_transformers_cu_seq_lens_q_no_double_pass(self) -> None:
+        """Regression test for transformers Qwen3.5: gdr(..., cu_seqlens=kwargs.pop('cu_seq_lens_q', None), **kwargs)."""
+        model = _VarlenTestLM(with_linear_attn=True, supports_cu=True)
+        orig_base = model.base_model
+
+        class _TransformersStyleBase(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.embed = orig_base.embed
+                self.pos_embed = orig_base.pos_embed
+                self.layers = orig_base.layers
+
+            def forward(self, input_ids, attention_mask=None, position_ids=None, use_cache=False, **kwargs):
+                # Mirror transformers Qwen3_5GatedDeltaNet: pop cu_seq_lens_q and pass cu_seqlens + **kwargs
+                def _strict_gdr(*, cu_seqlens=None, **_extra):
+                    return cu_seqlens
+
+                cu = _strict_gdr(cu_seqlens=kwargs.pop("cu_seq_lens_q", None), **kwargs)
+                if position_ids is None:
+                    position_ids = torch.arange(input_ids.shape[1], device=input_ids.device)[None, :]
+                h = self.embed(input_ids) + self.pos_embed(position_ids)
+                for blk in self.layers:
+                    h = blk(h, attention_mask=attention_mask, cu_seqlens=cu)
+                return types.SimpleNamespace(last_hidden_state=h)
+
+        model.base_model = _TransformersStyleBase()
+        self._run_compare(model, expect_packed=True)
+
 
 class TestTrainManyWorkersPerGpu(unittest.TestCase):
     def test_workers_per_gpu_default_and_concurrent_telemetry(self) -> None:

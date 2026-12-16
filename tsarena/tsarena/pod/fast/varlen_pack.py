@@ -124,6 +124,14 @@ def _fla_supports_cu_seqlens() -> bool:
         return False
 
 
+def _base_model_has_explicit_param(base_model: Any, param: str) -> bool:
+    try:
+        sig = inspect.signature(base_model.forward)
+        return param in sig.parameters
+    except Exception:
+        return False
+
+
 def _base_model_accepts_kwarg(base_model: Any, kwarg: str) -> bool:
     try:
         sig = inspect.signature(base_model.forward)
@@ -139,7 +147,11 @@ def probe_varlen_support(model: Any) -> dict[str, Any]:
     has_lin = _has_linear_attention_layers(model)
     base = getattr(model, "base_model", model)
     accepts_pos = _base_model_accepts_kwarg(base, "position_ids")
+    explicit_cu_param = _base_model_has_explicit_param(base, "cu_seqlens")
     accepts_cu = _base_model_accepts_kwarg(base, "cu_seqlens")
+    # Transformers Qwen3.5 expects `cu_seq_lens_q` in **kwargs (and pops it into `cu_seqlens=...`);
+    # passing `cu_seqlens` directly causes `got multiple values for keyword argument 'cu_seqlens'`.
+    cu_kwarg_name = "cu_seqlens" if explicit_cu_param else "cu_seq_lens_q"
     explicit_cu = bool(getattr(model, "_supports_varlen_cu_seqlens", False))
     fla_cu = _fla_supports_cu_seqlens()
 
@@ -150,6 +162,7 @@ def probe_varlen_support(model: Any) -> dict[str, Any]:
             "has_linear_attn": False,
             "accepts_position_ids": accepts_pos,
             "accepts_cu_seqlens": accepts_cu,
+            "cu_kwarg_name": cu_kwarg_name,
             "fla_cu_seqlens": fla_cu,
             "fallback_reason": None,
         }
@@ -161,6 +174,7 @@ def probe_varlen_support(model: Any) -> dict[str, Any]:
             "has_linear_attn": True,
             "accepts_position_ids": accepts_pos,
             "accepts_cu_seqlens": accepts_cu,
+            "cu_kwarg_name": cu_kwarg_name,
             "fla_cu_seqlens": fla_cu or explicit_cu,
             "fallback_reason": None,
         }
@@ -171,6 +185,7 @@ def probe_varlen_support(model: Any) -> dict[str, Any]:
         "has_linear_attn": True,
         "accepts_position_ids": accepts_pos,
         "accepts_cu_seqlens": accepts_cu,
+        "cu_kwarg_name": cu_kwarg_name,
         "fla_cu_seqlens": fla_cu,
         "fallback_reason": "linear_attn_without_cu_seqlens_wiring",
     }
@@ -247,7 +262,12 @@ def hidden_varlen(
     if info["accepts_position_ids"]:
         kwargs["position_ids"] = vb.position_ids
     if info["mode"] == "fla_cu_seqlens" and info["accepts_cu_seqlens"]:
-        kwargs["cu_seqlens"] = vb.cu_seqlens
+        cu_key = info.get("cu_kwarg_name", "cu_seq_lens_q")
+        kwargs[cu_key] = vb.cu_seqlens
+        if cu_key == "cu_seq_lens_q":
+            kwargs["cu_seq_lens_k"] = vb.cu_seqlens
+            kwargs["max_length_q"] = vb.max_seqlen
+            kwargs["max_length_k"] = vb.max_seqlen
 
     out = base(**kwargs).last_hidden_state
     return out, vb.doc_offsets
