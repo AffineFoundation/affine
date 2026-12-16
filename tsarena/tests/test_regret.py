@@ -362,9 +362,9 @@ class RegretTests(unittest.TestCase):
     def test_mtp_k2_curve_and_scoring_rules(self):
         base = regret.ThroughputCurve([(0.0, 0.0), (16.0, 1000.0), (384.0, 9000.0)])
         mtp = base.with_mtp_k2()
-        # Tail speedup ~1.705x at C=16, load speedup ~1.34x at C=384.
+        # Tail speedup ~1.705x at C=16, load speedup ~1.304x at C=384 (calibrated to live v1).
         self.assertAlmostEqual(mtp.total_rate(16) / base.total_rate(16), 1.705, delta=0.02)
-        self.assertAlmostEqual(mtp.total_rate(384) / base.total_rate(384), 1.340, delta=0.02)
+        self.assertAlmostEqual(mtp.total_rate(384) / base.total_rate(384), 1.304, delta=0.02)
 
         # All pluggable scoring rules run cleanly via AlgoConfig.parse + simulate_fixed_time.
         rows = regret.make_synthetic_outcomes([0.50, 0.55, 0.70], n_tasks=64, samples_per_task=1, seed=3)
