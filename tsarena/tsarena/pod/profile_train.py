@@ -793,6 +793,21 @@ def _format_profile_txt(summary: dict[str, Any], table_score_old: str, table_tra
             )
         lines.append("")
 
+    if summary.get("flop_count"):
+        fc = summary["flop_count"]
+        lines.append("=== FLOP COUNT VALIDATION (FlopCounterMode vs budget.py) ===")
+        for label in ("score_old", "train_rows"):
+            rec = fc[label]
+            lines.append(
+                f"  {label:12s}  measured_fc={rec['measured_flop_counter_flops']/1e12:8.3f} TF  "
+                f"triton_analytical={rec['analytical_triton_flops']/1e12:7.3f} TF  "
+                f"measured+triton={rec['measured_plus_triton_flops']/1e12:8.3f} TF  "
+                f"budget_pred={rec['predicted_budget_flops']/1e12:8.3f} TF  "
+                f"remat_pred={rec['predicted_with_remat_flops']/1e12:8.3f} TF  "
+                f"ratio_budget={rec['ratio_to_budget']:.3f}  ratio_remat={rec['ratio_to_remat']:.3f}"
+            )
+        lines.append("")
+
     lines.append("=== TOP 40 OPS BY SELF CUDA TIME: (a) score_old ===")
     lines.append(table_score_old)
     lines.append("")
@@ -800,6 +815,102 @@ def _format_profile_txt(summary: dict[str, Any], table_score_old: str, table_tra
     lines.append(table_train_rows)
     lines.append("")
     return "\n".join(lines)
+
+
+def build_flop_count_comparison(
+    spec: Any,
+    row_pairs: Sequence[tuple[int, int]],
+    recipe: Any,
+    measured_score_flops: float,
+    measured_train_flops: float,
+    *,
+    custom_triton_used: bool = True,
+) -> dict[str, Any]:
+    """Compare FlopCounterMode measurements against budget.py analytical FLOPs."""
+    from tsarena.budget import estimate_lora_params, linear_attn_kernel_flops, pass_flops
+
+    p_lora = estimate_lora_params(spec, recipe)
+    seq_lengths = [L for L, _ in row_pairs]
+
+    pred_score = pass_flops(spec, row_pairs, p_lora=p_lora, mode="score_old", include_remat=False)
+    pred_train = pass_flops(spec, row_pairs, p_lora=p_lora, mode="train", include_remat=False)
+    pred_train_remat = pass_flops(spec, row_pairs, p_lora=p_lora, mode="train", include_remat=True)
+
+    triton_score = linear_attn_kernel_flops(spec, seq_lengths, backward=False) if custom_triton_used else 0.0
+    triton_train = linear_attn_kernel_flops(spec, seq_lengths, backward=True, remat=True) if custom_triton_used else 0.0
+
+    def _entry(measured: float, triton_f: float, pred_budget: dict[str, float], pred_remat: dict[str, float]) -> dict[str, Any]:
+        combined = float(measured) + float(triton_f)
+        b_f = float(pred_budget["total_flops"])
+        r_f = float(pred_remat["total_flops"])
+        return {
+            "measured_flop_counter_flops": float(measured),
+            "analytical_triton_flops": float(triton_f),
+            "measured_plus_triton_flops": combined,
+            "predicted_budget_flops": b_f,
+            "predicted_with_remat_flops": r_f,
+            "predicted_breakdown": {
+                "decoder_flops": pred_budget["decoder_flops"],
+                "lm_head_flops": pred_budget["lm_head_flops"],
+                "lora_flops": pred_budget["lora_flops"],
+                "full_attn_flops": pred_budget["full_attn_flops"],
+                "triton_linear_attn_flops": pred_budget["triton_linear_attn_flops"],
+                "remat_extra_flops": pred_remat["remat_extra_flops"],
+            },
+            "ratio_measured_to_budget": round(float(measured) / b_f, 4) if b_f > 0 else 0.0,
+            "ratio_to_budget": round(combined / b_f, 4) if b_f > 0 else 0.0,
+            "ratio_to_remat": round(combined / r_f, 4) if r_f > 0 else 0.0,
+        }
+
+    return {
+        "active_params": int(spec.active_params),
+        "p_lora": int(p_lora),
+        "custom_triton_used": bool(custom_triton_used),
+        "score_old": _entry(measured_score_flops, triton_score, pred_score, pred_score),
+        "train_rows": _entry(measured_train_flops, triton_train, pred_train, pred_train_remat),
+    }
+
+
+def _run_flop_counter_validation(
+    replica: Any,
+    selected: Sequence[dict[str, Any]],
+    recipe: Any,
+    base_dir: Path,
+    score_fn: Callable[..., Any],
+    train_fn: Callable[..., Any],
+    torch_mod: Any,
+    *,
+    custom_triton_used: bool,
+) -> dict[str, Any]:
+    from torch.utils.flop_counter import FlopCounterMode
+    from tsarena.budget import load_model_spec
+
+    spec = load_model_spec(base_dir)
+    row_pairs = [(len(r["prompt_ids"]) + len(r["tokens"]), len(r["tokens"])) for r in selected]
+    fc_rows = _fresh_rows(selected)
+
+    torch_mod.cuda.synchronize()
+    with FlopCounterMode(display=False) as fc_score:
+        score_fn(replica, fc_rows)
+        torch_mod.cuda.synchronize()
+    measured_score = float(fc_score.get_total_flops())
+
+    torch_mod.cuda.synchronize()
+    with FlopCounterMode(display=False) as fc_train:
+        train_fn(replica, fc_rows, len(fc_rows))
+        torch_mod.cuda.synchronize()
+    measured_train = float(fc_train.get_total_flops())
+    _zero_grads(replica)
+    del fc_rows
+
+    return build_flop_count_comparison(
+        spec,
+        row_pairs,
+        recipe,
+        measured_score,
+        measured_train,
+        custom_triton_used=custom_triton_used,
+    )
 
 
 def run_profile(args: argparse.Namespace) -> dict[str, Any]:
@@ -947,6 +1058,37 @@ def run_profile(args: argparse.Namespace) -> dict[str, Any]:
     finally:
         restore_scopes()
 
+    custom_triton_used = bool(
+        kern_score["fla_chunk_gated_delta_rule_used"]
+        or kern_train["fla_chunk_gated_delta_rule_used"]
+        or kern_score["causal_conv1d_used"]
+        or kern_train["causal_conv1d_used"]
+    )
+    flop_count_report = None
+    if getattr(args, "flop_count", False):
+        _log("running FlopCounterMode validation over score_old and one train_rows update")
+        flop_count_report = _run_flop_counter_validation(
+            replica,
+            selected,
+            recipe,
+            args.base,
+            score_fn,
+            train_fn,
+            torch,
+            custom_triton_used=custom_triton_used,
+        )
+        _log(
+            f"flop_count score_old: measured+triton={flop_count_report['score_old']['measured_plus_triton_flops']/1e12:.2f} TF "
+            f"vs budget={flop_count_report['score_old']['predicted_budget_flops']/1e12:.2f} TF "
+            f"(ratio={flop_count_report['score_old']['ratio_to_budget']:.3f})"
+        )
+        _log(
+            f"flop_count train_rows: measured+triton={flop_count_report['train_rows']['measured_plus_triton_flops']/1e12:.2f} TF "
+            f"vs budget={flop_count_report['train_rows']['predicted_budget_flops']/1e12:.2f} TF "
+            f"remat={flop_count_report['train_rows']['predicted_with_remat_flops']/1e12:.2f} TF "
+            f"(ratio_remat={flop_count_report['train_rows']['ratio_to_remat']:.3f})"
+        )
+
     summary: dict[str, Any] = {
         "seat": args.batch.name,
         "base_dir": str(args.base),
@@ -996,6 +1138,7 @@ def run_profile(args: argparse.Namespace) -> dict[str, Any]:
             "score_old": score_summary,
             "train_rows": train_summary,
         },
+        **({"flop_count": flop_count_report} if flop_count_report is not None else {}),
     }
 
     (args.out / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
@@ -1018,6 +1161,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=0, help="Job seed (default 0)")
     parser.add_argument("--pack", type=int, choices=[0, 1], default=None, help="Optional pack override (0 or 1)")
     parser.add_argument("--stage", type=int, default=0, help="Stage index for v4 staged batches (default 0)")
+    parser.add_argument(
+        "--flop-count",
+        action="store_true",
+        help="Run torch.utils.flop_counter.FlopCounterMode over score_old and one train_rows update and compare with budget.py",
+    )
     args = parser.parse_args(argv)
     if args.rows < 1:
         parser.error("--rows must be >= 1")

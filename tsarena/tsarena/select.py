@@ -8,12 +8,14 @@ from sn120_v2.admission import check_batch
 from sn120_v2.canonical import canonical_json, sha256_hex
 from sn120_v2.errors import ContractError
 
+from .budget import load_model_spec, reject_over_budget
 from .hparams import validate
 
 
-def select(directory, n, params, out):
+def select(directory, n, params, out, *, base_dir=None, max_weighted_tokens=None, tokenizer=None):
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
+    model_spec = load_model_spec(base_dir) if (max_weighted_tokens is not None and base_dir is not None) else None
     ordered = []
     skipped = []
     selected = []
@@ -59,6 +61,17 @@ def select(directory, n, params, out):
             ok, reasons = validate(batch, params, size=len(raw))
             if not ok:
                 raise ValueError(", ".join(reasons))
+            if max_weighted_tokens is not None and base_dir is not None:
+                rejected, budget_reason = reject_over_budget(
+                    path,
+                    max_weighted_tokens,
+                    params=params,
+                    base_dir=base_dir,
+                    tokenizer=tokenizer,
+                    model_spec=model_spec,
+                )
+                if rejected:
+                    raise ValueError(budget_reason)
             if any(s["seat"] == seat for s in selected):
                 raise ValueError("duplicate seat")
         except (
