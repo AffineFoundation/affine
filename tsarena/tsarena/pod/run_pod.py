@@ -19,6 +19,21 @@ TRAIN_WRAP = Path(__file__).resolve().with_name("train_wrap.py")
 DEFAULT_VLLM_CACHE_DIR = Path("/root/ts/cache")
 
 
+def compute_max_lora_rank(seats, params):
+    """Max LoRA rank across seats, rounded up to 16 / 32 / 64."""
+    max_r = getattr(params.recipe, "rank", 16)
+    for seat_dir in seats:
+        with suppress(Exception):
+            doc = read(seat_dir / "batch.json")
+            r = (doc.get("train") or {}).get("rank")
+            if isinstance(r, int) and r > max_r:
+                max_r = r
+    for bucket in (16, 32, 64):
+        if max_r <= bucket:
+            return bucket
+    return 64
+
+
 def build_server_argv(
     model_dir,
     port,
@@ -29,13 +44,21 @@ def build_server_argv(
     max_loras=9,
     max_lora_rank=64,
     max_num_seqs=None,
-    max_num_batched_tokens=None,
+    max_num_batched_tokens=16384,
+    enable_prefix_caching=True,
+    enable_chunked_prefill=True,
+    kv_cache_dtype=None,
+    enforce_eager=False,
     mem_frac=None,
     vllm_extra="",
 ):
     from sn120_v2.gpu.evaluator import server_argv
 
-    eff_params = dataclasses.replace(params, eval_merged=True) if merged else params
+    eff_params = params
+    if merged:
+        eff_params = dataclasses.replace(eff_params, eval_merged=True)
+    if kv_cache_dtype is not None:
+        eff_params = dataclasses.replace(eff_params, kv_cache_dtype=kv_cache_dtype)
     argv = server_argv(
         str(model_dir),
         port,
@@ -47,6 +70,12 @@ def build_server_argv(
     )
     if not merged and "--max-lora-rank" in argv and max_lora_rank is not None:
         argv[argv.index("--max-lora-rank") + 1] = str(max_lora_rank)
+    if not enable_prefix_caching and "--enable-prefix-caching" in argv:
+        argv.remove("--enable-prefix-caching")
+    if enable_chunked_prefill and "--enable-chunked-prefill" not in argv:
+        argv.append("--enable-chunked-prefill")
+    if enforce_eager and "--enforce-eager" not in argv:
+        argv.append("--enforce-eager")
     if mem_frac is not None:
         argv += ["--gpu-memory-utilization", str(mem_frac)]
     if max_num_batched_tokens is not None:
@@ -333,12 +362,19 @@ class Arena:
         self.single_mode = getattr(a, "single_mode", "merged")
         self.vllm_extra = getattr(a, "vllm_extra", "") or ""
         self.max_num_seqs = getattr(a, "max_num_seqs", None)
-        self.max_num_batched_tokens = getattr(a, "max_num_batched_tokens", None)
+        self.max_num_batched_tokens = getattr(a, "max_num_batched_tokens", 16384)
+        self.enable_prefix_caching = getattr(a, "enable_prefix_caching", True)
+        self.enable_chunked_prefill = getattr(a, "enable_chunked_prefill", True)
+        self.kv_cache_dtype = getattr(a, "kv_cache_dtype", None)
+        self.enforce_eager = bool(getattr(a, "enforce_eager", False))
+        self.eval_inflight_per_gpu = getattr(a, "eval_inflight_per_gpu", None)
+        self.eval_inflight_mult = float(getattr(a, "eval_inflight_mult", 1.25))
+        self.util_sample_s = float(getattr(a, "util_sample_s", 2.0))
         self.max_loras_opt = getattr(a, "max_loras", None)
-        self.max_lora_rank = getattr(a, "max_lora_rank", None)
-        if self.max_lora_rank is None:
-            self.max_lora_rank = 64
+        self.max_lora_rank_opt = getattr(a, "max_lora_rank", None)
         self.vllm_cache_dir = Path(getattr(a, "vllm_cache_dir", DEFAULT_VLLM_CACHE_DIR))
+        self.dispatch_stats = {}
+        self.request_source = None
         self.grade_workers = getattr(a, "grade_workers", 16)
         self.heartbeat_s = getattr(a, "heartbeat_s", 30.0)
         self.max_tokens = getattr(a, "max_tokens", None) or self.params.max_output_tokens
@@ -399,7 +435,18 @@ class Arena:
                 raise ValueError(f"--max-loras ({self.max_loras_opt}) must be >= N+1 ({min_loras})")
             self.max_loras = self.max_loras_opt
         else:
-            self.max_loras = max(9, min_loras)
+            self.max_loras = min_loras
+        self.max_lora_rank = (
+            self.max_lora_rank_opt
+            if self.max_lora_rank_opt is not None
+            else compute_max_lora_rank(self.seats, self.params)
+        )
+        eff_seqs = self.max_num_seqs or getattr(self.params, "max_num_seqs", 32)
+        self.target_inflight = (
+            self.eval_inflight_per_gpu
+            if self.eval_inflight_per_gpu is not None
+            else max(1, int(round(eff_seqs * self.eval_inflight_mult)))
+        )
         self.grade_expected = (1 + len(self.seats)) * len(self.tasks)
         self.grader_factory = lambda: build_grader(
             lambda: GradePool(workers=self.grade_workers, timeout_s=60)
@@ -574,7 +621,11 @@ class Arena:
             max_loras=eff_max_loras,
             max_lora_rank=getattr(self, "max_lora_rank", 64),
             max_num_seqs=getattr(self, "max_num_seqs", None),
-            max_num_batched_tokens=getattr(self, "max_num_batched_tokens", None),
+            max_num_batched_tokens=getattr(self, "max_num_batched_tokens", 16384),
+            enable_prefix_caching=getattr(self, "enable_prefix_caching", True),
+            enable_chunked_prefill=getattr(self, "enable_chunked_prefill", True),
+            kv_cache_dtype=getattr(self, "kv_cache_dtype", None),
+            enforce_eager=getattr(self, "enforce_eager", False),
             mem_frac=self.a.mem_frac
             if (self.full and self.serve_layout == "multi" and gpu in train_set)
             else None,
@@ -698,6 +749,7 @@ class Arena:
                 k: row[k] for k in ("player", "task_id", "gpu", "latency_s", "output_tokens")
             }
         self.queue.put_nowait((row, task, text))
+        return row
 
     async def generate(self, p, *, gpu=None, task_indices=None):
         from tsarena.timing import end, start
@@ -963,10 +1015,12 @@ class Arena:
     async def pipeline(self):
         if getattr(self, "serve_layout", "multi") == "single":
             return await self.pipeline_single()
+        from tsarena.pod.eval_dispatch import EvalDispatcher, EvalUtilSampler, FullKRequestSource
         from tsarena.timing import phase
 
         train_gpus = list(getattr(self, "train_gpus", GPUS))
         eval_gpus = list(getattr(self, "eval_gpus", GPUS))
+        use_legacy_generate = "generate" in self.__dict__
 
         async def servers():
             with phase(self.phases, "servers"):
@@ -974,18 +1028,99 @@ class Arena:
                     for g in eval_gpus:
                         servers_group.create_task(self.server(g))
 
+        if use_legacy_generate:
+            async with asyncio.TaskGroup() as group:
+                ready = group.create_task(servers()) if self.full else None
+
+                async def play(job=None):
+                    p = await job if job else "base"
+                    if p:
+                        await ready
+                        await self.generate(await self.load(p) if job else p)
+
+                if self.full:
+                    group.create_task(self.grade())
+                    plays = [group.create_task(play())]
+                with phase(self.phases, "train"):
+                    ordered = self._ordered_seats()
+                    n_per_raw = getattr(self, "train_gpus_per_lora", 1)
+                    n_per = resolve_gpus_per_lora(n_per_raw, len(ordered), len(train_gpus))
+                    gpu_slots = asyncio.Queue()
+                    for k in range(len(train_gpus) // n_per):
+                        gpu_slots.put_nowait(train_gpus[k * n_per : (k + 1) * n_per])
+
+                    async def train_with_slot(path):
+                        slot = await gpu_slots.get()
+                        try:
+                            arg = slot[0] if len(slot) == 1 else slot
+                            return await self.train(arg, path)
+                        finally:
+                            gpu_slots.put_nowait(slot)
+
+                    jobs = [group.create_task(train_with_slot(path)) for path in ordered]
+                    if self.full:
+                        plays.extend(group.create_task(play(j)) for j in jobs)
+                    trained = await asyncio.gather(*jobs)
+                if not self.full:
+                    await servers()
+                    loaded = await asyncio.gather(*(self.load(p) for p in trained if p))
+                    plays = [group.create_task(self.generate(p)) for p in ["base", *loaded]]
+                await asyncio.gather(*plays)
+                self.queue.put_nowait(None)
+                if not self.full:
+                    await self.grade()
+            return
+
+        source = getattr(self, "request_source", None) or FullKRequestSource(self.tasks)
+        target_inflight = getattr(self, "target_inflight", 40)
+
+        async def _dispatch_answer(req, gpu):
+            return await self.answer(req.player, req.task_index, req.task, req.seed, gpu=gpu)
+
+        dispatcher = EvalDispatcher(
+            eval_gpus,
+            source,
+            _dispatch_answer,
+            target_inflight=target_inflight,
+        )
+        util_sampler = None
+        if hasattr(self, "a") and getattr(self.a, "out", None) is not None:
+            util_sampler = EvalUtilSampler(
+                self.a.out / "eval_util.jsonl",
+                eval_gpus,
+                getattr(self, "http", None),
+                interval_s=getattr(self, "util_sample_s", 2.0),
+            )
+
         async with asyncio.TaskGroup() as group:
             ready = group.create_task(servers()) if self.full else None
 
-            async def play(job=None):
-                p = await job if job else "base"
-                if p:
+            async def run_eval_dispatcher():
+                if ready is not None:
                     await ready
-                    await self.generate(await self.load(p) if job else p)
+                if util_sampler is not None:
+                    util_sampler.start()
+                try:
+                    with phase(self.phases, "generate"):
+                        self.dispatch_stats = await dispatcher.run()
+                finally:
+                    if util_sampler is not None:
+                        await util_sampler.stop()
+
+            async def load_and_enqueue(job):
+                p = await job
+                if p:
+                    if ready is not None:
+                        await ready
+                    loaded = await self.load(p)
+                    if loaded:
+                        await dispatcher.add_player(loaded)
 
             if self.full:
                 group.create_task(self.grade())
-                plays = [group.create_task(play())]
+                eval_task = group.create_task(run_eval_dispatcher())
+                await dispatcher.add_player("base")
+
             with phase(self.phases, "train"):
                 ordered = self._ordered_seats()
                 n_per_raw = getattr(self, "train_gpus_per_lora", 1)
@@ -1004,13 +1139,23 @@ class Arena:
 
                 jobs = [group.create_task(train_with_slot(path)) for path in ordered]
                 if self.full:
-                    plays.extend(group.create_task(play(j)) for j in jobs)
+                    loaders = [group.create_task(load_and_enqueue(j)) for j in jobs]
                 trained = await asyncio.gather(*jobs)
-            if not self.full:
+
+            if self.full:
+                await asyncio.gather(*loaders)
+                await dispatcher.finish_players()
+                await eval_task
+            else:
                 await servers()
                 loaded = await asyncio.gather(*(self.load(p) for p in trained if p))
-                plays = [group.create_task(self.generate(p)) for p in ["base", *loaded]]
-            await asyncio.gather(*plays)
+                await dispatcher.add_player("base")
+                for p in loaded:
+                    if p:
+                        await dispatcher.add_player(p)
+                await dispatcher.finish_players()
+                await run_eval_dispatcher()
+
             self.queue.put_nowait(None)
             if not self.full:
                 await self.grade()
@@ -1069,6 +1214,15 @@ class Arena:
                 entry["tokens"] = toks
                 entry["tokens_s"] = round(toks / gen_s, 1) if gen_s > 0 else 0.0
                 per_gpu[str(g)] = entry
+            from tsarena.pod.eval_dispatch import summarize_eval_util
+
+            eval_util = summarize_eval_util(
+                self.a.out / "eval_util.jsonl",
+                interval_s=getattr(self, "util_sample_s", 2.0),
+                tail_s=self.dispatch_stats.get("tail_s", 0.0),
+                gpu_tokens=self.gpu_tokens,
+                eval_elapsed_s=self.dispatch_stats.get("elapsed_s", 0.0),
+            )
             timings = {
                 "serve_layout": self.serve_layout,
                 "single_mode": self.single_mode if self.serve_layout == "single" else None,
@@ -1077,6 +1231,8 @@ class Arena:
                 "tokens": self.tokens,
                 "gpu_tokens_s": throughput,
                 "per_gpu": per_gpu,
+                "eval_dispatch": self.dispatch_stats,
+                "eval_util": eval_util,
                 "longest": self.longest,
                 "force_pack": self.force_pack,
                 "persistent_trainers": self.persistent_trainers,
@@ -1084,6 +1240,7 @@ class Arena:
                 "eval_gpus": self.eval_gpus,
                 "train_gpus_per_lora": self.train_gpus_per_lora,
                 "max_loras": self.max_loras,
+                "max_lora_rank": self.max_lora_rank,
                 "train_order": list(self.train_order),
             }
             (self.a.out / "timings.json").write_text(json.dumps(timings, indent=2))
@@ -1486,7 +1643,14 @@ def _build_arena_parser():
     parser.add_argument("--single-mode", choices=["merged", "lora"], default="merged")
     parser.add_argument("--vllm-extra", default="")
     parser.add_argument("--max-num-seqs", type=int)
-    parser.add_argument("--max-num-batched-tokens", type=int)
+    parser.add_argument("--max-num-batched-tokens", type=int, default=16384)
+    parser.add_argument("--enable-prefix-caching", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--enable-chunked-prefill", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--kv-cache-dtype")
+    parser.add_argument("--enforce-eager", action="store_true")
+    parser.add_argument("--eval-inflight-per-gpu", type=int)
+    parser.add_argument("--eval-inflight-mult", type=float, default=1.25)
+    parser.add_argument("--util-sample-s", type=float, default=2.0)
     parser.add_argument("--max-loras", type=int)
     parser.add_argument("--max-lora-rank", type=int)
     parser.add_argument("--vllm-cache-dir", type=Path, default=DEFAULT_VLLM_CACHE_DIR)
@@ -1648,6 +1812,12 @@ def main():
         parser.error("invalid max-loras")
     if a.max_lora_rank is not None and a.max_lora_rank < 1:
         parser.error("invalid max-lora-rank")
+    if a.eval_inflight_per_gpu is not None and a.eval_inflight_per_gpu < 1:
+        parser.error("invalid eval-inflight-per-gpu")
+    if not math.isfinite(a.eval_inflight_mult) or a.eval_inflight_mult <= 0:
+        parser.error("invalid eval-inflight-mult")
+    if not math.isfinite(a.util_sample_s) or a.util_sample_s <= 0:
+        parser.error("invalid util-sample-s")
     if not math.isfinite(a.heartbeat_s) or a.heartbeat_s <= 0:
         parser.error("invalid heartbeat-s")
     a.out.mkdir(parents=True, exist_ok=True)

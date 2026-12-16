@@ -309,6 +309,22 @@ def run(a):
             cmd.extend(["--max-num-seqs", str(a.max_num_seqs)])
         if getattr(a, "max_num_batched_tokens", None) is not None:
             cmd.extend(["--max-num-batched-tokens", str(a.max_num_batched_tokens)])
+        if getattr(a, "enable_prefix_caching", True) is False:
+            cmd.append("--no-enable-prefix-caching")
+        if getattr(a, "enable_chunked_prefill", True) is False:
+            cmd.append("--no-enable-chunked-prefill")
+        if getattr(a, "kv_cache_dtype", None):
+            cmd.extend(["--kv-cache-dtype", str(a.kv_cache_dtype)])
+        if getattr(a, "enforce_eager", False):
+            cmd.append("--enforce-eager")
+        if getattr(a, "eval_inflight_per_gpu", None) is not None:
+            cmd.extend(["--eval-inflight-per-gpu", str(a.eval_inflight_per_gpu)])
+        eval_inflight_mult = getattr(a, "eval_inflight_mult", 1.25)
+        if eval_inflight_mult != 1.25:
+            cmd.extend(["--eval-inflight-mult", str(eval_inflight_mult)])
+        util_sample_s = getattr(a, "util_sample_s", 2.0)
+        if util_sample_s != 2.0:
+            cmd.extend(["--util-sample-s", str(util_sample_s)])
         if getattr(a, "max_loras", None) is not None:
             cmd.extend(["--max-loras", str(a.max_loras)])
         if getattr(a, "max_lora_rank", None) is not None:
@@ -329,12 +345,13 @@ def run(a):
                 "--include=/outcomes.jsonl",
                 "--include=/timings.json",
                 "--include=/heartbeat.json",
+                "--include=/eval_util.jsonl",
                 "--include=/train/",
                 "--include=/train/*/",
                 "--include=/train/*/report.json",
                 "--exclude=*",
             ],
-            tar_paths=("outcomes.jsonl", "timings.json", "heartbeat.json", "train/*/report.json"),
+            tar_paths=("outcomes.jsonl", "timings.json", "heartbeat.json", "eval_util.jsonl", "train/*/report.json"),
         )
         timings = json.loads((out / "timings.json").read_bytes())
         rows = [json.loads(line) for line in (out / "outcomes.jsonl").read_bytes().splitlines()]
@@ -423,6 +440,13 @@ def main():
     parser.add_argument("--vllm-extra", default="")
     parser.add_argument("--max-num-seqs", type=int)
     parser.add_argument("--max-num-batched-tokens", type=int)
+    parser.add_argument("--enable-prefix-caching", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--enable-chunked-prefill", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--kv-cache-dtype")
+    parser.add_argument("--enforce-eager", action="store_true")
+    parser.add_argument("--eval-inflight-per-gpu", type=int)
+    parser.add_argument("--eval-inflight-mult", type=float, default=1.25)
+    parser.add_argument("--util-sample-s", type=float, default=2.0)
     parser.add_argument("--max-loras", type=int)
     parser.add_argument("--max-lora-rank", type=int)
     parser.add_argument("--vllm-cache-dir")

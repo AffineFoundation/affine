@@ -1346,6 +1346,7 @@ class SingleLayoutSchedule(unittest.IsolatedAsyncioTestCase):
                 arena = Arena(args_ok)
             self.assertEqual(len(arena.seats), 16)
             self.assertEqual(arena.max_loras, 17)
+            self.assertEqual(arena.max_lora_rank, 16)
             self.assertEqual(arena.train_gpus, [0, 1, 2, 3])
             self.assertEqual(arena.eval_gpus, [4, 5, 6, 7])
             self.assertEqual(arena.train_gpus_per_lora, 1)
@@ -1402,3 +1403,152 @@ class SingleLayoutSchedule(unittest.IsolatedAsyncioTestCase):
             max_cost = costs[0]
             top_names = {p.name for p, c in lpt if c == max_cost}
             self.assertIn(train_start_order[0], top_names)
+
+    async def test_eval_dispatcher_saturation_and_adaptive_source(self):
+        from tsarena.pod.eval_dispatch import (
+            EvalDispatcher,
+            EvalRequest,
+            FullKRequestSource,
+            parse_nvidia_smi_csv,
+            parse_vllm_metrics,
+            summarize_eval_util,
+        )
+        from tsarena.pod.run_pod import build_server_argv, compute_max_lora_rank
+
+        # 1) Server saturation flag defaults
+        params = Params()
+        argv = build_server_argv("/base", 8100, params, max_loras=9, max_lora_rank=32)
+        self.assertIn("--enable-prefix-caching", argv)
+        self.assertIn("--enable-chunked-prefill", argv)
+        self.assertEqual(argv[argv.index("--max-num-batched-tokens") + 1], "16384")
+        self.assertNotIn("--enforce-eager", argv)
+
+        # compute_max_lora_rank rounds up to 16/32/64
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            for name, r in (("a", 8), ("b", 24)):
+                (d / name).mkdir()
+                (d / name / "batch.json").write_text(json.dumps({"train": {"rank": r}}))
+            self.assertEqual(compute_max_lora_rank([d / "a"], params), 16)
+            self.assertEqual(compute_max_lora_rank([d / "a", d / "b"], params), 32)
+
+        # 2) Shared work queue: slow straggler on GPU 0 does not block GPU 1; hot-loaded player joins immediately
+        tasks = [(f"t{i}", i) for i in range(12)]
+        source = FullKRequestSource(tasks)
+        per_gpu_inflight = {0: 0, 1: 0}
+        per_gpu_max = {0: 0, 1: 0}
+        per_gpu_count = {0: 0, 1: 0}
+        seen = []
+
+        async def answer_fn(req, gpu):
+            per_gpu_inflight[gpu] += 1
+            per_gpu_max[gpu] = max(per_gpu_max[gpu], per_gpu_inflight[gpu])
+            # Simulate one slow straggler on GPU 0
+            delay = 0.04 if (gpu == 0 and req.task_index == 0 and req.player == "base") else 0.002
+            await asyncio.sleep(delay)
+            per_gpu_inflight[gpu] -= 1
+            per_gpu_count[gpu] += 1
+            seen.append((req.player, req.task_index, gpu))
+            return {"player": req.player, "task_index": req.task_index, "correct": 1}
+
+        disp = EvalDispatcher([0, 1], source, answer_fn, target_inflight=4)
+        await disp.add_player("base")
+        run_task = asyncio.create_task(disp.run())
+        await asyncio.sleep(0.005)
+        await disp.add_player("lora1")  # hot-loaded mid-eval
+        await disp.finish_players()
+        stats = await run_task
+
+        self.assertEqual(stats["completed"], 24)
+        self.assertLessEqual(per_gpu_max[0], 4)
+        self.assertLessEqual(per_gpu_max[1], 4)
+        self.assertGreater(per_gpu_count[0], 0)
+        self.assertGreater(per_gpu_count[1], 0)
+        self.assertEqual({(p, i) for p, i, _ in seen}, {(p, i) for p in ("base", "lora1") for i in range(12)})
+
+        # 3) Adaptive wave source (simulating duel.py shrinking contenders and topping up survivors)
+        class AdaptiveWaveSource:
+            def __init__(self):
+                self.contenders = ["base", "a", "b"]
+                self.next_idx = {p: 0 for p in self.contenders}
+                self.wave_calls = 0
+                self.results = 0
+
+            def add_player(self, player):
+                pass
+
+            def finish_players(self):
+                pass
+
+            def on_result(self, req, row):
+                self.results += 1
+                # Drop contender "b" once 4 results arrive
+                if self.results >= 4 and "b" in self.contenders:
+                    self.contenders.remove("b")
+
+            def next_wave(self, want):
+                self.wave_calls += 1
+                out = []
+                while len(out) < want and self.contenders:
+                    progressed = False
+                    for p in list(self.contenders):
+                        if self.next_idx[p] < 6 and len(out) < want:
+                            i = self.next_idx[p]
+                            self.next_idx[p] += 1
+                            out.append(EvalRequest(player=p, task_index=i, task=f"t{i}", seed=i))
+                            progressed = True
+                    if not progressed:
+                        break
+                return out
+
+            def is_exhausted(self):
+                return all(self.next_idx[p] >= 6 for p in self.contenders)
+
+        adaptive = AdaptiveWaveSource()
+        disp2 = EvalDispatcher(
+            [0, 1],
+            adaptive,
+            lambda req, gpu: asyncio.sleep(0.001, result={"ok": True}),
+            target_inflight=2,
+            low_water=2,
+            wave_size=2,
+        )
+        stats2 = await disp2.run()
+        self.assertGreater(adaptive.wave_calls, 1)
+        self.assertEqual(stats2["completed"], adaptive.results)
+        self.assertEqual(adaptive.next_idx["base"], 6)
+        self.assertEqual(adaptive.next_idx["a"], 6)
+
+        # 4) Telemetry parsing & summary
+        metrics_txt = (
+            "# HELP vllm:num_requests_running Running\n"
+            'vllm:num_requests_running{engine="0"} 48.0\n'
+            'vllm:num_requests_waiting{engine="0"} 12.0\n'
+            'vllm:kv_cache_usage_perc{engine="0"} 0.78\n'
+            'vllm:generation_tokens_total{engine="0"} 98765.0\n'
+        )
+        parsed_m = parse_vllm_metrics(metrics_txt)
+        self.assertEqual(parsed_m["num_requests_running"], 48.0)
+        self.assertEqual(parsed_m["num_requests_waiting"], 12.0)
+        self.assertAlmostEqual(parsed_m["kv_cache_usage"], 0.78)
+        self.assertEqual(parsed_m["generation_tokens_total"], 98765.0)
+
+        smi_txt = "0, 99, 80, 650.5\n1, 40, 75, 420.0\n"
+        parsed_smi = parse_nvidia_smi_csv(smi_txt)
+        self.assertEqual(parsed_smi[0]["sm_pct"], 99.0)
+        self.assertEqual(parsed_smi[1]["power_w"], 420.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            up = Path(tmp) / "eval_util.jsonl"
+            samples = [
+                {"elapsed_s": 0.0, "gpus": {"0": {"sm_pct": 95.0}, "1": {"sm_pct": 40.0}}},
+                {"elapsed_s": 2.0, "gpus": {"0": {"sm_pct": 99.0}, "1": {"sm_pct": 90.0}}},
+                {"elapsed_s": 4.0, "gpus": {"0": {"sm_pct": 97.0}, "1": {"sm_pct": 30.0}}},
+            ]
+            up.write_text("\n".join(json.dumps(s) for s in samples) + "\n")
+            summ = summarize_eval_util(up, interval_s=2.0, tail_s=1.25, gpu_tokens={0: 6000, 1: 4000}, eval_elapsed_s=6.0)
+            self.assertAlmostEqual(summ["tail_s"], 1.25)
+            self.assertEqual(summ["per_gpu"]["0"]["idle_s"], 0.0)
+            self.assertEqual(summ["per_gpu"]["1"]["idle_s"], 4.0)
+            self.assertAlmostEqual(summ["per_gpu"]["0"]["mean_sm_pct"], 97.0)
+            self.assertAlmostEqual(summ["per_gpu"]["0"]["tokens_s"], 1000.0)
