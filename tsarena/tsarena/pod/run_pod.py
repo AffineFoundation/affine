@@ -2534,6 +2534,12 @@ def _build_train_many_parser():
     parser.add_argument("--force-pack", action="store_true")
     parser.add_argument("--persistent-trainers", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--warm-train", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument(
+        "--workers-per-gpu",
+        type=int,
+        default=1,
+        help="Concurrent LoRA trainer workers per GPU for small batches (default: 1, off).",
+    )
     add_fast_args(parser)
     # Measured B300 defaults: geom buckets + shared cache; fusion/attn left off.
     parser.set_defaults(fast_bucket="geom", fast_shared_cache=True, fast_fusion="off", fast_attn="off")
@@ -2549,6 +2555,9 @@ async def run_train_many(a):
     from tsarena.pod.train_schedule import plan_train_schedule, seat_compute_size
 
     gpu_ids = _parse_gpus(a.gpus)
+    workers_per_gpu = int(getattr(a, "workers_per_gpu", 1) or 1)
+    if workers_per_gpu < 1:
+        raise ValueError(f"--workers-per-gpu must be >= 1, got {workers_per_gpu}")
     params = contract(a.contract)
     a.out.mkdir(parents=True, exist_ok=True)
     fast_cfg = FastConfig.from_args(a)
@@ -2559,8 +2568,8 @@ async def run_train_many(a):
     )
     log(
         f"train-many start total={len(todo) + len(already_done)} todo={len(todo)} "
-        f"reused={len(already_done)} gpus={gpu_ids} schedule={a.train_schedule} "
-        f"persistent={a.persistent_trainers} fast={fast_cfg.to_dict()}"
+        f"reused={len(already_done)} gpus={gpu_ids} workers_per_gpu={workers_per_gpu} "
+        f"schedule={a.train_schedule} persistent={a.persistent_trainers} fast={fast_cfg.to_dict()}"
     )
 
     records = {}
@@ -2580,14 +2589,27 @@ async def run_train_many(a):
         }
 
     t_all = time.monotonic()
+    telemetry = {
+        "workers_per_gpu": workers_per_gpu,
+        "max_concurrent_jobs": 0,
+        "max_concurrent_per_gpu": {str(g): 0 for g in gpu_ids},
+        "slot_dispatches": {},
+    }
 
     def _write_summary(failed_map):
         doc = {
             "elapsed_s": round(time.monotonic() - t_all, 2),
             "gpus": gpu_ids,
+            "workers_per_gpu": workers_per_gpu,
             "schedule": a.train_schedule,
             "persistent_trainers": bool(a.persistent_trainers),
             "fast_config": fast_cfg.to_dict(),
+            "concurrency_telemetry": {
+                "workers_per_gpu": telemetry["workers_per_gpu"],
+                "max_concurrent_jobs": telemetry["max_concurrent_jobs"],
+                "max_concurrent_per_gpu": dict(telemetry["max_concurrent_per_gpu"]),
+                "slot_dispatches": dict(sorted(telemetry["slot_dispatches"].items())),
+            },
             "reused": [p.name for p in already_done],
             "failed": dict(failed_map),
             "seats": [records[k] for k in sorted(records)],
@@ -2670,25 +2692,56 @@ async def run_train_many(a):
             overhead_s=a.train_overhead_s,
         )
         planned = [(by_name[e["seat"]], e) for e in plan["seats"]]
-        free_gpus = set(gpu_ids)
+        free_slots = {g: set(range(workers_per_gpu)) for g in gpu_ids}
+        active_per_gpu = {g: 0 for g in gpu_ids}
         cond = asyncio.Condition()
         next_idx = [0]
 
         async def run_one(idx, path, entry):
             k = max(1, min(int(entry["n_gpus"]), len(gpu_ids)))
             async with cond:
-                while next_idx[0] != idx or len(free_gpus) < k:
+                while True:
+                    if next_idx[0] == idx:
+                        if k == 1:
+                            avail = [g for g in gpu_ids if free_slots[g]]
+                            if avail:
+                                # Spread across GPUs first (fewest active), then lowest GPU id
+                                g = min(avail, key=lambda x: (active_per_gpu[x], x))
+                                slot = min(free_slots[g])
+                                free_slots[g].remove(slot)
+                                chosen = [g]
+                                acquired_slots = [(g, slot)]
+                                break
+                        else:
+                            idle = [g for g in gpu_ids if len(free_slots[g]) == workers_per_gpu]
+                            if len(idle) >= k:
+                                chosen = sorted(idle)[:k]
+                                acquired_slots = []
+                                for g in chosen:
+                                    for s in sorted(free_slots[g]):
+                                        acquired_slots.append((g, s))
+                                    free_slots[g].clear()
+                                slot = 0
+                                break
                     await cond.wait()
-                chosen = sorted(free_gpus)[:k]
                 for g in chosen:
-                    free_gpus.remove(g)
+                    active_per_gpu[g] += 1
+                    telemetry["max_concurrent_per_gpu"][str(g)] = max(
+                        telemetry["max_concurrent_per_gpu"][str(g)], active_per_gpu[g]
+                    )
+                cur_total = sum(active_per_gpu.values())
+                if cur_total > telemetry["max_concurrent_jobs"]:
+                    telemetry["max_concurrent_jobs"] = cur_total
+                concurrent_at_start = max(active_per_gpu[g] for g in chosen)
+                slot_key = f"{chosen[0]}:{slot}"
+                telemetry["slot_dispatches"][slot_key] = telemetry["slot_dispatches"].get(slot_key, 0) + 1
                 next_idx[0] += 1
                 cond.notify_all()
             p_name = path.name
             d = a.out / "train" / p_name
             (d / "lora").mkdir(parents=True, exist_ok=True)
             t0 = time.monotonic()
-            log(f"train-many seat start gpu={chosen} seat={p_name}")
+            log(f"train-many seat start gpu={chosen} slot={slot} concurrent={concurrent_at_start} seat={p_name}")
             try:
                 async with asyncio.timeout(cap_s):
                     pack = 1 if a.force_pack else None
@@ -2696,12 +2749,15 @@ async def run_train_many(a):
                     await asyncio.to_thread(lambda: (d / "job.json").write_text(json.dumps(job)))
                     env = build_train_env(chosen, a.out, a.vllm_cache_dir)
                     env.update(fast_cfg.to_env())
+                    if workers_per_gpu > 1 and k == 1 and "TSARENA_TRAIN_FRAC" not in env:
+                        env["TSARENA_TRAIN_FRAC"] = f"{min(0.92 / workers_per_gpu, 0.90):.4f}"
                     if a.persistent_trainers:
-                        key = tuple(chosen)
+                        key = (tuple(chosen), slot) if workers_per_gpu > 1 else tuple(chosen)
                         worker = workers.get(key)
                         if worker is None:
                             tag = "_".join(str(g) for g in chosen)
-                            worker = PersistentTrainer(chosen, env, a.out / "train" / f"worker-gpu{tag}.log")
+                            suffix = f"-s{slot}" if workers_per_gpu > 1 else ""
+                            worker = PersistentTrainer(chosen, env, a.out / "train" / f"worker-gpu{tag}{suffix}.log")
                             workers[key] = worker
                         await worker.run_job(d, p_name, t0)
                     else:
@@ -2719,6 +2775,8 @@ async def run_train_many(a):
                         "status": "ok",
                         "reused": False,
                         "gpus": chosen,
+                        "worker_slot": slot,
+                        "concurrent_on_gpu": concurrent_at_start,
                         "seconds": elapsed,
                         "tokens": int(rep.get("tokens", 0)),
                         "forward_tokens": int(rep.get("forward_tokens", 0)),
@@ -2726,7 +2784,7 @@ async def run_train_many(a):
                         "weighted_tokens": float(entry["weighted_tokens"]),
                         "step_norm": rep.get("step_norm"),
                     }
-                    log(f"train-many seat done gpu={chosen} seat={p_name} elapsed={elapsed:.1f}s")
+                    log(f"train-many seat done gpu={chosen} slot={slot} seat={p_name} elapsed={elapsed:.1f}s")
             except TimeoutError:
                 elapsed = round(time.monotonic() - t0, 2)
                 failed[p_name] = "timed_out"
@@ -2738,6 +2796,8 @@ async def run_train_many(a):
                     "status": "timed_out",
                     "reused": False,
                     "gpus": chosen,
+                    "worker_slot": slot,
+                    "concurrent_on_gpu": concurrent_at_start,
                     "seconds": elapsed,
                     "tokens": 0,
                     "forward_tokens": 0,
@@ -2745,7 +2805,7 @@ async def run_train_many(a):
                     "weighted_tokens": float(entry["weighted_tokens"]),
                     "step_norm": None,
                 }
-                log(f"train-many seat timed_out gpu={chosen} seat={p_name} elapsed={elapsed:.1f}s")
+                log(f"train-many seat timed_out gpu={chosen} slot={slot} seat={p_name} elapsed={elapsed:.1f}s")
             except Exception as exc:  # noqa: BLE001 - isolate seat failures
                 elapsed = round(time.monotonic() - t0, 2)
                 failed[p_name] = type(exc).__name__
@@ -2757,6 +2817,8 @@ async def run_train_many(a):
                     "reason": failed[p_name],
                     "reused": False,
                     "gpus": chosen,
+                    "worker_slot": slot,
+                    "concurrent_on_gpu": concurrent_at_start,
                     "seconds": elapsed,
                     "tokens": 0,
                     "forward_tokens": 0,
@@ -2764,13 +2826,15 @@ async def run_train_many(a):
                     "weighted_tokens": float(entry["weighted_tokens"]),
                     "step_norm": None,
                 }
-                log(f"train-many seat failed gpu={chosen} seat={p_name} reason={failed[p_name]}")
+                log(f"train-many seat failed gpu={chosen} slot={slot} seat={p_name} reason={failed[p_name]}")
             finally:
                 (d / "job.json").unlink(missing_ok=True)
                 _write_summary(failed)
                 async with cond:
                     for g in chosen:
-                        free_gpus.add(g)
+                        active_per_gpu[g] -= 1
+                    for g, s in acquired_slots:
+                        free_slots[g].add(s)
                     cond.notify_all()
 
         await asyncio.gather(*(run_one(i, path, entry) for i, (path, entry) in enumerate(planned)))

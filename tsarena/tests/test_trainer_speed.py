@@ -442,5 +442,103 @@ class TestVarlenPacking(unittest.TestCase):
         self._run_compare(_VarlenTestLM(with_linear_attn=True, supports_cu=False), expect_packed=False)
 
 
+class TestTrainManyWorkersPerGpu(unittest.TestCase):
+    def test_workers_per_gpu_default_and_concurrent_telemetry(self) -> None:
+        import asyncio
+        import json
+        import tempfile
+        from unittest import mock
+
+        from tsarena.pod import run_pod
+
+        p = run_pod._build_train_many_parser()
+        a_def = p.parse_args(["--base", "/b", "--contract", "/c", "--out", "/o"])
+        self.assertEqual(a_def.workers_per_gpu, 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            batches = root / "batches"
+            for i in range(4):
+                sd = batches / f"seat{i}"
+                sd.mkdir(parents=True)
+                (sd / "batch.json").write_text("{}", encoding="utf-8")
+            base_dir = root / "base"
+            base_dir.mkdir()
+            contract_path = root / "contract.json"
+            contract_path.write_text("{}", encoding="utf-8")
+            out_dir = root / "out"
+
+            a = p.parse_args(
+                [
+                    "--base",
+                    str(base_dir),
+                    "--contract",
+                    str(contract_path),
+                    "--batches",
+                    str(batches),
+                    "--out",
+                    str(out_dir),
+                    "--gpus",
+                    "0",
+                    "--workers-per-gpu",
+                    "2",
+                    "--no-warm-train",
+                    "--fast-cache-dir",
+                    str(root / "cache"),
+                ]
+            )
+
+            in_flight = {"cur": 0, "max": 0}
+            seen_fracs: list[str] = []
+
+            class FakeWorker:
+                def __init__(self, gpus, env, log_path):
+                    self.gpus = gpus
+                    self.env = env
+                    seen_fracs.append(env.get("TSARENA_TRAIN_FRAC", ""))
+
+                async def run_job(self, job_dir, seat_name, t0):
+                    in_flight["cur"] += 1
+                    in_flight["max"] = max(in_flight["max"], in_flight["cur"])
+                    await asyncio.sleep(0.05)
+                    (job_dir / "report.json").write_text(
+                        json.dumps({"status": "ok", "tokens": 100, "forward_tokens": 120, "step_norm": 0.5}),
+                        encoding="utf-8",
+                    )
+                    in_flight["cur"] -= 1
+                    return {"ok": True}
+
+                async def close(self):
+                    return None
+
+            class FakeLockPool:
+                def __init__(self, **kw):
+                    pass
+
+                async def acquire(self, gpus):
+                    return None
+
+                def release_all(self):
+                    return None
+
+            with (
+                mock.patch.object(run_pod, "PersistentTrainer", FakeWorker),
+                mock.patch("tsarena.pod.gpu_lock.GpuLockPool", FakeLockPool),
+                mock.patch("tsarena.hparams.contract", return_value=types.SimpleNamespace()),
+                mock.patch.object(run_pod, "make_job", return_value=({"recipe": {}}, types.SimpleNamespace())),
+                mock.patch.object(run_pod, "build_train_env", return_value={}),
+                mock.patch("sn120_v2.gpu.trainer.LoraTrainer._check", side_effect=lambda rep, _r: rep),
+                mock.patch("tsarena.pod.train_schedule.seat_compute_size", return_value={"flops": 1e9, "weighted_tokens": 100.0}),
+            ):
+                doc = asyncio.run(run_pod.run_train_many(a))
+
+            self.assertEqual(in_flight["max"], 2)
+            self.assertEqual(doc["workers_per_gpu"], 2)
+            self.assertEqual(doc["concurrency_telemetry"]["max_concurrent_jobs"], 2)
+            self.assertEqual(doc["concurrency_telemetry"]["max_concurrent_per_gpu"]["0"], 2)
+            self.assertEqual(len(doc["seats"]), 4)
+            self.assertTrue(all(f and float(f) <= 0.46 for f in seen_fracs))
+
+
 if __name__ == "__main__":
     unittest.main()
