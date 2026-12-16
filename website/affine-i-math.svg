@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 642 225" fill="none" font-family="monospace" font-size="13" aria-labelledby="title"><title id="title">Mean math score by round through round 295</title>
+<path stroke="#ddd" d="M43 190.0H627"/><text x="35" y="194.0" text-anchor="end" fill="#666">40%</text>
+<path stroke="#ddd" d="M43 153.0H627"/><text x="35" y="157.0" text-anchor="end" fill="#666">50%</text>
+<path stroke="#ddd" d="M43 116.0H627"/><text x="35" y="120.0" text-anchor="end" fill="#666">60%</text>
+<path stroke="#ddd" d="M43 79.0H627"/><text x="35" y="83.0" text-anchor="end" fill="#666">70%</text>
+<path stroke="#ddd" d="M43 42.0H627"/><text x="35" y="46.0" text-anchor="end" fill="#666">80%</text>
+<text x="43.00" y="213" text-anchor="middle" fill="#666">0</text>
+<text x="141.98" y="213" text-anchor="middle" fill="#666">50</text>
+<text x="240.97" y="213" text-anchor="middle" fill="#666">100</text>
+<text x="339.95" y="213" text-anchor="middle" fill="#666">150</text>
+<text x="438.93" y="213" text-anchor="middle" fill="#666">200</text>
+<text x="537.92" y="213" text-anchor="middle" fill="#666">250</text>
+<text x="627.00" y="213" text-anchor="middle" fill="#666">295</text>
+<polyline points="43.00,159.98 52.90,162.89 62.80,78.19 157.82,55.19 240.97,48.22 306.29,52.94 308.27,50.38 310.25,59.79 316.19,53.35 318.17,54.44 322.13,53.29 324.11,50.51 328.07,57.80 330.05,56.44 334.01,59.04 337.97,57.71 341.93,62.48 343.91,61.88 345.89,59.89 355.79,61.20 359.75,63.65 375.58,60.15 381.52,57.01 383.50,61.27 385.48,58.06 389.44,52.73 419.14,49.54 421.12,55.51 423.09,49.86 432.99,43.91 456.75,43.12 494.36,48.44 512.18,49.31 555.73,42.60 591.37,44.15 599.28,41.41 611.16,42.97 615.12,43.13" stroke="#434343" stroke-width="1.6"/>
+<polyline points="615.12,43.13 619.08,42.08 623.04,40.61 627.00,40.38" stroke="#999" stroke-width="1.5" stroke-dasharray="2 2"/>
+<circle cx="43.00" cy="159.98" r="2.6" fill="#3e3e3e"><title>Round 0 · 48.11%</title></circle>
+<circle cx="52.90" cy="162.89" r="2.6" fill="#3e3e3e"><title>Round 5 · 47.33%</title></circle>
+<circle cx="62.80" cy="78.19" r="2.6" fill="#3e3e3e"><title>Round 10 · 70.22%</title></circle>
+<circle cx="157.82" cy="55.19" r="2.6" fill="#3e3e3e"><title>Round 58 · 76.44%</title></circle>
+<circle cx="240.97" cy="48.22" r="2.6" fill="#3e3e3e"><title>Round 100 · 78.32%</title></circle>
+<circle cx="306.29" cy="52.94" r="2.6" fill="#3e3e3e"><title>Round 133 · 77.04%</title></circle>
+<circle cx="308.27" cy="50.38" r="2.6" fill="#3e3e3e"><title>Round 134 · 77.73%</title></circle>
+<circle cx="310.25" cy="59.79" r="2.6" fill="#3e3e3e"><title>Round 135 · 75.19%</title></circle>
+<circle cx="316.19" cy="53.35" r="2.6" fill="#3e3e3e"><title>Round 138 · 76.93%</title></circle>
+<circle cx="318.17" cy="54.44" r="2.6" fill="#3e3e3e"><title>Round 139 · 76.64%</title></circle>
+<circle cx="322.13" cy="53.29" r="2.6" fill="#3e3e3e"><title>Round 141 · 76.95%</title></circle>
+<circle cx="324.11" cy="50.51" r="2.6" fill="#3e3e3e"><title>Round 142 · 77.70%</title></circle>
+<circle cx="328.07" cy="57.80" r="2.6" fill="#3e3e3e"><title>Round 144 · 75.73%</title></circle>
+<circle cx="330.05" cy="56.44" r="2.6" fill="#3e3e3e"><title>Round 145 · 76.10%</title></circle>
+<circle cx="334.01" cy="59.04" r="2.6" fill="#3e3e3e"><title>Round 147 · 75.39%</title></circle>
+<circle cx="337.97" cy="57.71" r="2.6" fill="#3e3e3e"><title>Round 149 · 75.75%</title></circle>
+<circle cx="341.93" cy="62.48" r="2.6" fill="#3e3e3e"><title>Round 151 · 74.47%</title></circle>
+<circle cx="343.91" cy="61.88" r="2.6" fill="#3e3e3e"><title>Round 152 · 74.63%</title></circle>
+<circle cx="345.89" cy="59.89" r="2.6" fill="#3e3e3e"><title>Round 153 · 75.16%</title></circle>
+<circle cx="355.79" cy="61.20" r="2.6" fill="#3e3e3e"><title>Round 158 · 74.81%</title></circle>
+<circle cx="359.75" cy="63.65" r="2.6" fill="#3e3e3e"><title>Round 160 · 74.15%</title></circle>
+<circle cx="375.58" cy="60.15" r="2.6" fill="#3e3e3e"><title>Round 168 · 75.09%</title></circle>
+<circle cx="381.52" cy="57.01" r="2.6" fill="#3e3e3e"><title>Round 171 · 75.94%</title></circle>
+<circle cx="383.50" cy="61.27" r="2.6" fill="#3e3e3e"><title>Round 172 · 74.79%</title></circle>
+<circle cx="385.48" cy="58.06" r="2.6" fill="#3e3e3e"><title>Round 173 · 75.66%</title></circle>
+<circle cx="389.44" cy="52.73" r="2.6" fill="#3e3e3e"><title>Round 175 · 77.10%</title></circle>
+<circle cx="419.14" cy="49.54" r="2.6" fill="#3e3e3e"><title>Round 190 · 77.96%</title></circle>
+<circle cx="421.12" cy="55.51" r="2.6" fill="#3e3e3e"><title>Round 191 · 76.35%</title></circle>
+<circle cx="423.09" cy="49.86" r="2.6" fill="#3e3e3e"><title>Round 192 · 77.88%</title></circle>
+<circle cx="432.99" cy="43.91" r="2.6" fill="#3e3e3e"><title>Round 197 · 79.48%</title></circle>
+<circle cx="456.75" cy="43.12" r="2.6" fill="#3e3e3e"><title>Round 209 · 79.70%</title></circle>
+<circle cx="494.36" cy="48.44" r="2.6" fill="#3e3e3e"><title>Round 228 · 78.26%</title></circle>
+<circle cx="512.18" cy="49.31" r="2.6" fill="#3e3e3e"><title>Round 237 · 78.03%</title></circle>
+<circle cx="555.73" cy="42.60" r="2.6" fill="#3e3e3e"><title>Round 259 · 79.84%</title></circle>
+<circle cx="591.37" cy="44.15" r="2.6" fill="#3e3e3e"><title>Round 277 · 79.42%</title></circle>
+<circle cx="599.28" cy="41.41" r="2.6" fill="#3e3e3e"><title>Round 281 · 80.16%</title></circle>
+<circle cx="611.16" cy="42.97" r="2.6" fill="#3e3e3e"><title>Round 287 · 79.74%</title></circle>
+<circle cx="615.12" cy="43.13" r="4.8" fill="#126849"><title>Round 289 · 79.69%</title></circle>
+<circle cx="619.08" cy="42.08" r="2.6" fill="#999"><title>Round 291 · 79.98%</title></circle>
+<circle cx="623.04" cy="40.61" r="2.6" fill="#999"><title>Round 293 · 80.38%</title></circle>
+<circle cx="627.00" cy="40.38" r="2.6" fill="#999"><title>Round 295 · 80.44%</title></circle>
+<path d="M615.12 48.13v50h-13" stroke="#126849"/><text x="593" y="101" text-anchor="end" fill="#126849" font-size="15">Release · 79.69%</text>
+</svg>

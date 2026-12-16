@@ -1,0 +1,82 @@
+.paper{--green:#126849;--caption:#626262;--space:88px}
+.paper .label{color:var(--caption)}
+.paper main{width:min(100%,1120px);padding:clamp(40px,7vw,90px) var(--gutter) 0;display:grid;grid-template-columns:216px minmax(0,728px);column-gap:clamp(40px,8vw,112px);row-gap:32px;align-items:start}
+.paper aside{position:sticky;top:96px;font-size:14px}
+.paper .back{color:var(--green)}
+.paper aside ol{padding:0;list-style:none;counter-reset:chapter;margin:32px 0}
+.paper aside li{counter-increment:chapter;border-top:1px solid var(--line)}
+.paper aside li a{display:block;padding:9px 0}
+.paper aside li a:before{content:counter(chapter,decimal-leading-zero);display:inline-block;width:32px;color:var(--caption);font:var(--mono)}
+.paper aside a:not(.btn):hover,.paper aside a[aria-current]{color:var(--green);text-decoration:underline;text-underline-offset:4px}
+.manuscript{min-width:0;font-size:17px;line-height:1.57;letter-spacing:-.18px}
+.manuscript section{padding:0}
+.manuscript section+section{border-top:1px solid var(--line);margin-top:68px;padding-top:28px}
+.manuscript h1{margin:24px 0 44px;max-width:none;font-size:clamp(52px,6vw,76px);line-height:1.04;letter-spacing:-.055em;white-space:normal}
+.manuscript h1 span{display:block;font-size:.57em;line-height:1.12;letter-spacing:-.04em;color:var(--caption);margin-top:10px;text-wrap:balance}
+.manuscript h2{font-size:clamp(30px,3.6vw,42px);line-height:1.1;letter-spacing:-.045em;text-wrap:balance;margin:0 0 20px}
+.manuscript h3,.manuscript #abstract h2{font-size:24px;letter-spacing:-.7px;line-height:1.2;margin:32px 0 12px}
+.manuscript p,.manuscript ul{margin:14px 0 0;text-wrap:pretty}
+.manuscript a{color:var(--ink);text-decoration:underline;text-decoration-color:#aaa;text-underline-offset:3px;overflow-wrap:anywhere}
+.manuscript a:hover{text-decoration-color:var(--ink)}
+.manuscript .note,.manuscript figcaption{color:var(--caption);font-size:14px;line-height:1.5;letter-spacing:0}
+.manuscript i{font:italic 1em Georgia,serif;text-transform:none;color:inherit}
+.manuscript code{font:var(--mono)}
+.manuscript .equation{font:400 23px/1.45 Georgia,serif;margin:24px 0;text-align:center;padding:18px 4px;background:var(--wash)}
+.manuscript figure{margin:28px 0}
+.manuscript figure img{width:100%;height:auto;display:block;margin-bottom:10px}
+.manuscript table{width:100%;border-collapse:collapse;margin:26px 0 14px;font:400 15px/1.4 var(--type);font-variant-numeric:tabular-nums;text-align:right}
+.manuscript caption{font:var(--mono);color:var(--caption);text-transform:uppercase;letter-spacing:0;text-align:left;margin-bottom:10px}
+.manuscript th,.manuscript td{border-bottom:1px solid var(--line);padding:11px 5px;font-weight:400}
+.manuscript tbody th,.manuscript thead th:first-child{text-align:left;padding-left:0}
+.manuscript thead{color:var(--caption);font-size:14px}
+.manuscript table small{color:var(--caption);font-size:.86em;white-space:nowrap}
+.manuscript .math-results tr:last-child,.manuscript .math-results td:last-child,.manuscript .code-results td:last-child,.manuscript #abstract td:nth-child(3){color:var(--green);font-weight:500}
+.manuscript .rules{text-align:left}
+.manuscript .rules tbody th{width:19%}
+.manuscript .rules td{width:40%}
+.manuscript ul{padding-left:20px}
+.manuscript li+li{margin-top:10px}
+@media screen and (max-width:940px){
+ .paper main{display:block;max-width:764px}
+ .paper aside{position:static;display:flex;justify-content:space-between;align-items:center;margin-bottom:44px}
+ .paper aside ol{display:none}
+}
+@media screen and (max-width:670px){
+ .paper main{padding-top:16px}
+ .manuscript{font-size:16px;line-height:1.54}
+ .manuscript h1{margin:16px 0 32px}
+ .manuscript h1 span{font-size:27px}
+ .manuscript .label{font-size:11px}
+ .manuscript table{font-size:clamp(12px,3.4vw,14px);letter-spacing:-.15px}
+ .manuscript td,.manuscript th{padding:10px 3px;overflow-wrap:anywhere}
+ .manuscript thead{font-size:inherit}
+ .manuscript table small{display:block}
+ .manuscript .equation{font-size:19px}
+ .manuscript section+section{margin-top:48px}
+}
+@page{
+ size:A4;margin:19mm 19mm 20mm;
+ @top-left{content:"AFFINE   /   TECHNICAL REPORT";font:9px monospace;color:#666}
+ @top-right{content:"16 DEC 2026";font:9px monospace;color:#666}
+ @bottom-left{content:"affine.io/paper.html";font:9px monospace;color:#666}
+ @bottom-right{content:counter(page) "   /   " counter(pages);font:9px monospace;color:#666}
+}
+@media print{
+ .paper{background:#fff;print-color-adjust:exact;-webkit-print-color-adjust:exact}
+ .paper header,.paper .skip-main,.paper aside,.paper footer,.paper dialog,.paper .label{display:none}
+ .paper main{display:block;padding:0;width:100%}
+ .manuscript{font-size:14.5px;line-height:1.46;letter-spacing:0}
+ .manuscript section+section{margin:0;padding:0;border:0;break-before:page}
+ .manuscript h1{font-size:64px;margin:8px 0 32px}
+ .manuscript h1 span{font-size:35px}
+ .manuscript h2{font-size:32px;margin-bottom:18px}
+ .manuscript h3,.manuscript #abstract h2{font-size:20px;margin:21px 0 8px}
+ .manuscript p,.manuscript ul{margin-top:10px}
+ .manuscript .note,.manuscript figcaption{font-size:12px}
+ .manuscript table{font-size:13px;margin:18px 0 10px}
+ .manuscript thead{font-size:12px}
+ .manuscript th,.manuscript td{padding:7px 5px}
+ .manuscript figure{margin:14px 0}
+ .manuscript figure img{width:95%;margin-inline:auto}
+ .manuscript a{color:#126849;text-decoration:none}
+}

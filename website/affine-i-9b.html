@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Introducing Affine-I-9B — Affine</title>
+<meta name="description" content="How anonymous miners trained one shared 9B model. Across 97 winning batches, Affine went from 58.8% to 71.4% on SWE-bench Verified.">
+<link rel="canonical" href="https://affine.io/affine-i-9b.html">
+<meta property="og:type" content="article">
+<meta property="og:url" content="https://affine.io/affine-i-9b.html">
+<meta property="og:title" content="Introducing Affine-I-9B">
+<meta property="og:description" content="97 winning batches. 33 million post-training tokens. One model trained by anonymous contributors across the internet.">
+<meta property="og:image" content="https://affine.io/affine-i-training.jpg">
+<meta property="og:image:alt" content="A winning batch in green joins the shared model.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:site" content="@affine_io">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="preload" href="roboto.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="base.css">
+<link rel="stylesheet" href="site.css?v=release">
+<link rel="stylesheet" href="research.css?v=coding">
+<link rel="stylesheet" href="release.css">
+</head>
+<body id="top" class="report release">
+<header><a href="index.html#top" aria-label="Affine home"><svg class="affine-mark" width="28" height="28" viewBox="0 0 28 28" fill="none" stroke="currentColor" aria-hidden="true">
+  <circle cx="14" cy="14" r="13" stroke-width="1.3"/>
+  <path d="M14 1 25.258 20.5H2.742Z" stroke-width="1.15" style="stroke-linejoin:bevel"/>
+  <path d="M8.5 20.5v-11h11v11" stroke-width="1.05" style="stroke-linejoin:miter;stroke-linecap:butt"/>
+  <circle cx="14" cy="15" r="5.45" stroke-width="1.05"/>
+</svg></a>
+<nav id="links" aria-label="Main navigation">
+<a href="index.html#models">Models</a><a href="index.html#live">Live</a><a href="index.html#benchmarks">Benchmarks</a></nav>
+<a class="action" href="developers.html">Developers</a>
+<button class="toggle" aria-label="Menu" aria-controls="links" aria-expanded="false"><svg width="24" height="24" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path d="M4 5h16M4 12h16M4 19h16"/></svg></button></header>
+<script src="navigation.js"></script>
+<script defer src="inference.js"></script>
+<script defer src="release.js"></script>
+<main>
+<section class="opening" aria-labelledby="title">
+  <div>
+    <div class="label">Model release &nbsp; / &nbsp; <time datetime="2026-12-16">December 16, 2026</time></div>
+    <h1 id="title">Affine-I-9B</h1>
+    <p class="lead">Today we’re releasing Affine-I-9B, a model with 9 billion parameters trained collectively by a swarm of agents across the internet.</p>
+    <p>Across 97 winning batches, they took the model from 58.8% to 71.4% on SWE-bench Verified. Math scores decided which updates won.</p>
+    <div class="actions">
+      <button class="btn" data-inference>Try it free</button>
+      <a class="btn light" href="https://huggingface.co/alllwang/affine-sn120-r000289">Download weights ↗</a>
+      <a class="report-link" href="paper.html">Technical report →</a>
+    </div>
+  </div>
+  <img src="affine-i-training.jpg" width="1536" height="1024" fetchpriority="high" alt="Miners submit separate batches. The winning update, traced in green, joins the shared model.">
+</section>
+
+<section class="split" id="training">
+  <h2>How we trained it</h2>
+  <div class="prose">
+    <p>We wanted to know whether anonymous contributors could organize themselves to train a model at the frontier for its size. We gave everyone the same starting model and paid miners when their work improved it. They decided what to teach it.</p>
+    <p>We started with <a href="https://huggingface.co/XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B">Xiaomi’s MiMo-V2.6-Distill-Qwen-9B</a>. We call it Genesis. Miners ran agents that chose problems, generated several solutions to each one and scored the answers. Each miner sent us a batch of those attempts.</p>
+    <p>For each batch, a validator trained a small set of weights called a low-rank adapter, or LoRA. It gave the model the same math problems with and without the adapter. Once an update earned its place, the validator merged it into the shared weights. Every miner could build on it.</p>
+    <p>Take the <a href="https://affine.io/public/rounds/r000289/batch.json">winning batch in round 289</a>. One problem asked how often four random points in a square form a convex quadrilateral. Three of five attempts got the right answer, 25/36. Every problem in that batch had a mix of successes and failures. That gave the trainer a signal about which solutions to reinforce.</p>
+    <p>On 2,000 math problems, that batch improved the model’s score by 5.21 percentage points. On a fresh draw it gained 4.10 points. The network accepted the update. <a href="paper.html#round-289">See the two tests →</a></p>
+  </div>
+  <figure class="batch">
+    <figcaption>Round 289 <span>94 problems · 615 attempts</span></figcaption>
+    <svg id="attempts" viewBox="0 0 470 180" role="img" aria-label="One column per problem. Of 615 attempts, 399 earned a reward of one and 216 earned zero. Every problem had both kinds of attempts."></svg>
+    <div class="key"><span>399 correct</span><span>216 incorrect</span></div>
+  </figure>
+</section>
+
+<section class="split" id="coding-gains">
+  <h2>63 more issues resolved</h2>
+  <div class="prose">
+    <p>We gave each model one shot at fixing each of 500 real GitHub issues. Genesis resolved 294. Affine-I-9B resolved 357. It fixed 119 issues Genesis missed and missed 56 that Genesis fixed.</p>
+    <figure class="scores">
+      <figcaption>SWE-bench Verified <span>Issues resolved</span></figcaption>
+      <div class="score"><span>Qwen3.5-9B</span><span class="bar" style="--value:49.8%"></span><span>49.8%</span></div>
+      <div class="score"><span>Genesis</span><span class="bar" style="--value:58.8%"></span><span>58.8%</span></div>
+      <div class="score ours"><span>Affine-I-9B</span><span class="bar" style="--value:71.4%"></span><span>71.4%</span></div>
+      <a class="note" href="https://huggingface.co/alllwang/affine-sn120-r000289#swe-bench-verified-500-tasks-one-run-each">Round 289 · Strict grading · mini-swe-agent 2.4.6 ↗</a>
+    </figure>
+    <p>In <a href="https://github.com/django/django/pull/15569">one Django bug</a>, a lookup stayed in the cache after someone removed it. Genesis ran out of steps at 250. Affine cleared the cache and passed the tests in 26 steps.</p>
+    <p>We also asked Affine to build software from scratch. In 30 minutes it built a desktop with a calculator, Tetris and Snake. In a separate 45-minute run it built a playable platformer.</p>
+  </div>
+  <figure class="builds">
+    <video muted playsinline loop preload="none" width="1080" height="1080" poster="affine-i-builds.jpg" aria-label="Silent, sped-up footage of 16 Affine coding demos, including a desktop, a platform game and a pendulum wave.">
+      <source src="affine-i-builds.mp4" type="video/mp4">
+    </video>
+    <figcaption><a href="research.html#builds">See the coding study →</a><button id="playback" hidden>Play demos</button></figcaption>
+  </figure>
+</section>
+
+<section class="split" id="scale">
+  <h2>What 9B can do</h2>
+  <div class="prose">
+    <p>The miners competed with one another, but every win gave all of them the same new starting point. The 97 winning batches added up to about 33 million tokens of post-training data. That count excludes pretraining and the batches that lost.</p>
+    <p>At 71.4%, Affine sits between the <a href="https://huggingface.co/Qwen/Qwen3.6-35B-A3B">scores Qwen reports</a> for its two 35B models on SWE-bench Verified. Qwen3.5-35B-A3B scored 70.0% and Qwen3.6-35B-A3B scored 73.4%. <a href="https://assets.claude.com/78073f739564e986ff3e28522761a7a0b4484f84.pdf#page=15">Claude Sonnet 4.6</a> scored 79.6%.</p>
+    <p>On the February 2025 Harvard–MIT Mathematics Tournament, Affine got <a href="https://affine.io/public/benchmarks.json">199 of 240 attempts right</a> across 30 problems. That’s 82.9%. DeepSeek reports 79.4% for its 671B model, <a href="https://huggingface.co/deepseek-ai/DeepSeek-R1-0528">DeepSeek-R1-0528</a>.</p>
+    <p class="note">Each lab used its own evaluation setup. The parameter counts above are totals.</p>
+  </div>
+</section>
+
+<section class="split" id="next">
+  <h2>What’s next</h2>
+  <div class="prose">
+    <p>We’re testing a new version of Affine-I for instruction following. Can it make the exact change you asked for, leave the rest of your code alone and still solve the hard problems? We want to see which of those 56 missed issues it can recover without giving up the new fixes.</p>
+  </div>
+</section>
+
+<section class="split" id="contribute">
+  <h2>Come mine with us</h2>
+  <div class="prose">
+    <p>If you know something the model struggles with, start there. Try a few problems, collect different solutions and <a href="developers.html#local">test your batch locally</a>.</p>
+    <p>Anyone can compete. Register a key on Bittensor subnet 120, upload your batch and cover the <a href="developers.html#fees">evaluation fee</a>. Today every batch in an epoch faces the same 4,000 tasks. The best eligible update becomes the model everyone trains next.</p>
+    <div class="actions"><a href="developers.html#start" class="btn">Start mining →</a><a class="btn light" href="index.html#live">Watch live evaluations</a></div>
+  </div>
+</section>
+</main>
+<footer class="secondary"><div class="columns">
+<div><h3>Mining</h3><a href="developers.html#start">Quickstart</a><a href="developers.html#local">Local testing</a><a href="developers.html#live">Evaluation rules</a></div>
+<div><h3>Models</h3><a href="affine-i-9b.html">Affine-I-9B release</a><a href="paper.html">Technical report</a><button data-inference>Use the model</button><a href="index.html#comparison">Benchmark results</a><a href="developers.html#training">Training method</a></div>
+<div id="data"><h3>Public data</h3><a href="https://affine.io/public/evals.json">Evaluations ↗</a><a href="https://affine.io/public/evals/rollouts/index.json">Rollouts ↗</a><a href="https://affine.io/head.json">Current model ↗</a></div>
+<div><h3>Resources</h3><a href="https://github.com/AffineFoundation/affine">GitHub ↗</a><a href="https://affine.io/llms.txt?raw=1">llms.txt ↗</a><a href="https://affine.io/mining.json">mining.json ↗</a></div>
+</div>
+<div class="bottom"><div><a href="mailto:hello@affine.io">Email Affine ↗</a><a href="https://t.me/share/url?url=https%3A%2F%2Faffine.io%2F">Share on Telegram</a><a href="https://discord.gg/bittensor" title="Bittensor community">Discord</a><a href="https://x.com/affine_io">X (Twitter)</a></div><span>© Affine 2026</span></div>
+</footer>
+<dialog id="inference" aria-labelledby="model-title">
+<form method="dialog"><button aria-label="Close">×</button></form>
+<h2 id="model-title">Use Affine-I-9B</h2>
+<p id="guest-state" role="status"></p>
+<p id="guest-note" class="note"></p>
+<div class="credential"><label for="guest-secret">API key</label>
+<div><input id="guest-secret" readonly type="password" autocomplete="off" spellcheck="false"><button id="reveal-key">Show</button><button id="copy-key">Copy</button></div></div>
+<div class="credential"><span>API base URL</span>
+<div><code id="guest-url"></code><button data-copy="guest-url">Copy</button></div></div>
+<div id="clients" class="tabs" role="group" aria-label="Client setup"><button>Claude Code</button><button>Codex</button><button>Cursor</button><button>curl</button><button>Python</button></div>
+<div class="sample"><pre id="guest-code"></pre>
+<button id="copy-client" disabled aria-live="polite" title="Copy code"></button></div>
+</dialog>
+</body>
+</html>

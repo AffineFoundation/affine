@@ -1,0 +1,31 @@
+{
+  "source": "https://affine.io/public/evals.json",
+  "generated_at": "2026-12-16T18:44:45Z",
+  "epoch_id": 3,
+  "status": "closed",
+  "opened_at": "2026-12-15T14:37:43Z",
+  "closed_at": "2026-12-15T20:43:36Z",
+  "rules": {
+    "crown_bar": "none",
+    "fwer": null,
+    "z_needed": null,
+    "n_tasks": 4000,
+    "participant_cap": null,
+    "tie_break": "earliest_queue_pos",
+    "seed_commit": "4232acbf846bc7436b9e658113725aca21b74a9ae02d28f85ef36e6974a91b4d",
+    "seed_policy": "revealed at close",
+    "seed": "6ecbcdc2354a5bd02661fcd4e876a3e545838abd19676a8bba30027b1c63f6ef"
+  },
+  "cohort_size": 90,
+  "counts": {
+    "timed_out": 55,
+    "done": 35
+  },
+  "result": {
+    "winner_uid": 134,
+    "score": 0.6941964499157114,
+    "king_score": 0.6880234194804594,
+    "delta": 0.006173030435251976,
+    "crown": true
+  }
+}

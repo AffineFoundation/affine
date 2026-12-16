@@ -12,7 +12,7 @@ A deploy is refused (the live site stays unchanged) if `index.html`, `dashboard.
 ## Conventions
 
 - Plain static files, no build step on deploy. Run any generators (`sync_header.py`, `build-guide.py`, `refresh.py`) locally and commit their output.
-- Entry pages: `index.html`, `dashboard.html`, `developers.html`, `research.html`. Do not add files that shadow validator routes (`/public/*`, `/ff/*`, `/llms.txt`, `/mining.json`, `/site-data.json`, `/head.json`, `/api/*`, `/v1/*`): a file here wins over the validator route of the same path. `llms.txt` and `robots.txt` are always served by the validator, never from this directory.
+- Entry pages: `index.html`, `dashboard.html`, `developers.html`, `research.html`, `affine-i-9b.html`, `paper.html`. Do not add files that shadow validator routes (`/public/*`, `/ff/*`, `/llms.txt`, `/mining.json`, `/site-data.json`, `/head.json`, `/api/*`, `/v1/*`): a file here wins over the validator route of the same path. `llms.txt` and `robots.txt` are always served by the validator, never from this directory.
 - Live data is read from the public JSON feeds on https://affine.io. The local-only endpoints used by `serve_dashboard.py` (`/training`, `/activity`, `/data`, `/trace`, `/guest-key`) do not exist in production; the pages fall back to the committed snapshots (`network.js`, `activity-snapshot.js`, `terminal-data.js`).
 - Never commit secrets, tokens, keys or `.env` files.
 - Rollback: revert the commit on `main`; the host redeploys the previous tree.

@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Can training on math improve code? — Affine Research</title>
-<meta name="description" content="How we post-trained Affine-9B on math and tested its coding skills with two timed builds and 792 generated web pages.">
+<meta name="description" content="How we selected Affine-9B updates on math and tested its coding skills with two timed builds and 792 generated web pages.">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="preload" href="roboto.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="base.css"><link rel="stylesheet" href="site.css?v=performance"><link rel="stylesheet" href="research.css?v=coding">
@@ -22,16 +22,16 @@
 <section>
 <div class="page-meta"><span>Affine / Research</span><span>Model study · Affine-I-9B</span></div>
 <h1>Can training on math improve code?</h1>
-<p class="lead">After math-only post-training, Affine-9B scored 8.5 percentage points higher on SWE-bench Verified than its starting model. To see what that meant in practice, we asked three 9B models to build a desktop, a platform game and a series of web pages.</p>
+<p class="lead">In our <a class="report-link" href="paper.html#coding">release evaluation</a>, Affine-I-9B resolved 63 more SWE-bench Verified issues than its starting model. To see what it could build from scratch, we asked three 9B models to build a desktop, a platform game and a series of web pages.</p>
 <div class="actions"><a class="btn light" href="#training">Training</a><a class="btn light" href="#builds">Timed builds</a><a class="btn light" href="#pages">Web study</a><a class="btn light" href="#examples">Examples ↓</a></div>
 </section>
 <section class="split" id="training">
 <div><div class="label">01 / Training</div><h2>How we trained Affine-9B</h2></div>
 <div>
-<p>We started with MiMo-V2.6-Distill-Qwen-9B, a pretrained model that could already write code. We call this starting point Genesis. For Affine’s post-training run, we used only math problems.</p>
+<p>We started with MiMo-V2.6-Distill-Qwen-9B, a pretrained model that could already write code. We call this starting point Genesis. Miners chose their training examples. The validator used math problems to select the winning updates.</p>
 <p>Miners on Bittensor subnet 120 asked the shared model to solve each problem several times. A grader gave each correct answer a reward of 1 and each incorrect answer a 0. When a batch contained both correct and incorrect attempts at the same problem, reinforcement learning made the successful responses more likely.</p>
 <p>Each miner submitted a batch of attempts. A validator used the batch to train a small set of weights called a low-rank adapter, or LoRA. It then tested the updated model on math. A winning update became part of the shared model, called the king, which miners used for the next round.</p>
-<p>The coding tests came afterward. <a class="report-link" href="index.html#starting-model">SWE-bench Verified</a> asks a model to fix issues in existing software. Building an application from scratch posed a different question. Could the model make all the pieces work together?</p>
+<p>The coding tests came afterward. <a class="report-link" href="paper.html#coding">SWE-bench Verified</a> asks a model to fix issues in existing software. Building an application from scratch posed a different question. Could the model make all the pieces work together?</p>
 <p><a class="report-link" href="developers.html#training">Read the training method →</a></p>
 </div>
 </section>
@@ -334,7 +334,7 @@
 </main>
 <footer class="secondary"><div class="columns">
 <div><h3>Mining</h3><a href="developers.html#start">Quickstart</a><a href="developers.html#local">Local testing</a><a href="developers.html#live">Evaluation rules</a></div>
-<div><h3>Models</h3><button data-inference>Use the model</button><a href="index.html#comparison">Benchmark results</a><a href="developers.html#training">Training method</a></div>
+<div><h3>Models</h3><a href="affine-i-9b.html">Affine-I-9B release</a><a href="paper.html">Technical report</a><button data-inference>Use the model</button><a href="index.html#comparison">Benchmark results</a><a href="developers.html#training">Training method</a></div>
 <div id="data"><h3>Public data</h3><a href="https://affine.io/public/evals.json">Evaluations ↗</a><a href="https://affine.io/public/evals/rollouts/index.json">Rollouts ↗</a><a href="https://affine.io/head.json">Current model ↗</a></div>
 <div><h3>Resources</h3><a href="https://github.com/AffineFoundation/affine">GitHub ↗</a><a href="https://affine.io/llms.txt?raw=1">llms.txt ↗</a><a href="https://affine.io/mining.json">mining.json ↗</a></div>
 </div>

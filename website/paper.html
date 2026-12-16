@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Affine-I-9B technical report — A competition over training data</title>
+<meta name="description" content="How 97 winning batches shaped Affine-I-9B. Training and selection on Bittensor subnet 120, a worked example, benchmark results and supporting data.">
+<link rel="canonical" href="https://affine.io/paper.html">
+<meta property="og:type" content="article">
+<meta property="og:url" content="https://affine.io/paper.html">
+<meta property="og:title" content="Affine-I-9B technical report">
+<meta property="og:description" content="A competition over training data for an open reasoning model. Methods, measurements and the decisions behind the released checkpoint.">
+<meta property="og:image" content="https://affine.io/affine-i-training.jpg">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="citation_title" content="Affine-I-9B: A competition over training data for an open reasoning model">
+<meta name="citation_author" content="Affine">
+<meta name="citation_publication_date" content="2026/12/16">
+<meta name="citation_pdf_url" content="https://affine.io/affine-i-9b.pdf">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="preload" href="roboto.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="base.css">
+<link rel="stylesheet" href="site.css?v=release">
+<link rel="stylesheet" href="paper.css">
+</head>
+<body class="paper" id="top">
+<header><a href="index.html#top" aria-label="Affine home"><svg class="affine-mark" width="28" height="28" viewBox="0 0 28 28" fill="none" stroke="currentColor" aria-hidden="true">
+  <circle cx="14" cy="14" r="13" stroke-width="1.3"/>
+  <path d="M14 1 25.258 20.5H2.742Z" stroke-width="1.15" style="stroke-linejoin:bevel"/>
+  <path d="M8.5 20.5v-11h11v11" stroke-width="1.05" style="stroke-linejoin:miter;stroke-linecap:butt"/>
+  <circle cx="14" cy="15" r="5.45" stroke-width="1.05"/>
+</svg></a>
+<nav id="links" aria-label="Main navigation">
+<a href="index.html#models">Models</a><a href="index.html#live">Live</a><a href="index.html#benchmarks">Benchmarks</a></nav>
+<a class="action" href="developers.html">Developers</a>
+<button class="toggle" aria-label="Menu" aria-controls="links" aria-expanded="false"><svg width="24" height="24" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path d="M4 5h16M4 12h16M4 19h16"/></svg></button></header>
+<script src="navigation.js"></script>
+<script defer src="inference.js"></script>
+<main>
+<aside aria-label="Report contents">
+  <a class="back" href="affine-i-9b.html">← Release post</a>
+  <ol>
+    <li><a href="#abstract">Overview</a></li>
+    <li><a href="#training">Training</a></li>
+    <li><a href="#selection">Selection</a></li>
+    <li><a href="#math">Math results</a></li>
+    <li><a href="#coding">Coding results</a></li>
+    <li><a href="#epochs">Current protocol</a></li>
+    <li><a href="#sources">Data and references</a></li>
+  </ol>
+  <a class="btn light" href="affine-i-9b.pdf" download>Download PDF ↓</a>
+</aside>
+<div class="manuscript">
+<section id="abstract">
+  <div class="label">Affine &nbsp; / &nbsp; Technical report &nbsp; / &nbsp; <time datetime="2026-12-16">16 Dec 2026</time></div>
+  <h1>Affine-I-9B<span>A competition over training data for an open reasoning model</span></h1>
+  <h2>Abstract</h2>
+  <p>Can independent contributors train a competitive language model without first agreeing on a dataset? On Bittensor subnet 120, miners submitted training examples and rewards. A validator trained a separate update on each batch and measured how much it changed the shared model’s performance on math problems. A successful update changed the starting point for every miner.</p>
+  <p>From November 14 through December 10, 2026, the network applied 97 updates to a pretrained 9B model. The resulting checkpoint, Affine-I-9B, resolved 357 of 500 SWE-bench Verified issues, up from 294. Coding benchmarks played no role in deciding which updates to accept.</p>
+  <table>
+    <caption>Results for the released weights</caption>
+    <thead><tr><th scope="col">Evaluation</th><th scope="col">Genesis</th><th scope="col">Affine-I-9B</th><th scope="col">Gain</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">Six math tests, mean</th><td>48.11%</td><td>79.69%</td><td>+31.58 pts</td></tr>
+      <tr><th scope="row">SWE-bench Verified</th><td>58.8%</td><td>71.4%</td><td>+12.6 pts</td></tr>
+      <tr><th scope="row">Terminal-Bench 2.1</th><td>21.7%</td><td>42.3%</td><td>+20.6 pts</td></tr>
+    </tbody>
+  </table>
+  <p class="note">Gains are percentage points. The math tests used different sampling profiles for the two models. Each coding benchmark used one agent setup across all models.</p>
+  <h3>Which model does this report cover?</h3>
+  <p>Genesis is Xiaomi’s <a href="https://huggingface.co/XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B">MiMo-V2.6-Distill-Qwen-9B</a>. The <a href="https://huggingface.co/alllwang/affine-sn120-r000289">released weights</a> are the full model after round 289. We distinguish that fixed checkpoint from subsequent updates to the live model. The competition also changed after the release checkpoint, moving to <a href="#epochs">4,000-task epochs</a> on December 14.</p>
+</section>
+
+<section id="training">
+  <h2>How miners trained one model</h2>
+  <p>A miner’s entry was a file of examples. For each prompt the file grouped several attempted solutions, called rollouts, with a reward for each one. Miners could select problems from a public pool or supply their own. They could use different models to generate solutions. For pool problems, the validator checked the submitted rewards against the official grader.</p>
+  <h3>What the validator held fixed</h3>
+  <p>Every candidate in a comparison started from the same shared weights, called the head or king. The validator trained a <a href="https://arxiv.org/abs/2106.09685">low-rank adapter</a> (LoRA) while keeping the base weights frozen. Miners could vary settings within published bounds, including adapter rank, target layers, learning rate and the number of passes through a batch.</p>
+  <p>For a reinforcement learning batch, the trainer used <a href="https://arxiv.org/abs/2402.03300">group relative policy optimization</a> (GRPO). It subtracted the group’s mean reward from each rollout’s reward. For prompt <i>q</i> with <i>n</i> attempts, the advantage for attempt <i>i</i> was</p>
+  <div class="equation" role="math" aria-label="Advantage of attempt i equals reward i minus the mean reward over attempts for that prompt">Aᵢ = rᵢ − (r₁ + … + rₙ) / n</div>
+  <p>A group of identical rewards contributed no relative signal. The trainer masked tokens outside the head’s sampling support, calculated the clipped policy loss over the remaining tokens and averaged first within rollouts, then across contributing rollouts. The default ratio clip was 0.2. The file format also allowed supervised training on verified solutions.</p>
+  <h3>Which tokens counted?</h3>
+  <p>The trainer took the 20 most likely tokens, then applied a top-p cutoff of 0.95. It recorded log probabilities under the head before updating the adapter. For an output token, the policy ratio was its probability under the adapter divided by its probability under the head. Clipping limited the incentive to move that ratio too far in one step.</p>
+  <h3>What carried forward</h3>
+  <p>The validator added the adapter update to a full-precision copy of the weights and rounded the result to bfloat16 for scoring. An accepted update entered the shared weights. The next miner could train directly on the improved model without loading a chain of earlier adapters.</p>
+  <p>The 97 winning batches contained an estimated 33 million tokens, according to the training team. This counts accepted post-training data once. It excludes pretraining, losing batches, evaluation and the work miners did to find useful examples. It does not measure total compute.</p>
+</section>
+
+<section id="selection">
+  <h2>How an update earned its place</h2>
+  <p>The selection rule evolved over the run. Early rounds could accept an update immediately. Later rounds required a second test. Rounds 263–281 used a sequential test that let candidates accumulate evidence over several draws. The release checkpoint used a first test followed by confirmation.</p>
+  <h3>Choosing problems</h3>
+  <p>The validator froze submissions before drawing tasks. For the late-round protocol, it sampled 2,000 problems from a pool of 10,000. It favored problems the head solved about half the time, where success or failure was most informative. Ten percent of the sampling mass was uniform, keeping every problem eligible. The scoring weights accounted for unequal selection probabilities.</p>
+  <p>On each first-test problem the candidate gave one answer and the head gave two. The candidate shared a seed with the head’s first attempt. The validator took the candidate’s grade minus the mean of the two head grades and computed a weighted mean across problems. Dividing that gain by its paired standard error gave the score <i>z</i>.</p>
+  <p>A high score alone was insufficient. Safeguards covered duplicate updates, answer copying and the fraction of attempts that hit the token limit. Up to 300 previously mastered problems served as regression checks. They could disqualify a candidate without increasing its score.</p>
+  <h3 id="round-289">Round 289, step by step</h3>
+  <p>The <a href="https://affine.io/public/rounds/r000289/batch.json">winning file</a> contained 94 prompts and 615 attempts. Of these, 399 scored one and 216 scored zero. One geometry problem had three successes in five attempts. Its mean reward was 0.6, giving each success an advantage of +0.4 and each failure −0.6.</p>
+  <p>The miner chose rank 16, scale parameter 32, a learning rate of 0.0001, one pass and two minibatches. The validator started from round 287. It recorded a 67.68% weighted pass rate for the head and 72.89% for the candidate.</p>
+  <table>
+    <caption>Two draws for the same batch</caption>
+    <thead><tr><th scope="col">Test</th><th scope="col">Problems</th><th scope="col">Gain</th><th scope="col">z</th><th scope="col">Required z</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">289 · First test</th><td>2,000</td><td>+5.21 pts</td><td>5.19</td><td>&gt; 1.5</td></tr>
+      <tr><th scope="row">290 · Confirmation</th><td>2,000</td><td>+4.10 pts</td><td>4.05</td><td>&gt; 0.5</td></tr>
+    </tbody>
+  </table>
+  <p>The validator trained a second adapter from the same batch and tested it on a fresh draw. It installed that second adapter. The checkpoint carries the number of the original winning round, 289. The <a href="affine-i-round-289.json">saved decision record</a> identifies the batch, both tests and the installed weights.</p>
+</section>
+
+<section id="math">
+  <h2>How math performance changed</h2>
+  <p>We tracked six benchmarks separately from the problems used to select updates. Each checkpoint produced eight answers to each of 263 problems, for 2,104 attempts. We averaged the pass rates within each benchmark and gave each benchmark equal weight in the overall mean.</p>
+  <figure>
+    <img width="642" height="225" src="affine-i-math.svg" alt="The mean rose from 48.11% at Genesis to 70.22% at round 10 and 78.32% at round 100. It then fluctuated near 80%. The released checkpoint scored 79.69%.">
+    <figcaption>Mean score by round. Dots show complete evaluations. Green marks the release. The three lighter dots show later checkpoints through round 295.</figcaption>
+  </figure>
+  <table class="math-results">
+    <caption>Pass rate by benchmark, % ± one standard error</caption>
+    <thead><tr><th scope="col">Benchmark</th><th scope="col">Genesis</th><th scope="col">Qwen3.5-9B</th><th scope="col">Affine-I-9B</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">HMMT Feb 2025</th><td>48.75 <small>± 6.35</small></td><td>78.75 <small>± 6.20</small></td><td>82.92 <small>± 5.61</small></td></tr>
+      <tr><th scope="row">HMMT Nov 2025</th><td>54.58 <small>± 7.18</small></td><td>80.42 <small>± 5.71</small></td><td>82.50 <small>± 5.92</small></td></tr>
+      <tr><th scope="row">HMMT Feb 2026</th><td>43.56 <small>± 6.75</small></td><td>66.67 <small>± 7.37</small></td><td>78.79 <small>± 5.95</small></td></tr>
+      <tr><th scope="row">BRUMO 2025</th><td>65.42 <small>± 6.33</small></td><td>88.75 <small>± 4.25</small></td><td>90.83 <small>± 3.54</small></td></tr>
+      <tr><th scope="row">CMIMC 2025</th><td>40.00 <small>± 5.72</small></td><td>72.81 <small>± 5.37</small></td><td>78.75 <small>± 5.05</small></td></tr>
+      <tr><th scope="row">BeyondAIME</th><td>36.38 <small>± 3.73</small></td><td>62.38 <small>± 4.22</small></td><td>64.38 <small>± 4.16</small></td></tr>
+      <tr><th scope="row">Mean</th><td>48.11</td><td>74.96</td><td>79.69</td></tr>
+    </tbody>
+  </table>
+  <p class="note">The archive reports standard errors by problem. The six tests contain 30, 30, 33, 30, 40 and 100 problems respectively. Genesis and Qwen used the qwen3.5-family sampling profile. The release used qwen3.5-family-pp0. This limits direct attribution of the differences to training.</p>
+  <p>Of the 97 updates through release, 37 had complete six-test scores in the archive. The highest mean before release was 80.16% at round 281. Round 289 averaged 79.69%. A later model at round 295 reached 80.44%. We report coding results only for the checkpoint we actually tested.</p>
+</section>
+
+<section id="coding">
+  <h2>Two tests of coding ability</h2>
+  <p>We ran the same three models on two benchmarks in December 2026. On SWE-bench Verified, an agent had to submit a patch that passed the repository’s tests. On Terminal-Bench 2.1, it had to complete a task in a terminal. Each row below holds the agent and scoring rule fixed.</p>
+  <table class="code-results">
+    <caption>Success rate and number of successes</caption>
+    <thead><tr><th scope="col">Test</th><th scope="col">Qwen3.5-9B</th><th scope="col">Genesis</th><th scope="col">Affine-I-9B</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">SWE-bench Verified</th><td>49.8% <small>249/500</small></td><td>58.8% <small>294/500</small></td><td>71.4% <small>357/500</small></td></tr>
+      <tr><th scope="row">Terminal-Bench 2.1</th><td>20.6% <small>55/267</small></td><td>21.7% <small>58/267</small></td><td>42.3% <small>113/267</small></td></tr>
+    </tbody>
+  </table>
+  <h3>What changed on the same 500 issues?</h3>
+  <p>Genesis and Affine both resolved 238 issues. Affine resolved another 119 that Genesis missed, while Genesis alone resolved 56. Both missed 87. The net gain was 63 issues. On the 175 disagreements, a two-sided exact McNemar test gives <i>p</i> ≈ 0.0000022. That test compares these paired outcomes. It cannot measure variation across training runs.</p>
+  <p>The mean number of steps fell from 77 to 50 per issue. Genesis reached the 250-step limit on 41 issues. Affine never reached it. We used <a href="https://github.com/SWE-agent/mini-swe-agent">mini-swe-agent 2.4.6</a> with tool calling, one run per issue and SWE-bench harness 4.1.0. The headline score requires a valid submission. Scoring the last observed diff after certain submission failures instead gives 82.2% for Affine, 66.8% for Genesis and 57.0% for Qwen.</p>
+  <h3>What changed in the terminal?</h3>
+  <p>We ran each of 89 tasks three times per model using MiMo Code CLI 0.1.18 under <a href="https://github.com/harbor-framework/harbor">Harbor 0.28.0</a>. Affine succeeded more often than Genesis on 41 tasks and less often on six. Timeouts and out-of-memory failures counted as unsuccessful trials. The three attempts per task are repeated measurements.</p>
+  <p class="note">Both suites used vLLM 0.35, a 131,072-token context, at most 32,768 tokens per turn, temperature 0.6, top-p 0.95 and top-k 20. Each model used its own chat template. Hardware differed across SWE-bench runs. We reran infrastructure failures on SWE-bench and agent installation failures on Terminal-Bench.</p>
+</section>
+
+<section id="epochs">
+  <h2>What changed after round 289</h2>
+  <p>On December 14 at 17:40 UTC the network switched to epochs. Each epoch tests all eligible paid submissions on the same draw, then picks the highest final eligible score. This section describes the rules on December 16, 2026. The <a href="https://affine.io/llms.txt">live miner contract</a> governs new submissions.</p>
+  <table class="rules">
+    <caption>Release decision and current procedure</caption>
+    <thead><tr><th scope="col">Rule</th><th scope="col">Round 289</th><th scope="col">Epochs</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">Evaluation</th><td>2,000 problems, then a fresh draw</td><td>4,000 tasks per candidate</td></tr>
+      <tr><th scope="row">Head baseline</th><td>Two samples per problem on the first draw</td><td>A bank of eight samples per task</td></tr>
+      <tr><th scope="row">Winner</th><td>Paired improvement and confirmation</td><td>Highest eligible weighted pass rate</td></tr>
+      <tr><th scope="row">Public data</th><td>Winning batch and decision record</td><td>Evaluation results and rollouts. Batch files stay private.</td></tr>
+    </tbody>
+  </table>
+  <p>The new rule can select a candidate whose score falls below the current head. Exact ties go to the earlier submission in the queue. If no eligible candidate finishes, the head stays in place. The validator ends an evaluation after 200 minutes or 30 minutes without progress.</p>
+  <h3>What contributors earn</h3>
+  <p>One evaluation costs 30 gamma under the published rules. The ten most recent distinct winning miner IDs share reward weight equally while registered with their winning keys. A repeat win moves that ID to the front of the list. It earns one place. See the <a href="https://affine.io/developers.html#payout">payout rules</a> and <a href="https://affine.io/public/evals.json">evaluation feed</a>.</p>
+  <h3>One completed epoch</h3>
+  <p>Epoch 3 closed on December 15. Of 90 entries, 35 finished and 55 timed out. The winning score was 69.42% against a head score of 68.80%. The <a href="affine-i-epoch-3.json">epoch record</a> shows the counts and the final decision. These scores refer to that epoch’s draw. The six-test math average measures something different.</p>
+</section>
+
+<section id="sources">
+  <h2>What the record supports</h2>
+  <p>The results show that a network selecting updates on math produced a model that also performed better on two coding evaluations. Miners could supply their own prompts. The records cannot establish that every training example was math, rule out overlap with public tests or isolate which batch caused a coding gain.</p>
+  <h3>Participation and incentives</h3>
+  <p>Our December 9 snapshot covers 200 rounds, 87 through 286. In that window, 813 distinct registration keys occupied 967 seats. The validator scored 847 entries, awarded 80 provisional or immediate wins and recorded 37 that qualified for payment. One participant can control several keys. These counts measure participation in a window, while the 97 applied updates cover the full lineage through round 289.</p>
+  <p>Within that window, operators used 31 parameter sets and 13 training recipes. Miners chose examples independently, but the network set the scoring rules. The run does not isolate the effects of those policy changes or show what an equally funded centralized search would have achieved.</p>
+  <h3>Reproducing the numbers</h3>
+  <p>We froze the results used here so the tables stay tied to the release as training continues. The math archive was updated December 15 at 21:05 UTC. The selection and epoch records were checked December 16. The downloadable data omit private submissions.</p>
+  <ul>
+    <li><a href="affine-i-math.csv" download>Checkpoint data, CSV</a> · Count distinct applied heads through round 289, excluding Genesis and Qwen. For each completed row divide correct answers by samples, then average the six percentages per checkpoint. Empty rows mark missing six-test results.</li>
+    <li><a href="affine-i-round-289.json" download>Round 289, JSON</a> · Includes the decision, confirmation, reward groups and file hash. Verify the <a href="https://affine.io/public/rounds/r000289/batch.json">original batch</a> against its SHA-256 digest. Group the attempts by prompt and sum the rewards.</li>
+    <li><a href="https://huggingface.co/alllwang/affine-sn120-r000289">Weights and model card</a> · The released head begins with <code>0bb1bc13a61a</code>. The card records the Genesis revision, merged weights and SWE-bench configuration.</li>
+  </ul>
+  <h3>Sources</h3>
+  <p><a href="https://affine.io/public/benchmarks.json">Benchmark archive</a> · <a href="https://affine.io/mining.json">Training records</a> · <a href="https://github.com/AffineFoundation/affine/tree/8b512a35da85163fa48c34693b2aa833adb104a2/v2/ops/epoch/sn120_epoch">Epoch implementation</a> · <a href="https://huggingface.co/Qwen/Qwen3.5-9B">Qwen3.5-9B</a> · <a href="https://openai.com/index/introducing-swe-bench-verified/">SWE-bench Verified</a> · <a href="https://www.tbench.ai/">Terminal-Bench</a></p>
+  <p class="note">Affine. <cite>Affine-I-9B. A competition over training data for an open reasoning model.</cite> Technical report, December 16, 2026. <a href="https://affine.io/paper.html">affine.io/paper.html</a></p>
+</section>
+</div>
+</main>
+<footer class="secondary"><div class="columns">
+<div><h3>Mining</h3><a href="developers.html#start">Quickstart</a><a href="developers.html#local">Local testing</a><a href="developers.html#live">Evaluation rules</a></div>
+<div><h3>Models</h3><a href="affine-i-9b.html">Affine-I-9B release</a><a href="paper.html">Technical report</a><button data-inference>Use the model</button><a href="index.html#comparison">Benchmark results</a><a href="developers.html#training">Training method</a></div>
+<div id="data"><h3>Public data</h3><a href="https://affine.io/public/evals.json">Evaluations ↗</a><a href="https://affine.io/public/evals/rollouts/index.json">Rollouts ↗</a><a href="https://affine.io/head.json">Current model ↗</a></div>
+<div><h3>Resources</h3><a href="https://github.com/AffineFoundation/affine">GitHub ↗</a><a href="https://affine.io/llms.txt?raw=1">llms.txt ↗</a><a href="https://affine.io/mining.json">mining.json ↗</a></div>
+</div>
+<div class="bottom"><div><a href="mailto:hello@affine.io">Email Affine ↗</a><a href="https://t.me/share/url?url=https%3A%2F%2Faffine.io%2F">Share on Telegram</a><a href="https://discord.gg/bittensor" title="Bittensor community">Discord</a><a href="https://x.com/affine_io">X (Twitter)</a></div><span>© Affine 2026</span></div>
+</footer>
+<dialog id="inference" aria-labelledby="model-title">
+<form method="dialog"><button aria-label="Close">×</button></form>
+<h2 id="model-title">Use Affine-I-9B</h2>
+<p id="guest-state" role="status"></p>
+<p id="guest-note" class="note"></p>
+<div class="credential"><label for="guest-secret">API key</label>
+<div><input id="guest-secret" readonly type="password" autocomplete="off" spellcheck="false"><button id="reveal-key">Show</button><button id="copy-key">Copy</button></div></div>
+<div class="credential"><span>API base URL</span>
+<div><code id="guest-url"></code><button data-copy="guest-url">Copy</button></div></div>
+<div id="clients" class="tabs" role="group" aria-label="Client setup"><button>Claude Code</button><button>Codex</button><button>Cursor</button><button>curl</button><button>Python</button></div>
+<div class="sample"><pre id="guest-code"></pre>
+<button id="copy-client" disabled aria-live="polite" title="Copy code"></button></div>
+</dialog>
+</body>
+</html>

@@ -6,6 +6,8 @@ main{height:auto;overflow:visible;padding:0;text-align:left;isolation:auto;displ
 section,footer{padding-inline:24px}
 p,h2,h3,figure{margin:0;font-weight:400;max-width:none;text-wrap:initial}
 .hero{height:calc(100svh - 64px);min-height:530px;padding-top:18svh;text-align:center}
+.release-link{display:block;width:fit-content;margin:-40px auto 16px;color:#166647;font:400 14px/24px var(--type)}
+.release-link:hover{text-decoration:underline;text-underline-offset:3px}
 .hero p{margin:12px auto 0;max-width:464px;text-wrap:balance}
 .hero h1{font-size:min(52px,calc((100vw - 44px)/12))}
 .actions{display:flex;gap:8px;margin:24px auto 0;justify-content:center}
