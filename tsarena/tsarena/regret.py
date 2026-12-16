@@ -386,6 +386,7 @@ class SampledWorld:
     task_cdf: list[float]  # cumulative probabilities over tasks in sim/gt pool
     sample_cdfs: list[list[float]]  # per-task cumulative probabilities over recorded samples
     same_pool: bool  # True if sim_pool is gt_pool (draw tasks from task_cdf directly)
+    player_acc: dict[str, float]  # per-batch-player mean accuracy in this world
 
 
 def sample_world(
@@ -456,9 +457,11 @@ def sample_world(
 
     best_j = 0
     best_key = (-1.0, -1.0)
+    player_acc: dict[str, float] = {}
     for j in range(m_batches):
-        val = num[j] / den[j] if den[j] > 0.0 else -1.0
-        key = (val, rng.random())
+        val = num[j] / den[j] if den[j] > 0.0 else 0.0
+        player_acc[batches[j]] = val
+        key = (val if den[j] > 0.0 else -1.0, rng.random())
         if key > best_key:
             best_key = key
             best_j = j
@@ -505,6 +508,7 @@ def sample_world(
         task_cdf=task_cdf,
         sample_cdfs=sample_cdfs,
         same_pool=same_pool,
+        player_acc=player_acc,
     )
 
 
@@ -2330,6 +2334,8 @@ def _eval_worlds_chunk(args):
     curve = ThroughputCurve(curve_knots)
     k = len(t_marks_s)
     world_wrongs = [0] * k
+    acc_gaps = [[] for _ in range(k)]
+    within_05 = [0] * k
     post_regrets = [[] for _ in range(k)]
     gens = [[] for _ in range(k)]
     tasks_pp = [[] for _ in range(k)]
@@ -2371,6 +2377,12 @@ def _eval_worlds_chunk(args):
         for i, res in enumerate(snaps):
             c = res["crowned"]
             world_wrongs[i] += int(c != world.best_player)
+            best_acc = world.player_acc.get(world.best_player, 0.0)
+            crowned_acc = world.player_acc.get(c, 0.0) if c is not None else 0.0
+            gap_pts = max(0.0, 100.0 * (best_acc - crowned_acc))
+            acc_gaps[i].append(gap_pts)
+            if gap_pts <= 0.5 + 1e-12:
+                within_05[i] += 1
             post_regrets[i].append(crown_regret(c, p_best))
             gens[i].append(res["gens_used"])
             tasks_pp[i].append(res["mean_answered_tasks"])
@@ -2393,6 +2405,8 @@ def _eval_worlds_chunk(args):
         stop_times,
         idles,
         extra_samp_flags,
+        acc_gaps,
+        within_05,
     )
 
 
@@ -2484,7 +2498,16 @@ def evaluate_algo_curve(
         stop_times = [x for p in parts for x in p[7][i]]
         idles = [x for p in parts for x in p[8][i]]
         extra_s = any(p[9][i] for p in parts)
+        gaps = [x for p in parts for x in p[10][i]]
+        w05 = sum(p[11][i] for p in parts)
         reg = wrongs / max(1, replays)
+        mean_gap = fmean(gaps) if gaps else 0.0
+        if len(gaps) > 1:
+            gap_var = sum((x - mean_gap) ** 2 for x in gaps) / (len(gaps) - 1)
+            gap_se = math.sqrt(gap_var / len(gaps))
+        else:
+            gap_se = 0.0
+        p_w05 = w05 / max(1, replays)
         out.append(
             {
                 "algo": cfg.name,
@@ -2498,6 +2521,10 @@ def evaluate_algo_curve(
                 "replays": replays,
                 "regret": reg,
                 "regret_se": _binomial_se(reg, replays),
+                "expected_acc_gap_pts": mean_gap,
+                "expected_acc_gap_se": gap_se,
+                "p_within_05_pts": p_w05,
+                "p_within_05_pts_se": _binomial_se(p_w05, replays),
                 "posterior_regret": fmean(post_regs) if post_regs else 1.0,
                 "mean_gens_used": fmean(gens) if gens else 0.0,
                 "mean_answered_tasks_per_player": fmean(tasks_pp) if tasks_pp else 0.0,
@@ -2754,14 +2781,15 @@ def _format_section(title: str, results_by_n: dict[str, dict], t_list: list[floa
         lines.append(f"### Leaderboard at T = {entry['opt_T_min']:.0f} min")
         lines.append("")
         lines.append(
-            "| Algo | Regret ± SE | Posterior Regret | Mean Gens | Paired-Complete | Preempts | Peak KV% | Stop (min) |"
+            "| Algo | Regret ± SE | Acc Gap (pts) | P(≤0.5pt) | Mean Gens | Paired-Complete | Preempts | Peak KV% | Stop (min) |"
         )
-        lines.append("|---|---:|---:|---:|---:|---:|---:|---:|")
+        lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
         for r in entry["leaderboard"]:
             lines.append(
                 f"| `{r['algo']}` | {r['regret']:.4f} ± {r['regret_se']:.4f} | "
-                f"{r['posterior_regret']:.4f} | {r['mean_gens_used']:.1f} | "
-                f"{r['mean_paired_complete_tasks']:.1f} | {r['mean_preemptions']:.0f} | "
+                f"{r['expected_acc_gap_pts']:.3f} | {r['p_within_05_pts']:.4f} | "
+                f"{r['mean_gens_used']:.1f} | {r['mean_paired_complete_tasks']:.1f} | "
+                f"{r['mean_preemptions']:.0f} | "
                 f"{100.0 * r['mean_peak_kv_util']:.1f}% | {r['mean_stop_time_min']:.1f} |"
             )
         lines.append("")
