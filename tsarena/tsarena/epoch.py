@@ -322,6 +322,22 @@ def run(a):
             cmd.append("--force-pack")
         if getattr(a, "persistent_trainers", False):
             cmd.append("--persistent-trainers")
+        fast_bucket = getattr(a, "fast_bucket", "off")
+        if fast_bucket and fast_bucket != "off":
+            cmd.extend(["--fast-bucket", str(fast_bucket)])
+            fast_bucket_mask = getattr(a, "fast_bucket_mask", "causal")
+            if fast_bucket_mask and fast_bucket_mask != "causal":
+                cmd.extend(["--fast-bucket-mask", str(fast_bucket_mask)])
+        if getattr(a, "fast_shared_cache", False):
+            cmd.append("--fast-shared-cache")
+            if getattr(a, "fast_cache_dir", None):
+                cmd.extend(["--fast-cache-dir", str(a.fast_cache_dir)])
+        fast_fusion = getattr(a, "fast_fusion", "off")
+        if fast_fusion and fast_fusion != "off":
+            cmd.extend(["--fast-fusion", str(fast_fusion)])
+        fast_attn = getattr(a, "fast_attn", "off")
+        if fast_attn and fast_attn != "off":
+            cmd.extend(["--fast-attn", str(fast_attn)])
         if getattr(a, "reuse_train", None) is not None:
             cmd.extend(["--reuse-train", str(a.reuse_train)])
         serve_layout = getattr(a, "serve_layout", "multi")
@@ -492,6 +508,12 @@ def main():
     parser.add_argument("--dp-eff", type=float, default=0.85)
     parser.add_argument("--force-pack", action="store_true")
     parser.add_argument("--persistent-trainers", action="store_true")
+    parser.add_argument("--fast-bucket", default="off")
+    parser.add_argument("--fast-bucket-mask", choices=["causal", "explicit"], default="causal")
+    parser.add_argument("--fast-shared-cache", action="store_true")
+    parser.add_argument("--fast-cache-dir")
+    parser.add_argument("--fast-fusion", choices=["off", "auto", "liger", "compile-blocks", "compile-all"], default="off")
+    parser.add_argument("--fast-attn", default="off")
     parser.add_argument("--reuse-train")
     parser.add_argument("--mem-frac", type=float, default=0.40)
     parser.add_argument("--train-frac", type=float)

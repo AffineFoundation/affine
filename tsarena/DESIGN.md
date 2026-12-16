@@ -205,6 +205,53 @@ Pass `--tasks-limit N` (or `--k N`) to override task count on either command, an
      --est-score-tok-s 13600 --est-train-tok-s 6400 --train-overhead-s 70
    ```
 
+### Single-GPU fast training (`tsarena/tsarena/pod/fast/`)
+
+All single-GPU training speed optimizations live as in-memory monkeypatches/wrappers under `tsarena/tsarena/pod/fast/` (leaving `v2/` untouched) and are applied by `train_wrap.py` behind explicit flags (all off by default for A/B testing):
+
+1. **Length bucketing** (`--fast-bucket 2048|4096|step:N|geom|geom:2048:1.25|list:...`, `--fast-bucket-mask causal|explicit`): right-pads each sequence to a deterministic bucket length in `Replica.hidden` and `packing.hidden_batch` and slices back to `[:, :orig_len, :]` so padding tokens are excluded from `lm_head`, logprobs, loss, and gradients while Triton/FLA autotune tables and SDPA/cuDNN plans hit cached entries.
+2. **Persistent shared NVMe compile/autotune caches & pre-warming** (`--fast-shared-cache`, `--fast-cache-dir /root/ts/cache/fast-shared`): shares `TRITON_CACHE_DIR`, `TORCHINDUCTOR_CACHE_DIR` (with FX/autograd graph cache), `FLA_CACHE_DIR`, and a multi-process-safe disk-backed Triton/FLA `Autotuner` cache across trainer processes and epochs. Pre-warm all buckets once at node boot with `run_pod.py warm-train` (or `python -m tsarena.pod.fast.warm`).
+3. **Elementwise fusions** (`--fast-fusion off|auto|liger|compile-blocks|compile-all`): applies Liger kernels when installed and supporting the model architecture (`qwen3_5`), otherwise falls back (`auto`) or explicitly applies regional `torch.compile(..., dynamic=False)` on MLP and RMSNorm blocks inside decoder layers (and optionally `token_scores` in `compile-all`), preserving `Replay` gradient checkpointing and `LoraLinear` paths.
+4. **Full-attention backend selection** (`--fast-attn off|auto|flash_attention_2|flash_attention_3|sdpa_cudnn|sdpa_flash|sdpa_efficient|sdpa_math`): probes available backends and PyTorch's default SDPA choice, sets `attn_implementation` in `load_head`, and wraps `Replica.hidden`, `packing.hidden_batch`, and `Replay.backward` in `sdpa_kernel(...)` when forcing an SDPA backend.
+5. **Persistent per-GPU trainer process** (`--persistent-trainers`): keeps one long-lived `train_wrap.py worker` per GPU slot across jobs, reusing the loaded frozen base head and resetting LoRA and Adam state between jobs.
+
+Commands on the pod:
+
+```sh
+# Pre-warm all buckets once at node boot into shared local NVMe cache
+/root/liq/venv/bin/python -u /root/ts/code/tsarena/tsarena/pod/run_pod.py warm-train \
+  --base /root/liq/fleet/shared/cache/<base_hash> \
+  --code /root/ts/runs/<run>/code \
+  --gpu 0 --fast-bucket 2048 --min-len 2048 --max-len 45056 \
+  --fast-cache-dir /root/ts/cache/fast-shared \
+  --fast-fusion auto --fast-attn auto \
+  --out /root/ts/bench/warm-2048.json
+
+# Benchmark FIRST-pass (fresh process) score_old & train tok/s + LoRA parity vs baseline
+/root/liq/venv/bin/python -u /root/ts/code/tsarena/tsarena/pod/run_pod.py bench-fast \
+  --batch /root/ts/runs/<run>/batches/<seat> \
+  --base /root/liq/fleet/shared/cache/<base_hash> \
+  --contract /root/ts/runs/<run>/mining.json \
+  --code /root/ts/runs/<run>/code \
+  --gpus 0 --rows-limit 4 \
+  --fast-bucket 2048 --fast-shared-cache --fast-fusion auto --fast-attn auto \
+  --repeat --verify-parity \
+  --out /root/ts/bench/fast-ab
+```
+
+#### Single-B300 A/B results (placeholder — fill after pod run on seat 197, Qwen3.5 hybrid, LoRA r16)
+
+| Config | Flags | First-pass `score_old` (tok/s) | First-pass `train` (tok/s) | Repeat `score_old` (tok/s) | Repeat `train` (tok/s) | Peak VRAM (GiB) | Max \|Δ LoRA\| (2 rows) |
+|---|---|---|---|---|---|---|---|
+| Baseline (measured prior) | *(all off)* | 8.7k (full avg 13.6k) | 4.9k (full avg 6.4k) | 29.4k | 8.7k | TBD | 0 (ref) |
+| + Bucketing (2048) | `--fast-bucket 2048` | TBD | TBD | TBD | TBD | TBD | TBD |
+| + Bucketing (geom) | `--fast-bucket geom` | TBD | TBD | TBD | TBD | TBD | TBD |
+| + Shared NVMe cache (cold) | `--fast-bucket 2048 --fast-shared-cache` | TBD | TBD | TBD | TBD | TBD | TBD |
+| + Pre-warmed NVMe cache | `--fast-bucket 2048 --fast-shared-cache` *(after warm-train)* | TBD | TBD | TBD | TBD | TBD | TBD |
+| + Fusion (`auto` / Liger / compile) | `+ --fast-fusion auto` | TBD | TBD | TBD | TBD | TBD | TBD |
+| + Attention (`sdpa_cudnn` / FA) | `+ --fast-attn sdpa_cudnn` | TBD | TBD | TBD | TBD | TBD | TBD |
+| + Persistent trainer | `+ --persistent-trainers` | TBD | TBD | TBD | TBD | TBD | TBD |
+
 ## Adaptive sampling
 
 The canonical crowning mechanism lives in `tsarena/tsarena/duel.py` (pure Python, stdlib only). `rating.py` retains TrueSkill only as an optional leaderboard field; `epoch.py` crowns via `duel.paired_advantage_winner`.
