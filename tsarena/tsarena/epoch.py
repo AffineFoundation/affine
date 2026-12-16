@@ -17,6 +17,7 @@ from . import rating, report
 from .timing import end, phase, start
 
 ROOT = Path(__file__).resolve().parents[2]
+PKG_DIR = Path(__file__).resolve().parent
 POD = "/root/ts"
 
 
@@ -36,10 +37,15 @@ class Remote:
             port,
             *shlex.split(a.ssh_opts),
         ]
-        self.path = POD + "/runs/" + secrets.token_hex(12)
+        pod_root = getattr(a, "pod_root", POD).rstrip("/")
+        self.path = pod_root + "/runs/" + secrets.token_hex(12)
         self.out = a.out
         self.offset = {}
-        self.call(f"umask 077; mkdir -p {self.path}/code/v2 {self.path}/code/tsarena")
+        out = self.call(
+            f"umask 077; mkdir -p {shlex.quote(self.path + '/code/v2')} {shlex.quote(self.path + '/code/tsarena')}; "
+            "command -v rsync >/dev/null 2>&1 && echo 1 || echo 0"
+        )
+        self.use_rsync = bool(shutil.which("rsync")) and out.strip().endswith(b"1")
 
     def call(self, cmd):
         for attempt in range(60):
@@ -50,10 +56,75 @@ class Remote:
             time.sleep(5)
         raise ConnectionError("pod unreachable")
 
-    def sync(self, local, remote, *, pull=False, filters=()):
-        paths = [str(local), f"{self.host}:{self.path}/{remote}"]
+    def _sync_tar(self, local, remote, *, pull=False, tar_paths=()):
+        local = Path(local)
+        dst = f"{self.path}/{remote}".rstrip("/")
         if pull:
-            paths.reverse()
+            if not remote.endswith("/") and not tar_paths:
+                data = self.call(f"cat {shlex.quote(dst)}")
+                local.parent.mkdir(parents=True, exist_ok=True)
+                local.write_bytes(data)
+                return
+            local.mkdir(parents=True, exist_ok=True)
+            if tar_paths:
+                # Glob patterns are expanded on the pod with bash nullglob.
+                patterns = " ".join(tar_paths)
+                inner = f"cd {shlex.quote(dst)} && shopt -s nullglob; files=({patterns}); test ${{#files[@]}} -gt 0 && tar -czf - \"${{files[@]}}\""
+                remote_cmd = f"bash -c {shlex.quote(inner)}"
+            else:
+                remote_cmd = f"tar -czf - --exclude=__pycache__ --exclude='*.pyc' -C {shlex.quote(dst)} ."
+            for attempt in range(6):
+                src = subprocess.Popen([*self.ssh, self.host, remote_cmd], stdout=subprocess.PIPE)
+                sink = subprocess.Popen(["tar", "-xzf", "-", "-C", str(local)], stdin=src.stdout)
+                assert src.stdout is not None
+                src.stdout.close()
+                sink_rc = sink.wait()
+                src_rc = src.wait()
+                if src_rc == 0 and sink_rc == 0:
+                    return
+                time.sleep(5)
+            raise RuntimeError(f"tar pull failed for {remote} (ssh={src_rc}, tar={sink_rc})")
+        if local.is_file():
+            parent = str(Path(dst).parent)
+            remote_cmd = (
+                f"umask 077; mkdir -p {shlex.quote(parent)} && "
+                f"cat > {shlex.quote(dst + '.tmp')} && mv {shlex.quote(dst + '.tmp')} {shlex.quote(dst)}"
+            )
+            data = local.read_bytes()
+            for attempt in range(6):
+                r = subprocess.run([*self.ssh, self.host, remote_cmd], input=data, check=False)
+                if r.returncode == 0:
+                    return
+                time.sleep(5)
+            r.check_returncode()
+        if remote.endswith("/"):
+            tar_cmd = ["tar", "-czf", "-", "--exclude=__pycache__", "--exclude=*.pyc", "-C", str(local.parent), local.name]
+        else:
+            tar_cmd = ["tar", "-czf", "-", "--exclude=__pycache__", "--exclude=*.pyc", "-C", str(local), "."]
+        remote_cmd = f"umask 077; mkdir -p {shlex.quote(dst)} && tar -xzf - -C {shlex.quote(dst)}"
+        for attempt in range(6):
+            src = subprocess.Popen(tar_cmd, stdout=subprocess.PIPE)
+            sink = subprocess.Popen([*self.ssh, self.host, remote_cmd], stdin=src.stdout)
+            assert src.stdout is not None
+            src.stdout.close()
+            sink_rc = sink.wait()
+            src_rc = src.wait()
+            if src_rc == 0 and sink_rc == 0:
+                return
+            time.sleep(5)
+        raise RuntimeError(f"tar push failed for {remote} (tar={src_rc}, ssh={sink_rc})")
+
+    def sync(self, local, remote, *, pull=False, filters=(), tar_paths=()):
+        if not getattr(self, "use_rsync", True):
+            return self._sync_tar(local, remote, pull=pull, tar_paths=tar_paths)
+        local_path = Path(local)
+        if not pull and local_path.is_dir() and not remote.endswith("/"):
+            src_str = str(local_path) + "/"
+            dst_str = f"{self.host}:{self.path}/{remote}/"
+        else:
+            src_str = str(local_path)
+            dst_str = f"{self.host}:{self.path}/{remote}"
+        paths = [dst_str, src_str] if pull else [src_str, dst_str]
         for attempt in range(6):
             r = subprocess.run(
                 [
@@ -70,6 +141,9 @@ class Remote:
             )
             if not r.returncode:
                 return
+            if r.returncode == 127:
+                self.use_rsync = False
+                return self._sync_tar(local, remote, pull=pull, tar_paths=tar_paths)
             time.sleep(5)
         r.check_returncode()
 
@@ -106,6 +180,17 @@ def run(a):
     from .select import select
     from .tasks import draw
 
+    pod_root = getattr(a, "pod_root", POD).rstrip("/")
+    pod_venv = (getattr(a, "pod_venv", None) or f"{pod_root}/venv").rstrip("/")
+    pod_base = getattr(a, "pod_base", None)
+    pod_master = getattr(a, "pod_master", None)
+    swe_refs = getattr(a, "swe_refs", None)
+    reserve_dir = getattr(a, "reserve_dir", None)
+    if reserve_dir is None and os.environ.get("SN120_RESERVE_DIR"):
+        reserve_dir = Path(os.environ["SN120_RESERVE_DIR"])
+    if reserve_dir is not None:
+        os.environ["SN120_RESERVE_DIR"] = str(reserve_dir)
+
     out = a.out
     out.mkdir(mode=0o700, parents=True)
     phases = {}
@@ -123,8 +208,10 @@ def run(a):
         (out / "remote.txt").write_text(pod.path)
         for name in ("batches", "tasks.json", "mining.json"):
             pod.sync(out / name, name)
+        if reserve_dir is not None:
+            pod.sync(reserve_dir, "reserve")
         pod.sync(a.v2_dir / "sn120_v2", "code/v2/")
-        pod.sync(ROOT / "tsarena" / "tsarena", "code/tsarena/")
+        pod.sync(PKG_DIR, "code/tsarena/")
         code = pod.path + "/code"
         scripts = code + "/tsarena/tsarena/pod"
         if not a.skip_boot:
@@ -137,9 +224,26 @@ def run(a):
             pod.wait("boot", early)
             if not early:
                 end(phases, "boot")
+            ids = json.loads(pod.call(f"cat {shlex.quote(pod_root + '/models.json')}"))
+            base_dir = f"{pod_root}/models/{ids['base']}"
+            master_dir = f"{pod_root}/models/{ids['master']}"
+        elif pod_base and pod_master:
+            base_dir = pod_base.rstrip("/")
+            master_dir = pod_master.rstrip("/")
+            checks = [
+                f"test -x {shlex.quote(pod_venv + '/bin/python')}",
+                f"test -d {shlex.quote(base_dir)}",
+                f"test -d {shlex.quote(master_dir)}",
+            ]
+            if swe_refs:
+                checks.append(f"test -f {shlex.quote(swe_refs)}")
+            pod.call(" && ".join(checks))
+            ids = {"base": Path(base_dir).name, "master": Path(master_dir).name}
         else:
-            pod.call(f"test -f {POD}/boot.ok")
-        ids = json.loads(pod.call(f"cat {POD}/models.json"))
+            pod.call(f"test -f {shlex.quote(pod_root + '/boot.ok')}")
+            ids = json.loads(pod.call(f"cat {shlex.quote(pod_root + '/models.json')}"))
+            base_dir = f"{pod_root}/models/{ids['base']}"
+            master_dir = f"{pod_root}/models/{ids['master']}"
         head = json.loads((out / "mining.json").read_bytes()).get("head", {}).get("head", {})
         if head.get("loras"):
             raise ValueError("stacked head requires a folded base")
@@ -147,14 +251,14 @@ def run(a):
             if head.get(key, ids[name]) != ids[name]:
                 raise ValueError("model set differs from contract")
         (out / "models.json").write_text(json.dumps(ids))
-    prefix = [POD + "/venv/bin/python", "-u", scripts + "/run_pod.py"]
+    prefix = [f"{pod_venv}/bin/python", "-u", scripts + "/run_pod.py"]
     common = [
         "--code",
         code,
         "--base",
-        POD + "/models/" + ids["base"],
+        base_dir,
         "--master",
-        POD + "/models/" + ids["master"],
+        master_dir,
     ]
     work = pod.path + "/result"
     with phase(phases, "pod"):
@@ -178,6 +282,15 @@ def run(a):
         ]
         if a.train_frac is not None:
             cmd.extend(["--train-frac", str(a.train_frac)])
+        if reserve_dir is not None:
+            cmd.extend(["--reserve-dir", pod.path + "/reserve"])
+        if swe_refs:
+            cmd.extend(["--swe-refs", swe_refs])
+        if getattr(a, "max_tokens", None) is not None:
+            cmd.extend(["--max-tokens", str(a.max_tokens)])
+        heartbeat_s = getattr(a, "heartbeat_s", 30.0)
+        if heartbeat_s != 30.0:
+            cmd.extend(["--heartbeat-s", str(heartbeat_s)])
         pod.launch("arena", cmd)
         pod.wait("arena")
     with phase(phases, "fetch"):
@@ -188,11 +301,13 @@ def run(a):
             filters=[
                 "--include=/outcomes.jsonl",
                 "--include=/timings.json",
+                "--include=/heartbeat.json",
                 "--include=/train/",
                 "--include=/train/*/",
                 "--include=/train/*/report.json",
                 "--exclude=*",
             ],
+            tar_paths=("outcomes.jsonl", "timings.json", "heartbeat.json", "train/*/report.json"),
         )
         timings = json.loads((out / "timings.json").read_bytes())
         rows = [json.loads(line) for line in (out / "outcomes.jsonl").read_bytes().splitlines()]
@@ -260,10 +375,20 @@ def main():
     parser.add_argument("--dry-run", action="store_true")
     for name in ("seats-dir", "contract", "out"):
         parser.add_argument("--" + name, type=Path, required=True)
-    parser.add_argument("--n", type=int, choices=range(1, 9), default=8)
-    parser.add_argument("--k", type=int, default=1024)
+    parser.add_argument("--n", type=int, choices=range(1, 9))
+    parser.add_argument("--k", type=int)
+    parser.add_argument("--tasks-limit", type=int)
+    parser.add_argument("--max-tokens", type=int)
+    parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--pod", required=True)
     parser.add_argument("--v2-dir", type=Path, default=ROOT / "v2")
+    parser.add_argument("--reserve-dir", type=Path)
+    parser.add_argument("--pod-root", default=POD)
+    parser.add_argument("--pod-venv")
+    parser.add_argument("--pod-base")
+    parser.add_argument("--pod-master")
+    parser.add_argument("--swe-refs")
+    parser.add_argument("--heartbeat-s", type=float, default=30.0)
     parser.add_argument("--ssh-opts", default="")
     parser.add_argument("--overlap", choices=["none", "full"], default="none")
     parser.add_argument("--train-cap-s", type=float, default=900)
@@ -278,10 +403,24 @@ def main():
     a = parser.parse_args()
     if not a.dry_run:
         parser.error("live mode not implemented")
+    if a.n is None:
+        a.n = 2 if a.smoke else 8
+    if a.k is None:
+        a.k = 16 if a.smoke else 1024
+    if a.tasks_limit is not None:
+        a.k = a.tasks_limit
+    if a.max_tokens is None and a.smoke:
+        a.max_tokens = 2048
+    if bool(a.pod_base) != bool(a.pod_master):
+        parser.error("supply both --pod-base and --pod-master together")
+    if a.pod_base and not a.skip_boot:
+        parser.error("--pod-base and --pod-master require --skip-boot")
     if not a.skip_boot and not a.freeze_file.is_file():
         parser.error("supply --freeze-file or --skip-boot")
-    if a.k < 2 or a.workers < 1 or a.train_cap_s <= 0:
+    if a.k < 2 or a.workers < 1 or a.train_cap_s <= 0 or a.heartbeat_s <= 0:
         parser.error("invalid count or cap")
+    if a.max_tokens is not None and a.max_tokens < 1:
+        parser.error("invalid --max-tokens")
     os.umask(0o077)
     run(a)
 

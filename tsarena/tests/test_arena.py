@@ -205,18 +205,224 @@ class Files(unittest.TestCase):
     def test_pod_inputs(self):
         self.seat("a", 1)
         (self.dir / "params").write_bytes(self.params.to_json())
-        task = {"task_id": "q", "kind": "math", "problem": "1+1", "answer": "2", "seed": 7}
-        (self.dir / "tasks").write_text(json.dumps({"tasks": [task], "train_seed": 3}))
+        tasks = [
+            {"task_id": f"q{i}", "kind": "math", "problem": f"{i}+1", "answer": str(i + 1), "seed": 7 + i}
+            for i in range(4)
+        ]
+        (self.dir / "tasks").write_text(json.dumps({"tasks": tasks, "train_seed": 3}))
         args = SimpleNamespace(
             contract=self.dir / "params", tasks=self.dir / "tasks", batches=self.seats, overlap="full"
         )
         with (
             patch.dict(sys.modules, {"sn120_v2.envs.math_grader": SimpleNamespace(GradePool=None)}),
-            patch.dict("os.environ", {}),
+            patch.dict("os.environ", {"SN120_SWE_REFS": "/stale"}),
         ):
             arena = Arena(args)
-        self.assertEqual(arena.tasks[0][0].messages()[-1]["content"], "1+1")
+            self.assertNotIn("SN120_SWE_REFS", __import__("os").environ)
+        self.assertEqual(len(arena.tasks), 4)
+        self.assertEqual(arena.tasks[0][0].messages()[-1]["content"], "0+1")
         self.assertEqual(arena.tasks[0][1], 7)
+
+        args_limited = SimpleNamespace(
+            contract=self.dir / "params",
+            tasks=self.dir / "tasks",
+            batches=self.seats,
+            overlap="none",
+            tasks_limit=2,
+            max_tokens=2048,
+            reserve_dir=self.dir / "res",
+            swe_refs=self.dir / "swe.jsonl.gz",
+            heartbeat_s=0.05,
+            out=self.out,
+        )
+        with (
+            patch.dict(sys.modules, {"sn120_v2.envs.math_grader": SimpleNamespace(GradePool=None)}),
+            patch.dict("os.environ", {}),
+        ):
+            arena2 = Arena(args_limited)
+            self.assertEqual(__import__("os").environ["SN120_RESERVE_DIR"], str(self.dir / "res"))
+            self.assertEqual(__import__("os").environ["SN120_SWE_REFS"], str(self.dir / "swe.jsonl.gz"))
+        self.assertEqual(len(arena2.tasks), 2)
+        self.assertEqual(arena2.max_tokens, 2048)
+        self.assertEqual(arena2.grade_expected, 4)
+
+    def test_already_booted_flags(self):
+        from tsarena import epoch
+
+        self.seat("seat1", 1)
+        self.seat("seat2", 2, prompt="q2")
+        contract = self.dir / "params"
+        contract.write_bytes(self.params.to_json())
+        reserve = ROOT / "v2/sn120_v2/envs/reserve"
+        args = SimpleNamespace(
+            contract=contract,
+            seats_dir=self.seats,
+            out=self.out,
+            v2_dir=ROOT / "v2",
+            reserve_dir=reserve,
+            pod_root="/root/ts",
+            pod_venv="/root/liq/venv",
+            pod_base="/root/liq/fleet/shared/cache/basehash123",
+            pod_master="/root/liq/fleet/shared/cache/masterhash456",
+            swe_refs="/root/liq/swe_grade_refs_v1.jsonl.gz",
+            max_tokens=2048,
+            heartbeat_s=30.0,
+            skip_boot=True,
+            overlap="none",
+            k=4,
+            n=2,
+            workers=1,
+            train_frac=None,
+            mem_frac=0.4,
+            usd_per_hour=0,
+            train_cap_s=900,
+        )
+        synced = []
+
+        def sync(local, remote, **kwargs):
+            synced.append((Path(local), remote, kwargs.get("pull", False)))
+            if remote == "result/":
+                tasks = json.loads((local / "tasks.json").read_bytes())["tasks"]
+                rows = [
+                    {"player": p, "task_id": r["task_id"], "correct": int(p == "seat1")}
+                    for r in tasks
+                    for p in ("base", "seat1", "seat2")
+                ]
+                (local / "outcomes.jsonl").write_text("\n".join(map(json.dumps, rows)))
+                (local / "timings.json").write_text(
+                    json.dumps({"failed": {}, "phases": {}, "longest": {"player": "seat1"}})
+                )
+            if remote == "result/merge.json":
+                local.write_text(json.dumps({"base_hash": "merged789"}))
+
+        with patch.object(epoch, "Remote") as remote:
+            pod = remote.return_value
+            pod.path = "/root/ts/runs/mock"
+            pod.call.return_value = b""
+            pod.sync.side_effect = sync
+            epoch.run(args)
+            check_cmd = pod.call.call_args_list[0].args[0]
+            self.assertIn("/root/liq/venv/bin/python", check_cmd)
+            self.assertIn("basehash123", check_cmd)
+            self.assertIn("masterhash456", check_cmd)
+            self.assertIn("swe_grade_refs_v1.jsonl.gz", check_cmd)
+            arena_cmd = pod.launch.call_args_list[0].args[1]
+            self.assertEqual(arena_cmd[0], "/root/liq/venv/bin/python")
+            self.assertIn("--reserve-dir", arena_cmd)
+            self.assertIn("/root/ts/runs/mock/reserve", arena_cmd)
+            self.assertIn("--swe-refs", arena_cmd)
+            self.assertIn("/root/liq/swe_grade_refs_v1.jsonl.gz", arena_cmd)
+            self.assertIn("--max-tokens", arena_cmd)
+            self.assertIn("2048", arena_cmd)
+            self.assertTrue(any(r == "reserve" and not pull for _, r, pull in synced))
+
+    def test_smoke_and_overrides(self):
+        from tsarena import epoch
+
+        captured = {}
+        with patch.object(epoch, "run", side_effect=lambda a: captured.update(a=a)):
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "epoch",
+                    "--dry-run",
+                    "--smoke",
+                    "--skip-boot",
+                    "--seats-dir",
+                    str(self.seats),
+                    "--contract",
+                    str(self.dir / "c.json"),
+                    "--out",
+                    str(self.out),
+                    "--pod",
+                    "root@127.0.0.1:22",
+                ],
+            ):
+                epoch.main()
+        self.assertEqual((captured["a"].n, captured["a"].k, captured["a"].max_tokens), (2, 16, 2048))
+
+        with patch.object(epoch, "run", side_effect=lambda a: captured.update(a=a)):
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "epoch",
+                    "--dry-run",
+                    "--smoke",
+                    "--tasks-limit",
+                    "32",
+                    "--skip-boot",
+                    "--seats-dir",
+                    str(self.seats),
+                    "--contract",
+                    str(self.dir / "c.json"),
+                    "--out",
+                    str(self.out),
+                    "--pod",
+                    "root@127.0.0.1:22",
+                ],
+            ):
+                epoch.main()
+        self.assertEqual(captured["a"].k, 32)
+
+    def test_tar_fallback(self):
+        from tsarena.epoch import Remote
+
+        remote_root = self.dir / "remote"
+        remote_root.mkdir()
+        remote = object.__new__(Remote)
+        remote.out = self.out
+        remote.path = str(remote_root)
+        remote.ssh = ["bash"]
+        remote.host = "-c"
+        remote.use_rsync = False
+
+        # Push single file with rename
+        src_file = self.dir / "orig.txt"
+        src_file.write_text("hello")
+        remote.sync(src_file, "freeze.txt")
+        self.assertEqual((remote_root / "freeze.txt").read_text(), "hello")
+
+        # Push directory contents (batches -> batches/seat1/batch.json)
+        batches = self.dir / "batches"
+        (batches / "seat1").mkdir(parents=True)
+        (batches / "seat1" / "batch.json").write_text("{}")
+        remote.sync(batches, "batches")
+        self.assertEqual((remote_root / "batches" / "seat1" / "batch.json").read_text(), "{}")
+        self.assertFalse((remote_root / "batches" / "batches").exists())
+
+        # Push directory as subdirectory (sn120_v2 -> code/v2/sn120_v2/mod.py)
+        pkg = self.dir / "sn120_v2"
+        pkg.mkdir()
+        (pkg / "mod.py").write_text("x = 1")
+        remote.sync(pkg, "code/v2/")
+        self.assertEqual((remote_root / "code" / "v2" / "sn120_v2" / "mod.py").read_text(), "x = 1")
+
+        # Pull filtered result directory (excluding lora weights)
+        res = remote_root / "result"
+        (res / "train" / "seat1" / "lora").mkdir(parents=True)
+        (res / "outcomes.jsonl").write_text("{}\n")
+        (res / "timings.json").write_text("{}")
+        (res / "heartbeat.json").write_text('{"status":"done"}')
+        (res / "train" / "seat1" / "report.json").write_text('{"ok":true}')
+        (res / "train" / "seat1" / "lora" / "weights.bin").write_bytes(b"big")
+        (res / "merge.json").write_text('{"base_hash":"abc"}')
+
+        pulled = self.dir / "pulled"
+        remote.sync(
+            pulled,
+            "result/",
+            pull=True,
+            tar_paths=("outcomes.jsonl", "timings.json", "heartbeat.json", "train/*/report.json"),
+        )
+        self.assertEqual((pulled / "outcomes.jsonl").read_text(), "{}\n")
+        self.assertEqual((pulled / "train" / "seat1" / "report.json").read_text(), '{"ok":true}')
+        self.assertFalse((pulled / "train" / "seat1" / "lora").exists())
+
+        # Pull single file
+        remote.sync(pulled / "merge.json", "result/merge.json", pull=True)
+        self.assertEqual((pulled / "merge.json").read_text(), '{"base_hash":"abc"}')
 
     def test_controller(self):
         from tsarena import epoch
@@ -368,3 +574,30 @@ class Schedule(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events.index("genbase") < events.index("slow"), full)
         self.assertEqual(events.index("genfirst") < events.index("slow"), full)
         self.assertEqual(events[-1], "grade")
+
+    async def test_heartbeat(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            arena = object.__new__(Arena)
+            arena.a = SimpleNamespace(out=out)
+            arena.started_mono = 0.0
+            arena.heartbeat_s = 0.02
+            arena.servers_ready = 8
+            arena.trained = ["s1"]
+            arena.failed = {}
+            arena.loras_loaded = ["s1"]
+            arena.gen_done = {"base": 2, "s1": 1}
+            arena.gen_errors = {}
+            arena.tasks = [None, None]
+            arena.grade_done = 1
+            arena.grade_expected = 4
+            task = asyncio.create_task(arena._heartbeat_loop())
+            await asyncio.sleep(0.05)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            hb = json.loads((out / "heartbeat.json").read_bytes())
+            self.assertEqual(hb["status"], "running")
+            self.assertEqual(hb["servers_ready"], 8)
+            self.assertEqual(hb["grade_done"], 1)
+            self.assertEqual(hb["gen_total"], 2)

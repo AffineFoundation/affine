@@ -15,6 +15,31 @@ from pathlib import Path
 GPUS = range(8)
 
 
+def log(msg):
+    ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    print(f"[{ts}] {msg}", flush=True)
+
+
+def _tail_line(path, max_bytes=4096, max_chars=160):
+    with suppress(OSError):
+        with path.open("rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - max_bytes))
+            chunk = f.read().decode("utf-8", errors="replace")
+        for line in reversed(chunk.splitlines()):
+            s = line.strip()
+            if s:
+                return s[:max_chars]
+    return ""
+
+
+def _write_heartbeat(path, payload):
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2))
+    os.replace(tmp, path)
+
+
 def read(path):
     return json.loads(path.read_bytes())
 
@@ -77,8 +102,20 @@ class Arena:
         from tsarena.hparams import contract
 
         self.a = a
+        reserve_dir = getattr(a, "reserve_dir", None)
+        if reserve_dir is not None:
+            os.environ["SN120_RESERVE_DIR"] = str(reserve_dir)
+        swe_refs = getattr(a, "swe_refs", None)
+        if swe_refs is not None:
+            os.environ["SN120_SWE_REFS"] = str(swe_refs)
+        else:
+            os.environ.pop("SN120_SWE_REFS", None)
+
         self.params = contract(a.contract)
         self.full = a.overlap == "full"
+        self.grade_workers = getattr(a, "grade_workers", 16)
+        self.heartbeat_s = getattr(a, "heartbeat_s", 30.0)
+        self.max_tokens = getattr(a, "max_tokens", None) or self.params.max_output_tokens
         self.phases = {}
         self.failed = {}
         self.servers = []
@@ -86,6 +123,14 @@ class Arena:
         self.tokens = Counter()
         self.gpu_tokens = Counter()
         self.longest = {}
+        self.started_mono = time.monotonic()
+        self.servers_ready = 0
+        self.trained = []
+        self.loras_loaded = []
+        self.gen_done = Counter()
+        self.gen_errors = Counter()
+        self.grade_done = 0
+
         doc = read(a.tasks)
         self.seed = doc["train_seed"]
         self.tasks = []
@@ -100,16 +145,44 @@ class Arena:
             def build_grader(factory):
                 return factory()
 
-        for r in doc["tasks"]:
+        raw_tasks = doc["tasks"]
+        tasks_limit = getattr(a, "tasks_limit", None)
+        if tasks_limit is not None:
+            raw_tasks = raw_tasks[:tasks_limit]
+        for r in raw_tasks:
             self.tasks.append((make_task(r["task_id"], r["kind"], r["problem"], r["answer"]), r["seed"]))
         self.seats = sorted(p for p in a.batches.iterdir() if p.is_dir())
         if not 1 <= len(self.seats) <= 8:
             raise ValueError("expected 1-8 seats")
-        os.environ.pop("SN120_SWE_REFS", None)
+        self.grade_expected = (1 + len(self.seats)) * len(self.tasks)
         self.grader_factory = lambda: build_grader(
-            lambda: GradePool(workers=a.grade_workers, timeout_s=60)
+            lambda: GradePool(workers=self.grade_workers, timeout_s=60)
         )
         self.grader = None
+
+    def _heartbeat_payload(self, status="running"):
+        return {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "epoch_s": time.time(),
+            "elapsed_s": round(time.monotonic() - self.started_mono, 1),
+            "status": status,
+            "servers_ready": self.servers_ready,
+            "servers_total": len(GPUS),
+            "trained": list(self.trained),
+            "failed": dict(self.failed),
+            "loras_loaded": list(self.loras_loaded),
+            "gen_done": dict(self.gen_done),
+            "gen_errors": dict(self.gen_errors),
+            "gen_total": len(self.tasks),
+            "grade_done": self.grade_done,
+            "grade_expected": self.grade_expected,
+        }
+
+    async def _heartbeat_loop(self):
+        hb_path = self.a.out / "heartbeat.json"
+        while True:
+            _write_heartbeat(hb_path, self._heartbeat_payload("running"))
+            await asyncio.sleep(self.heartbeat_s)
 
     async def train(self, gpu, path):
         from sn120_v2.gpu.trainer import LoraTrainer, job_env
@@ -118,6 +191,8 @@ class Arena:
         p = path.name
         d = self.a.out / "train" / p
         (d / "lora").mkdir(parents=True)
+        t0 = time.monotonic()
+        log(f"train start gpu={gpu} seat={p}")
         with phase(self.phases, "train/" + p):
             try:
                 async with asyncio.timeout(self.a.train_cap_s):
@@ -130,18 +205,35 @@ class Arena:
                         env["TS_TRAIN_SHARE"] = str(self.a.train_frac or 0.95 - self.a.mem_frac)
                     proc = await spawn([sys.executable, __file__, "train", str(d)], env, d / "log")
                     try:
-                        if await proc.wait():
+                        while True:
+                            try:
+                                rc = await asyncio.wait_for(proc.wait(), 30)
+                                break
+                            except TimeoutError:
+                                tail = _tail_line(d / "log")
+                                elapsed = time.monotonic() - t0
+                                suffix = f" last={tail!r}" if tail else ""
+                                log(f"train progress gpu={gpu} seat={p} elapsed={elapsed:.0f}s{suffix}")
+                        if rc:
                             raise RuntimeError("training process failed")
                     finally:
                         await stop(proc)
                     report = LoraTrainer._check(read(d / "report.json"), recipe)
                     if not math.isfinite(report["step_norm"]):
                         raise ValueError("nonfinite norm")
-                    print("trained", p, flush=True)
+                    self.trained.append(p)
+                    log(
+                        f"train done gpu={gpu} seat={p} elapsed={time.monotonic() - t0:.1f}s "
+                        f"step_norm={report['step_norm']:.4f}"
+                    )
                     return p
             except Exception as exc:  # noqa: BLE001 - isolate individual job or rollout failures
                 self.failed[p] = type(exc).__name__
-                print("failed", p, self.failed[p], flush=True)
+                self.grade_expected = max(0, self.grade_expected - len(self.tasks))
+                log(
+                    f"train failed gpu={gpu} seat={p} elapsed={time.monotonic() - t0:.1f}s "
+                    f"reason={self.failed[p]}"
+                )
                 if not (d / "report.json").exists():
                     (d / "report.json").write_text(
                         json.dumps({"status": "failed", "reason": self.failed[p]})
@@ -154,6 +246,8 @@ class Arena:
         from sn120_v2.gpu.evaluator import server_argv, server_env
 
         port = 8100 + gpu
+        t0 = time.monotonic()
+        log(f"server start gpu={gpu} port={port}")
         argv = server_argv(
             str(self.a.base), port, self.params, max_loras=9, model_name="base", merged=False
         )
@@ -167,6 +261,12 @@ class Arena:
                 try:
                     async with self.http.get(f"http://127.0.0.1:{port}/health", timeout=3) as r:
                         if r.status == 200:
+                            self.servers_ready += 1
+                            log(
+                                f"server ready gpu={gpu} port={port} "
+                                f"ready={self.servers_ready}/{len(GPUS)} "
+                                f"elapsed={time.monotonic() - t0:.1f}s"
+                            )
                             return
                 except (aiohttp.ClientError, TimeoutError):
                     pass
@@ -176,6 +276,8 @@ class Arena:
     async def load(self, p):
         from tsarena.timing import end, start
 
+        t0 = time.monotonic()
+        log(f"lora load start seat={p}")
         start(self.phases, "load")
 
         async def one(g):
@@ -192,9 +294,16 @@ class Arena:
                     raise reply
         except Exception as exc:  # noqa: BLE001 - isolate individual job or rollout failures
             self.failed[p] = "load " + type(exc).__name__
+            self.grade_expected = max(0, self.grade_expected - len(self.tasks))
+            log(
+                f"lora load failed seat={p} elapsed={time.monotonic() - t0:.1f}s "
+                f"reason={self.failed[p]}"
+            )
             return None
         finally:
             end(self.phases, "load")
+        self.loras_loaded.append(p)
+        log(f"lora loaded seat={p} gpus={len(GPUS)} elapsed={time.monotonic() - t0:.1f}s")
         return p
 
     async def answer(self, p, i, task, seed):
@@ -217,6 +326,8 @@ class Arena:
         text = None
         try:
             body = chat_body(p, task.messages(), seed, self.params)
+            if getattr(self.a, "max_tokens", None) is not None:
+                body["max_tokens"] = self.a.max_tokens
             async with self.http.post(
                 f"http://127.0.0.1:{8100 + g}/v1/chat/completions", json=body
             ) as r:
@@ -238,6 +349,17 @@ class Arena:
         end(self.phases, f"gpu/{g}")
         self.tokens[p] += row["output_tokens"]
         self.gpu_tokens[g] += row["output_tokens"]
+        self.gen_done[p] += 1
+        if row["error"]:
+            self.gen_errors[p] += 1
+        total = len(self.tasks)
+        step = max(1, min(64, total // 4))
+        done = self.gen_done[p]
+        if done % step == 0 or done == total:
+            log(
+                f"generate progress player={p} done={done}/{total} "
+                f"errors={self.gen_errors[p]} tokens={self.tokens[p]}"
+            )
         if row["latency_s"] > self.longest.get("latency_s", -1):
             self.longest = {
                 k: row[k] for k in ("player", "task_id", "gpu", "latency_s", "output_tokens")
@@ -249,14 +371,23 @@ class Arena:
 
         if p is None:
             return
+        t0 = time.monotonic()
+        log(f"generate start player={p} total={len(self.tasks)}")
         start(self.phases, "generate")
         await asyncio.gather(*(self.answer(p, i, t, s) for i, (t, s) in enumerate(self.tasks)))
         end(self.phases, "generate")
+        log(
+            f"generate done player={p} done={self.gen_done[p]}/{len(self.tasks)} "
+            f"errors={self.gen_errors[p]} tokens={self.tokens[p]} "
+            f"elapsed={time.monotonic() - t0:.1f}s"
+        )
 
     async def grade(self):
         from tsarena.timing import phase
 
+        t0 = time.monotonic()
         item = await self.queue.get()
+        log(f"grade start workers={self.grade_workers} expected={self.grade_expected}")
         with phase(self.phases, "grade"), (self.a.out / "outcomes.jsonl").open("w") as f:
             init = asyncio.create_task(asyncio.to_thread(self.grader_factory))
             try:
@@ -286,8 +417,14 @@ class Arena:
                             row["correct"] = int(grade.reward)
                     f.write(json.dumps(row) + "\n")
                 f.flush()
+                self.grade_done += len(batch)
+                log(f"grade progress done={self.grade_done}/{self.grade_expected}")
                 if item is not None:
                     item = await self.queue.get()
+        log(
+            f"grade done total={self.grade_done}/{self.grade_expected} "
+            f"elapsed={time.monotonic() - t0:.1f}s"
+        )
 
     async def pipeline(self):
         from tsarena.timing import phase
@@ -331,19 +468,34 @@ class Arena:
         main = asyncio.current_task()
         for sig in (signal.SIGTERM, signal.SIGINT):
             loop.add_signal_handler(sig, main.cancel)
+        log(
+            f"arena start seats={len(self.seats)} tasks={len(self.tasks)} "
+            f"overlap={self.a.overlap} max_tokens={self.max_tokens} base={self.a.base.name}"
+        )
+        hb_task = asyncio.create_task(self._heartbeat_loop())
+        status = "done"
         try:
             connector = aiohttp.TCPConnector(limit=2048, limit_per_host=256)
             async with aiohttp.ClientSession(
                 connector=connector, timeout=aiohttp.ClientTimeout(total=7200)
             ) as self.http:
                 await self.pipeline()
+        except BaseException:
+            status = "error"
+            raise
         finally:
+            hb_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await hb_task
             for sig in (signal.SIGTERM, signal.SIGINT):
                 signal.signal(sig, signal.SIG_IGN)
             await asyncio.gather(*(stop(p) for p in self.servers))
             if self.grader:
                 await asyncio.to_thread(self.grader.close)
-            throughput = {g: n / self.phases[f"gpu/{g}"]["seconds"] for g, n in self.gpu_tokens.items()}
+            throughput = {
+                g: n / max(self.phases[f"gpu/{g}"]["seconds"], 1e-9)
+                for g, n in self.gpu_tokens.items()
+            }
             timings = {
                 "phases": self.phases,
                 "failed": self.failed,
@@ -352,6 +504,12 @@ class Arena:
                 "longest": self.longest,
             }
             (self.a.out / "timings.json").write_text(json.dumps(timings, indent=2))
+            _write_heartbeat(self.a.out / "heartbeat.json", self._heartbeat_payload(status))
+            log(
+                f"arena finish status={status} failed={len(self.failed)} "
+                f"graded={self.grade_done}/{self.grade_expected} "
+                f"elapsed={time.monotonic() - self.started_mono:.1f}s"
+            )
 
 
 def main():
@@ -379,6 +537,11 @@ def main():
         parser.add_argument("--grade-workers", type=int, default=16)
         parser.add_argument("--mem-frac", type=float, default=0.4)
         parser.add_argument("--train-frac", type=float)
+        parser.add_argument("--tasks-limit", type=int)
+        parser.add_argument("--max-tokens", type=int)
+        parser.add_argument("--reserve-dir", type=Path)
+        parser.add_argument("--swe-refs", type=Path)
+        parser.add_argument("--heartbeat-s", type=float, default=30.0)
     a = parser.parse_args(sys.argv[2:] if merge else None)
     paths = [str(a.code / "v2"), str(a.code / "tsarena")]
     sys.path[:0] = paths
@@ -391,10 +554,32 @@ def main():
         )
         if a.out.exists():
             raise FileExistsError(a.out)
+        t0 = time.monotonic()
+        log(f"merge start lora={lora} out={a.out}")
+        _write_heartbeat(
+            a.out.parent / "heartbeat.json",
+            {
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "epoch_s": time.time(),
+                "status": "merging",
+                "lora": str(lora),
+            },
+        )
         result = build_candidate_base(
             a.master, a.base, lora, read(lora / "adapter_config.json")["r"], a.out
         )
         (a.out.parent / "merge.json").write_text(json.dumps({"base_hash": result.base_hash}))
+        _write_heartbeat(
+            a.out.parent / "heartbeat.json",
+            {
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "epoch_s": time.time(),
+                "status": "merged",
+                "base_hash": result.base_hash,
+                "elapsed_s": round(time.monotonic() - t0, 1),
+            },
+        )
+        log(f"merge done base_hash={result.base_hash} elapsed={time.monotonic() - t0:.1f}s")
     else:
         if not math.isfinite(a.train_cap_s) or a.train_cap_s <= 0:
             parser.error("invalid training cap")
@@ -402,6 +587,12 @@ def main():
             a.train_frac is not None and not 0 < a.train_frac <= 0.95 - a.mem_frac + 1e-9
         ):
             parser.error("invalid training/server memory fractions")
+        if a.tasks_limit is not None and a.tasks_limit < 1:
+            parser.error("invalid tasks-limit")
+        if a.max_tokens is not None and a.max_tokens < 1:
+            parser.error("invalid max-tokens")
+        if not math.isfinite(a.heartbeat_s) or a.heartbeat_s <= 0:
+            parser.error("invalid heartbeat-s")
         a.out.mkdir(parents=True, exist_ok=True)
         asyncio.run(Arena(a).run())
 

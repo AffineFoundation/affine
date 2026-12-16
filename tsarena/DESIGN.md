@@ -70,6 +70,71 @@ Initialize μ=25, σ=25/3, β=σ/2, τ=0. Draw probability is the empirical vali
 
 timings.json records wall and monotonic endpoints and durations. Compare monotonic clocks only on the same host. GPU throughput divides output tokens by first submission to last response, including waiting. Token totals, longest latency, failures and training timings accompany phase spans. Full-mode spans overlap. report.json and report.md use masked labels and estimate cost as elapsed epoch seconds × hourly price / 3600. All other files are private, including raw seat metadata, references and training reports.
 
+## RUNBOOK
+
+Run on the validator from `/home/const/sn120-liquid/tsarena` against an already-booted pod (existing `/root/liq/venv`, cached bf16/fp32 sets, and SWE refs; code and run artifacts go under `/root/ts` on the pod). If `rsync` is absent on the pod, staging and result fetch fall back automatically to `tar` over SSH.
+
+Set `POD=root@HOST:PORT` before running.
+
+### 1. Smoke run (`n=2`, `K=16`, `max_tokens=2048`)
+
+Validates staging, reserve sync, training, vLLM servers, multi-LoRA loading, generation, grading, rating, and merge in a few minutes:
+
+```sh
+cd /home/const/sn120-liquid/tsarena
+python3.12 -B -m tsarena.epoch \
+  --dry-run --skip-boot --smoke \
+  --seats-dir data/seats-e4 \
+  --contract data/mining-2d2554d2.json \
+  --v2-dir /home/const/sn120-liquid/current-code/v2 \
+  --reserve-dir /home/const/sn120-liquid/reserve-live \
+  --pod "$POD" \
+  --ssh-opts '-o UserKnownHostsFile=/home/const/sn120-liquid/known_hosts_tsarena' \
+  --pod-root /root/ts \
+  --pod-venv /root/liq/venv \
+  --pod-base /root/liq/fleet/shared/cache/8146d385086a5af9c5f87b10527d449dd455d37104dc60711f8d5db1112859cb \
+  --pod-master /root/liq/fleet/shared/cache/991c647d6a52f6282547cf5a1348efcebf520e7394a06a52de51fa2d3ba3f185 \
+  --swe-refs /root/liq/swe_grade_refs_v1.jsonl.gz \
+  --overlap none \
+  --out runs/smoke-01
+```
+
+### 2. Full dry run (`n=8`, `K=1024`, contract `max_tokens`)
+
+```sh
+cd /home/const/sn120-liquid/tsarena
+python3.12 -B -m tsarena.epoch \
+  --dry-run --skip-boot \
+  --n 8 --k 1024 \
+  --seats-dir data/seats-e4 \
+  --contract data/mining-2d2554d2.json \
+  --v2-dir /home/const/sn120-liquid/current-code/v2 \
+  --reserve-dir /home/const/sn120-liquid/reserve-live \
+  --pod "$POD" \
+  --ssh-opts '-o UserKnownHostsFile=/home/const/sn120-liquid/known_hosts_tsarena' \
+  --pod-root /root/ts \
+  --pod-venv /root/liq/venv \
+  --pod-base /root/liq/fleet/shared/cache/8146d385086a5af9c5f87b10527d449dd455d37104dc60711f8d5db1112859cb \
+  --pod-master /root/liq/fleet/shared/cache/991c647d6a52f6282547cf5a1348efcebf520e7394a06a52de51fa2d3ba3f185 \
+  --swe-refs /root/liq/swe_grade_refs_v1.jsonl.gz \
+  --overlap full \
+  --out runs/dryrun-e4-01
+```
+
+Pass `--tasks-limit N` (or `--k N`) to override task count on either command, and `--max-tokens M` to override the completion cap.
+
+### Monitoring
+
+- Progress log (timestamped per-GPU training, server readiness, LoRA loads, per-player generation counts, grading counts, merge):
+  ```sh
+  tail -f runs/dryrun-e4-01/pod.log
+  ```
+- Heartbeat JSON (written atomically every 30 s on the pod under `<remote>/result/heartbeat.json`, where `<remote>` is recorded in `runs/<run>/remote.txt`, and pulled to `runs/<run>/heartbeat.json` on completion):
+  ```sh
+  ssh -p "$PORT" -o UserKnownHostsFile=/home/const/sn120-liquid/known_hosts_tsarena -o BatchMode=yes root@"$HOST" \
+    "cat $(cat runs/dryrun-e4-01/remote.txt)/result/heartbeat.json"
+  ```
+
 ## Boundary before live use
 
 Without --dry-run the controller exits 2. It writes local run artifacts only under --out. The dry run spends pod time and reads public downloads. It makes no queue, ledger, crown, R2, website or chain updates. The private pod remains disposable. No automatic promotion, credential handling or production recovery is implemented.
