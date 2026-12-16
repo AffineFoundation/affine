@@ -297,6 +297,8 @@ def run(a):
             cmd.extend(["--train-gpus-per-lora", train_gpus_per_lora])
         if getattr(a, "force_pack", False):
             cmd.append("--force-pack")
+        if getattr(a, "persistent_trainers", False):
+            cmd.append("--persistent-trainers")
         serve_layout = getattr(a, "serve_layout", "multi")
         if serve_layout != "multi":
             cmd.extend(["--serve-layout", serve_layout])
@@ -429,6 +431,7 @@ def main():
     parser.add_argument("--eval-gpus")
     parser.add_argument("--train-gpus-per-lora", default="1")
     parser.add_argument("--force-pack", action="store_true")
+    parser.add_argument("--persistent-trainers", action="store_true")
     parser.add_argument("--mem-frac", type=float, default=0.40)
     parser.add_argument("--train-frac", type=float)
     parser.add_argument("--usd-per-hour", type=float, default=0)

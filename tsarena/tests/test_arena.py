@@ -990,6 +990,94 @@ class TrainTelemetryAndBench(unittest.TestCase):
         self.assertTrue((cache_root / "gpu3" / "inductor").is_dir())
         self.assertTrue((cache_root / "gpu3" / "triton").is_dir())
 
+        from tsarena.pod.run_pod import build_train_env, round_robin_imbalance
+
+        tenv = build_train_env([2, 3], self.dir / "run", cache_root=cache_root)
+        self.assertEqual(tenv["CUDA_VISIBLE_DEVICES"], "2,3")
+        self.assertEqual(tenv["TRITON_CACHE_DIR"], str(cache_root / "train-gpu2" / "triton"))
+        self.assertEqual(tenv["TORCHINDUCTOR_CACHE_DIR"], str(cache_root / "train-gpu2" / "inductor"))
+        self.assertTrue((cache_root / "train-gpu2" / "triton").is_dir())
+        self.assertTrue((cache_root / "train-gpu2" / "inductor").is_dir())
+
+        imb = round_robin_imbalance([4000, 3000, 1000, 500], 4)
+        self.assertGreater(imb["max_over_mean"], 1.8)
+        self.assertAlmostEqual(imb["max_over_min"], 8.0)
+
+    def test_persistent_model_cache_strips_lora_and_replay(self):
+        from tsarena.pod import train_wrap
+
+        class FakeLinear:
+            def __init__(self, tag):
+                self.tag = tag
+
+        class FakeLora:
+            def __init__(self, base, job_id):
+                self.base = base
+                self.lora_A = f"A-{job_id}"
+                self.lora_B = f"B-{job_id}"
+
+        class FakeBlock:
+            def __init__(self):
+                self.q_proj = FakeLinear("q")
+                self._orig_forward = self.forward
+
+            def forward(self, x):
+                return x
+
+            def named_children(self):
+                return [("q_proj", self.q_proj)]
+
+        class FakeModel:
+            def __init__(self):
+                self.block = FakeBlock()
+
+            def modules(self):
+                return [self, self.block]
+
+            def named_children(self):
+                return [("block", self.block)]
+
+        load_calls = 0
+        warm_calls = 0
+
+        def fake_load_head(base_dir, dtype):
+            nonlocal load_calls
+            load_calls += 1
+            return FakeModel()
+
+        class FakeReplica:
+            def __init__(self, device):
+                self.device = device
+
+            def warm_up(self, ids):
+                nonlocal warm_calls
+                warm_calls += 1
+
+        fake_tj = SimpleNamespace(load_head=fake_load_head, LoraLinear=FakeLora, Replica=FakeReplica)
+        cache = train_wrap.PersistentModelCache()
+        cache.install(fake_tj)
+
+        # Job 1: loads head, wraps q_proj in FakeLora and wraps block.forward, runs warm_up
+        cache.begin_job()
+        m1 = fake_tj.load_head("/base", "bfloat16")
+        orig_linear = m1.block.q_proj
+        orig_fwd = m1.block.forward
+        m1.block.q_proj = FakeLora(orig_linear, job_id=1)
+        m1.block.forward = lambda x: ("replayed", x)
+        rep1 = fake_tj.Replica("cuda:0")
+        rep1.warm_up([1, 2, 3])
+        self.assertEqual((load_calls, warm_calls), (1, 1))
+
+        # Job 2: returns cached model with FakeLora stripped and block.forward restored; skips warm_up
+        cache.begin_job()
+        m2 = fake_tj.load_head("/base", "bfloat16")
+        self.assertIs(m2, m1)
+        self.assertIs(m2.block.q_proj, orig_linear)
+        self.assertEqual(m2.block.forward, orig_fwd)
+        rep2 = fake_tj.Replica("cuda:0")
+        rep2.warm_up([1, 2, 3])
+        self.assertEqual((load_calls, warm_calls), (1, 1))
+
     def test_report_records_layout_and_masks_per_gpu(self):
         players, rows = simulate([0.5, 0.6], 12)
         result = rating.rate(rows, players)

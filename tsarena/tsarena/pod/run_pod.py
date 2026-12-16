@@ -72,6 +72,111 @@ def build_server_env(gpu, work_dir, cache_root=DEFAULT_VLLM_CACHE_DIR):
     return env
 
 
+def build_train_env(gpu_ids, work_dir, cache_root=DEFAULT_VLLM_CACHE_DIR):
+    from sn120_v2.gpu.trainer import job_env
+
+    env = job_env(gpu_ids, work_dir)
+    gpu_cache = Path(cache_root) / f"train-gpu{gpu_ids[0]}"
+    for key, sub in (
+        ("TRITON_CACHE_DIR", "triton"),
+        ("TORCHINDUCTOR_CACHE_DIR", "inductor"),
+    ):
+        d = gpu_cache / sub
+        d.mkdir(parents=True, exist_ok=True)
+        env[key] = str(d)
+    return env
+
+
+def round_robin_imbalance(lengths, n_gpus):
+    """Return max/mean and max/min token load ratios for v2's descending round-robin group[i::n]."""
+    if n_gpus <= 1 or not lengths:
+        return {"max_over_mean": 1.0, "max_over_min": 1.0}
+    desc = sorted(lengths, reverse=True)
+    loads = [sum(desc[i::n_gpus]) for i in range(n_gpus)]
+    mean = sum(loads) / n_gpus
+    mx, mn = max(loads), min(loads)
+    return {
+        "max_over_mean": round(mx / mean, 4) if mean > 0 else 1.0,
+        "max_over_min": round(mx / mn, 4) if mn > 0 else float("inf"),
+    }
+
+
+class PersistentTrainer:
+    """One long-lived train_wrap.py worker process per training GPU slot."""
+
+    def __init__(self, gpu_ids, env, log_path):
+        self.gpu_ids = list(gpu_ids)
+        self.gpu_label = ",".join(str(g) for g in self.gpu_ids)
+        self.env = dict(env)
+        self.log_path = Path(log_path)
+        self.proc = None
+        self._log_file = None
+
+    async def _ensure_started(self):
+        if self.proc is not None and self.proc.returncode is None:
+            return
+        await self.close()
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        self._log_file = self.log_path.open("ab")
+        self.proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-u",
+            str(TRAIN_WRAP),
+            "worker",
+            env=self.env,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=self._log_file,
+            start_new_session=True,
+        )
+
+    async def run_job(self, job_dir, seat_name, t0):
+        await self._ensure_started()
+        assert self.proc is not None and self.proc.stdin is not None and self.proc.stdout is not None
+        req = json.dumps({"job_dir": str(job_dir)}) + "\n"
+        self.proc.stdin.write(req.encode("utf-8"))
+        await self.proc.stdin.drain()
+        read_task = asyncio.create_task(self.proc.stdout.readline())
+        try:
+            while True:
+                done, _ = await asyncio.wait({read_task}, timeout=30)
+                if done:
+                    line = read_task.result()
+                    break
+                prog = _latest_progress(job_dir)
+                elapsed = time.monotonic() - t0
+                suffix = f" {prog}" if prog else ""
+                log(f"train progress gpu={self.gpu_label} seat={seat_name} elapsed={elapsed:.0f}s{suffix}")
+        except BaseException:
+            read_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await read_task
+            await self.close()
+            raise
+        if not line:
+            await self.close()
+            raise RuntimeError("persistent trainer worker exited unexpectedly")
+        resp = json.loads(line.decode("utf-8", errors="replace"))
+        if not resp.get("ok"):
+            raise RuntimeError(resp.get("error") or "persistent training job failed")
+        return resp
+
+    async def close(self):
+        proc = self.proc
+        self.proc = None
+        if proc is not None:
+            with suppress(Exception):
+                if proc.stdin is not None and proc.returncode is None:
+                    proc.stdin.write(b'{"cmd":"quit"}\n')
+                    await proc.stdin.drain()
+                    proc.stdin.close()
+            await stop(proc)
+        if self._log_file is not None:
+            with suppress(OSError):
+                self._log_file.close()
+            self._log_file = None
+
+
 def log(msg):
     ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     print(f"[{ts}] {msg}", flush=True)
@@ -243,6 +348,8 @@ class Arena:
         self.eval_gpus = _parse_gpus(eval_gpus_spec) if eval_gpus_spec else list(GPUS)
         self.train_gpus_per_lora_spec = getattr(a, "train_gpus_per_lora", "1")
         self.force_pack = bool(getattr(a, "force_pack", False))
+        self.persistent_trainers = bool(getattr(a, "persistent_trainers", False))
+        self._train_workers = {}
         self.phases = {}
         self.failed = {}
         self.servers = []
@@ -323,8 +430,17 @@ class Arena:
             _write_heartbeat(hb_path, self._heartbeat_payload("running"))
             await asyncio.sleep(self.heartbeat_s)
 
+    def _get_train_worker(self, gpu_list, env):
+        key = tuple(gpu_list)
+        worker = self._train_workers.get(key)
+        if worker is None:
+            tag = "_".join(str(g) for g in gpu_list)
+            worker = PersistentTrainer(gpu_list, env, self.a.out / "train" / f"worker-gpu{tag}.log")
+            self._train_workers[key] = worker
+        return worker
+
     async def train(self, gpus, path):
-        from sn120_v2.gpu.trainer import LoraTrainer, job_env
+        from sn120_v2.gpu.trainer import LoraTrainer
         from tsarena.timing import phase
 
         gpu_list = [gpus] if isinstance(gpus, int) else list(gpus)
@@ -342,28 +458,34 @@ class Arena:
                         make_job, path, self.a.base, self.params, self.seed, pack=pack
                     )
                     await asyncio.to_thread(lambda: (d / "job.json").write_text(json.dumps(job)))
-                    env = job_env(gpu_list, self.a.out)
+                    env = build_train_env(
+                        gpu_list, self.a.out, getattr(self, "vllm_cache_dir", DEFAULT_VLLM_CACHE_DIR)
+                    )
                     eval_set = set(getattr(self, "eval_gpus", GPUS))
                     shares_with_eval = bool(set(gpu_list) & eval_set)
                     if self.a.train_frac is not None:
                         env["TSARENA_TRAIN_FRAC"] = str(self.a.train_frac)
                     elif self.full and shares_with_eval:
                         env["TSARENA_TRAIN_FRAC"] = str(0.95 - self.a.mem_frac)
-                    proc = await spawn([sys.executable, str(TRAIN_WRAP), str(d)], env, d / "log")
-                    try:
-                        while True:
-                            try:
-                                rc = await asyncio.wait_for(proc.wait(), 30)
-                                break
-                            except TimeoutError:
-                                prog = _latest_progress(d)
-                                elapsed = time.monotonic() - t0
-                                suffix = f" {prog}" if prog else ""
-                                log(f"train progress gpu={gpu_label} seat={p} elapsed={elapsed:.0f}s{suffix}")
-                        if rc:
-                            raise RuntimeError("training process failed")
-                    finally:
-                        await stop(proc)
+                    if getattr(self, "persistent_trainers", False):
+                        worker = self._get_train_worker(gpu_list, env)
+                        await worker.run_job(d, p, t0)
+                    else:
+                        proc = await spawn([sys.executable, str(TRAIN_WRAP), str(d)], env, d / "log")
+                        try:
+                            while True:
+                                try:
+                                    rc = await asyncio.wait_for(proc.wait(), 30)
+                                    break
+                                except TimeoutError:
+                                    prog = _latest_progress(d)
+                                    elapsed = time.monotonic() - t0
+                                    suffix = f" {prog}" if prog else ""
+                                    log(f"train progress gpu={gpu_label} seat={p} elapsed={elapsed:.0f}s{suffix}")
+                            if rc:
+                                raise RuntimeError("training process failed")
+                        finally:
+                            await stop(proc)
                     report = LoraTrainer._check(read(d / "report.json"), recipe)
                     if not math.isfinite(report["step_norm"]):
                         raise ValueError("nonfinite norm")
@@ -923,6 +1045,7 @@ class Arena:
                 await hb_task
             for sig in (signal.SIGTERM, signal.SIGINT):
                 signal.signal(sig, signal.SIG_IGN)
+            await asyncio.gather(*(w.close() for w in self._train_workers.values()))
             await asyncio.gather(*(stop(p) for p in self.servers))
             if self.grader:
                 await asyncio.to_thread(self.grader.close)
@@ -956,6 +1079,7 @@ class Arena:
                 "per_gpu": per_gpu,
                 "longest": self.longest,
                 "force_pack": self.force_pack,
+                "persistent_trainers": self.persistent_trainers,
                 "train_gpus": self.train_gpus,
                 "eval_gpus": self.eval_gpus,
                 "train_gpus_per_lora": self.train_gpus_per_lora,
@@ -1182,10 +1306,101 @@ def format_batches_table(rows):
     return "\n".join(lines)
 
 
+def _sha256_file(path):
+    import hashlib
+
+    h = hashlib.sha256()
+    with Path(path).open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+async def run_verify_persistent(a):
+    """Self-check: train the same job fresh vs persistent (first + reused) and compare adapter sha256."""
+    from tsarena.hparams import contract
+
+    gpu_ids = _parse_gpus(a.gpus)
+    params = contract(a.contract)
+    a.out.mkdir(parents=True, exist_ok=True)
+    job, recipe = make_job(
+        a.batch,
+        a.base,
+        params,
+        a.seed,
+        pack=a.pack,
+        rows_limit=a.rows_limit,
+    )
+    cache_root = getattr(a, "vllm_cache_dir", DEFAULT_VLLM_CACHE_DIR)
+    env = build_train_env(gpu_ids, a.out, cache_root)
+    if a.train_frac is not None:
+        env["TSARENA_TRAIN_FRAC"] = str(a.train_frac)
+
+    fresh_dir = a.out / "verify-fresh"
+    p1_dir = a.out / "verify-persist-1"
+    p2_dir = a.out / "verify-persist-2"
+    for d in (fresh_dir, p1_dir, p2_dir):
+        (d / "lora").mkdir(parents=True, exist_ok=True)
+        (d / "job.json").write_text(json.dumps(job))
+
+    log(f"verify-persistent start seat={a.batch.name} gpus={a.gpus} rows_limit={a.rows_limit}")
+    # 1) Fresh process
+    t0 = time.monotonic()
+    proc = await spawn([sys.executable, str(TRAIN_WRAP), str(fresh_dir)], env, fresh_dir / "log")
+    try:
+        rc = await asyncio.wait_for(proc.wait(), a.train_cap_s)
+    finally:
+        await stop(proc)
+    if rc != 0:
+        raise RuntimeError(f"fresh training failed (rc={rc})")
+    fresh_s = round(time.monotonic() - t0, 3)
+
+    # 2) Persistent worker: job 1 (cold load) + job 2 (cached head, stripped LoRA)
+    worker = PersistentTrainer(gpu_ids, env, a.out / "verify-worker.log")
+    try:
+        t1 = time.monotonic()
+        await asyncio.wait_for(worker.run_job(p1_dir, a.batch.name + "/p1", t1), a.train_cap_s)
+        p1_s = round(time.monotonic() - t1, 3)
+
+        t2 = time.monotonic()
+        await asyncio.wait_for(worker.run_job(p2_dir, a.batch.name + "/p2", t2), a.train_cap_s)
+        p2_s = round(time.monotonic() - t2, 3)
+    finally:
+        await worker.close()
+
+    h_fresh = _sha256_file(fresh_dir / "lora" / "adapter_model.safetensors")
+    h_p1 = _sha256_file(p1_dir / "lora" / "adapter_model.safetensors")
+    h_p2 = _sha256_file(p2_dir / "lora" / "adapter_model.safetensors")
+    result = {
+        "seat": a.batch.name,
+        "gpus": gpu_ids,
+        "pack": getattr(recipe, "pack", 0),
+        "rows_limit": a.rows_limit,
+        "fresh_s": fresh_s,
+        "persist_1_s": p1_s,
+        "persist_2_s": p2_s,
+        "fresh_sha256": h_fresh,
+        "persist_1_sha256": h_p1,
+        "persist_2_sha256": h_p2,
+        "match_first": h_fresh == h_p1,
+        "match_reused": h_fresh == h_p2,
+    }
+    (a.out / "verify_persistent.json").write_text(json.dumps(result, indent=2))
+    log(
+        f"verify-persistent done fresh_s={fresh_s} p1_s={p1_s} p2_s={p2_s} "
+        f"match_first={result['match_first']} match_reused={result['match_reused']}"
+    )
+    if not (result["match_first"] and result["match_reused"]):
+        raise RuntimeError(f"persistent trainer adapter mismatch: {result}")
+    return result
+
+
 async def run_bench_train(a):
-    from sn120_v2.gpu.trainer import job_env
     from tsarena.hparams import contract
     from tsarena.pod.train_wrap import parse_progress_summary
+
+    if getattr(a, "verify_persistent", False):
+        return await run_verify_persistent(a)
 
     gpu_ids = _parse_gpus(a.gpus)
     gpu_label = ",".join(str(g) for g in gpu_ids)
@@ -1202,7 +1417,7 @@ async def run_bench_train(a):
         rows_limit=a.rows_limit,
     )
     (a.out / "job.json").write_text(json.dumps(job))
-    env = job_env(gpu_ids, a.out)
+    env = build_train_env(gpu_ids, a.out, getattr(a, "vllm_cache_dir", DEFAULT_VLLM_CACHE_DIR))
     if a.train_frac is not None:
         env["TSARENA_TRAIN_FRAC"] = str(a.train_frac)
 
@@ -1295,6 +1510,12 @@ def _build_arena_parser():
         action="store_true",
         help="Force recipe pack=1 (packed micro-batches) for all training jobs in this arena run.",
     )
+    parser.add_argument(
+        "--persistent-trainers",
+        action="store_true",
+        help="Keep one long-lived trainer worker process per training GPU slot across jobs, "
+        "caching the frozen base head and stripping/re-adding LoRA layers per job.",
+    )
     parser.add_argument("--grade-workers", type=int, default=16)
     parser.add_argument("--mem-frac", type=float, default=0.4)
     parser.add_argument("--train-frac", type=float)
@@ -1330,6 +1551,12 @@ def main():
         parser.add_argument("--seed", type=int, default=0)
         parser.add_argument("--train-cap-s", type=float, default=3600)
         parser.add_argument("--train-frac", type=float)
+        parser.add_argument("--vllm-cache-dir", type=Path, default=DEFAULT_VLLM_CACHE_DIR)
+        parser.add_argument(
+            "--verify-persistent",
+            action="store_true",
+            help="Self-check: train the same job fresh and twice in a persistent worker, comparing adapter sha256.",
+        )
         a = parser.parse_args(sys.argv[2:])
         if a.rows_limit is not None and a.rows_limit < 1:
             parser.error("invalid --rows-limit")
