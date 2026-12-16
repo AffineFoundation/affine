@@ -52,13 +52,83 @@ def default_max_num_seqs(params, *, gpu_mem_gib=None):
     return base
 
 
-def compute_max_lora_rank(seats, params):
-    """Max LoRA rank across seats, rounded up to 16 / 32 / 64."""
+MAX_RESIDENT_LORAS = 96
+
+
+def discover_lora_dirs(lora_dirs_spec, players_subset=None):
+    """Discover trained LoRA directories across one or more comma-separated run directories."""
+    if not lora_dirs_spec:
+        return {}
+    dirs = [Path(s.strip()) for s in str(lora_dirs_spec).split(",") if s.strip()]
+    found = {}
+    for root in dirs:
+        candidates = []
+        if (root / "train").is_dir():
+            candidates.extend(sorted(p for p in (root / "train").iterdir() if p.is_dir()))
+        if root.is_dir():
+            candidates.extend(sorted(p for p in root.iterdir() if p.is_dir() and p.name != "train"))
+        for seat_dir in candidates:
+            seat = seat_dir.name
+            if seat in found or seat == "base":
+                continue
+            lora_dir = seat_dir / "lora"
+            if not (lora_dir / "adapter_config.json").is_file():
+                continue
+            rep_path = seat_dir / "report.json"
+            if rep_path.is_file():
+                try:
+                    if read(rep_path).get("status") != "ok":
+                        continue
+                except Exception:
+                    continue
+            found[seat] = lora_dir.resolve()
+    if players_subset:
+        wanted = [p.strip() for p in str(players_subset).split(",") if p.strip() and p.strip() != "base"]
+        missing = [p for p in wanted if p not in found]
+        if missing:
+            raise ValueError(f"--players not found in --lora-dirs: {missing}")
+        found = {p: found[p] for p in wanted}
+    return found
+
+
+def estimate_lora_memory(lora_paths, max_rank, n_loras):
+    """Estimate resident GPU memory for loaded LoRAs and return summary dict."""
+    total_bytes = 0
+    counted = 0
+    for lp in lora_paths.values():
+        st = Path(lp) / "adapter_model.safetensors"
+        if st.is_file():
+            total_bytes += st.stat().st_size
+            counted += 1
+    if counted > 0:
+        avg_bytes = total_bytes / counted
+        est_total_bytes = int(avg_bytes * n_loras)
+    else:
+        # Rough fallback (~3.5 MiB per rank-16 LoRA in bf16 -> ~7 MiB fp32 safetensors)
+        est_total_bytes = int(n_loras * max_rank * 450_000)
+    # fp32 safetensors -> bf16 GPU weights (~0.5x) + vLLM LoRA table overhead (~1.5x) ~= 0.75x fp32 size
+    est_vram_bytes = int(est_total_bytes * 0.75)
+    return {
+        "n_loras": int(n_loras),
+        "max_rank": int(max_rank),
+        "safetensors_mib": round(est_total_bytes / (1024**2), 2),
+        "est_vram_gib": round(est_vram_bytes / (1024**3), 3),
+    }
+
+
+def compute_max_lora_rank(seats, params, lora_paths=None):
+    """Max LoRA rank across seats and preloaded LoRAs, rounded up to 16 / 32 / 64."""
     max_r = getattr(params.recipe, "rank", 16)
     for seat_dir in seats:
         with suppress(Exception):
             doc = read(seat_dir / "batch.json")
             r = (doc.get("train") or {}).get("rank")
+            if isinstance(r, int) and r > max_r:
+                max_r = r
+    for lp in (lora_paths or {}).values():
+        with suppress(Exception):
+            cfg = read(Path(lp) / "adapter_config.json")
+            r = cfg.get("r")
             if isinstance(r, int) and r > max_r:
                 max_r = r
     for bucket in (16, 32, 64):
@@ -499,9 +569,24 @@ class Arena:
             raw_tasks = raw_tasks[:tasks_limit]
         for r in raw_tasks:
             self.tasks.append((make_task(r["task_id"], r["kind"], r["problem"], r["answer"]), r["seed"]))
-        self.seats = sorted(p for p in a.batches.iterdir() if p.is_dir())
+        lora_dirs_spec = getattr(a, "lora_dirs", None)
+        players_spec = getattr(a, "players", None)
+        self.lora_paths = discover_lora_dirs(lora_dirs_spec, players_spec) if lora_dirs_spec else {}
+        batches_dir = getattr(a, "batches", None)
+        if batches_dir is not None and Path(batches_dir).is_dir():
+            raw_seats = sorted(p for p in Path(batches_dir).iterdir() if p.is_dir())
+            if players_spec and not lora_dirs_spec:
+                wanted = {p.strip() for p in str(players_spec).split(",") if p.strip() and p.strip() != "base"}
+                raw_seats = [p for p in raw_seats if p.name in wanted]
+            self.seats = raw_seats
+        elif self.lora_paths:
+            self.seats = [Path(name) for name in self.lora_paths]
+        else:
+            raise ValueError("expected --batches or --lora-dirs")
         if len(self.seats) < 1:
             raise ValueError("expected at least 1 seat")
+        if len(self.seats) > MAX_RESIDENT_LORAS and self.max_loras_opt is None:
+            raise ValueError(f"seat count {len(self.seats)} exceeds max resident LoRAs ({MAX_RESIDENT_LORAS})")
         min_loras = len(self.seats) + 1
         if self.max_loras_opt is not None:
             if self.serve_layout == "multi" and self.max_loras_opt < min_loras:
@@ -512,8 +597,21 @@ class Arena:
         self.max_lora_rank = (
             self.max_lora_rank_opt
             if self.max_lora_rank_opt is not None
-            else compute_max_lora_rank(self.seats, self.params)
+            else compute_max_lora_rank(self.seats, self.params, self.lora_paths)
         )
+        self.lora_memory = estimate_lora_memory(self.lora_paths, self.max_lora_rank, len(self.seats))
+        gpu_gib = _probe_gpu_mem_gib()
+        if gpu_gib is not None and self.lora_memory["est_vram_gib"] > gpu_gib * 0.35:
+            log(
+                f"WARNING lora memory high: n={len(self.seats)} est_vram={self.lora_memory['est_vram_gib']:.2f}GiB "
+                f"gpu_mem={gpu_gib:.1f}GiB"
+            )
+        else:
+            log(
+                f"lora memory n={len(self.seats)} max_loras={self.max_loras} max_rank={self.max_lora_rank} "
+                f"safetensors_mib={self.lora_memory['safetensors_mib']:.1f} "
+                f"est_vram_gib={self.lora_memory['est_vram_gib']:.3f}"
+            )
         eff_seqs = self.max_num_seqs or getattr(self.params, "max_num_seqs", 32)
         self.target_inflight = (
             self.eval_inflight_per_gpu
@@ -560,6 +658,18 @@ class Arena:
         return worker
 
     def _try_reuse_train(self, seat_name, dest_dir):
+        pre = getattr(self, "lora_paths", {}).get(seat_name)
+        if pre is not None and Path(pre).is_dir():
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            dest_lora = dest_dir / "lora"
+            if not dest_lora.exists():
+                os.symlink(Path(pre).resolve(), dest_lora)
+            src_rep = Path(pre).parent / "report.json"
+            if src_rep.is_file():
+                (dest_dir / "report.json").write_bytes(src_rep.read_bytes())
+            elif not (dest_dir / "report.json").exists():
+                (dest_dir / "report.json").write_text(json.dumps({"status": "ok", "reused_from": str(pre)}))
+            return True
         reuse_root = getattr(self, "reuse_train", None)
         if reuse_root is None:
             return False
@@ -595,7 +705,12 @@ class Arena:
             self.phases["train/" + p]["reused"] = True
             self.trained.append(p)
             self.reused_train.append(p)
-            log(f"train reused seat={p} from={self.reuse_train / 'train' / p}")
+            src_label = (
+                self.lora_paths[p]
+                if p in getattr(self, "lora_paths", {})
+                else (self.reuse_train / "train" / p)
+            )
+            log(f"train reused seat={p} from={src_label}")
             return p
         (d / "lora").mkdir(parents=True)
         t0 = time.monotonic()
@@ -787,7 +902,8 @@ class Arena:
         start(self.phases, "load")
 
         async def one(g):
-            body = {"lora_name": p, "lora_path": str(self.a.out / "train" / p / "lora")}
+            lora_dir = getattr(self, "lora_paths", {}).get(p, self.a.out / "train" / p / "lora")
+            body = {"lora_name": p, "lora_path": str(lora_dir)}
             async with self._http_for(g).post(
                 f"http://127.0.0.1:{8100 + g}/v1/load_lora_adapter", json=body, timeout=300
             ) as r:
@@ -1597,6 +1713,7 @@ class Arena:
                 "train_cap_min": self.train_cap_min,
                 "max_loras": self.max_loras,
                 "max_lora_rank": self.max_lora_rank,
+                "lora_memory": getattr(self, "lora_memory", None),
                 "train_order": list(self.train_order),
                 "train_plan": self.train_plan,
                 "train_estimates": self.train_estimates,
@@ -2252,8 +2369,17 @@ async def _run_bench_train_locked(a, gpu_ids, contract, parse_progress_summary):
 
 def _build_arena_parser():
     parser = argparse.ArgumentParser()
-    for name in ("base", "master", "out", "batches", "tasks", "contract"):
+    for name in ("base", "master", "out", "tasks", "contract"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--batches", type=Path)
+    parser.add_argument(
+        "--lora-dirs",
+        help="Comma-separated run directories containing trained LoRAs (train/<seat>/lora or <seat>/lora).",
+    )
+    parser.add_argument(
+        "--players",
+        help="Comma-separated subset of seat names to evaluate (from --lora-dirs or --batches).",
+    )
     parser.add_argument("--code", type=Path, default=Path("/root/ts/code"))
     parser.add_argument("--overlap", choices=["none", "full"], default="none")
     parser.add_argument("--serve-layout", choices=["multi", "single"], default="multi")

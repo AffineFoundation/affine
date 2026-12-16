@@ -355,6 +355,10 @@ def run(a):
             cmd.extend(["--fast-attn", str(fast_attn)])
         if getattr(a, "reuse_train", None) is not None:
             cmd.extend(["--reuse-train", str(a.reuse_train)])
+        if getattr(a, "lora_dirs", None):
+            cmd.extend(["--lora-dirs", str(a.lora_dirs)])
+        if getattr(a, "players", None):
+            cmd.extend(["--players", str(a.players)])
         serve_layout = getattr(a, "serve_layout", "multi")
         if serve_layout != "multi":
             cmd.extend(["--serve-layout", serve_layout])
@@ -551,6 +555,8 @@ def main():
     parser.add_argument("--fast-fusion", choices=["off", "auto", "liger", "compile-blocks", "compile-all"], default="off")
     parser.add_argument("--fast-attn", default="off")
     parser.add_argument("--reuse-train")
+    parser.add_argument("--lora-dirs")
+    parser.add_argument("--players")
     parser.add_argument("--mem-frac", type=float, default=0.40)
     parser.add_argument("--train-frac", type=float)
     parser.add_argument("--usd-per-hour", type=float, default=0)

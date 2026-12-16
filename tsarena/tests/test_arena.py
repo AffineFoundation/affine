@@ -2023,3 +2023,67 @@ class SingleLayoutSchedule(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(wave[3].seed, rollout_seed("100", "t0", 1))
         self.assertNotEqual(wave[0].seed, wave[3].seed)
         self.assertTrue(src.is_exhausted())
+
+    def test_lora_dirs_players_subset_and_96_resident(self):
+        from tsarena.pod.run_pod import discover_lora_dirs, estimate_lora_memory
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            run1 = d / "run1"
+            run2 = d / "run2"
+            # Put 48 LoRAs in run1/train/* and 48 in run2/* (96 total!) + 1 failed LoRA
+            for i in range(48):
+                sd = run1 / "train" / f"seat_{i:02d}"
+                (sd / "lora").mkdir(parents=True)
+                (sd / "lora" / "adapter_config.json").write_text(json.dumps({"r": 16}))
+                (sd / "lora" / "adapter_model.safetensors").write_bytes(b"x" * 1024)
+                (sd / "report.json").write_text(json.dumps({"status": "ok"}))
+            for i in range(48, 96):
+                sd = run2 / f"seat_{i:02d}"
+                (sd / "lora").mkdir(parents=True)
+                (sd / "lora" / "adapter_config.json").write_text(json.dumps({"r": 32}))
+                (sd / "lora" / "adapter_model.safetensors").write_bytes(b"y" * 2048)
+                (sd / "report.json").write_text(json.dumps({"status": "ok"}))
+            # Failed seat must be ignored
+            bad = run2 / "seat_bad"
+            (bad / "lora").mkdir(parents=True)
+            (bad / "lora" / "adapter_config.json").write_text(json.dumps({"r": 16}))
+            (bad / "report.json").write_text(json.dumps({"status": "failed"}))
+
+            found = discover_lora_dirs(f"{run1},{run2}")
+            self.assertEqual(len(found), 96)
+            self.assertNotIn("seat_bad", found)
+
+            sub = discover_lora_dirs(f"{run1},{run2}", players_subset="seat_00,seat_50,base")
+            self.assertEqual(list(sub.keys()), ["seat_00", "seat_50"])
+
+            mem = estimate_lora_memory(found, 32, 96)
+            self.assertEqual(mem["n_loras"], 96)
+            self.assertGreater(mem["safetensors_mib"], 0.0)
+
+            # Arena accepts 96 preloaded LoRAs without --batches and sets max_loras=97, max_lora_rank=32
+            params = Params()
+            contract_path = d / "mining.json"
+            contract_path.write_bytes(params.to_json())
+            tasks_path = d / "tasks.json"
+            tasks_path.write_text(
+                json.dumps(
+                    {
+                        "train_seed": 1,
+                        "tasks": [{"task_id": "q0", "kind": "math", "problem": "1+1", "answer": "2", "seed": 7}],
+                    }
+                )
+            )
+            args = SimpleNamespace(
+                contract=contract_path,
+                tasks=tasks_path,
+                batches=None,
+                lora_dirs=f"{run1},{run2}",
+                players=None,
+                overlap="none",
+            )
+            with patch.dict(sys.modules, {"sn120_v2.envs.math_grader": SimpleNamespace(GradePool=None)}):
+                arena = Arena(args)
+            self.assertEqual(len(arena.seats), 96)
+            self.assertEqual(arena.max_loras, 97)
+            self.assertEqual(arena.max_lora_rank, 32)
