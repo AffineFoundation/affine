@@ -156,7 +156,7 @@ class TestAdaptiveRecompute(unittest.TestCase):
         from tsarena.pod.fast import FastConfig, apply_fast_patches
         from tsarena.pod.fast.recompute import estimate_activation_bytes
 
-        # Compute exact row lengths from self.rows and set budget between them.
+        # Test budget-proportional selective recompute + all-or-nothing ("none")
         lens = sorted(len(r["prompt_ids"]) + len(r["tokens"]) for r in self.rows)
         len_short, len_long = lens[0], lens[-1]
         est_short = estimate_activation_bytes(self.base_model, 1, len_short)
@@ -164,19 +164,64 @@ class TestAdaptiveRecompute(unittest.TestCase):
         self.assertLess(est_short, est_long)
         mid_budget = (est_short + est_long) // 2
 
-        loss, trained, grads, replay_calls, rt = self._run_one_step("auto", budget_bytes=mid_budget)
+        # All-or-nothing ("none"): short -> off, long -> on
+        tj_n, pk_n = _build_sandbox(self.base_model)
+        rt_n = apply_fast_patches(
+            FastConfig(recompute="auto", recompute_selective="none"),
+            tj_n,
+            packing_mod=pk_n,
+            recompute_budget_bytes=mid_budget,
+        )
+        rep_n = tj_n.Replica("fake", "cpu", "float32", self.recipe, seed=7)
+        rows_n = copy.deepcopy(self.rows)
+        tj_n.score_old(rep_n, rows_n)
+        loss_n, _ = rep_n.train_rows(rows_n, len(rows_n))
         ref_loss, _, ref_grads, _, _ = self._run_one_step("on")
+        self.assertAlmostEqual(loss_n, ref_loss, places=6)
+        self.assertEqual(rt_n.recompute_status.calls_recompute_off, 1)
+        self.assertEqual(rt_n.recompute_status.calls_recompute_on, 1)
+        self.assertEqual(rt_n.recompute_status.decisions.get(f"1x{len_short}"), "off")
+        self.assertEqual(rt_n.recompute_status.decisions.get(f"1x{len_long}"), "on")
+
+        # Budget-proportional selective ("auto"): long row fits 1/2 layers -> selective(1/2 off)
+        loss, trained, grads, replay_calls, rt = self._run_one_step("auto", budget_bytes=mid_budget)
         self.assertAlmostEqual(loss, ref_loss, places=6)
         self.assertGreater(replay_calls, 0)
-        self.assertEqual(rt.recompute_status.calls_recompute_off, 1)
-        self.assertEqual(rt.recompute_status.calls_recompute_on, 1)
         self.assertEqual(rt.recompute_status.decisions.get(f"1x{len_short}"), "off")
-        self.assertEqual(rt.recompute_status.decisions.get(f"1x{len_long}"), "on")
+        self.assertEqual(rt.recompute_status.decisions.get(f"1x{len_long}"), "selective(1/2 off)")
         for name, (ga, gb) in grads.items():
             self.assertLess((ga - ref_grads[name][0]).abs().max().item(), 1e-6)
             self.assertLess((gb - ref_grads[name][1]).abs().max().item(), 1e-6)
 
-        # Test OOM fallback: raise simulated OOM on first forward when skip_recompute=True
+        # Test empirical per-bucket probe + immediate recalibration
+        from tsarena.pod.fast.recompute import install_recompute
+
+        tj_emp, pk_emp = _build_sandbox(self.base_model)
+        mem_tick = {"v": 0}
+
+        def fake_mem_probe() -> int:
+            mem_tick["v"] += 50_000  # 50 KB per layer empirically
+            return mem_tick["v"]
+
+        st_emp = install_recompute(
+            tj_emp,
+            packing_mod=pk_emp,
+            mode="auto",
+            selective="auto",
+            budget_bytes=75_000,  # fits 1 layer (50 KB), not 2 layers (100 KB)
+            mem_probe_fn=fake_mem_probe,
+        )
+        rep_emp = tj_emp.Replica("fake", "cpu", "float32", self.recipe, seed=7)
+        rows_emp = copy.deepcopy(self.rows)
+        tj_emp.score_old(rep_emp, rows_emp)
+        emp_loss, _ = rep_emp.train_rows(rows_emp, len(rows_emp))
+        self.assertAlmostEqual(emp_loss, ref_loss, places=6)
+        emp_meta = st_emp.to_dict()
+        self.assertIsNotNone(emp_meta["empirical_bytes_per_layer_per_token"])
+        self.assertIn(f"1x{len_short}", emp_meta["measured_bucket_bytes_per_layer"])
+        self.assertEqual(emp_meta["decisions"].get(f"1x{len_short}"), "selective(1/2 off)")
+
+        # Test OOM fallback: raise simulated OOM on first forward when plan has layers_off > 0
         tj, pk = _build_sandbox(self.base_model)
         orig_hidden = tj.Replica.hidden
         raised = {"count": 0}
@@ -184,7 +229,8 @@ class TestAdaptiveRecompute(unittest.TestCase):
         def oom_once_hidden(self_rep, ids):
             from tsarena.pod.fast import recompute as rc_mod
 
-            if getattr(rc_mod._TLS, "skip_recompute", False) and raised["count"] == 0:
+            plan = getattr(rc_mod._TLS, "plan", None)
+            if plan is not None and plan.get("max_off", 0) > 0 and raised["count"] == 0:
                 raised["count"] += 1
                 raise RuntimeError("CUDA out of memory (simulated)")
             return orig_hidden(self_rep, ids)

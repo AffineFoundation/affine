@@ -25,7 +25,14 @@ from .linear_attn import (
     parse_linear_attn_mode,
     probe_linear_attn_kernels,
 )
-from .recompute import RecomputeStatus, VALID_RECOMPUTE_MODES, install_recompute, parse_recompute_mode
+from .recompute import (
+    RecomputeStatus,
+    VALID_RECOMPUTE_MODES,
+    VALID_SELECTIVE_MODES,
+    install_recompute,
+    parse_recompute_mode,
+    parse_selective_mode,
+)
 from .varlen_pack import (
     DEFAULT_VARLEN_MAX_TOKENS,
     VarlenPackStatus,
@@ -44,6 +51,7 @@ ENV_FUSION = "TSARENA_FAST_FUSION"
 ENV_ATTN = "TSARENA_FAST_ATTN"
 ENV_LINEAR_ATTN = "TSARENA_FAST_LINEAR_ATTN"
 ENV_RECOMPUTE = "TSARENA_FAST_RECOMPUTE"
+ENV_RECOMPUTE_SELECTIVE = "TSARENA_FAST_RECOMPUTE_SELECTIVE"
 ENV_VARLEN_PACK = "TSARENA_FAST_VARLEN_PACK"
 ENV_VARLEN_MAX_TOKENS = "TSARENA_FAST_VARLEN_MAX_TOKENS"
 
@@ -60,6 +68,7 @@ class FastConfig:
     attn: str = "off"
     linear_attn: str = "off"
     recompute: str = "on"
+    recompute_selective: str = "auto"
     varlen_pack: bool = False
     varlen_max_tokens: int = DEFAULT_VARLEN_MAX_TOKENS
 
@@ -91,6 +100,7 @@ class FastConfig:
             env[ENV_LINEAR_ATTN] = self.linear_attn
         if self.recompute != "on":
             env[ENV_RECOMPUTE] = self.recompute
+            env[ENV_RECOMPUTE_SELECTIVE] = self.recompute_selective
         if self.varlen_pack:
             env[ENV_VARLEN_PACK] = "1"
             env[ENV_VARLEN_MAX_TOKENS] = str(self.varlen_max_tokens)
@@ -106,6 +116,7 @@ class FastConfig:
             "attn": self.attn,
             "linear_attn": self.linear_attn,
             "recompute": self.recompute,
+            "recompute_selective": self.recompute_selective,
             "varlen_pack": self.varlen_pack,
             "varlen_max_tokens": self.varlen_max_tokens,
         }
@@ -124,6 +135,7 @@ class FastConfig:
         attn = parse_attn_backend(src.get(ENV_ATTN))
         linear_attn = parse_linear_attn_mode(src.get(ENV_LINEAR_ATTN))
         recompute = parse_recompute_mode(src.get(ENV_RECOMPUTE))
+        recompute_selective = parse_selective_mode(src.get(ENV_RECOMPUTE_SELECTIVE))
         varlen_pack = (src.get(ENV_VARLEN_PACK) or "").strip().lower() in ("1", "true", "yes", "on")
         raw_vl_max = src.get(ENV_VARLEN_MAX_TOKENS)
         varlen_max_tokens = int(raw_vl_max) if raw_vl_max else DEFAULT_VARLEN_MAX_TOKENS
@@ -136,6 +148,7 @@ class FastConfig:
             attn=attn,
             linear_attn=linear_attn,
             recompute=recompute,
+            recompute_selective=recompute_selective,
             varlen_pack=varlen_pack,
             varlen_max_tokens=varlen_max_tokens,
         )
@@ -151,6 +164,7 @@ class FastConfig:
         attn = parse_attn_backend(getattr(args, "fast_attn", "off"))
         linear_attn = parse_linear_attn_mode(getattr(args, "fast_linear_attn", "off"))
         recompute = parse_recompute_mode(getattr(args, "recompute", getattr(args, "fast_recompute", "on")))
+        recompute_selective = parse_selective_mode(getattr(args, "recompute_selective", "auto"))
         varlen_pack = bool(getattr(args, "fast_varlen_pack", False))
         varlen_max_tokens = int(getattr(args, "fast_varlen_max_tokens", DEFAULT_VARLEN_MAX_TOKENS))
         return cls(
@@ -162,6 +176,7 @@ class FastConfig:
             attn=attn,
             linear_attn=linear_attn,
             recompute=recompute,
+            recompute_selective=recompute_selective,
             varlen_pack=varlen_pack,
             varlen_max_tokens=varlen_max_tokens,
         )
@@ -214,7 +229,13 @@ def add_fast_args(parser: argparse.ArgumentParser) -> None:
         dest="recompute",
         choices=list(VALID_RECOMPUTE_MODES),
         default="on",
-        help="Activation recompute (gradient checkpointing): on (default, stock Replay), auto (skip when fits VRAM), off.",
+        help="Activation recompute (gradient checkpointing): on (default, stock Replay), auto (empirical budget + selective), off.",
+    )
+    parser.add_argument(
+        "--recompute-selective",
+        choices=list(VALID_SELECTIVE_MODES),
+        default="auto",
+        help="Selective checkpointing policy when --recompute auto: auto (budget-proportional layers), none, full-attn, linear-attn.",
     )
     parser.add_argument(
         "--fast-varlen-pack",
@@ -318,6 +339,7 @@ def apply_fast_patches(
             train_job_mod,
             packing_mod=packing_mod,
             mode=config.recompute,
+            selective=config.recompute_selective,
             budget_bytes=recompute_budget_bytes,
         )
 
