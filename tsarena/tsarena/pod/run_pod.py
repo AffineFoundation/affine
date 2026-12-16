@@ -3156,6 +3156,14 @@ def main():
         if rc:
             sys.exit(rc)
         return
+    if cmd == "bench-swap":
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+        from tsarena.pipeline.handoff import main as swap_main
+
+        rc = swap_main(sys.argv[2:], prog="run_pod.py bench-swap")
+        if rc:
+            sys.exit(rc)
+        return
     if cmd == "merge":
         parser = argparse.ArgumentParser(prog="run_pod.py merge")
         for name in ("base", "master", "out"):
