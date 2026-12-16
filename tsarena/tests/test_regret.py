@@ -359,6 +359,21 @@ class RegretTests(unittest.TestCase):
             ("E", 0, "grader-timeout"),
         ])
 
+    def test_mtp_k2_curve_and_scoring_rules(self):
+        base = regret.ThroughputCurve([(0.0, 0.0), (16.0, 1000.0), (384.0, 9000.0)])
+        mtp = base.with_mtp_k2()
+        # Tail speedup ~1.705x at C=16, load speedup ~1.34x at C=384.
+        self.assertAlmostEqual(mtp.total_rate(16) / base.total_rate(16), 1.705, delta=0.02)
+        self.assertAlmostEqual(mtp.total_rate(384) / base.total_rate(384), 1.340, delta=0.02)
+
+        # All pluggable scoring rules run cleanly via AlgoConfig.parse + simulate_fixed_time.
+        rows = regret.make_synthetic_outcomes([0.50, 0.55, 0.70], n_tasks=64, samples_per_task=1, seed=3)
+        pool = regret.OutcomePool.from_rows(rows)
+        for mode in ("bt", "mean", "lfe", "surv", "surv1", "tok", "surv_tok"):
+            cfg = regret.AlgoConfig.parse(f"uniform:C=16:mtp=2:score={mode}")
+            res = regret.simulate_fixed_time(pool, cfg, time_limit_s=120.0, seed=1)
+            self.assertIn(res["crowned"], pool.batch_players)
+
 
 if __name__ == "__main__":
     unittest.main()

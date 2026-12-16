@@ -598,8 +598,9 @@ class ThroughputCurve:
             return cls()
         samples.sort(key=lambda x: x[0])
         bins = min(n_bins, max(2, len(samples) // 4))
-        knots: list[tuple[float, float]] = [(0.0, 0.0)]
-        best_y = 0.0
+        # Group bins by their median running count so duplicate n_running values
+        # (e.g. saturated at C=384) are pooled by median rather than taking max.
+        grouped: list[tuple[float, list[float]]] = []
         for b in range(bins):
             lo = (b * len(samples)) // bins
             hi = ((b + 1) * len(samples)) // bins
@@ -607,13 +608,59 @@ class ThroughputCurve:
             if not chunk:
                 continue
             mx = median(x for x, _ in chunk)
-            my = median(y for _, y in chunk)
+            ys = [y for _, y in chunk]
+            if grouped and abs(mx - grouped[-1][0]) < 1e-6:
+                grouped[-1][1].extend(ys)
+            else:
+                grouped.append((mx, ys))
+        knots: list[tuple[float, float]] = [(0.0, 0.0)]
+        best_y = 0.0
+        for mx, ys in grouped:
+            my = median(ys)
             best_y = max(best_y, my)
             if mx > knots[-1][0]:
                 knots.append((mx, best_y))
             else:
                 knots[-1] = (mx, max(knots[-1][1], best_y))
         return cls(knots)
+
+    def with_mtp_k2(self) -> "ThroughputCurve":
+        """Apply MTP k=2 speculative-decoding speedup curve calibrated to spec_bench.md + live v1.
+
+        Anchors:
+        - C=16  (spec_bench.md tail): 1.705x (8/9 LoRA 3910/2274 + 1/9 base 4996/3137)
+        - C=384 (live v1-mtp2-c384-m32k vs g1b): 1.340x (~12.2k vs ~9.1k tok/s/GPU)
+        Interpolated log-linearly in concurrency n, floored at 1.15x for large n.
+        """
+        m16 = (8.0 * (3910.0 / 2274.0) + 1.0 * (4996.0 / 3137.0)) / 9.0
+        m384 = 1.340
+        span = math.log2(384.0 / 16.0)
+        slope = (m384 - m16) / span
+        grid = sorted(
+            {
+                0.0,
+                16.0,
+                32.0,
+                64.0,
+                128.0,
+                192.0,
+                256.0,
+                384.0,
+                512.0,
+                1024.0,
+                *(x for x, _ in self.knots),
+            }
+        )
+        new_knots: list[tuple[float, float]] = [(0.0, 0.0)]
+        best_y = 0.0
+        for x in grid:
+            if x <= 0.0:
+                continue
+            mult = m16 if x <= 16.0 else max(1.15, m16 + slope * math.log2(x / 16.0))
+            y = max(best_y, self.total_rate(int(round(x))) * mult)
+            best_y = y
+            new_knots.append((x, y))
+        return ThroughputCurve(new_knots)
 
 
 @dataclass(frozen=True)
@@ -1271,9 +1318,28 @@ class _PairedStatsMixin:
             p: {q: 0 for q in self.players if q != p} for p in self.players
         }
         self._pair_obs: dict[tuple[int, int], dict[str, int | None]] = {}
+        self._pair_toks: dict[tuple[int, int], dict[str, int]] = {}
+        self._done_tok_corr: list[tuple[int, int]] = []
+        self._inflight_progress: dict[tuple[int, int], dict[str, float]] = {}
+        self.score_mode: str = "bt"
         self._correct_sum: dict[str, int] = {p: 0 for p in self.players}
         self._valid_cnt: dict[str, int] = {p: 0 for p in self.players}
         self._paired_units_done = 0
+
+    def record_tokens(
+        self, task_idx: int, sample_idx: int, player: str, correct: int | None, output_tokens: int
+    ) -> None:
+        if output_tokens <= 0:
+            return
+        key = (task_idx, sample_idx)
+        tmap = self._pair_toks.setdefault(key, {})
+        if player not in tmap:
+            tmap[player] = int(output_tokens)
+            if correct is not None and player != self.base_player:
+                self._done_tok_corr.append((int(output_tokens), int(correct)))
+
+    def set_inflight(self, inflight: dict[tuple[int, int], dict[str, float]]) -> None:
+        self._inflight_progress = inflight
 
     def _record_obs(
         self, task_idx: int, sample_idx: int, player: str, correct: int | None
@@ -1324,15 +1390,198 @@ class _PairedStatsMixin:
         src = self._pair_obs if obs_map is None else obs_map
         return [key for key, obs in src.items() if all(obs.get(p) is not None for p in cands)]
 
+    def _solve_weighted_lfe(
+        self,
+        cands: list[str],
+        task_rows: list[list[tuple[str, float, float]]],
+        *,
+        ridge: float = 0.5,
+        iters: int = 15,
+    ) -> dict[str, float]:
+        """Weighted linear task-fixed-effects via alternating projections."""
+        theta = {p: 0.0 for p in cands}
+        if not task_rows:
+            return theta
+        for _ in range(iters):
+            p_num = {p: 0.0 for p in cands}
+            p_den = {p: ridge for p in cands}
+            for row in task_rows:
+                w_sum = 0.0
+                r_sum = 0.0
+                for p, y, w in row:
+                    w_sum += w
+                    r_sum += w * (y - theta[p])
+                b_t = r_sum / w_sum if w_sum > 0.0 else 0.0
+                for p, y, w in row:
+                    p_num[p] += w * (y - b_t)
+                    p_den[p] += w
+            for p in cands:
+                theta[p] = p_num[p] / p_den[p]
+            mean_th = sum(theta.values()) / len(cands)
+            for p in cands:
+                theta[p] -= mean_th
+        return theta
+
+    def _estimate_tok_beta(
+        self, cands: list[str], keys: list[tuple[int, int]], src: dict
+    ) -> float:
+        """Online within-task OLS slope of correct on (output_tokens / 65536)."""
+        num = 0.0
+        den = 1.0  # ridge prior toward 0
+        for key in keys:
+            obs = src[key]
+            tmap = self._pair_toks.get(key)
+            if not tmap:
+                continue
+            xs = []
+            ys = []
+            for p in cands:
+                v = obs.get(p)
+                t = tmap.get(p)
+                if v is not None and t is not None:
+                    xs.append(t / 65536.0)
+                    ys.append(float(v))
+            if len(xs) < 2:
+                continue
+            mx = sum(xs) / len(xs)
+            my = sum(ys) / len(ys)
+            for x, y in zip(xs, ys):
+                dx = x - mx
+                num += dx * (y - my)
+                den += dx * dx
+        beta = num / den
+        return max(-0.5, min(0.5, beta))
+
+    def _crown_scored(
+        self, cands: list[str], src: dict, mode: str
+    ) -> str:
+        """Pluggable scoring rules targeting mean accuracy."""
+        complete_keys = self._paired_complete_keys(cands, src)
+
+        if mode == "mean":
+            if complete_keys:
+                pc_corr = {p: 0 for p in cands}
+                for key in complete_keys:
+                    obs = src[key]
+                    for p in cands:
+                        pc_corr[p] += int(obs[p])
+                return max(cands, key=lambda p: (pc_corr[p], self._tie_key[p]))
+            return max(
+                cands,
+                key=lambda p: (
+                    round(self._correct_sum[p] / max(1, self._valid_cnt[p]), 10),
+                    self._tie_key[p],
+                ),
+            )
+
+        if mode == "tok":
+            if complete_keys:
+                beta = self._estimate_tok_beta(cands, complete_keys, src)
+                scores = {p: 0.0 for p in cands}
+                for key in complete_keys:
+                    obs = src[key]
+                    tmap = self._pair_toks.get(key, {})
+                    xs = [tmap.get(p, 0) / 65536.0 for p in cands]
+                    mx = sum(xs) / len(cands)
+                    for p, x in zip(cands, xs):
+                        scores[p] += float(obs[p]) + 0.5 * beta * (x - mx)
+                return max(cands, key=lambda p: (round(scores[p], 10), self._tie_key[p]))
+            return self._crown_scored(cands, src, "mean")
+
+        if mode == "lfe":
+            task_rows: list[list[tuple[str, float, float]]] = []
+            for key, obs in src.items():
+                row = [(p, float(obs[p]), 1.0) for p in cands if obs.get(p) is not None]
+                if len(row) >= 2:
+                    task_rows.append(row)
+            if task_rows:
+                theta = self._solve_weighted_lfe(cands, task_rows, ridge=0.5)
+                return max(cands, key=lambda p: (round(theta[p], 10), self._tie_key[p]))
+            return self._crown_scored(cands, src, "mean")
+
+        if mode in ("surv", "surv1", "surv_tok"):
+            w_cens = 1.0 if mode == "surv1" else 0.5
+            # Build online empirical tail accuracy curve P(correct | toks >= g).
+            done = self._done_tok_corr
+            if done:
+                done_sorted = sorted(done, key=lambda x: x[0])
+                m_done = len(done_sorted)
+                toks_arr = [x[0] for x in done_sorted]
+                suf_corr = [0] * (m_done + 1)
+                for idx in range(m_done - 1, -1, -1):
+                    suf_corr[idx] = suf_corr[idx + 1] + done_sorted[idx][1]
+                mu_0 = suf_corr[0] / m_done
+            else:
+                toks_arr = []
+                suf_corr = [0]
+                m_done = 0
+                mu_0 = 0.5
+
+            def _delta_g(g: float) -> float:
+                if m_done < 20 or g <= 0.0:
+                    return 0.0
+                idx = bisect.bisect_left(toks_arr, g)
+                n_ge = m_done - idx
+                c_ge = suf_corr[idx]
+                p_tail = (c_ge + 20.0 * mu_0) / (n_ge + 20.0)
+                return p_tail - mu_0
+
+            use_tok = mode == "surv_tok"
+            beta = 0.0
+            if use_tok:
+                all_keys = [k for k, o in src.items() if sum(1 for p in cands if o.get(p) is not None) >= 2]
+                beta = self._estimate_tok_beta(cands, all_keys, src)
+
+            inflight = self._inflight_progress
+            task_rows = []
+            for key, obs in src.items():
+                done_vals = [(p, float(obs[p])) for p in cands if obs.get(p) is not None]
+                if len(done_vals) < 2:
+                    continue
+                n_d = len(done_vals)
+                mu_t = (sum(v for _, v in done_vals) + mu_0) / (n_d + 1.0)
+                inf_t = inflight.get(key)
+                tmap = self._pair_toks.get(key) if use_tok else None
+                if use_tok and tmap:
+                    xs_map = {}
+                    for p, _ in done_vals:
+                        if p in tmap:
+                            xs_map[p] = tmap[p] / 65536.0
+                    mx = sum(xs_map.values()) / len(xs_map) if xs_map else 0.0
+                else:
+                    xs_map = {}
+                    mx = 0.0
+                row: list[tuple[str, float, float]] = []
+                for p, y in done_vals:
+                    if use_tok and p in xs_map:
+                        y_adj = y + 0.5 * beta * (xs_map[p] - mx)
+                    else:
+                        y_adj = y
+                    row.append((p, y_adj, 1.0))
+                if inf_t:
+                    for p in cands:
+                        if obs.get(p) is None and p in inf_t:
+                            g = inf_t[p]
+                            if g > 0.0:
+                                y_imp = min(1.0, max(0.0, mu_t + _delta_g(g)))
+                                row.append((p, y_imp, w_cens))
+                task_rows.append(row)
+            if task_rows:
+                theta = self._solve_weighted_lfe(cands, task_rows, ridge=0.5)
+                return max(cands, key=lambda p: (round(theta[p], 10), self._tie_key[p]))
+            return self._crown_scored(cands, src, "mean")
+
+        raise ValueError(f"unknown score_mode: {mode}")
+
     def _crown_bt(self, candidates: Sequence[str], obs_map: dict | None = None) -> str:
-        """Paired-complete crowning: only (task, sample) units completed by EVERY still-active
-        batch player count toward crowning (eliminated players' stragglers are ignored).
-        Falls back to all observed pairs only if zero paired-complete units exist yet.
-        """
+        """Paired-complete crowning (or pluggable ``self.score_mode`` estimator)."""
         cands = [p for p in candidates if p != self.base_player]
         if not cands:
             cands = list(self.batch_players)
         src = self._pair_obs if obs_map is None else obs_map
+        mode = getattr(self, "score_mode", "bt")
+        if mode != "bt":
+            return self._crown_scored(cands, src, mode)
         complete_keys = self._paired_complete_keys(cands, src)
 
         if complete_keys:
@@ -1942,6 +2191,8 @@ class AlgoConfig:
     top_k: int = 2
     drain_min: float = 0.0
     prio: str = "none"
+    mtp: int = 0
+    score: str = "bt"
 
     @property
     def time_dependent(self) -> bool:
@@ -1949,7 +2200,7 @@ class AlgoConfig:
 
     @classmethod
     def parse(cls, spec: str) -> "AlgoConfig":
-        """Parse specs like 'uniform:C=512:drain=5:prio=long', 'sh:eta=3', 'two-stage:f=0.4:k=2'."""
+        """Parse specs like 'uniform:C=384:M=32k:mtp=2:score=surv', 'sh:eta=3', 'two-stage:f=0.4:k=2'."""
         raw_parts = [x.strip() for x in spec.split(":") if x.strip()]
         if not raw_parts:
             raise ValueError("empty algo spec")
@@ -1967,6 +2218,8 @@ class AlgoConfig:
         top_k = 2
         drain_min = 0.0
         prio = "none"
+        mtp = 0
+        score = "bt"
 
         # Support both key=val (e.g. drain=5, prio=long) and colon pairs (drain:5, prio:long).
         idx = 1
@@ -1975,7 +2228,7 @@ class AlgoConfig:
             if "=" in tok:
                 k, v = tok.split("=", 1)
                 idx += 1
-            elif idx + 1 < len(raw_parts) and tok.lower() in ("drain", "prio"):
+            elif idx + 1 < len(raw_parts) and tok.lower() in ("drain", "prio", "mtp", "score"):
                 k, v = tok, raw_parts[idx + 1]
                 idx += 2
             else:
@@ -2009,6 +2262,14 @@ class AlgoConfig:
                 prio = v.lower()
                 if prio not in ("none", "long", "task"):
                     raise ValueError(f"unknown prio mode: {v}")
+            elif k == "MTP":
+                mtp = int(v)
+                if mtp not in (0, 2):
+                    raise ValueError(f"unknown mtp mode: {v} (expected 0 or 2)")
+            elif k == "SCORE":
+                score = v.lower()
+                if score not in ("bt", "mean", "lfe", "surv", "surv1", "tok", "surv_tok"):
+                    raise ValueError(f"unknown score mode: {v}")
             else:
                 raise ValueError(f"unknown algo parameter: {k}={v}")
         return cls(
@@ -2025,6 +2286,8 @@ class AlgoConfig:
             top_k=top_k,
             drain_min=drain_min,
             prio=prio,
+            mtp=mtp,
+            score=score,
         )
 
     def make_policy(
@@ -2114,6 +2377,18 @@ def simulate_trajectory(
         curve = ThroughputCurve()
     if kv is None:
         kv = KVCapacity()
+    if cfg.mtp == 2:
+        curve = curve.with_mtp_k2()
+        # Calibrated to live v1-mtp2-c384-m32k (peak KV 0.82-0.88 vs 0.60 at 13906 blocks):
+        # MTP head + draft buffers reduce effective KV blocks per GPU by ~31% (13906 -> 9600).
+        if kv.enabled:
+            kv = KVCapacity(
+                num_gpu_blocks=max(1, int(round(kv.num_gpu_blocks * 0.69))),
+                block_size=kv.block_size,
+                mamba_blocks_per_seq=kv.mamba_blocks_per_seq,
+                default_prompt_tokens=kv.default_prompt_tokens,
+                enabled=True,
+            )
     marks = sorted(float(x) for x in t_marks_s)
     if not marks:
         return []
@@ -2128,6 +2403,7 @@ def simulate_trajectory(
         time_limit_s=max_t,
         seed=seed + 31,
     )
+    policy.score_mode = cfg.score
     if kv.enabled:
         servers = [_KVGPUServer(g, cfg.concurrency, curve, kv, prio=cfg.prio) for g in range(n_gpus)]
     else:
@@ -2156,6 +2432,23 @@ def simulate_trajectory(
         if kv.enabled:
             for s in servers:
                 s.sync_kv(mark_t)
+        if cfg.score in ("surv", "surv1", "surv_tok"):
+            inflight: dict[tuple[int, int], dict[str, float]] = {}
+            for s in servers:
+                if kv.enabled:
+                    v = s.v_work
+                    for r in s.running_set:
+                        if not r.cancelled and r.in_running:
+                            gen = max(0.0, v - r.v_start)
+                            inflight.setdefault((r.task_idx, r.sample_idx), {})[r.player] = gen
+                else:
+                    s.advance(mark_t)
+                    v = s.v_work
+                    for _, _, r in s.heap:
+                        if not r.cancelled:
+                            gen = max(0.0, float(r.work) - max(0.0, r.v_finish - v))
+                            inflight.setdefault((r.task_idx, r.sample_idx), {})[r.player] = gen
+            policy.set_inflight(inflight)
         crowned = policy.crown()
         mean_tasks = (
             fmean(len(answered_tasks[p]) for p in pool.batch_players)
@@ -2282,6 +2575,8 @@ def simulate_trajectory(
         total_busy -= 1
         completed += 1
         answered_tasks[req.player].add(req.task_idx)
+        if hasattr(policy, "record_tokens"):
+            policy.record_tokens(req.task_idx, req.sample_idx, req.player, req.correct, req.work)
         eliminated = policy.record(req.task_idx, req.sample_idx, req.player, req.correct)
         if eliminated:
             for ep in eliminated:
@@ -2835,15 +3130,24 @@ def validate_live_run(
     concurrency: int = 1024,
     n_gpus: int = 8,
 ) -> dict:
-    """Compare simulated vs actual completed request counts at T marks from a live run."""
+    """Compare simulated vs actual completed request counts at T marks from a live run.
+
+    Rows with ``finish_reason == "censored"`` (cut off at the eval time limit
+    with ``output_tokens == 0``) are treated as still-running work (assigned the
+    90th-percentile completed token length) rather than instant 1-token completions.
+    """
     if curve is None:
         curve = ThroughputCurve()
     timed = [r for r in rows if r.get("t_done") is not None]
     if not timed:
         raise ValueError("outcomes rows lack t_done timestamps")
 
+    done_rows = [r for r in timed if r.get("finish_reason") != "censored"]
+    done_toks = sorted(int(r.get("output_tokens") or 0) for r in done_rows if (r.get("output_tokens") or 0) > 0)
+    cens_fallback_toks = done_toks[int(0.8 * (len(done_toks) - 1))] if done_toks else 16384
+
     t_submits = [float(r["t_submit"]) for r in timed if r.get("t_submit") is not None]
-    t_dones = [float(r["t_done"]) for r in timed]
+    t_dones = [float(r["t_done"]) for r in done_rows] or [float(r["t_done"]) for r in timed]
     t0 = min(t_submits) if t_submits else min(t_dones)
 
     if all(r.get("t_submit") is not None for r in timed):
@@ -2853,7 +3157,7 @@ def validate_live_run(
 
     marks_s = sorted(float(m) * 60.0 for m in t_marks_min)
     actual_counts = {
-        m: sum(1 for r in timed if (float(r["t_done"]) - t0) <= m) for m in marks_s
+        m: sum(1 for r in done_rows if (float(r["t_done"]) - t0) <= m) for m in marks_s
     }
 
     servers = [_GPUServer(g, concurrency, curve) for g in range(n_gpus)]
@@ -2871,7 +3175,10 @@ def validate_live_run(
             if g.n_running >= g.capacity:
                 break
             row = ordered[idx]
-            work = max(1, int(row.get("output_tokens") or 1))
+            if row.get("finish_reason") == "censored":
+                work = max(1, int(row.get("output_tokens") or cens_fallback_toks))
+            else:
+                work = max(1, int(row.get("output_tokens") or 1))
             req = _RunningReq(0.0, idx + 1, idx, 0, str(row.get("player", "p")), 0, work)
             g.add(req, t_now)
             idx += 1
