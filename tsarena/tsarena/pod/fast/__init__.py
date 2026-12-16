@@ -19,6 +19,15 @@ from .bucketing import BucketStats, bucket_length, enumerate_buckets, install_bu
 from .caches import AutotuneDiskCache, DEFAULT_SHARED_CACHE_DIR, apply_cache_env, build_shared_cache_env, install_autotune_disk_cache
 from .fusion import FusionStatus, VALID_FUSION_MODES, install_fusion, parse_fusion_mode, probe_liger_support
 from .recompute import RecomputeStatus, VALID_RECOMPUTE_MODES, install_recompute, parse_recompute_mode
+from .varlen_pack import (
+    DEFAULT_VARLEN_MAX_TOKENS,
+    VarlenPackStatus,
+    build_doc_causal_mask,
+    build_varlen_inputs,
+    install_varlen_pack,
+    pack_varlen_bins,
+    probe_varlen_support,
+)
 
 ENV_BUCKET = "TSARENA_FAST_BUCKET"
 ENV_BUCKET_MASK = "TSARENA_FAST_BUCKET_MASK"
@@ -27,6 +36,8 @@ ENV_CACHE_DIR = "TSARENA_FAST_CACHE_DIR"
 ENV_FUSION = "TSARENA_FAST_FUSION"
 ENV_ATTN = "TSARENA_FAST_ATTN"
 ENV_RECOMPUTE = "TSARENA_FAST_RECOMPUTE"
+ENV_VARLEN_PACK = "TSARENA_FAST_VARLEN_PACK"
+ENV_VARLEN_MAX_TOKENS = "TSARENA_FAST_VARLEN_MAX_TOKENS"
 
 
 @dataclass(frozen=True)
@@ -40,6 +51,8 @@ class FastConfig:
     fusion: str = "off"
     attn: str = "off"
     recompute: str = "on"
+    varlen_pack: bool = False
+    varlen_max_tokens: int = DEFAULT_VARLEN_MAX_TOKENS
 
     def is_enabled(self) -> bool:
         return bool(
@@ -48,6 +61,7 @@ class FastConfig:
             or self.fusion != "off"
             or self.attn != "off"
             or self.recompute != "on"
+            or self.varlen_pack
         )
 
     def to_env(self) -> dict[str, str]:
@@ -65,6 +79,9 @@ class FastConfig:
             env[ENV_ATTN] = self.attn
         if self.recompute != "on":
             env[ENV_RECOMPUTE] = self.recompute
+        if self.varlen_pack:
+            env[ENV_VARLEN_PACK] = "1"
+            env[ENV_VARLEN_MAX_TOKENS] = str(self.varlen_max_tokens)
         return env
 
     def to_dict(self) -> dict[str, Any]:
@@ -76,6 +93,8 @@ class FastConfig:
             "fusion": self.fusion,
             "attn": self.attn,
             "recompute": self.recompute,
+            "varlen_pack": self.varlen_pack,
+            "varlen_max_tokens": self.varlen_max_tokens,
         }
 
     @classmethod
@@ -91,6 +110,9 @@ class FastConfig:
         fusion = parse_fusion_mode(src.get(ENV_FUSION))
         attn = parse_attn_backend(src.get(ENV_ATTN))
         recompute = parse_recompute_mode(src.get(ENV_RECOMPUTE))
+        varlen_pack = (src.get(ENV_VARLEN_PACK) or "").strip().lower() in ("1", "true", "yes", "on")
+        raw_vl_max = src.get(ENV_VARLEN_MAX_TOKENS)
+        varlen_max_tokens = int(raw_vl_max) if raw_vl_max else DEFAULT_VARLEN_MAX_TOKENS
         return cls(
             bucket=bucket,
             bucket_mask=bucket_mask,
@@ -99,6 +121,8 @@ class FastConfig:
             fusion=fusion,
             attn=attn,
             recompute=recompute,
+            varlen_pack=varlen_pack,
+            varlen_max_tokens=varlen_max_tokens,
         )
 
     @classmethod
@@ -111,6 +135,8 @@ class FastConfig:
         fusion = parse_fusion_mode(getattr(args, "fast_fusion", "off"))
         attn = parse_attn_backend(getattr(args, "fast_attn", "off"))
         recompute = parse_recompute_mode(getattr(args, "recompute", getattr(args, "fast_recompute", "on")))
+        varlen_pack = bool(getattr(args, "fast_varlen_pack", False))
+        varlen_max_tokens = int(getattr(args, "fast_varlen_max_tokens", DEFAULT_VARLEN_MAX_TOKENS))
         return cls(
             bucket=bucket,
             bucket_mask=bucket_mask,
@@ -119,6 +145,8 @@ class FastConfig:
             fusion=fusion,
             attn=attn,
             recompute=recompute,
+            varlen_pack=varlen_pack,
+            varlen_max_tokens=varlen_max_tokens,
         )
 
 
@@ -165,6 +193,17 @@ def add_fast_args(parser: argparse.ArgumentParser) -> None:
         default="on",
         help="Activation recompute (gradient checkpointing): on (default, stock Replay), auto (skip when fits VRAM), off.",
     )
+    parser.add_argument(
+        "--fast-varlen-pack",
+        action="store_true",
+        help="Pack short rows into one varlen document-masked micro-batch (cu_seqlens/doc-mask; default: off).",
+    )
+    parser.add_argument(
+        "--fast-varlen-max-tokens",
+        type=int,
+        default=DEFAULT_VARLEN_MAX_TOKENS,
+        help=f"Max concatenated tokens per varlen micro-batch (default: {DEFAULT_VARLEN_MAX_TOKENS}).",
+    )
 
 
 @dataclass
@@ -176,6 +215,7 @@ class FastRuntime:
     attention_status: AttentionStatus | None = None
     fusion_status: FusionStatus | None = None
     recompute_status: RecomputeStatus | None = None
+    varlen_pack_status: VarlenPackStatus | None = None
     bucket_stats: BucketStats | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -185,6 +225,7 @@ class FastRuntime:
             "attention": self.attention_status.to_dict() if self.attention_status else None,
             "fusion": self.fusion_status.to_dict() if self.fusion_status else None,
             "recompute": self.recompute_status.to_dict() if self.recompute_status else None,
+            "varlen_pack": self.varlen_pack_status.to_dict() if self.varlen_pack_status else None,
             "bucketing": self.bucket_stats.to_dict() if self.bucket_stats else None,
         }
 
@@ -247,6 +288,13 @@ def apply_fast_patches(
             packing_mod=packing_mod,
             mode=config.recompute,
             budget_bytes=recompute_budget_bytes,
+        )
+
+    if config.varlen_pack:
+        rt.varlen_pack_status = install_varlen_pack(
+            train_job_mod,
+            packing_mod=packing_mod,
+            max_tokens=config.varlen_max_tokens,
         )
 
     if config.bucket is not None:

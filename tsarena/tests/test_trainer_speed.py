@@ -306,5 +306,141 @@ class TestFusionAndChunkedLmHead(unittest.TestCase):
         self.assertTrue(rt.fusion_status.active)
 
 
+class _VarlenTestAttnBlock(nn.Module if nn is not None else object):
+    """Tiny causal block supporting 4D doc causal mask + optional cu_seqlens linear-attn state reset."""
+
+    def __init__(self, dim: int = 32, hidden_dim: int = 64, *, with_linear_attn: bool = False):
+        super().__init__()
+        self.q_proj = nn.Linear(dim, dim, bias=False)
+        self.k_proj = nn.Linear(dim, dim, bias=False)
+        self.v_proj = nn.Linear(dim, dim, bias=False)
+        self.o_proj = nn.Linear(dim, dim, bias=False)
+        self.mlp = nn.Module()
+        self.mlp.gate_proj = nn.Linear(dim, hidden_dim, bias=False)
+        self.mlp.up_proj = nn.Linear(dim, hidden_dim, bias=False)
+        self.mlp.down_proj = nn.Linear(hidden_dim, dim, bias=False)
+        self.linear_attn = nn.Linear(dim, dim, bias=False) if with_linear_attn else None
+
+    def forward(self, x: torch.Tensor, attention_mask=None, cu_seqlens=None) -> torch.Tensor:
+        b, t, d = x.shape
+        q, k, v = self.q_proj(x), self.k_proj(x), self.v_proj(x)
+        scores = (q @ k.transpose(-2, -1)) / (d**0.5)
+        if attention_mask is not None:
+            scores = scores + attention_mask.squeeze(1)
+        else:
+            causal = torch.triu(torch.full((t, t), float("-inf"), dtype=x.dtype, device=x.device), diagonal=1)
+            scores = scores + causal
+        attn = torch.softmax(scores, dim=-1) @ v
+        h = x + self.o_proj(attn)
+        if self.linear_attn is not None:
+            # Running cumulative mean per document (resets cleanly at cu_seqlens boundaries!)
+            proj = self.linear_attn(h)
+            if cu_seqlens is not None:
+                chunks = []
+                for s, e in zip(cu_seqlens[:-1].tolist(), cu_seqlens[1:].tolist()):
+                    seg = proj[:, s:e, :]
+                    chunks.append(seg.cumsum(dim=1) / torch.arange(1, e - s + 1, device=x.device, dtype=x.dtype)[None, :, None])
+                lin_out = torch.cat(chunks, dim=1)
+            else:
+                lin_out = proj.cumsum(dim=1) / torch.arange(1, t + 1, device=x.device, dtype=x.dtype)[None, :, None]
+            h = h + 0.1 * lin_out
+        m = self.mlp.down_proj(torch.nn.functional.silu(self.mlp.gate_proj(h)) * self.mlp.up_proj(h))
+        return h + m
+
+
+class _VarlenTestLM(nn.Module if nn is not None else object):
+    def __init__(self, vocab: int = 64, dim: int = 32, *, with_linear_attn: bool = False, supports_cu: bool = False):
+        super().__init__()
+        torch.manual_seed(99)
+        self._supports_varlen_cu_seqlens = supports_cu
+        self.config = types.SimpleNamespace(model_type="qwen3_5", num_hidden_layers=2, hidden_size=dim, intermediate_size=64)
+        self.embed = nn.Embedding(vocab, dim)
+        self.pos_embed = nn.Embedding(128, dim)
+        self.layers = nn.ModuleList([_VarlenTestAttnBlock(dim, 64, with_linear_attn=with_linear_attn) for _ in range(2)])
+        self.lm_head = nn.Linear(dim, vocab, bias=False)
+
+        parent = self
+
+        class _Base(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.embed = parent.embed
+                self.pos_embed = parent.pos_embed
+                self.layers = parent.layers
+
+            def forward(self, input_ids, attention_mask=None, position_ids=None, cu_seqlens=None, use_cache=False):
+                if position_ids is None:
+                    position_ids = torch.arange(input_ids.shape[1], device=input_ids.device)[None, :]
+                h = self.embed(input_ids) + self.pos_embed(position_ids)
+                for blk in self.layers:
+                    h = blk(h, attention_mask=attention_mask, cu_seqlens=cu_seqlens)
+                return types.SimpleNamespace(last_hidden_state=h)
+
+        self.base_model = _Base()
+
+    def get_output_embeddings(self):
+        return self.lm_head
+
+
+@unittest.skipIf(torch is None, "torch not installed")
+class TestVarlenPacking(unittest.TestCase):
+    def setUp(self) -> None:
+        from test_fast import _make_recipe
+
+        self.recipe = _make_recipe(pack=0)
+        self.rows = [
+            {"prompt_ids": [1, 2, 3], "tokens": [4, 5, 6, 7], "capped": False, "truncated": False, "advantage": 1.0},
+            {"prompt_ids": [1, 8, 9, 10], "tokens": [11, 12, 13, 14, 15], "capped": False, "truncated": False, "advantage": -0.5},
+            {"prompt_ids": [1, 2], "tokens": [20, 21, 22], "capped": False, "truncated": False, "advantage": 0.25},
+        ]
+
+    def _run_compare(self, model, expect_packed: bool):
+        from tsarena.pod.fast import FastConfig, apply_fast_patches
+
+        # Unpacked reference
+        tj_ref, pk_ref = _build_sandbox(model)
+        rep_ref = tj_ref.Replica("fake", "cpu", "float32", self.recipe, seed=5)
+        rows_ref = copy.deepcopy(self.rows)
+        tj_ref.score_old(rep_ref, rows_ref)
+        ref_loss, ref_trained = rep_ref.train_rows(rows_ref, len(rows_ref))
+        ref_grads = {k: (v.lora_A.grad.clone(), v.lora_B.grad.clone()) for k, v in rep_ref.layers.items()}
+
+        # Varlen-packed
+        tj_v, pk_v = _build_sandbox(model)
+        rt = apply_fast_patches(FastConfig(varlen_pack=True, varlen_max_tokens=128), tj_v, packing_mod=pk_v)
+        rep_v = tj_v.Replica("fake", "cpu", "float32", self.recipe, seed=5)
+        rows_v = copy.deepcopy(self.rows)
+        tj_v.score_old(rep_v, rows_v)
+        v_loss, v_trained = rep_v.train_rows(rows_v, len(rows_v))
+
+        self.assertEqual(v_trained, ref_trained)
+        self.assertAlmostEqual(v_loss, ref_loss, places=5)
+        for rv, rr in zip(rows_v, rows_ref):
+            self.assertLess((rv["old"] - rr["old"]).abs().max().item(), 1e-5)
+            self.assertTrue(torch.equal(rv["mask"], rr["mask"]))
+        for name, layer in rep_v.layers.items():
+            rga, rgb = ref_grads[name]
+            self.assertLess((layer.lora_A.grad - rga).abs().max().item(), 1e-5, f"A grad mismatch on {name}")
+            self.assertLess((layer.lora_B.grad - rgb).abs().max().item(), 1e-5, f"B grad mismatch on {name}")
+
+        st = rt.varlen_pack_status.to_dict()
+        if expect_packed:
+            self.assertTrue(st["supported"])
+            self.assertGreaterEqual(st["packed_micro_batches"], 2)  # score_old + train_rows
+            self.assertEqual(st["avg_rows_per_batch"], 3.0)
+        else:
+            self.assertFalse(st["supported"])
+            self.assertGreater(st["fallback_calls"], 0)
+
+    def test_varlen_pack_full_attn_parity(self) -> None:
+        self._run_compare(_VarlenTestLM(with_linear_attn=False), expect_packed=True)
+
+    def test_varlen_pack_hybrid_cu_seqlens_and_safe_fallback(self) -> None:
+        # With cu_seqlens support -> packs and matches unpacked
+        self._run_compare(_VarlenTestLM(with_linear_attn=True, supports_cu=True), expect_packed=True)
+        # Without cu_seqlens support -> safely falls back without leaking state
+        self._run_compare(_VarlenTestLM(with_linear_attn=True, supports_cu=False), expect_packed=False)
+
+
 if __name__ == "__main__":
     unittest.main()
