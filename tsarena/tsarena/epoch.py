@@ -344,6 +344,12 @@ def run(a):
             cmd.extend(["--kv-cache-dtype", str(a.kv_cache_dtype)])
         if getattr(a, "enforce_eager", False):
             cmd.append("--enforce-eager")
+        if getattr(a, "spec_config", None):
+            cmd.extend(["--spec-config", str(a.spec_config)])
+        if getattr(a, "spec_batch_schedule", None):
+            cmd.extend(["--spec-batch-schedule", str(a.spec_batch_schedule)])
+        if getattr(a, "spec_rejection_method", None):
+            cmd.extend(["--spec-rejection-method", str(a.spec_rejection_method)])
         if getattr(a, "eval_inflight_per_gpu", None) is not None:
             cmd.extend(["--eval-inflight-per-gpu", str(a.eval_inflight_per_gpu)])
         eval_inflight_mult = getattr(a, "eval_inflight_mult", 1.25)
@@ -475,6 +481,9 @@ def main():
     parser.add_argument("--enable-chunked-prefill", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--kv-cache-dtype")
     parser.add_argument("--enforce-eager", action="store_true")
+    parser.add_argument("--spec-config")
+    parser.add_argument("--spec-batch-schedule")
+    parser.add_argument("--spec-rejection-method")
     parser.add_argument("--eval-inflight-per-gpu", type=int)
     parser.add_argument("--eval-inflight-mult", type=float, default=1.25)
     parser.add_argument("--util-sample-s", type=float, default=2.0)
