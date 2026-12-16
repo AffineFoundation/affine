@@ -3084,6 +3084,14 @@ def main():
         rows = inspect_batches(a.batches, a.contract, a.base)
         print(format_batches_table(rows))
         return
+    if cmd == "bench-merge":
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+        from tsarena.pipeline.merge import main as merge_main
+
+        rc = merge_main(sys.argv[2:], prog="run_pod.py bench-merge")
+        if rc:
+            sys.exit(rc)
+        return
     if cmd == "merge":
         parser = argparse.ArgumentParser(prog="run_pod.py merge")
         for name in ("base", "master", "out"):
