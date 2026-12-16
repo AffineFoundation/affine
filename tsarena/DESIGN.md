@@ -295,6 +295,66 @@ Two integration surfaces are provided in `tsarena.duel`:
   4. Simulate/replay saturating dispatch with `python3.12 -B -m tsarena.sim --suite --saturating --slots 128` or `python3.12 -B -m tsarena.replay outcomes.jsonl --saturating --slots 64` (achieves `idle_slot_fraction = 0.0000` until stop/budget exhaustion).
 - **Wave-barrier helper (`run_duel_waves`)** — for synchronous wave-by-wave execution: `await run_duel_waves(sched, run_wave, on_retire=on_retire, on_wave=log_wave)`.
 
+## Epoch Pipeline
+
+Goal: eliminate every non-eval bottleneck around the fixed ~30 min multi-LoRA vLLM eval on 8×B300 so an epoch approaches `train + eval` with near-zero handoff dead time.
+
+### Stage Overlap Graph
+
+```text
+Lane                Epoch E                                                      Epoch E+1
+──────────────────  ───────────────────────────────────────────────────────────  ─────────────────────────
+CPU / Network       [prestage+tokenize E+1 paid batches (during E eval)] ──────► ready at E+1 t=0 (0 s)
+                    [R2 upload + crown journal E-1 (AsyncCrownPublisher)]        [R2 upload + journal E]
+
+GPU 0..5 (short)    [train LoRAs (recompute=auto, fusion=auto, workers/gpu=K)]
+                     └─► done early ─► [start/wake vLLM + eval finished LoRAs under --priority task]
+GPU 6..7 (tail)     [train longest LoRA tail ─────────────────►]
+                                                                └─► hot-load LoRA + join eval pool
+All 8 GPUs (eval)   ◄────────── multi-LoRA vLLM eval (~30 min, task-priority) ──────────────► [crown E]
+                                                                                                  │
+Crown handoff       [vLLM POST /sleep?level=2 (frees VRAM)]                                       │
+ (GPU 0 + all 8)     ├─► GPU 0: shard-parallel merge_lora_to_dir (fixed-order-v1, ~5–15 s)        │
+                     ├─► persistent trainer: merge_resident(model, winner_lora) (< 1 s, no 18 GB reload)
+                     ├─► vLLM: wake_up(weights) -> collective_rpc(reload_weights_from_dir) -> wake_up(kv)
+                     └─► AsyncCrownPublisher.submit(artifact) (< 1 ms, R2 upload + journal in background)
+                                                                                                  ▼
+                                                                                 [Epoch E+1 train starts]
+```
+
+### Overlap Rules & Guarantees
+
+1. **Prestage + tokenize next epoch during eval (CPU lane, 0 s critical path).** While GPUs run Epoch $E$ evaluation (~30 min), CPU workers pull paid batches for Epoch $E+1$, verify canonical SHA-256 / admission, and pre-tokenize rows (`train_job.encode`) into local NVMe staging. Epoch $E+1$ trainers start immediately without waiting 3–26 s/seat for load + tokenize.
+2. **Train tail overlaps eval start under `--priority task`.** With `parallel-lpt` / `hybrid` scheduling and no global train→eval barrier, GPUs that finish shorter seats first immediately bring up (or wake) vLLM and begin evaluating `base` + finished LoRAs under `--priority task` so paired-complete tasks finish promptly while straggler GPUs finish training the longest 1–2 LoRAs.
+3. **Faster single-GPU training (all opt-in flags, default OFF):**
+   - `--recompute auto` (`tsarena/pod/fast/recompute.py`): skips `Replay` activation recompute whenever the bucket's estimated activation footprint fits in free VRAM (e.g., `T <= 32k` on B300 288 GiB, `T <= 16k` on B200 183 GiB), with automatic per-call CUDA OOM fallback to `Replay`. Eliminates ~1 full forward pass per training step.
+   - `--fast-fusion auto` (`tsarena/pod/fast/fusion.py`): activates Liger RMSNorm/SwiGLU/RoPE when installed (`pip install --no-deps liger-kernel` so `torch` is never modified), or falls back automatically to built-in Triton fused SiLU\*Mul + regional `torch.compile` + small-chunk (`512`) fused `lm_head -> logprob` that never materialises full `[T, 248k]` logits for either `score_old` or `train`. Every executed kernel is counted in `fast_meta.json` under `fusion.kernels_ran`.
+   - `--fast-varlen-pack` (`tsarena/pod/fast/varlen_pack.py`): concatenates short rows into `[1, sum(L_i)]` with per-doc `position_ids`, `cu_seqlens` (for FLA linear attention + FlashAttn2), and 4D block-diagonal causal mask, safely falling back if a hybrid model's linear-attention layer lacks `cu_seqlens` wiring.
+   - `train-many --workers-per-gpu K` (`run_pod.py`): runs `K` LoRA trainers concurrently on one GPU for small batches (auto-splitting `TSARENA_TRAIN_FRAC`), with peak/per-GPU concurrency telemetry in `train-many.json`.
+4. **GPU merge while vLLM sleeps + resident trainer update (`tsarena/pipeline/merge.py`).** At crown time, vLLM enters `POST /sleep?level=2` (releasing weight + KV VRAM). GPU 0 immediately runs shard-parallel `merge_lora_to_dir` (overlapped shard read, fp32 `W += scale * B @ A` -> bf16 cast with `fixed-order-v1` bit-identical to `sn120_v2.fold_kernel.replay_fold`, overlapped shard write + streaming SHA-256, preserving the exact `base_hash` manifest digest). Persistent trainers apply `merge_resident(model, winner_lora)` in-place (< 1 s) instead of reloading 18 GB from disk.
+5. **Fast vLLM king swap (`tsarena/pipeline/handoff.py`).** Once the merged safetensors directory is on NVMe, `swap_king(..., method="auto")` runs `wake_up(tags=weights)` -> `collective_rpc("reload_weights_from_dir", [new_dir])` (`TsarenaWeightReloader`) -> `wake_up(tags=kv_cache)`, keeping compiled CUDA graphs and LoRA slots intact; if sleep/RPC is unavailable, it falls back automatically to `warm_restart` using persistent `VLLM_CACHE_ROOT` / `TORCHINDUCTOR_CACHE_DIR` / `TRITON_CACHE_DIR`.
+6. **Async R2 publish off the critical path (`AsyncCrownPublisher`).** Instead of blocking next-epoch start for ~877 s (487 s R2 uploads + journal), `AsyncCrownPublisher.submit(artifact)` atomically writes a local crash-recovery intent file and returns in < 1 ms while background workers upload shards to R2 with retries and append the crown journal.
+
+### 1-GPU Benchmark Commands (e.g. 1× B200 / B300)
+
+```sh
+# 1. Shard-parallel GPU merge benchmark (prints per-phase JSON + base_hash)
+python -m tsarena.pipeline.merge \
+  --base /path/to/base --lora /path/to/lora --out /tmp/merged_king \
+  --kernel fixed-order-v1 --device cuda:0 --overwrite
+
+# 2. vLLM king handoff benchmark: cold vs warm vs sleep+reload (prints per-path seconds JSON)
+python -m tsarena.pipeline.handoff \
+  --base /path/to/base --new-base /tmp/merged_king \
+  --gpu 0 --port 8120 --methods all --cache-dir /tmp/swap-cache
+
+# 3. Single-GPU trainer speed A/B (recompute=auto + fusion=auto + geom buckets + shared cache)
+python tsarena/tsarena/pod/run_pod.py bench-train \
+  --base /path/to/base --contract /path/to/contract.json --seat /path/to/seat \
+  --out /tmp/bench-fast --gpus 0 --fast-bucket geom --fast-shared-cache \
+  --recompute auto --fast-fusion auto
+```
+
 ## Boundary before live use
 
 Without --dry-run the controller exits 2. It writes local run artifacts only under --out. The dry run spends pod time and reads public downloads. It makes no queue, ledger, crown, R2, website or chain updates. The private pod remains disposable. No automatic promotion, credential handling or production recovery is implemented.
