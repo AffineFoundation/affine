@@ -525,6 +525,14 @@ class ThroughputCurve:
             return 0.0
         return self.total_rate(n_running) / n_running
 
+    def max_per_seq_rate(self) -> float:
+        """Maximum achievable per-sequence decode rate across the curve."""
+        best = 0.0
+        for x, y in self.knots:
+            if x > 0.0 and y > 0.0:
+                best = max(best, y / x)
+        return best if best > 0.0 else 1.0
+
     @classmethod
     def from_eval_util(cls, paths: Sequence[Path | str], *, n_bins: int = 8) -> "ThroughputCurve":
         """Fit a monotone saturating R(n) curve from eval_util.jsonl telemetry."""
@@ -694,6 +702,132 @@ class _GPUServer:
         return freed
 
 
+class _FCFSServer:
+    """Single GPU FCFS-preemptive priority server (prio=long) with slot capacity C.
+
+    Admits up to ``capacity`` requests so aggregate throughput is ``R(n_running)``,
+    and allocates that decode rate strictly to the oldest ``m`` requests first
+    (where ``m = min(n_running, ceil(R(n_running) / r_max))`` so no sequence
+    exceeds ``r_max = curve.max_per_seq_rate()``). Newer requests wait in FIFO
+    order until older ones complete or are cancelled.
+    """
+
+    __slots__ = (
+        "gpu_id",
+        "capacity",
+        "curve",
+        "r_max",
+        "t_last",
+        "v_work",
+        "n_running",
+        "n_active",
+        "cur_rate",
+        "t_next",
+        "heap",
+        "waiting",
+        "by_player",
+    )
+
+    def __init__(self, gpu_id: int, capacity: int, curve: ThroughputCurve):
+        self.gpu_id = gpu_id
+        self.capacity = capacity
+        self.curve = curve
+        self.r_max = curve.max_per_seq_rate()
+        self.t_last = 0.0
+        self.v_work = 0.0
+        self.n_running = 0
+        self.n_active = 0
+        self.cur_rate = 0.0
+        self.t_next = float("inf")
+        self.heap: list[tuple[float, int, _RunningReq]] = []
+        self.waiting: deque[_RunningReq] = deque()
+        self.by_player: dict[str, list[_RunningReq]] = {}
+
+    def _target_active(self) -> int:
+        if self.n_running <= 0:
+            return 0
+        tot_r = self.curve.total_rate(self.n_running)
+        if tot_r <= 0.0 or self.r_max <= 0.0:
+            return self.n_running
+        return min(self.n_running, max(1, int(math.ceil(tot_r / self.r_max))))
+
+    def _promote_waiting(self) -> None:
+        target = self._target_active()
+        while self.n_active < target and self.waiting:
+            req = self.waiting.popleft()
+            if req.cancelled:
+                continue
+            req.v_finish = self.v_work + float(req.work)
+            heapq.heappush(self.heap, (req.v_finish, req.req_id, req))
+            self.n_active += 1
+
+    def _recompute_next(self) -> None:
+        self._promote_waiting()
+        h = self.heap
+        while h and h[0][2].cancelled:
+            heapq.heappop(h)
+        if not h or self.n_active <= 0:
+            self.cur_rate = 0.0
+            self.t_next = float("inf")
+            return
+        rate = self.curve.total_rate(self.n_running) / self.n_active
+        self.cur_rate = rate
+        if rate <= 0.0:
+            self.t_next = float("inf")
+            return
+        rem = h[0][0] - self.v_work
+        self.t_next = self.t_last + (rem / rate if rem > 0.0 else 0.0)
+
+    def advance(self, t_now: float) -> None:
+        dt = t_now - self.t_last
+        if dt > 0.0 and self.n_active > 0:
+            self.v_work += dt * self.cur_rate
+        self.t_last = t_now
+
+    def next_completion_time(self, t_now: float) -> float:
+        return self.t_next
+
+    def add(self, req: _RunningReq, t_now: float) -> None:
+        self.advance(t_now)
+        self.n_running += 1
+        self.by_player.setdefault(req.player, []).append(req)
+        self.waiting.append(req)
+        self._recompute_next()
+
+    def pop_completed(self, t_now: float) -> _RunningReq | None:
+        self.advance(t_now)
+        h = self.heap
+        while h and h[0][2].cancelled:
+            heapq.heappop(h)
+        if not h:
+            self._recompute_next()
+            return None
+        _, _, req = heapq.heappop(h)
+        req.cancelled = True
+        self.n_running -= 1
+        self.n_active -= 1
+        self._recompute_next()
+        return req
+
+    def cancel_player(self, player: str, t_now: float) -> int:
+        reqs = self.by_player.pop(player, None)
+        if not reqs:
+            return 0
+        self.advance(t_now)
+        freed = 0
+        for req in reqs:
+            if not req.cancelled:
+                was_active = req.v_finish > 0.0
+                req.cancelled = True
+                self.n_running -= 1
+                if was_active:
+                    self.n_active -= 1
+                freed += 1
+        if freed:
+            self._recompute_next()
+        return freed
+
+
 class ResampledEpisode:
     """CRN resampled (task, sample, player) episode drawn from a SampledWorld."""
 
@@ -795,6 +929,9 @@ class EvalPolicy:
     def done(self) -> bool:
         return False
 
+    def paired_complete_count(self) -> int:
+        return 0
+
     def crown(self) -> str:
         raise NotImplementedError
 
@@ -859,10 +996,70 @@ class _PairedStatsMixin:
                 best_p = p
         return best_p
 
-    def _crown_bt(self, candidates: Sequence[str]) -> str:
+    def _paired_complete_keys(self, active: Sequence[str], obs_map: dict | None = None) -> list[tuple[int, int]]:
+        """Return (task_idx, sample_idx) keys completed by EVERY still-active batch player."""
+        cands = [p for p in active if p != self.base_player]
+        if not cands:
+            return []
+        src = self._pair_obs if obs_map is None else obs_map
+        return [key for key, obs in src.items() if all(p in obs for p in cands)]
+
+    def _crown_bt(self, candidates: Sequence[str], obs_map: dict | None = None) -> str:
+        """Paired-complete crowning: only (task, sample) units completed by EVERY still-active
+        batch player count toward crowning (eliminated players' stragglers are ignored).
+        Falls back to all observed pairs only if zero paired-complete units exist yet.
+        """
         cands = [p for p in candidates if p != self.base_player]
         if not cands:
             cands = list(self.batch_players)
+        src = self._pair_obs if obs_map is None else obs_map
+        complete_keys = self._paired_complete_keys(cands, src)
+
+        if complete_keys:
+            # Every player in cands answered every key in complete_keys (symmetric & uncensored).
+            pc_wins = {p: {q: 0 for q in cands if q != p} for p in cands}
+            pc_corr = {p: 0 for p in cands}
+            pc_cnt = {p: 0 for p in cands}
+            m = len(cands)
+            for key in complete_keys:
+                obs = src[key]
+                vals = [obs[p] for p in cands]
+                for i in range(m):
+                    vi = vals[i]
+                    if vi is None:
+                        continue
+                    pi = cands[i]
+                    pc_corr[pi] += vi
+                    pc_cnt[pi] += 1
+                    for j in range(i + 1, m):
+                        vj = vals[j]
+                        if vj is None:
+                            continue
+                        if vi > vj:
+                            pc_wins[pi][cands[j]] += 1
+                        elif vj > vi:
+                            pc_wins[cands[j]][pi] += 1
+            has_disc = any(sum(pc_wins[p].values()) > 0 for p in cands)
+            if has_disc and len(cands) >= 2:
+                theta, _ = duel.bt_laplace(pc_wins, cands, ridge=0.05)
+                idx_map = {p: i for i, p in enumerate(cands)}
+                return max(
+                    cands,
+                    key=lambda p: (
+                        round(theta[idx_map[p]], 10),
+                        round(pc_corr[p] / max(1, pc_cnt[p]), 10),
+                        self._tie_key[p],
+                    ),
+                )
+            return max(
+                cands,
+                key=lambda p: (
+                    round(pc_corr[p] / max(1, pc_cnt[p]), 10),
+                    self._tie_key[p],
+                ),
+            )
+
+        # Fallback when 0 paired-complete units exist yet.
         has_disc = any(sum(self._wins[p].values()) > 0 for p in cands)
         if has_disc:
             theta, _ = duel.bt_laplace(self._wins, self.players, ridge=0.05)
@@ -954,6 +1151,9 @@ class UniformPolicy(_PairedStatsMixin, EvalPolicy):
             self._done = True
         return []
 
+    def paired_complete_count(self) -> int:
+        return len(self._paired_complete_keys(self.batch_players))
+
     def crown(self) -> str:
         return self._crown_bt(self.batch_players)
 
@@ -1035,6 +1235,9 @@ class LUCBPolicy(_PairedStatsMixin, EvalPolicy):
                 self._done = True
                 self._pending.clear()
         return eliminated
+
+    def paired_complete_count(self) -> int:
+        return len(self._paired_complete_keys(self._surviving))
 
     def crown(self) -> str:
         return self._crown_bt(self._surviving)
@@ -1184,6 +1387,9 @@ class TTTSPolicy(_PairedStatsMixin, EvalPolicy):
                 self._pending.clear()
         return eliminated
 
+    def paired_complete_count(self) -> int:
+        return len(self._paired_complete_keys(self._surviving))
+
     def crown(self) -> str:
         return self._crown_bt(self._surviving)
 
@@ -1264,6 +1470,9 @@ class SuccessiveHalvingPolicy(_PairedStatsMixin, EvalPolicy):
         self._round_start_units = self._paired_units_done
         self._round_target_units = int(round(self._round_target_units * self.eta))
         return eliminated
+
+    def paired_complete_count(self) -> int:
+        return len(self._paired_complete_keys(self._surviving))
 
     def crown(self) -> str:
         return self._crown_bt(self._surviving)
@@ -1382,28 +1591,17 @@ class TwoStagePolicy(_PairedStatsMixin, EvalPolicy):
                 obs[player] = correct
         return []
 
+    def paired_complete_count(self) -> int:
+        if self._stage == 2:
+            s2_pc = len(self._paired_complete_keys(self._surviving, self._s2_obs))
+            if s2_pc > 0:
+                return s2_pc
+        return len(self._paired_complete_keys(self._surviving))
+
     def crown(self) -> str:
-        # Prefer Stage 2 full-length evidence if available; fall back to Stage 1+2 combined.
-        if self._stage == 2 and any(self._s2_cnt[p] > 0 for p in self._surviving):
-            has_disc = any(sum(self._s2_wins[p].values()) > 0 for p in self._surviving)
-            if has_disc:
-                theta, _ = duel.bt_laplace(self._s2_wins, self.players, ridge=0.05)
-                idx_map = {p: i for i, p in enumerate(self.players)}
-                return max(
-                    self._surviving,
-                    key=lambda p: (
-                        round(theta[idx_map[p]], 10),
-                        round(self._s2_corr[p] / max(1, self._s2_cnt[p]), 10),
-                        self._tie_key[p],
-                    ),
-                )
-            return max(
-                self._surviving,
-                key=lambda p: (
-                    round(self._s2_corr[p] / max(1, self._s2_cnt[p]), 10),
-                    self._tie_key[p],
-                ),
-            )
+        # Prefer Stage 2 paired-complete full-length evidence if available.
+        if self._stage == 2 and self._paired_complete_keys(self._surviving, self._s2_obs):
+            return self._crown_bt(self._surviving, obs_map=self._s2_obs)
         return self._crown_bt(self._surviving)
 
 
@@ -1422,20 +1620,22 @@ class AlgoConfig:
     stage1_max_tokens: int = 16384
     stage1_frac: float = 0.4
     top_k: int = 2
+    drain_min: float = 0.0
+    prio: str = "none"
 
     @property
     def time_dependent(self) -> bool:
-        return self.algo == "two_stage"
+        return self.algo == "two_stage" or self.drain_min > 0.0
 
     @classmethod
     def parse(cls, spec: str) -> "AlgoConfig":
-        """Parse specs like 'uniform:M=16k', 'sh:eta=3', 'ttts:S=2', 'lucb:delta=0.1', 'two-stage:f=0.4:k=2'."""
-        parts = [x.strip() for x in spec.split(":") if x.strip()]
-        if not parts:
+        """Parse specs like 'uniform:C=512:drain=5:prio=long', 'sh:eta=3', 'two-stage:f=0.4:k=2'."""
+        raw_parts = [x.strip() for x in spec.split(":") if x.strip()]
+        if not raw_parts:
             raise ValueError("empty algo spec")
-        raw_algo = parts[0].lower().replace("-", "_")
+        raw_algo = raw_parts[0].lower().replace("-", "_")
         if raw_algo not in ("uniform", "uniform_glr", "ttts", "lucb", "sh", "two_stage"):
-            raise ValueError(f"unknown algo: {parts[0]}")
+            raise ValueError(f"unknown algo: {raw_parts[0]}")
         S = 1
         M: int | None = None
         C = 1024
@@ -1445,8 +1645,21 @@ class AlgoConfig:
         m1 = 16384
         f1 = 0.4
         top_k = 2
-        for kv in parts[1:]:
-            k, v = kv.split("=", 1)
+        drain_min = 0.0
+        prio = "none"
+
+        # Support both key=val (e.g. drain=5, prio=long) and colon pairs (drain:5, prio:long).
+        idx = 1
+        while idx < len(raw_parts):
+            tok = raw_parts[idx]
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                idx += 1
+            elif idx + 1 < len(raw_parts) and tok.lower() in ("drain", "prio"):
+                k, v = tok, raw_parts[idx + 1]
+                idx += 2
+            else:
+                raise ValueError(f"unknown algo parameter: {tok}")
             k = k.strip().upper()
             v = v.strip()
             if k == "S":
@@ -1468,8 +1681,16 @@ class AlgoConfig:
                 f1 = float(v)
             elif k == "K":
                 top_k = int(v)
+            elif k == "DRAIN":
+                drain_min = float(v)
+                if drain_min < 0.0:
+                    raise ValueError("drain must be >= 0")
+            elif k == "PRIO":
+                prio = v.lower()
+                if prio not in ("none", "long"):
+                    raise ValueError(f"unknown prio mode: {v}")
             else:
-                raise ValueError(f"unknown algo parameter: {kv}")
+                raise ValueError(f"unknown algo parameter: {k}={v}")
         return cls(
             name=spec,
             algo=raw_algo,
@@ -1482,6 +1703,8 @@ class AlgoConfig:
             stage1_max_tokens=m1,
             stage1_frac=f1,
             top_k=top_k,
+            drain_min=drain_min,
+            prio=prio,
         )
 
     def make_policy(
@@ -1582,7 +1805,11 @@ def simulate_trajectory(
         time_limit_s=max_t,
         seed=seed + 31,
     )
-    servers = [_GPUServer(g, cfg.concurrency, curve) for g in range(n_gpus)]
+    server_cls = _FCFSServer if cfg.prio == "long" else _GPUServer
+    servers = [server_cls(g, cfg.concurrency, curve) for g in range(n_gpus)]
+    drain_start_s = (
+        max(0.0, max_t - cfg.drain_min * 60.0) if cfg.drain_min > 0.0 else float("inf")
+    )
 
     t_now = 0.0
     req_id = 0
@@ -1612,6 +1839,7 @@ def simulate_trajectory(
                 "stop_time_s": min(t_now, mark_t),
                 "stopped_early": policy.done(),
                 "mean_answered_tasks": mean_tasks,
+                "paired_complete_tasks": policy.paired_complete_count(),
                 "idle_slot_fraction": (
                     idle_slot_time / total_slot_time if total_slot_time > 0.0 else 0.0
                 ),
@@ -1619,9 +1847,9 @@ def simulate_trajectory(
             }
         )
 
-    def refill(hint_server: _GPUServer | None = None) -> None:
+    def refill(hint_server=None) -> None:
         nonlocal req_id, total_busy
-        if policy.done():
+        if policy.done() or t_now >= drain_start_s:
             return
         free_slots = total_slots - total_busy
         if free_slots <= 0:
@@ -1759,6 +1987,7 @@ def _eval_worlds_chunk(args):
     post_regrets = [[] for _ in range(k)]
     gens = [[] for _ in range(k)]
     tasks_pp = [[] for _ in range(k)]
+    pc_tasks = [[] for _ in range(k)]
     stop_times = [[] for _ in range(k)]
     idles = [[] for _ in range(k)]
     extra_samp_flags = [False] * k
@@ -1795,23 +2024,23 @@ def _eval_worlds_chunk(args):
             post_regrets[i].append(crown_regret(c, p_best))
             gens[i].append(res["gens_used"])
             tasks_pp[i].append(res["mean_answered_tasks"])
+            pc_tasks[i].append(res["paired_complete_tasks"])
             stop_times[i].append(res["stop_time_s"])
             idles[i].append(res["idle_slot_fraction"])
             if res["resampled_extra_samples"]:
                 extra_samp_flags[i] = True
 
-    return world_wrongs, post_regrets, gens, tasks_pp, stop_times, idles, extra_samp_flags
+    return world_wrongs, post_regrets, gens, tasks_pp, pc_tasks, stop_times, idles, extra_samp_flags
 
 
-def _compute_oracle_floor_on_worlds(
+def _compute_unweighted_full_data_regret(
     sim_pool: OutcomePool,
     gt_pool: OutcomePool,
     *,
     replays: int,
     seed: int,
 ) -> tuple[float, float, str]:
-    """Oracle that sees all recorded data in sim_pool evaluated on the exact same worlds."""
-    # Empirical best player on sim_pool.
+    """Expected regret of crowning the static unweighted argmax of sim_pool against best_w."""
     acc_by_p: dict[str, float] = {}
     for p in sim_pool.batch_players:
         t_means = []
@@ -1822,14 +2051,14 @@ def _compute_oracle_floor_on_worlds(
                 if vals:
                     t_means.append(sum(vals) / len(vals))
         acc_by_p[p] = fmean(t_means) if t_means else 0.0
-    oracle_crown = max(sim_pool.batch_players, key=lambda p: acc_by_p[p])
+    static_crown = max(sim_pool.batch_players, key=lambda p: acc_by_p[p])
     wrongs = 0
     for wid in range(replays):
         w = sample_world(gt_pool, sim_pool, world_id=wid, seed=seed)
-        if oracle_crown != w.best_player:
+        if static_crown != w.best_player:
             wrongs += 1
     reg = wrongs / max(1, replays)
-    return reg, _binomial_se(reg, replays), oracle_crown
+    return reg, _binomial_se(reg, replays), static_crown
 
 
 def evaluate_algo_curve(
@@ -1882,9 +2111,10 @@ def evaluate_algo_curve(
         post_regs = [x for p in parts for x in p[1][i]]
         gens = [x for p in parts for x in p[2][i]]
         tasks_pp = [x for p in parts for x in p[3][i]]
-        stop_times = [x for p in parts for x in p[4][i]]
-        idles = [x for p in parts for x in p[5][i]]
-        extra_s = any(p[6][i] for p in parts)
+        pc_t = [x for p in parts for x in p[4][i]]
+        stop_times = [x for p in parts for x in p[5][i]]
+        idles = [x for p in parts for x in p[6][i]]
+        extra_s = any(p[7][i] for p in parts)
         reg = wrongs / max(1, replays)
         out.append(
             {
@@ -1893,6 +2123,8 @@ def evaluate_algo_curve(
                 "S": cfg.samples_per_task,
                 "M": cfg.max_tokens,
                 "C": cfg.concurrency,
+                "drain_min": cfg.drain_min,
+                "prio": cfg.prio,
                 "T_min": t_min,
                 "replays": replays,
                 "regret": reg,
@@ -1900,6 +2132,7 @@ def evaluate_algo_curve(
                 "posterior_regret": fmean(post_regs) if post_regs else 1.0,
                 "mean_gens_used": fmean(gens) if gens else 0.0,
                 "mean_answered_tasks_per_player": fmean(tasks_pp) if tasks_pp else 0.0,
+                "mean_paired_complete_tasks": fmean(pc_t) if pc_t else 0.0,
                 "mean_stop_time_min": (fmean(stop_times) / 60.0) if stop_times else 0.0,
                 "mean_idle_slot_fraction": fmean(idles) if idles else 0.0,
                 "resampled_extra_samples": extra_s,
@@ -1971,7 +2204,7 @@ def _run_benchmark_split(
             sub_gt = sub_sim
 
         gt = compute_ground_truth(sub_gt, bootstrap=gt_bootstrap, seed=seed)
-        oracle_floor, oracle_se, oracle_crown = _compute_oracle_floor_on_worlds(
+        unw_reg, unw_se, unw_crown = _compute_unweighted_full_data_regret(
             sub_sim, sub_gt, replays=replays, seed=seed
         )
         curves: dict[str, list[dict]] = {}
@@ -2003,9 +2236,10 @@ def _run_benchmark_split(
             "opt_T_min": target_t,
             "sim_tasks": len(sub_sim.task_ids),
             "gt_tasks": len(sub_gt.task_ids),
-            "oracle_floor": oracle_floor,
-            "oracle_floor_se": oracle_se,
-            "oracle_crown": oracle_crown,
+            "infinite_data_floor": 0.0,
+            "unweighted_full_data_regret": unw_reg,
+            "unweighted_full_data_regret_se": unw_se,
+            "unweighted_full_data_crown": unw_crown,
             "ground_truth": gt,
             "leaderboard": lb,
             "curves": curves,
@@ -2125,22 +2359,25 @@ def _format_section(title: str, results_by_n: dict[str, dict], t_list: list[floa
             f"ties(>10%)={tie_note}).  "
         )
         lines.append(
-            f"**Oracle floor:** `{entry['oracle_floor']:.4f} ± {entry['oracle_floor_se']:.4f}` "
-            f"(oracle crown: `{entry['oracle_crown']}`)."
+            f"**Infinite-data floor:** `0.0000` (world-knowing oracle) | "
+            f"**Unweighted full-data crown regret:** "
+            f"`{entry['unweighted_full_data_regret']:.4f} ± {entry['unweighted_full_data_regret_se']:.4f}` "
+            f"(static unweighted argmax: `{entry['unweighted_full_data_crown']}`)."
         )
         lines.append("")
         lines.append(f"### Leaderboard at T = {entry['opt_T_min']:.0f} min")
         lines.append("")
         lines.append(
-            "| Algo | Regret ± SE | Posterior Regret | Mean Gens | Mean Tasks/Player | Stop (min) | Extra-S |"
+            "| Algo | Regret ± SE | Posterior Regret | Mean Gens | Paired-Complete Tasks | Mean Tasks/Player | Stop (min) | Extra-S |"
         )
-        lines.append("|---|---:|---:|---:|---:|---:|:---:|")
+        lines.append("|---|---:|---:|---:|---:|---:|---:|:---:|")
         for r in entry["leaderboard"]:
             ex_flag = "yes" if r["resampled_extra_samples"] else "no"
             lines.append(
                 f"| `{r['algo']}` | {r['regret']:.4f} ± {r['regret_se']:.4f} | "
                 f"{r['posterior_regret']:.4f} | {r['mean_gens_used']:.1f} | "
-                f"{r['mean_answered_tasks_per_player']:.1f} | {r['mean_stop_time_min']:.1f} | {ex_flag} |"
+                f"{r['mean_paired_complete_tasks']:.1f} | {r['mean_answered_tasks_per_player']:.1f} | "
+                f"{r['mean_stop_time_min']:.1f} | {ex_flag} |"
             )
         lines.append("")
         lines.append("### Regret vs T (min)")
@@ -2311,6 +2548,53 @@ def make_synthetic_outcomes(
     return rows
 
 
+def make_synthetic_real_outcomes(
+    *,
+    n_tasks: int = 325,
+    samples_per_task: int = 1,
+    seed: int = 0,
+) -> list[dict]:
+    """Generate synthetic outcomes matching real 325-task p1b stats:
+    mean ~26.7k tokens, p50 ~22.5k, p90 ~59.5k, ~7% capped at 65536,
+    9 players (base + 8 batches) with accuracies 0.57-0.66 and realistic
+    length-correctness correlation (longer / capped answers are harder).
+    """
+    rng = random.Random(seed)
+    accs = [0.64, 0.61, 0.625, 0.64, 0.655, 0.67, 0.685, 0.695, 0.705]
+    names = ["base"] + [f"p{i}" for i in range(1, len(accs))]
+    mu_log = math.log(22500.0)
+    sigma_log = (math.log(59500.0) - mu_log) / 1.2816
+    cap = 65536
+    rows: list[dict] = []
+    for tid in range(n_tasks):
+        # Shared task difficulty & length factor.
+        task_z = rng.gauss(0.0, 1.0)
+        for s in range(samples_per_task):
+            for p, base_acc in zip(names, accs):
+                # Task-correlated lognormal length; ~7% hit 65536 cap.
+                log_len = mu_log + sigma_log * (0.55 * task_z + math.sqrt(1.0 - 0.55 ** 2) * rng.gauss(0.0, 1.0))
+                raw_toks = int(math.exp(log_len))
+                capped = raw_toks >= cap
+                toks = cap if capped else max(256, raw_toks)
+                # Longer tasks are harder; capped answers lose credit (finish_reason=length -> 0).
+                eff_acc = min(0.98, max(0.02, base_acc - 0.14 * task_z))
+                corr = 0 if capped else int(rng.random() < eff_acc)
+                rows.append(
+                    {
+                        "task_id": f"gen-{tid:04d}",
+                        "sample": s,
+                        "seed": tid * 100 + s,
+                        "player": p,
+                        "correct": corr,
+                        "output_tokens": toks,
+                        "latency_s": toks / 20.0,
+                        "finish_reason": "length" if capped else "stop",
+                        "gpu": tid % 8,
+                    }
+                )
+    return rows
+
+
 # ---------------------------------------------------------------------------
 # CLI entrypoint
 # ---------------------------------------------------------------------------
@@ -2351,6 +2635,11 @@ def main() -> None:
     parser.add_argument("--validate-live", type=Path, default=None)
     parser.add_argument("--concurrency", type=int, default=1024)
     parser.add_argument("--synthetic", action="store_true", help="Run on synthetic 9-player data")
+    parser.add_argument(
+        "--synthetic-real",
+        action="store_true",
+        help="Run on synthetic 325-task x 9-player data matching real p1b token/accuracy stats",
+    )
     args = parser.parse_args()
 
     curve = (
@@ -2372,7 +2661,11 @@ def main() -> None:
         print(json.dumps(val, indent=2))
         return
 
-    if args.synthetic:
+    if args.synthetic_real:
+        rows = make_synthetic_real_outcomes(n_tasks=325, samples_per_task=1, seed=args.seed)
+        outcomes_pool = OutcomePool.from_rows(rows)
+        gt_pool = outcomes_pool
+    elif args.synthetic:
         accs = [0.55, 0.50, 0.52, 0.55, 0.58, 0.60, 0.62, 0.65, 0.68]
         rows = make_synthetic_outcomes(accs, n_tasks=1024, samples_per_task=2, seed=args.seed)
         outcomes_pool = OutcomePool.from_rows(rows)

@@ -109,7 +109,7 @@ class RegretTests(unittest.TestCase):
         self.assertEqual((c2, w2), (1, 4000))
 
     def test_all_algorithms_and_cancellation(self):
-        """Part C: uniform, uniform:M=.., uniform_glr, ttts:S=.., lucb:delta=.., sh:eta=2|3, two-stage."""
+        """Part C: uniform, uniform:M=.., uniform_glr, ttts:S=.., lucb:delta=.., sh:eta=2|3, two-stage, drain, prio:long."""
         rows = regret.make_synthetic_outcomes(
             [0.50, 0.25, 0.30, 0.35, 0.88], n_tasks=128, samples_per_task=2, mean_tokens=2048, seed=7
         )
@@ -117,6 +117,9 @@ class RegretTests(unittest.TestCase):
         for spec in [
             "uniform:C=256",
             "uniform:M=16k:C=256",
+            "uniform:C=256:drain=0.5",
+            "uniform:C=256:prio=long",
+            "uniform:C=256:drain:0.5:prio:long",
             "uniform_glr:C=256",
             "ttts:S=1:C=256",
             "ttts:S=2:C=256",
@@ -129,12 +132,47 @@ class RegretTests(unittest.TestCase):
             res = regret.simulate_fixed_time(pool, cfg, time_limit_s=120.0, n_gpus=8, seed=7)
             self.assertEqual(res["crowned"], "p4", msg=f"failed on {spec}")
             self.assertGreater(res["gens_used"], 0)
-            self.assertAlmostEqual(res["idle_slot_fraction"], 0.0, places=6)
+            self.assertGreater(res["paired_complete_tasks"], 0)
+            if cfg.drain_min == 0.0:
+                self.assertAlmostEqual(res["idle_slot_fraction"], 0.0, places=6)
             if cfg.algo in ("lucb", "sh", "two_stage"):
                 self.assertGreater(res["cancelled"], 0)
 
+    def test_paired_complete_crowning_ignores_unpaired_short_bias(self):
+        """Paired-complete crowning ignores tasks not yet finished by all active players."""
+        pol = regret.UniformPolicy(["base", "p1", "p2"], seed=0)
+        # Task 0 & 1: paired-complete for both p1 and p2 -> p2 wins 2-0.
+        for tid in (0, 1):
+            pol.record(tid, 0, "p1", 0)
+            pol.record(tid, 0, "p2", 1)
+        # Tasks 2..9: ONLY p1 finished (short answers, all correct=1); p2 still in-flight.
+        for tid in range(2, 10):
+            pol.record(tid, 0, "p1", 1)
+        self.assertEqual(pol.paired_complete_count(), 2)
+        self.assertEqual(pol.crown(), "p2")
+
+    def test_fcfs_prio_long_oldest_first(self):
+        """prio=long (_FCFSServer) completes older requests ahead of newer shorter ones."""
+        # Curve with R(1)=1000, R(2)=1000 -> r_max=1000 -> only oldest 1 request active at a time.
+        curve = regret.ThroughputCurve([(0, 0.0), (1, 1000.0), (2, 1000.0)])
+        srv = regret._FCFSServer(0, capacity=4, curve=curve)
+        r_old = regret._RunningReq(0.0, 1, 0, 0, "p1", 1, 2000)
+        r_new = regret._RunningReq(0.0, 2, 1, 0, "p2", 1, 500)
+        srv.add(r_old, 0.0)
+        srv.add(r_new, 0.0)
+        # Oldest request (2000 tok) gets full 1000 tok/s and finishes first at t=2.0s.
+        t1 = srv.next_completion_time(0.0)
+        self.assertAlmostEqual(t1, 2.0, places=6)
+        done1 = srv.pop_completed(t1)
+        self.assertEqual(done1.req_id, 1)
+        # Now r_new (500 tok) runs at 1000 tok/s and finishes at t=2.5s.
+        t2 = srv.next_completion_time(t1)
+        self.assertAlmostEqual(t2, 2.5, places=6)
+        done2 = srv.pop_completed(t2)
+        self.assertEqual(done2.req_id, 2)
+
     def test_world_sampling_crn_monotonicity_extra_samples_and_holdout(self):
-        """World-sampling regret, SE, oracle floor, CRN monotonicity, extra-S flag, and gt-holdout."""
+        """World-sampling regret, SE, floors, paired-complete, CRN monotonicity, extra-S, holdout."""
         rows = regret.make_synthetic_outcomes(
             [0.50, 0.30, 0.45, 0.60, 0.82], n_tasks=128, samples_per_task=2, mean_tokens=2048, seed=9
         )
@@ -158,8 +196,9 @@ class RegretTests(unittest.TestCase):
         r4 = rep["results"]["4"]
         self.assertEqual(r4["status"], "ok")
         self.assertEqual(rep["results"]["16"]["status"], "not-available")
-        self.assertIn("oracle_floor", r4)
-        self.assertIn("oracle_floor_se", r4)
+        self.assertEqual(r4["infinite_data_floor"], 0.0)
+        self.assertIn("unweighted_full_data_regret", r4)
+        self.assertIn("unweighted_full_data_regret_se", r4)
 
         # Holdout split is also present and disjoint.
         h4 = rep["holdout_results"]["4"]
@@ -173,13 +212,16 @@ class RegretTests(unittest.TestCase):
         self.assertIn("regret", by_algo["uniform:C=128"])
         self.assertIn("regret_se", by_algo["uniform:C=128"])
         self.assertIn("posterior_regret", by_algo["uniform:C=128"])
+        self.assertGreater(by_algo["uniform:C=128"]["mean_paired_complete_tasks"], 0.0)
 
         # Monotonicity sanity: uniform regret at T=6m <= regret at T=1m (+ small MC tolerance).
         u_curve = r4["curves"]["uniform:C=128"]
         self.assertLessEqual(u_curve[-1]["regret"], u_curve[0]["regret"] + 0.05)
 
         md = regret.format_markdown(rep)
-        self.assertIn("Oracle floor", md)
+        self.assertIn("Infinite-data floor", md)
+        self.assertIn("Unweighted full-data crown regret", md)
+        self.assertIn("Paired-Complete Tasks", md)
         self.assertIn("Holdout split", md)
         self.assertIn("not-available", md)
 
