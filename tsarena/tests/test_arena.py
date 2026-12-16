@@ -863,7 +863,7 @@ class TrainTelemetryAndBench(unittest.TestCase):
             ]
         )
         self.assertEqual(a.train_cap_s, 3600)
-        self.assertEqual(a.train_gpus_per_lora, 1)
+        self.assertEqual(a.train_gpus_per_lora, "1")
         self.assertFalse(a.force_pack)
 
         captured = {}
@@ -887,7 +887,7 @@ class TrainTelemetryAndBench(unittest.TestCase):
             ):
                 epoch.main()
         self.assertEqual(captured["a"].train_cap_s, 3600)
-        self.assertEqual(captured["a"].train_gpus_per_lora, 1)
+        self.assertEqual(captured["a"].train_gpus_per_lora, "1")
         self.assertFalse(captured["a"].force_pack)
 
     def test_make_job_pack_and_rows_limit(self):
@@ -1173,3 +1173,144 @@ class SingleLayoutSchedule(unittest.IsolatedAsyncioTestCase):
         )
         await arena2.pipeline()
         self.assertEqual(base_gpus, [5])
+
+    async def test_decoupled_pools_n16_lpt_and_full_overlap(self):
+        from tsarena.pod.run_pod import resolve_gpus_per_lora, schedule_seats_lpt
+
+        # Auto GPU-per-LoRA resolution
+        self.assertEqual(resolve_gpus_per_lora("auto", 2, 8), 4)
+        self.assertEqual(resolve_gpus_per_lora("auto", 3, 8), 2)
+        self.assertEqual(resolve_gpus_per_lora("auto", 16, 4), 1)
+        self.assertEqual(resolve_gpus_per_lora("2", 4, 8), 2)
+        with self.assertRaises(ValueError):
+            resolve_gpus_per_lora("5", 4, 4)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            seats_dir = d / "seats"
+            params = Params(min_signal_rollouts=2)
+            # Create 16 seats with varying output lengths so LPT ordering is non-trivial.
+            for i in range(16):
+                sd = seats_dir / f"seat_{i:02d}"
+                sd.mkdir(parents=True)
+                hotkey = f"hk_{i:02d}"
+                words = " ".join(["tok"] * (5 + (i % 5) * 20))
+                batch = {
+                    "version": "affine-batch-v2",
+                    "hotkey": hotkey,
+                    "groups": [
+                        {
+                            "prompt": f"p{i}",
+                            "rollouts": [
+                                {"output": words, "reward": 1},
+                                {"output": "short", "reward": 0},
+                            ],
+                        }
+                    ],
+                }
+                raw = json.dumps(batch).encode()
+                (sd / "batch.json").write_bytes(raw)
+                (sd / "seat.json").write_text(
+                    json.dumps(
+                        {
+                            "uid": i + 1,
+                            "seat": sd.name,
+                            "position": i + 1,
+                            "hotkey": hotkey,
+                            "batch_sha256": hashlib.sha256(raw).hexdigest(),
+                        }
+                    )
+                )
+
+            contract_path = d / "mining.json"
+            contract_path.write_bytes(params.to_json())
+            tasks_path = d / "tasks.json"
+            tasks_path.write_text(
+                json.dumps(
+                    {
+                        "train_seed": 1,
+                        "tasks": [
+                            {"task_id": f"q{i}", "kind": "math", "problem": "1+1", "answer": "2", "seed": i}
+                            for i in range(4)
+                        ],
+                    }
+                )
+            )
+
+            # LPT ordering places longest-token seats first
+            all_seats = sorted(seats_dir.iterdir())
+            lpt = schedule_seats_lpt(all_seats, params, Path("model"), tokenizer=_StubTokenizer())
+            costs = [c for _, c in lpt]
+            self.assertEqual(costs, sorted(costs, reverse=True))
+
+            # Arena accepts N=16 seats, defaults max_loras to 17, and rejects max_loras < 17
+            args_ok = SimpleNamespace(
+                contract=contract_path,
+                tasks=tasks_path,
+                batches=seats_dir,
+                base=Path("model"),
+                overlap="full",
+                train_gpus="0,1,2,3",
+                eval_gpus="4,5,6,7",
+                train_gpus_per_lora="auto",
+            )
+            with patch.dict(sys.modules, {"sn120_v2.envs.math_grader": SimpleNamespace(GradePool=None)}):
+                arena = Arena(args_ok)
+            self.assertEqual(len(arena.seats), 16)
+            self.assertEqual(arena.max_loras, 17)
+            self.assertEqual(arena.train_gpus, [0, 1, 2, 3])
+            self.assertEqual(arena.eval_gpus, [4, 5, 6, 7])
+            self.assertEqual(arena.train_gpus_per_lora, 1)
+
+            args_bad = SimpleNamespace(**vars(args_ok), max_loras=16)
+            with patch.dict(sys.modules, {"sn120_v2.envs.math_grader": SimpleNamespace(GradePool=None)}):
+                with self.assertRaises(ValueError):
+                    Arena(args_bad)
+
+            # Run decoupled full-overlap pipeline: train on 0..3 back-to-back, eval on 4..7
+            eval_servers_started = []
+            train_gpus_used = []
+            train_start_order = []
+            loaded_order = []
+            active_train = 0
+            max_active_train = 0
+
+            async def mock_server(g):
+                eval_servers_started.append(g)
+
+            async def mock_train(g, path):
+                nonlocal active_train, max_active_train
+                active_train += 1
+                max_active_train = max(max_active_train, active_train)
+                train_gpus_used.append(g)
+                train_start_order.append(path.name)
+                await asyncio.sleep(0.005)
+                active_train -= 1
+                return path.name
+
+            async def mock_load(p):
+                loaded_order.append(p)
+                return p
+
+            async def mock_generate(p):
+                pass
+
+            async def mock_grade():
+                await arena.queue.get()
+
+            arena.server = mock_server
+            arena.train = mock_train
+            arena.load = mock_load
+            arena.generate = mock_generate
+            arena.grade = mock_grade
+            await arena.pipeline()
+
+            self.assertEqual(sorted(eval_servers_started), [4, 5, 6, 7])
+            self.assertTrue(set(train_gpus_used) <= {0, 1, 2, 3})
+            self.assertLessEqual(max_active_train, 4)
+            self.assertEqual(len(train_start_order), 16)
+            self.assertEqual(len(loaded_order), 16)
+            # First batch started is one of the longest seats (cost == max cost)
+            max_cost = costs[0]
+            top_names = {p.name for p, c in lpt if c == max_cost}
+            self.assertIn(train_start_order[0], top_names)

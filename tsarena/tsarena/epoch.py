@@ -288,9 +288,13 @@ def run(a):
             cmd.extend(["--swe-refs", swe_refs])
         if getattr(a, "max_tokens", None) is not None:
             cmd.extend(["--max-tokens", str(a.max_tokens)])
-        train_gpus_per_lora = getattr(a, "train_gpus_per_lora", 1)
-        if train_gpus_per_lora != 1:
-            cmd.extend(["--train-gpus-per-lora", str(train_gpus_per_lora)])
+        if getattr(a, "train_gpus", None):
+            cmd.extend(["--train-gpus", str(a.train_gpus)])
+        if getattr(a, "eval_gpus", None):
+            cmd.extend(["--eval-gpus", str(a.eval_gpus)])
+        train_gpus_per_lora = str(getattr(a, "train_gpus_per_lora", "1"))
+        if train_gpus_per_lora != "1":
+            cmd.extend(["--train-gpus-per-lora", train_gpus_per_lora])
         if getattr(a, "force_pack", False):
             cmd.append("--force-pack")
         serve_layout = getattr(a, "serve_layout", "multi")
@@ -396,7 +400,7 @@ def main():
     parser.add_argument("--dry-run", action="store_true")
     for name in ("seats-dir", "contract", "out"):
         parser.add_argument("--" + name, type=Path, required=True)
-    parser.add_argument("--n", type=int, choices=range(1, 9))
+    parser.add_argument("--n", type=int)
     parser.add_argument("--k", type=int)
     parser.add_argument("--tasks-limit", type=int)
     parser.add_argument("--max-tokens", type=int)
@@ -421,7 +425,9 @@ def main():
     parser.add_argument("--max-lora-rank", type=int)
     parser.add_argument("--vllm-cache-dir")
     parser.add_argument("--train-cap-s", type=float, default=3600)
-    parser.add_argument("--train-gpus-per-lora", type=int, default=1)
+    parser.add_argument("--train-gpus")
+    parser.add_argument("--eval-gpus")
+    parser.add_argument("--train-gpus-per-lora", default="1")
     parser.add_argument("--force-pack", action="store_true")
     parser.add_argument("--mem-frac", type=float, default=0.40)
     parser.add_argument("--train-frac", type=float)
@@ -448,7 +454,7 @@ def main():
         parser.error("--pod-base and --pod-master require --skip-boot")
     if not a.skip_boot and not a.freeze_file.is_file():
         parser.error("supply --freeze-file or --skip-boot")
-    if a.k < 2 or a.workers < 1 or a.train_cap_s <= 0 or a.heartbeat_s <= 0:
+    if a.n < 1 or a.k < 2 or a.workers < 1 or a.train_cap_s <= 0 or a.heartbeat_s <= 0:
         parser.error("invalid count or cap")
     if a.max_tokens is not None and a.max_tokens < 1:
         parser.error("invalid --max-tokens")

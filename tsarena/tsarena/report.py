@@ -36,6 +36,8 @@ def build(out, rating, timings, seats, excluded, usd_per_hour, base_hash):
             )
             for g, entry in timings["per_gpu"].items()
         }
+    if "train_order" in timings:
+        safe["train_order"] = [labels.get(s, s) for s in timings["train_order"]]
     safe["longest"] = dict(timings["longest"], player=labels[timings["longest"]["player"]])
     seconds = phases["epoch"]["seconds"]
     winner = labels[rating["winner"]]

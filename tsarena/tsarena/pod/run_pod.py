@@ -237,7 +237,11 @@ class Arena:
         self.grade_workers = getattr(a, "grade_workers", 16)
         self.heartbeat_s = getattr(a, "heartbeat_s", 30.0)
         self.max_tokens = getattr(a, "max_tokens", None) or self.params.max_output_tokens
-        self.train_gpus_per_lora = int(getattr(a, "train_gpus_per_lora", 1))
+        train_gpus_spec = getattr(a, "train_gpus", None)
+        eval_gpus_spec = getattr(a, "eval_gpus", None)
+        self.train_gpus = _parse_gpus(train_gpus_spec) if train_gpus_spec else list(GPUS)
+        self.eval_gpus = _parse_gpus(eval_gpus_spec) if eval_gpus_spec else list(GPUS)
+        self.train_gpus_per_lora_spec = getattr(a, "train_gpus_per_lora", "1")
         self.force_pack = bool(getattr(a, "force_pack", False))
         self.phases = {}
         self.failed = {}
@@ -247,6 +251,7 @@ class Arena:
         self.gpu_tokens = Counter()
         self.gpu_timings = {}
         self.longest = {}
+        self.train_order = []
         self.started_mono = time.monotonic()
         self.servers_ready = 0
         self.trained = []
@@ -276,8 +281,11 @@ class Arena:
         for r in raw_tasks:
             self.tasks.append((make_task(r["task_id"], r["kind"], r["problem"], r["answer"]), r["seed"]))
         self.seats = sorted(p for p in a.batches.iterdir() if p.is_dir())
-        if not 1 <= len(self.seats) <= 8:
-            raise ValueError("expected 1-8 seats")
+        if len(self.seats) < 1:
+            raise ValueError("expected at least 1 seat")
+        self.train_gpus_per_lora = resolve_gpus_per_lora(
+            self.train_gpus_per_lora_spec, len(self.seats), len(self.train_gpus)
+        )
         min_loras = len(self.seats) + 1
         if self.max_loras_opt is not None:
             if self.serve_layout == "multi" and self.max_loras_opt < min_loras:
@@ -298,7 +306,7 @@ class Arena:
             "elapsed_s": round(time.monotonic() - self.started_mono, 1),
             "status": status,
             "servers_ready": self.servers_ready,
-            "servers_total": len(GPUS),
+            "servers_total": len(getattr(self, "eval_gpus", GPUS)),
             "trained": list(self.trained),
             "failed": dict(self.failed),
             "loras_loaded": list(self.loras_loaded),
@@ -335,8 +343,12 @@ class Arena:
                     )
                     await asyncio.to_thread(lambda: (d / "job.json").write_text(json.dumps(job)))
                     env = job_env(gpu_list, self.a.out)
-                    if self.full:
-                        env["TSARENA_TRAIN_FRAC"] = str(self.a.train_frac or 0.95 - self.a.mem_frac)
+                    eval_set = set(getattr(self, "eval_gpus", GPUS))
+                    shares_with_eval = bool(set(gpu_list) & eval_set)
+                    if self.a.train_frac is not None:
+                        env["TSARENA_TRAIN_FRAC"] = str(self.a.train_frac)
+                    elif self.full and shares_with_eval:
+                        env["TSARENA_TRAIN_FRAC"] = str(0.95 - self.a.mem_frac)
                     proc = await spawn([sys.executable, str(TRAIN_WRAP), str(d)], env, d / "log")
                     try:
                         while True:
@@ -430,6 +442,7 @@ class Arena:
         eff_max_loras = getattr(self, "max_loras", 9) if max_loras is None else max_loras
         mode_tag = "merged" if merged else f"lora(max={eff_max_loras})"
         log(f"server start gpu={gpu} port={port} model={model_name} mode={mode_tag}")
+        train_set = set(getattr(self, "train_gpus", GPUS))
         argv = build_server_argv(
             model_path,
             port,
@@ -440,7 +453,9 @@ class Arena:
             max_lora_rank=getattr(self, "max_lora_rank", 64),
             max_num_seqs=getattr(self, "max_num_seqs", None),
             max_num_batched_tokens=getattr(self, "max_num_batched_tokens", None),
-            mem_frac=self.a.mem_frac if (self.full and self.serve_layout == "multi") else None,
+            mem_frac=self.a.mem_frac
+            if (self.full and self.serve_layout == "multi" and gpu in train_set)
+            else None,
             vllm_extra=getattr(self, "vllm_extra", ""),
         )
         env = build_server_env(gpu, self.a.out, getattr(self, "vllm_cache_dir", DEFAULT_VLLM_CACHE_DIR))
@@ -458,7 +473,7 @@ class Arena:
                             entry["server_start_s"] = round(entry["server_start_s"] + elapsed, 3)
                             log(
                                 f"server ready gpu={gpu} port={port} model={model_name} "
-                                f"ready={self.servers_ready}/{len(GPUS)} "
+                                f"ready={self.servers_ready}/{len(getattr(self, 'eval_gpus', GPUS))} "
                                 f"server_start_s={elapsed:.1f}s"
                             )
                             return proc
@@ -470,7 +485,7 @@ class Arena:
     async def load(self, p, *, gpus=None):
         from tsarena.timing import end, start
 
-        target_gpus = list(GPUS) if gpus is None else list(gpus)
+        target_gpus = list(getattr(self, "eval_gpus", GPUS)) if gpus is None else list(gpus)
         t0 = time.monotonic()
         log(f"lora load start seat={p} gpus={len(target_gpus)}")
         start(self.phases, "load")
@@ -505,7 +520,8 @@ class Arena:
         from sn120_v2.gpu.evaluator import chat_body, read_reply
         from tsarena.timing import end, start
 
-        g = i % 8 if gpu is None else gpu
+        eval_gpus = getattr(self, "eval_gpus", list(GPUS))
+        g = eval_gpus[i % len(eval_gpus)] if gpu is None else gpu
         row = {
             "task_id": task.task_id,
             "kind": task.slice,
@@ -810,15 +826,30 @@ class Arena:
             await asyncio.gather(*tasks)
             self.queue.put_nowait(None)
 
+    def _ordered_seats(self):
+        if hasattr(self, "params") and hasattr(self, "a") and getattr(self.a, "base", None) is not None:
+            scored = schedule_seats_lpt(self.seats, self.params, self.a.base)
+            self.train_order = [p.name for p, _ in scored]
+            log(
+                "train lpt schedule: "
+                + ", ".join(f"{p.name}({cost}tok)" for p, cost in scored)
+            )
+            return [p for p, _ in scored]
+        self.train_order = [p.name for p in self.seats]
+        return list(self.seats)
+
     async def pipeline(self):
         if getattr(self, "serve_layout", "multi") == "single":
             return await self.pipeline_single()
         from tsarena.timing import phase
 
+        train_gpus = list(getattr(self, "train_gpus", GPUS))
+        eval_gpus = list(getattr(self, "eval_gpus", GPUS))
+
         async def servers():
             with phase(self.phases, "servers"):
                 async with asyncio.TaskGroup() as servers_group:
-                    for g in GPUS:
+                    for g in eval_gpus:
                         servers_group.create_task(self.server(g))
 
         async with asyncio.TaskGroup() as group:
@@ -834,22 +865,22 @@ class Arena:
                 group.create_task(self.grade())
                 plays = [group.create_task(play())]
             with phase(self.phases, "train"):
-                n_per = getattr(self, "train_gpus_per_lora", 1)
-                if n_per <= 1:
-                    jobs = [group.create_task(self.train(g, path)) for g, path in enumerate(self.seats)]
-                else:
-                    gpu_slots = asyncio.Queue()
-                    for k in range(len(GPUS) // n_per):
-                        gpu_slots.put_nowait(list(range(k * n_per, (k + 1) * n_per)))
+                ordered = self._ordered_seats()
+                n_per_raw = getattr(self, "train_gpus_per_lora", 1)
+                n_per = resolve_gpus_per_lora(n_per_raw, len(ordered), len(train_gpus))
+                gpu_slots = asyncio.Queue()
+                for k in range(len(train_gpus) // n_per):
+                    gpu_slots.put_nowait(train_gpus[k * n_per : (k + 1) * n_per])
 
-                    async def train_with_slot(path):
-                        slot = await gpu_slots.get()
-                        try:
-                            return await self.train(slot, path)
-                        finally:
-                            gpu_slots.put_nowait(slot)
+                async def train_with_slot(path):
+                    slot = await gpu_slots.get()
+                    try:
+                        arg = slot[0] if len(slot) == 1 else slot
+                        return await self.train(arg, path)
+                    finally:
+                        gpu_slots.put_nowait(slot)
 
-                    jobs = [group.create_task(train_with_slot(path)) for path in self.seats]
+                jobs = [group.create_task(train_with_slot(path)) for path in ordered]
                 if self.full:
                     plays.extend(group.create_task(play(j)) for j in jobs)
                 trained = await asyncio.gather(*jobs)
@@ -925,7 +956,11 @@ class Arena:
                 "per_gpu": per_gpu,
                 "longest": self.longest,
                 "force_pack": self.force_pack,
+                "train_gpus": self.train_gpus,
+                "eval_gpus": self.eval_gpus,
                 "train_gpus_per_lora": self.train_gpus_per_lora,
+                "max_loras": self.max_loras,
+                "train_order": list(self.train_order),
             }
             (self.a.out / "timings.json").write_text(json.dumps(timings, indent=2))
             _write_heartbeat(self.a.out / "heartbeat.json", self._heartbeat_payload(status))
@@ -992,9 +1027,134 @@ def _encode_rows(tokenizer, rows, recipe):
     return out, dropped
 
 
+def resolve_gpus_per_lora(spec, n_seats, n_train_gpus):
+    """Resolve --train-gpus-per-lora (positive int or 'auto') against seat count and train GPU pool."""
+    if n_train_gpus < 1:
+        raise ValueError("train GPU pool must be non-empty")
+    s = str(spec).strip().lower()
+    if s == "auto":
+        if n_seats >= n_train_gpus:
+            return 1
+        return max(1, n_train_gpus // max(1, n_seats))
+    val = int(s)
+    if not 1 <= val <= n_train_gpus:
+        raise ValueError(f"--train-gpus-per-lora ({val}) must be in 1..{n_train_gpus}")
+    return val
+
+
+def _seat_metrics(seat_dir, params, base_dir, tokenizer):
+    from sn120_v2.params import Recipe
+
+    raw_doc = read(seat_dir / "batch.json")
+    version = str(raw_doc.get("version", "?"))
+    job, recipe = make_job(seat_dir, Path(base_dir), params, seed=0)
+    if "stages" in job:
+        stages_count = len(job["stages"])
+        total_rows = 0
+        active_rows = 0
+        total_tokens = 0
+        active_tokens = 0
+        forward_tokens = 0
+        longest_tokens = 0
+        mb_list = []
+        steps_list = []
+        for stage in job["stages"]:
+            st_recipe = Recipe.from_dict(stage["recipe"])
+            encoded, _ = _encode_rows(tokenizer, stage["rows"], st_recipe)
+            active = [
+                r
+                for r in encoded
+                if (r.get("kind") == "sft" and st_recipe.sft_weight > 0)
+                or (r.get("kind", "grpo") == "grpo" and r["advantage"] != 0)
+            ]
+            lengths = [len(r["prompt_ids"]) + len(r["tokens"]) for r in encoded]
+            total_rows += len(encoded)
+            active_rows += len(active)
+            total_tokens += sum(lengths)
+            active_tokens += sum(len(r["prompt_ids"]) + len(r["tokens"]) for r in active)
+            if lengths:
+                longest_tokens = max(longest_tokens, max(lengths))
+            grpo_tok = sum(
+                len(r["prompt_ids"]) + len(r["tokens"]) for r in active if r.get("kind", "grpo") == "grpo"
+            )
+            sft_tok = sum(
+                len(r["prompt_ids"]) + len(r["tokens"]) for r in active if r.get("kind") == "sft"
+            )
+            forward_tokens += grpo_tok * (st_recipe.steps + 1) + sft_tok * st_recipe.steps
+            mb_list.append(st_recipe.minibatches)
+            steps_list.append(st_recipe.steps)
+        minibatches = mb_list[0] if len(set(mb_list)) == 1 else mb_list
+        steps = sum(steps_list)
+    else:
+        stages_count = 0
+        encoded, _ = _encode_rows(tokenizer, job["rows"], recipe)
+        active = [r for r in encoded if r["advantage"] != 0]
+        lengths = [len(r["prompt_ids"]) + len(r["tokens"]) for r in encoded]
+        total_rows = len(encoded)
+        active_rows = len(active)
+        total_tokens = sum(lengths)
+        active_tokens = sum(len(r["prompt_ids"]) + len(r["tokens"]) for r in active)
+        longest_tokens = max(lengths, default=0)
+        minibatches = recipe.minibatches
+        steps = recipe.steps
+        forward_tokens = active_tokens * (recipe.steps + (1 if recipe.minibatches > 1 else 0))
+    return {
+        "seat": seat_dir.name,
+        "version": version,
+        "rows": total_rows,
+        "active_rows": active_rows,
+        "tokens": total_tokens,
+        "active_tokens": active_tokens,
+        "forward_tokens": forward_tokens,
+        "longest_tokens": longest_tokens,
+        "minibatches": minibatches,
+        "steps": steps,
+        "stages": stages_count,
+    }
+
+
+def _fallback_seat_cost(seat_dir, params):
+    """Lightweight character-based cost estimate if tokenizer files are unavailable."""
+    try:
+        job, recipe = make_job(seat_dir, Path("model"), params, seed=0)
+    except Exception:
+        return (seat_dir / "batch.json").stat().st_size if (seat_dir / "batch.json").exists() else 0
+    if "stages" in job:
+        cost = 0
+        for st in job["stages"]:
+            steps = int(st["recipe"].get("steps", 1))
+            for r in st["rows"]:
+                if r.get("kind") == "sft" or r.get("advantage", 0) != 0:
+                    cost += (len(r["prompt"]) + len(r["output"])) * (steps + 1)
+        return cost
+    steps = recipe.steps + (1 if recipe.minibatches > 1 else 0)
+    return sum((len(r["prompt"]) + len(r["output"])) * steps for r in job["rows"] if r["advantage"] != 0)
+
+
+def schedule_seats_lpt(seats, params, base_dir, *, tokenizer=None):
+    """Order seats longest-processing-time-first by predicted forward_tokens (bench-batches logic)."""
+    tok = tokenizer
+    if tok is None and base_dir is not None:
+        with suppress(Exception):
+            import transformers
+
+            tok = transformers.AutoTokenizer.from_pretrained(str(base_dir), local_files_only=True)
+    scored = []
+    for seat_dir in seats:
+        if tok is not None:
+            try:
+                cost = int(_seat_metrics(seat_dir, params, base_dir, tok)["forward_tokens"])
+            except Exception:
+                cost = _fallback_seat_cost(seat_dir, params)
+        else:
+            cost = _fallback_seat_cost(seat_dir, params)
+        scored.append((seat_dir, cost))
+    scored.sort(key=lambda item: (-item[1], item[0].name))
+    return scored
+
+
 def inspect_batches(batches_dir, contract_path, base_dir, *, tokenizer=None):
     """CPU-only batch inspection: tokenize every seat with train_job's encode path and collect cost metrics."""
-    from sn120_v2.params import Recipe
     from tsarena.hparams import contract
 
     params = contract(Path(contract_path))
@@ -1004,77 +1164,7 @@ def inspect_batches(batches_dir, contract_path, base_dir, *, tokenizer=None):
         tokenizer = transformers.AutoTokenizer.from_pretrained(str(base_dir), local_files_only=True)
 
     seats = sorted(p for p in Path(batches_dir).iterdir() if p.is_dir())
-    summary = []
-    for seat_dir in seats:
-        raw_doc = read(seat_dir / "batch.json")
-        version = str(raw_doc.get("version", "?"))
-        job, recipe = make_job(seat_dir, Path(base_dir), params, seed=0)
-        if "stages" in job:
-            stages_count = len(job["stages"])
-            total_rows = 0
-            active_rows = 0
-            total_tokens = 0
-            active_tokens = 0
-            forward_tokens = 0
-            longest_tokens = 0
-            mb_list = []
-            steps_list = []
-            for stage in job["stages"]:
-                st_recipe = Recipe.from_dict(stage["recipe"])
-                encoded, _ = _encode_rows(tokenizer, stage["rows"], st_recipe)
-                active = [
-                    r
-                    for r in encoded
-                    if (r.get("kind") == "sft" and st_recipe.sft_weight > 0)
-                    or (r.get("kind", "grpo") == "grpo" and r["advantage"] != 0)
-                ]
-                lengths = [len(r["prompt_ids"]) + len(r["tokens"]) for r in encoded]
-                total_rows += len(encoded)
-                active_rows += len(active)
-                total_tokens += sum(lengths)
-                active_tokens += sum(len(r["prompt_ids"]) + len(r["tokens"]) for r in active)
-                if lengths:
-                    longest_tokens = max(longest_tokens, max(lengths))
-                grpo_tok = sum(
-                    len(r["prompt_ids"]) + len(r["tokens"]) for r in active if r.get("kind", "grpo") == "grpo"
-                )
-                sft_tok = sum(
-                    len(r["prompt_ids"]) + len(r["tokens"]) for r in active if r.get("kind") == "sft"
-                )
-                forward_tokens += grpo_tok * (st_recipe.steps + 1) + sft_tok * st_recipe.steps
-                mb_list.append(st_recipe.minibatches)
-                steps_list.append(st_recipe.steps)
-            minibatches = mb_list[0] if len(set(mb_list)) == 1 else mb_list
-            steps = sum(steps_list)
-        else:
-            stages_count = 0
-            encoded, _ = _encode_rows(tokenizer, job["rows"], recipe)
-            active = [r for r in encoded if r["advantage"] != 0]
-            lengths = [len(r["prompt_ids"]) + len(r["tokens"]) for r in encoded]
-            total_rows = len(encoded)
-            active_rows = len(active)
-            total_tokens = sum(lengths)
-            active_tokens = sum(len(r["prompt_ids"]) + len(r["tokens"]) for r in active)
-            longest_tokens = max(lengths, default=0)
-            minibatches = recipe.minibatches
-            steps = recipe.steps
-            forward_tokens = active_tokens * (recipe.steps + (1 if recipe.minibatches > 1 else 0))
-        summary.append(
-            {
-                "seat": seat_dir.name,
-                "version": version,
-                "rows": total_rows,
-                "active_rows": active_rows,
-                "tokens": total_tokens,
-                "active_tokens": active_tokens,
-                "forward_tokens": forward_tokens,
-                "longest_tokens": longest_tokens,
-                "minibatches": minibatches,
-                "steps": steps,
-                "stages": stages_count,
-            }
-        )
-    return summary
+    return [_seat_metrics(seat_dir, params, base_dir, tokenizer) for seat_dir in seats]
 
 
 def format_batches_table(rows):
@@ -1187,11 +1277,18 @@ def _build_arena_parser():
     parser.add_argument("--vllm-cache-dir", type=Path, default=DEFAULT_VLLM_CACHE_DIR)
     parser.add_argument("--train-cap-s", type=float, default=3600)
     parser.add_argument(
+        "--train-gpus",
+        help="Comma-separated GPU IDs used for training (default: 0,1,2,3,4,5,6,7).",
+    )
+    parser.add_argument(
+        "--eval-gpus",
+        help="Comma-separated GPU IDs used for vLLM eval servers (default: 0,1,2,3,4,5,6,7).",
+    )
+    parser.add_argument(
         "--train-gpus-per-lora",
-        type=int,
-        default=1,
-        help="GPUs per LoRA training job (default 1). Values >1 use data-parallel replicas over "
-        "CUDA_VISIBLE_DEVICES: same recipe, different gradient reduction order.",
+        default="1",
+        help="GPUs per LoRA training job: positive int or 'auto' (default 1). Values >1 use "
+        "data-parallel replicas over CUDA_VISIBLE_DEVICES: same recipe, different gradient reduction order.",
     )
     parser.add_argument(
         "--force-pack",
@@ -1301,8 +1398,13 @@ def main():
     _setup_code_path(a.code)
     if not math.isfinite(a.train_cap_s) or a.train_cap_s <= 0:
         parser.error("invalid training cap")
-    if not 1 <= a.train_gpus_per_lora <= len(GPUS):
-        parser.error("invalid --train-gpus-per-lora")
+    try:
+        t_gpus = _parse_gpus(a.train_gpus) if a.train_gpus else list(GPUS)
+        if a.eval_gpus:
+            _parse_gpus(a.eval_gpus)
+        resolve_gpus_per_lora(a.train_gpus_per_lora, 1, len(t_gpus))
+    except ValueError as exc:
+        parser.error(str(exc))
     if not 0 < a.mem_frac < 0.95 or (
         a.train_frac is not None and not 0 < a.train_frac <= 0.95 - a.mem_frac + 1e-9
     ):
