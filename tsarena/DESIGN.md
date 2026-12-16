@@ -162,6 +162,17 @@ Pass `--tasks-limit N` (or `--k N`) to override task count on either command, an
      --pack 1 \
      --out /root/ts/bench/<seat>-pack1
    ```
+3. **Profile training on 1 GPU** — profiles `score_old` and one `train_rows` call over `--rows` active rows with `torch.profiler` (CPU + CUDA, `record_shapes=False`), reporting TF32 settings, `config._attn_implementation`, FLA `chunk_gated_delta_rule` / `causal_conv1d` usage, tokens/s, per-component CUDA shares, top-40 ops (`profile.txt`), `summary.json`, and Chrome traces:
+   ```sh
+   /root/liq/venv/bin/python -u /root/ts/code/tsarena/tsarena/pod/profile_train.py \
+     --batch /root/ts/runs/<run>/batches/<seat> \
+     --base /root/liq/fleet/shared/cache/<base_hash> \
+     --contract /root/ts/runs/<run>/mining.json \
+     --code /root/ts/runs/<run>/code \
+     --gpu 0 \
+     --rows 4 \
+     --out /root/ts/prof/<seat>
+   ```
 
 3. **Verify persistent trainer bit-identity** — trains the same small job fresh and twice inside one persistent worker (cold + stripped/reused head) and checks that `adapter_model.safetensors` SHA-256 matches across all three runs:
    ```sh
