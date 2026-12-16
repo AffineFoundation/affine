@@ -363,8 +363,8 @@ def run(a):
             cmd.append("--enforce-eager")
         if getattr(a, "eval_inflight_per_gpu", None) is not None:
             cmd.extend(["--eval-inflight-per-gpu", str(a.eval_inflight_per_gpu)])
-        eval_inflight_mult = getattr(a, "eval_inflight_mult", 1.25)
-        if eval_inflight_mult != 1.25:
+        eval_inflight_mult = getattr(a, "eval_inflight_mult", 2.0)
+        if eval_inflight_mult != 2.0:
             cmd.extend(["--eval-inflight-mult", str(eval_inflight_mult)])
         util_sample_s = getattr(a, "util_sample_s", 2.0)
         if util_sample_s != 2.0:
@@ -498,7 +498,7 @@ def main():
     parser.add_argument("--kv-cache-dtype")
     parser.add_argument("--enforce-eager", action="store_true")
     parser.add_argument("--eval-inflight-per-gpu", type=int)
-    parser.add_argument("--eval-inflight-mult", type=float, default=1.25)
+    parser.add_argument("--eval-inflight-mult", type=float, default=2.0)
     parser.add_argument("--util-sample-s", type=float, default=2.0)
     parser.add_argument("--max-loras", type=int)
     parser.add_argument("--max-lora-rank", type=int)

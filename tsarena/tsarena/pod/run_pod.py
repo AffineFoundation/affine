@@ -19,6 +19,38 @@ TRAIN_WRAP = Path(__file__).resolve().with_name("train_wrap.py")
 DEFAULT_VLLM_CACHE_DIR = Path("/root/ts/cache")
 
 
+def _probe_gpu_mem_gib():
+    """Return minimum GPU total memory in GiB via nvidia-smi, or None if unavailable."""
+    try:
+        import subprocess
+
+        r = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+            check=False,
+        )
+        if r.returncode != 0:
+            return None
+        vals = [float(line.strip()) / 1024.0 for line in r.stdout.decode("utf-8", errors="replace").splitlines() if line.strip()]
+        return min(vals) if vals else None
+    except Exception:
+        return None
+
+
+def default_max_num_seqs(params, *, gpu_mem_gib=None):
+    """Auto-size --max-num-seqs from GPU KV capacity (e.g. 1024 on B300) instead of vLLM's 256."""
+    mem = _probe_gpu_mem_gib() if gpu_mem_gib is None else gpu_mem_gib
+    base = int(getattr(params, "max_num_seqs", 256) or 256)
+    if mem is not None:
+        if mem >= 180.0:
+            return max(1024, base)
+        if mem >= 120.0:
+            return max(512, base)
+    return base
+
+
 def compute_max_lora_rank(seats, params):
     """Max LoRA rank across seats, rounded up to 16 / 32 / 64."""
     max_r = getattr(params.recipe, "rank", 16)
@@ -364,14 +396,19 @@ class Arena:
         self._graded_hook = None
         self.duel_state = None
         self.vllm_extra = getattr(a, "vllm_extra", "") or ""
-        self.max_num_seqs = getattr(a, "max_num_seqs", None)
+        max_num_seqs_opt = getattr(a, "max_num_seqs", None)
+        self.max_num_seqs = (
+            int(max_num_seqs_opt)
+            if max_num_seqs_opt is not None
+            else default_max_num_seqs(self.params)
+        )
         self.max_num_batched_tokens = getattr(a, "max_num_batched_tokens", 16384)
         self.enable_prefix_caching = getattr(a, "enable_prefix_caching", True)
         self.enable_chunked_prefill = getattr(a, "enable_chunked_prefill", True)
         self.kv_cache_dtype = getattr(a, "kv_cache_dtype", None)
         self.enforce_eager = bool(getattr(a, "enforce_eager", False))
         self.eval_inflight_per_gpu = getattr(a, "eval_inflight_per_gpu", None)
-        self.eval_inflight_mult = float(getattr(a, "eval_inflight_mult", 1.25))
+        self.eval_inflight_mult = float(getattr(a, "eval_inflight_mult", 2.0))
         self.util_sample_s = float(getattr(a, "util_sample_s", 2.0))
         self.max_loras_opt = getattr(a, "max_loras", None)
         self.max_lora_rank_opt = getattr(a, "max_lora_rank", None)
@@ -1315,7 +1352,7 @@ class Arena:
             util_sampler = EvalUtilSampler(
                 self.a.out / "eval_util.jsonl",
                 eval_gpus,
-                getattr(self, "http", None),
+                http_session=None,
                 interval_s=getattr(self, "util_sample_s", 2.0),
             )
 
@@ -1412,7 +1449,7 @@ class Arena:
         hb_task = asyncio.create_task(self._heartbeat_loop())
         status = "done"
         try:
-            connector = aiohttp.TCPConnector(limit=2048, limit_per_host=256)
+            connector = aiohttp.TCPConnector(limit=16384, limit_per_host=4096)
             async with aiohttp.ClientSession(
                 connector=connector, timeout=aiohttp.ClientTimeout(total=7200)
             ) as self.http:
@@ -2152,7 +2189,7 @@ def _build_arena_parser():
     parser.add_argument("--kv-cache-dtype")
     parser.add_argument("--enforce-eager", action="store_true")
     parser.add_argument("--eval-inflight-per-gpu", type=int)
-    parser.add_argument("--eval-inflight-mult", type=float, default=1.25)
+    parser.add_argument("--eval-inflight-mult", type=float, default=2.0)
     parser.add_argument("--util-sample-s", type=float, default=2.0)
     parser.add_argument("--max-loras", type=int)
     parser.add_argument("--max-lora-rank", type=int)

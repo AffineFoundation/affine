@@ -1472,19 +1472,58 @@ class SingleLayoutSchedule(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(adaptive.next_idx["base"], 6)
         self.assertEqual(adaptive.next_idx["a"], 6)
 
-        # 4) Telemetry parsing & summary
+        # 4) Telemetry parsing & summary (real vLLM 0.32 labels, *_created ignored, prefix hit rate, gen_tokens_s delta)
         metrics_txt = (
             "# HELP vllm:num_requests_running Running\n"
-            'vllm:num_requests_running{engine="0"} 48.0\n'
-            'vllm:num_requests_waiting{engine="0"} 12.0\n'
-            'vllm:kv_cache_usage_perc{engine="0"} 0.78\n'
-            'vllm:generation_tokens_total{engine="0"} 98765.0\n'
+            'vllm:num_requests_running{engine="0",model_name="base"} 256.0\n'
+            'vllm:num_requests_running{engine="0",model_name="lora1"} 128.0\n'
+            'vllm:num_requests_waiting{engine="0",model_name="base"} 12.0\n'
+            'vllm:kv_cache_usage_perc{engine="0",model_name="base"} 0.12\n'
+            'vllm:prompt_tokens_total{engine="0",model_name="base"} 50000.0\n'
+            'vllm:generation_tokens_total{engine="0",model_name="base"} 98765.0\n'
+            'vllm:generation_tokens_created{engine="0",model_name="base"} 1700000000.0\n'
+            'vllm:prefix_cache_hits_total{engine="0",model_name="base"} 30000.0\n'
+            'vllm:prefix_cache_queries_total{engine="0",model_name="base"} 40000.0\n'
         )
         parsed_m = parse_vllm_metrics(metrics_txt)
-        self.assertEqual(parsed_m["num_requests_running"], 48.0)
+        self.assertEqual(parsed_m["num_requests_running"], 384.0)
         self.assertEqual(parsed_m["num_requests_waiting"], 12.0)
-        self.assertAlmostEqual(parsed_m["kv_cache_usage"], 0.78)
+        self.assertAlmostEqual(parsed_m["kv_cache_usage"], 0.12)
+        self.assertEqual(parsed_m["prompt_tokens_total"], 50000.0)
         self.assertEqual(parsed_m["generation_tokens_total"], 98765.0)
+        self.assertNotIn("generation_tokens_created", parsed_m)
+        self.assertAlmostEqual(parsed_m["prefix_hit_rate"], 0.75)
+
+        from tsarena.pod.run_pod import default_max_num_seqs
+
+        self.assertEqual(default_max_num_seqs(params, gpu_mem_gib=280.0), 1024)
+        self.assertEqual(default_max_num_seqs(params, gpu_mem_gib=141.0), 512)
+        self.assertEqual(default_max_num_seqs(params, gpu_mem_gib=80.0), params.max_num_seqs)
+
+        # EvalUtilSampler records per-sample gen_tokens_s delta
+        from tsarena.pod.eval_dispatch import EvalUtilSampler
+
+        with tempfile.TemporaryDirectory() as tmp:
+            up_delta = Path(tmp) / "util_delta.jsonl"
+            sampler = EvalUtilSampler(up_delta, [0], http_session=None, interval_s=1.0)
+            seq = iter([
+                {"generation_tokens_total": 1000.0, "num_requests_running": 512.0},
+                {"generation_tokens_total": 3000.0, "num_requests_running": 512.0},
+            ])
+
+            async def fake_fetch(g):
+                return next(seq)
+
+            sampler._fetch_metrics = fake_fetch
+            with patch(
+                "tsarena.pod.eval_dispatch._query_nvidia_smi",
+                return_value={0: {"sm_pct": 99.0, "mem_pct": 50.0, "power_w": 600.0}},
+            ):
+                r1 = await sampler.sample_once()
+                await asyncio.sleep(0.05)
+                r2 = await sampler.sample_once()
+            self.assertNotIn("gen_tokens_s", r1["gpus"]["0"])
+            self.assertGreater(r2["gpus"]["0"]["gen_tokens_s"], 0.0)
 
         smi_txt = "0, 99, 80, 650.5\n1, 40, 75, 420.0\n"
         parsed_smi = parse_nvidia_smi_csv(smi_txt)

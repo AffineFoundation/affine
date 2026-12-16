@@ -357,20 +357,32 @@ class EvalDispatcher:
 
 
 _METRIC_RE = re.compile(
-    r"^(?:vllm:)?(num_requests_running|num_requests_waiting|gpu_cache_usage_perc|kv_cache_usage_perc|generation_tokens_total)(?:\{[^}]*\})?\s+([0-9eE.+\-]+)"
+    r"^(?:vllm:)?("
+    r"num_requests_running|"
+    r"num_requests_waiting|"
+    r"gpu_cache_usage_perc|"
+    r"kv_cache_usage_perc|"
+    r"prompt_tokens_total|"
+    r"generation_tokens_total|"
+    r"(?:gpu_)?prefix_cache_hits_total|"
+    r"(?:gpu_)?prefix_cache_queries_total"
+    r")(?:\{[^}]*\})?\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)(?:\s+\S+)?$"
 )
 
 
 def parse_vllm_metrics(text: str) -> dict[str, float]:
-    """Parse key vLLM Prometheus metrics from /metrics text."""
+    """Parse key vLLM Prometheus metrics from /metrics text (summing across label sets, ignoring *_created)."""
     out: dict[str, float] = {}
     for line in text.splitlines():
-        if not line or line.startswith("#"):
+        s = line.strip()
+        if not s or s.startswith("#"):
             continue
-        m = _METRIC_RE.match(line.strip())
+        m = _METRIC_RE.match(s)
         if not m:
             continue
         key, raw_val = m.group(1), m.group(2)
+        if key.endswith("_created"):
+            continue
         try:
             val = float(raw_val)
         except ValueError:
@@ -378,9 +390,17 @@ def parse_vllm_metrics(text: str) -> dict[str, float]:
         if not math.isfinite(val):
             continue
         if key in ("gpu_cache_usage_perc", "kv_cache_usage_perc"):
-            out["kv_cache_usage"] = out.get("kv_cache_usage", 0.0) + val
+            norm_key = "kv_cache_usage"
+        elif key in ("prefix_cache_hits_total", "gpu_prefix_cache_hits_total"):
+            norm_key = "prefix_cache_hits_total"
+        elif key in ("prefix_cache_queries_total", "gpu_prefix_cache_queries_total"):
+            norm_key = "prefix_cache_queries_total"
         else:
-            out[key] = out.get(key, 0.0) + val
+            norm_key = key
+        out[norm_key] = out.get(norm_key, 0.0) + val
+    queries = out.get("prefix_cache_queries_total", 0.0)
+    if queries > 0:
+        out["prefix_hit_rate"] = round(out.get("prefix_cache_hits_total", 0.0) / queries, 4)
     return out
 
 
@@ -426,7 +446,7 @@ class EvalUtilSampler:
         self,
         out_path: Path,
         eval_gpus: Sequence[int],
-        http_session: Any,
+        http_session: Any = None,
         *,
         interval_s: float = 2.0,
         port_base: int = 8100,
@@ -434,18 +454,31 @@ class EvalUtilSampler:
         self.out_path = Path(out_path)
         self.eval_gpus = list(eval_gpus)
         self.http = http_session
+        self._own_http: Any = None
         self.interval_s = max(0.2, float(interval_s))
         self.port_base = port_base
         self._task: asyncio.Task | None = None
         self._t0 = time.monotonic()
+        self._prev_elapsed: float | None = None
+        self._prev_gen_tokens: dict[int, float] = {}
+
+    async def _get_http(self) -> Any:
+        if self.http is not None:
+            return self.http
+        if self._own_http is None:
+            import aiohttp
+
+            # Dedicated session so /metrics never queues behind generation connections.
+            self._own_http = aiohttp.ClientSession(
+                connector=aiohttp.TCPConnector(limit=64, limit_per_host=8),
+                timeout=aiohttp.ClientTimeout(total=3.0),
+            )
+        return self._own_http
 
     async def _fetch_metrics(self, gpu: int) -> dict[str, float]:
-        if self.http is None:
-            return {}
         try:
-            async with self.http.get(
-                f"http://127.0.0.1:{self.port_base + gpu}/metrics", timeout=1.5
-            ) as r:
+            sess = await self._get_http()
+            async with sess.get(f"http://127.0.0.1:{self.port_base + gpu}/metrics", timeout=2.0) as r:
                 if r.status == 200:
                     return parse_vllm_metrics(await r.text())
         except Exception:
@@ -456,16 +489,26 @@ class EvalUtilSampler:
         smi_task = asyncio.create_task(_query_nvidia_smi())
         metric_tasks = {g: asyncio.create_task(self._fetch_metrics(g)) for g in self.eval_gpus}
         smi = await smi_task
+        now_elapsed = time.monotonic() - self._t0
+        dt = (now_elapsed - self._prev_elapsed) if self._prev_elapsed is not None else 0.0
         gpus_doc: dict[str, dict[str, float]] = {}
         for g in self.eval_gpus:
             entry: dict[str, float] = {}
             if g in smi:
                 entry.update(smi[g])
-            entry.update(await metric_tasks[g])
+            metrics = await metric_tasks[g]
+            entry.update(metrics)
+            if "generation_tokens_total" in metrics:
+                cur_tok = metrics["generation_tokens_total"]
+                if g in self._prev_gen_tokens and dt > 0:
+                    delta_tok = max(0.0, cur_tok - self._prev_gen_tokens[g])
+                    entry["gen_tokens_s"] = round(delta_tok / dt, 1)
+                self._prev_gen_tokens[g] = cur_tok
             gpus_doc[str(g)] = entry
+        self._prev_elapsed = now_elapsed
         rec = {
             "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "elapsed_s": round(time.monotonic() - self._t0, 3),
+            "elapsed_s": round(now_elapsed, 3),
             "gpus": gpus_doc,
         }
         self.out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -490,6 +533,10 @@ class EvalUtilSampler:
             with suppress(asyncio.CancelledError):
                 await self._task
             self._task = None
+        if self._own_http is not None:
+            with suppress(Exception):
+                await self._own_http.close()
+            self._own_http = None
 
 
 def _percentile(sorted_vals: Sequence[float], pct: float) -> float:
