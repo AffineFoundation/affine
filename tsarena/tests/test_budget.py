@@ -389,9 +389,11 @@ class BudgetTests(unittest.TestCase):
                 "--out",
                 "/tmp/out",
                 "--flop-count",
+                "--skip-timing",
             ]
         )
         self.assertTrue(args.flop_count)
+        self.assertTrue(args.skip_timing)
 
         spec = load_model_spec(self.base)
         recipe = Recipe(rank=16, alpha=32)
@@ -409,6 +411,98 @@ class BudgetTests(unittest.TestCase):
         self.assertGreater(cmp_doc["score_old"]["analytical_triton_flops"], 0)
         self.assertAlmostEqual(cmp_doc["score_old"]["ratio_to_budget"], 1.0, places=3)
         self.assertAlmostEqual(cmp_doc["train_rows"]["ratio_to_remat"], 1.0, places=3)
+
+        # Verify _format_profile_txt handles --skip-timing (empty unprofiled/profiled) cleanly
+        txt = profile_train._format_profile_txt(
+            {
+                "seat": "s0",
+                "gpu": 0,
+                "pack": 0,
+                "total_tokens": 192,
+                "output_tokens": 150,
+                "rows": {"selected_rows": 2, "active_rows": 2, "row_lengths": [{"total_tokens": 128}, {"total_tokens": 64}]},
+                "runtime": {
+                    "torch_version": "2.13",
+                    "transformers_version": "5.19",
+                    "gpu": {"device_name": "B300", "total_memory_gib": 268.0, "cuda_version": "13.0"},
+                    "matmul_precision": {"cuda_matmul_allow_tf32": False},
+                    "attention_implementation": {"effective": "sdpa"},
+                },
+                "kernels": {"imports": {}, "resolved_bindings": {}},
+                "unprofiled": {},
+                "profiled": {},
+                "flop_count": cmp_doc,
+            },
+            "",
+            "",
+        )
+        self.assertIn("FLOP COUNT VALIDATION", txt)
+        self.assertNotIn("TOP 40 OPS", txt)
+
+    def test_flop_counter_train_fallback_to_profiler(self):
+        import types
+        from unittest.mock import patch
+
+        class FakeDispatchMode:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        class FakeFlopCounterMode(FakeDispatchMode):
+            def __init__(self, mods=None, display=False, depth=2):
+                self.mods = mods
+                self.flop_counts = {}
+                self.parents = ["Global"]
+            def get_total_flops(self):
+                return 1_000_000.0
+
+        class FakeEvt:
+            def __init__(self, flops, is_cuda=False):
+                self.flops = flops
+                self.device_type = "CUDA" if is_cuda else "CPU"
+
+        class FakeProf:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def key_averages(self):
+                return [FakeEvt(3_500_000.0, False), FakeEvt(999.0, True)]
+
+        fake_torch = types.SimpleNamespace(
+            cuda=types.SimpleNamespace(synchronize=lambda: None),
+            utils=types.SimpleNamespace(
+                _python_dispatch=types.SimpleNamespace(TorchDispatchMode=FakeDispatchMode),
+                flop_counter=types.SimpleNamespace(FlopCounterMode=FakeFlopCounterMode),
+            ),
+            profiler=types.SimpleNamespace(
+                ProfilerActivity=types.SimpleNamespace(CPU="CPU", CUDA="CUDA"),
+                profile=lambda **kwargs: FakeProf(),
+            ),
+        )
+        fake_replica = types.SimpleNamespace(weights=[])
+        selected = [{"prompt_ids": [1, 2], "tokens": [3, 4, 5], "advantage": 1.0, "capped": False}]
+        recipe = Recipe(rank=16, alpha=32)
+
+        calls = {"train": 0}
+        def score_fn(rep, rows):
+            return None
+        def train_fn(rep, rows, n):
+            calls["train"] += 1
+            if calls["train"] == 1:
+                raise RuntimeError("A leaf node was passed to _will_engine_execute_node")
+            return 0.5, 3
+
+        with patch.dict(sys.modules, {"torch.utils.flop_counter": fake_torch.utils.flop_counter}):
+            rep, _, _ = profile_train._run_flop_counter_validation(
+                fake_replica, selected, recipe, self.base, score_fn, train_fn, fake_torch, custom_triton_used=True
+            )
+        self.assertEqual(rep["score_old"]["method"], "flop_counter_mode")
+        self.assertEqual(rep["score_old"]["measured_flop_counter_flops"], 1_000_000.0)
+        self.assertEqual(rep["train_rows"]["method"], "torch_profiler_with_flops")
+        self.assertEqual(rep["train_rows"]["measured_flop_counter_flops"], 3_500_000.0)
+        self.assertIn("_will_engine_execute_node", rep["train_rows"]["fallback_reason"])
 
 
 if __name__ == "__main__":

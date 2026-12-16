@@ -767,30 +767,36 @@ def _format_profile_txt(summary: dict[str, Any], table_score_old: str, table_tra
     lines.append("")
 
     for label in ("score_old", "train_rows"):
-        unp = summary["unprofiled"][label]
-        pro = summary["profiled"][label]
-        kern = summary["kernels"][label]
+        unp = (summary.get("unprofiled") or {}).get(label)
+        pro = (summary.get("profiled") or {}).get(label)
+        kern = (summary.get("kernels") or {}).get(label)
+        if not unp and not pro and not kern:
+            continue
         lines.append(f"--- {label} ---")
-        lines.append(
-            f"unprofiled: wall={unp['wall_s']:.3f}s  tokens/s={unp['tokens_s']:.1f}  "
-            f"output_tokens/s={unp['output_tokens_s']:.1f}"
-        )
-        lines.append(
-            f"profiled:   wall={pro['wall_s']:.3f}s  tokens/s={pro['tokens_s']:.1f}  "
-            f"cuda_kernel={pro['total_cuda_kernel_s']:.3f}s  idle_gap={pro['idle_gap_s']:.3f}s "
-            f"({pro['idle_gap_share'] * 100:.1f}% wall)  mode={pro['attribution_mode']}"
-        )
-        lines.append(
-            f"kernels:    fla_chunk_gdr={kern['fla_chunk_gated_delta_rule_used']} "
-            f"causal_conv1d={kern['causal_conv1d_used']} counts={json.dumps(kern['counts'])}"
-        )
-        lines.append("component shares (wall% / cuda% / ms):")
-        for comp in (*COMPONENTS, "idle_gap"):
-            c = pro["components"][comp]
+        if unp:
             lines.append(
-                f"  {comp:18s}  wall={c['share_of_wall'] * 100:5.1f}%  "
-                f"cuda={c['share_of_cuda'] * 100:5.1f}%  time={c['time_ms']:9.2f} ms"
+                f"unprofiled: wall={unp['wall_s']:.3f}s  tokens/s={unp['tokens_s']:.1f}  "
+                f"output_tokens/s={unp['output_tokens_s']:.1f}"
             )
+        if pro:
+            lines.append(
+                f"profiled:   wall={pro['wall_s']:.3f}s  tokens/s={pro['tokens_s']:.1f}  "
+                f"cuda_kernel={pro['total_cuda_kernel_s']:.3f}s  idle_gap={pro['idle_gap_s']:.3f}s "
+                f"({pro['idle_gap_share'] * 100:.1f}% wall)  mode={pro['attribution_mode']}"
+            )
+        if kern:
+            lines.append(
+                f"kernels:    fla_chunk_gdr={kern['fla_chunk_gated_delta_rule_used']} "
+                f"causal_conv1d={kern['causal_conv1d_used']} counts={json.dumps(kern['counts'])}"
+            )
+        if pro:
+            lines.append("component shares (wall% / cuda% / ms):")
+            for comp in (*COMPONENTS, "idle_gap"):
+                c = pro["components"][comp]
+                lines.append(
+                    f"  {comp:18s}  wall={c['share_of_wall'] * 100:5.1f}%  "
+                    f"cuda={c['share_of_cuda'] * 100:5.1f}%  time={c['time_ms']:9.2f} ms"
+                )
         lines.append("")
 
     if summary.get("flop_count"):
@@ -798,8 +804,9 @@ def _format_profile_txt(summary: dict[str, Any], table_score_old: str, table_tra
         lines.append("=== FLOP COUNT VALIDATION (FlopCounterMode vs budget.py) ===")
         for label in ("score_old", "train_rows"):
             rec = fc[label]
+            method = rec.get("method", "flop_counter_mode")
             lines.append(
-                f"  {label:12s}  measured_fc={rec['measured_flop_counter_flops']/1e12:8.3f} TF  "
+                f"  {label:12s}  [{method}]  measured={rec['measured_flop_counter_flops']/1e12:8.3f} TF  "
                 f"triton_analytical={rec['analytical_triton_flops']/1e12:7.3f} TF  "
                 f"measured+triton={rec['measured_plus_triton_flops']/1e12:8.3f} TF  "
                 f"budget_pred={rec['predicted_budget_flops']/1e12:8.3f} TF  "
@@ -808,12 +815,14 @@ def _format_profile_txt(summary: dict[str, Any], table_score_old: str, table_tra
             )
         lines.append("")
 
-    lines.append("=== TOP 40 OPS BY SELF CUDA TIME: (a) score_old ===")
-    lines.append(table_score_old)
-    lines.append("")
-    lines.append("=== TOP 40 OPS BY SELF CUDA TIME: (b) train_rows ===")
-    lines.append(table_train_rows)
-    lines.append("")
+    if table_score_old:
+        lines.append("=== TOP 40 OPS BY SELF CUDA TIME: (a) score_old ===")
+        lines.append(table_score_old)
+        lines.append("")
+    if table_train_rows:
+        lines.append("=== TOP 40 OPS BY SELF CUDA TIME: (b) train_rows ===")
+        lines.append(table_train_rows)
+        lines.append("")
     return "\n".join(lines)
 
 
@@ -825,6 +834,9 @@ def build_flop_count_comparison(
     measured_train_flops: float,
     *,
     custom_triton_used: bool = True,
+    score_method: str = "flop_counter_mode",
+    train_method: str = "op_dispatch_flop_counter",
+    train_fallback_reason: str | None = None,
 ) -> dict[str, Any]:
     """Compare FlopCounterMode measurements against budget.py analytical FLOPs."""
     from tsarena.budget import estimate_lora_params, linear_attn_kernel_flops, pass_flops
@@ -839,11 +851,19 @@ def build_flop_count_comparison(
     triton_score = linear_attn_kernel_flops(spec, seq_lengths, backward=False) if custom_triton_used else 0.0
     triton_train = linear_attn_kernel_flops(spec, seq_lengths, backward=True, remat=True) if custom_triton_used else 0.0
 
-    def _entry(measured: float, triton_f: float, pred_budget: dict[str, float], pred_remat: dict[str, float]) -> dict[str, Any]:
+    def _entry(
+        measured: float,
+        triton_f: float,
+        pred_budget: dict[str, float],
+        pred_remat: dict[str, float],
+        method: str,
+        fallback_reason: str | None = None,
+    ) -> dict[str, Any]:
         combined = float(measured) + float(triton_f)
         b_f = float(pred_budget["total_flops"])
         r_f = float(pred_remat["total_flops"])
-        return {
+        rec: dict[str, Any] = {
+            "method": method,
             "measured_flop_counter_flops": float(measured),
             "analytical_triton_flops": float(triton_f),
             "measured_plus_triton_flops": combined,
@@ -861,14 +881,50 @@ def build_flop_count_comparison(
             "ratio_to_budget": round(combined / b_f, 4) if b_f > 0 else 0.0,
             "ratio_to_remat": round(combined / r_f, 4) if r_f > 0 else 0.0,
         }
+        if fallback_reason:
+            rec["fallback_reason"] = fallback_reason
+        return rec
 
     return {
         "active_params": int(spec.active_params),
         "p_lora": int(p_lora),
         "custom_triton_used": bool(custom_triton_used),
-        "score_old": _entry(measured_score_flops, triton_score, pred_score, pred_score),
-        "train_rows": _entry(measured_train_flops, triton_train, pred_train, pred_train_remat),
+        "score_old": _entry(measured_score_flops, triton_score, pred_score, pred_score, score_method),
+        "train_rows": _entry(
+            measured_train_flops, triton_train, pred_train, pred_train_remat, train_method, train_fallback_reason
+        ),
     }
+
+
+def _make_op_only_flop_counter(flop_counter_cls: type, torch_mod: Any) -> Any:
+    """Create a FlopCounterMode that uses only TorchDispatchMode (zero nn.Module hooks).
+
+    Avoids PyTorch's ``_will_engine_execute_node`` RuntimeError when
+    ``train_job.Replay.backward`` invokes ``torch.autograd.grad()``.
+    """
+    dispatch_cls = torch_mod.utils._python_dispatch.TorchDispatchMode
+
+    class _OpOnlyFlopCounterMode(flop_counter_cls):  # type: ignore[valid-type, misc]
+        def __init__(self) -> None:
+            super().__init__(mods=[], display=False, depth=None)
+
+        def __enter__(self) -> Any:
+            if hasattr(self, "flop_counts"):
+                self.flop_counts.clear()
+            if hasattr(self, "parents"):
+                self.parents = ["Global"]
+            return dispatch_cls.__enter__(self)
+
+        def __exit__(self, *exc_info: Any) -> Any:
+            return dispatch_cls.__exit__(self, *exc_info)
+
+    return _OpOnlyFlopCounterMode()
+
+
+def _profiler_total_flops(prof: Any) -> float:
+    return float(
+        sum(float(getattr(e, "flops", 0) or 0) for e in prof.key_averages() if not _is_cuda_event(e))
+    )
 
 
 def _run_flop_counter_validation(
@@ -880,8 +936,9 @@ def _run_flop_counter_validation(
     train_fn: Callable[..., Any],
     torch_mod: Any,
     *,
-    custom_triton_used: bool,
-) -> dict[str, Any]:
+    custom_triton_used: bool | None = None,
+    kern_inst: KernelInstrumentation | None = None,
+) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
     from torch.utils.flop_counter import FlopCounterMode
     from tsarena.budget import load_model_spec
 
@@ -889,28 +946,69 @@ def _run_flop_counter_validation(
     row_pairs = [(len(r["prompt_ids"]) + len(r["tokens"]), len(r["tokens"])) for r in selected]
     fc_rows = _fresh_rows(selected)
 
+    # (a) score_old: standard FlopCounterMode (no backward / no autograd.grad).
+    if kern_inst is not None:
+        kern_inst.reset()
     torch_mod.cuda.synchronize()
     with FlopCounterMode(display=False) as fc_score:
         score_fn(replica, fc_rows)
         torch_mod.cuda.synchronize()
     measured_score = float(fc_score.get_total_flops())
+    kern_score = kern_inst.snapshot() if kern_inst is not None else None
 
-    torch_mod.cuda.synchronize()
-    with FlopCounterMode(display=False) as fc_train:
-        train_fn(replica, fc_rows, len(fc_rows))
+    # (b) train_rows: op-level TorchDispatchMode without module hooks (safe with
+    #     Replay.backward's torch.autograd.grad), falling back to torch.profiler(with_flops=True).
+    if kern_inst is not None:
+        kern_inst.reset()
+    train_method = "op_dispatch_flop_counter"
+    fallback_reason: str | None = None
+    measured_train = 0.0
+    try:
         torch_mod.cuda.synchronize()
-    measured_train = float(fc_train.get_total_flops())
+        with _make_op_only_flop_counter(FlopCounterMode, torch_mod) as fc_train:
+            train_fn(replica, fc_rows, len(fc_rows))
+            torch_mod.cuda.synchronize()
+        measured_train = float(fc_train.get_total_flops())
+        if measured_train <= 0.0:
+            raise RuntimeError("op_dispatch_flop_counter returned 0 FLOPs")
+    except Exception as exc:
+        fallback_reason = f"{type(exc).__name__}: {exc}"
+        _log(f"flop_count train_rows op-dispatch failed ({fallback_reason}); falling back to torch.profiler(with_flops=True)")
+        _zero_grads(replica)
+        if kern_inst is not None:
+            kern_inst.reset()
+        train_method = "torch_profiler_with_flops"
+        activities = [torch_mod.profiler.ProfilerActivity.CPU, torch_mod.profiler.ProfilerActivity.CUDA]
+        torch_mod.cuda.synchronize()
+        with torch_mod.profiler.profile(activities=activities, record_shapes=True, with_flops=True) as prof_fc:
+            train_fn(replica, fc_rows, len(fc_rows))
+            torch_mod.cuda.synchronize()
+        measured_train = _profiler_total_flops(prof_fc)
+
+    kern_train = kern_inst.snapshot() if kern_inst is not None else None
     _zero_grads(replica)
     del fc_rows
 
-    return build_flop_count_comparison(
+    if custom_triton_used is None and kern_score is not None and kern_train is not None:
+        custom_triton_used = bool(
+            kern_score["fla_chunk_gated_delta_rule_used"]
+            or kern_train["fla_chunk_gated_delta_rule_used"]
+            or kern_score["causal_conv1d_used"]
+            or kern_train["causal_conv1d_used"]
+        )
+
+    report = build_flop_count_comparison(
         spec,
         row_pairs,
         recipe,
         measured_score,
         measured_train,
-        custom_triton_used=custom_triton_used,
+        custom_triton_used=bool(custom_triton_used),
+        score_method="flop_counter_mode",
+        train_method=train_method,
+        train_fallback_reason=fallback_reason,
     )
+    return report, kern_score, kern_train
 
 
 def run_profile(args: argparse.Namespace) -> dict[str, Any]:
@@ -973,149 +1071,36 @@ def run_profile(args: argparse.Namespace) -> dict[str, Any]:
     score_fn = packing.score_old if getattr(recipe, "pack", 0) else train_job.score_old
     train_fn = packing.train_rows if getattr(recipe, "pack", 0) else (lambda rep, rows, n: rep.train_rows(rows, n))
 
-    # 1. Clean unprofiled timing pass (no torch.profiler overhead, TF32 unchanged).
-    unprof_rows = _fresh_rows(selected)
-    kern_inst.reset()
-    torch.cuda.synchronize()
-    t0 = time.monotonic()
-    score_fn(replica, unprof_rows)
-    torch.cuda.synchronize()
-    unp_score_s = time.monotonic() - t0
-    _log(f"unprofiled score_old: {unp_score_s:.3f}s ({total_tokens / max(unp_score_s, 1e-9):.1f} tok/s)")
+    unprofiled_section: dict[str, Any] = {}
+    profiled_section: dict[str, Any] = {}
+    table_score = ""
+    table_train = ""
+    kern_score: dict[str, Any] | None = None
+    kern_train: dict[str, Any] | None = None
 
-    torch.cuda.synchronize()
-    t0 = time.monotonic()
-    unp_loss, unp_trained = train_fn(replica, unprof_rows, len(unprof_rows))
-    torch.cuda.synchronize()
-    unp_train_s = time.monotonic() - t0
-    _zero_grads(replica)
-    del unprof_rows
-    _log(
-        f"unprofiled train_rows: {unp_train_s:.3f}s ({total_tokens / max(unp_train_s, 1e-9):.1f} tok/s) "
-        f"trained_tokens={unp_trained} loss={unp_loss:.4f}"
-    )
-
-    # 2. Profiled passes with torch.profiler (CPU + CUDA, record_shapes=False).
-    restore_scopes = install_profiler_scopes(replica, train_job, packing, torch)
-    activities = [torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
-    try:
-        # (a) score_old
-        prof_rows = _fresh_rows(selected)
+    if not getattr(args, "skip_timing", False):
+        # 1. Clean unprofiled timing pass (no torch.profiler overhead, TF32 unchanged).
+        unprof_rows = _fresh_rows(selected)
         kern_inst.reset()
-        torch.cuda.reset_peak_memory_stats()
         torch.cuda.synchronize()
         t0 = time.monotonic()
-        with torch.profiler.profile(activities=activities, record_shapes=False) as prof_score:
-            score_fn(replica, prof_rows)
-            torch.cuda.synchronize()
-        prof_score_s = time.monotonic() - t0
-        peak_mem_score = int(torch.cuda.max_memory_allocated())
-        kern_score = kern_inst.snapshot()
-        score_summary, table_score = summarize_profiler(
-            prof_score, prof_score_s, total_tokens, output_tokens
-        )
-        score_summary["peak_memory_bytes"] = peak_mem_score
-        score_summary["peak_memory_gib"] = round(peak_mem_score / (1024**3), 3)
-        trace_score_path = args.out / "trace_score_old.json"
-        try:
-            prof_score.export_chrome_trace(str(trace_score_path))
-            score_summary["chrome_trace"] = trace_score_path.name
-        except Exception as exc:
-            score_summary["chrome_trace_error"] = f"{type(exc).__name__}: {exc}"
-        _log(
-            f"profiled score_old: {prof_score_s:.3f}s ({score_summary['tokens_s']:.1f} tok/s) "
-            f"cuda={score_summary['total_cuda_kernel_s']:.3f}s idle={score_summary['idle_gap_share']*100:.1f}%"
-        )
+        score_fn(replica, unprof_rows)
+        torch.cuda.synchronize()
+        unp_score_s = time.monotonic() - t0
+        _log(f"unprofiled score_old: {unp_score_s:.3f}s ({total_tokens / max(unp_score_s, 1e-9):.1f} tok/s)")
 
-        # (b) train_rows
-        kern_inst.reset()
-        torch.cuda.reset_peak_memory_stats()
         torch.cuda.synchronize()
         t0 = time.monotonic()
-        with torch.profiler.profile(activities=activities, record_shapes=False) as prof_train:
-            prof_loss, prof_trained = train_fn(replica, prof_rows, len(prof_rows))
-            torch.cuda.synchronize()
-        prof_train_s = time.monotonic() - t0
-        peak_mem_train = int(torch.cuda.max_memory_allocated())
-        kern_train = kern_inst.snapshot()
+        unp_loss, unp_trained = train_fn(replica, unprof_rows, len(unprof_rows))
+        torch.cuda.synchronize()
+        unp_train_s = time.monotonic() - t0
         _zero_grads(replica)
-        train_summary, table_train = summarize_profiler(
-            prof_train, prof_train_s, total_tokens, output_tokens, trained_tokens=prof_trained
-        )
-        train_summary["loss"] = round(float(prof_loss), 6)
-        train_summary["peak_memory_bytes"] = peak_mem_train
-        train_summary["peak_memory_gib"] = round(peak_mem_train / (1024**3), 3)
-        trace_train_path = args.out / "trace_train_rows.json"
-        try:
-            prof_train.export_chrome_trace(str(trace_train_path))
-            train_summary["chrome_trace"] = trace_train_path.name
-        except Exception as exc:
-            train_summary["chrome_trace_error"] = f"{type(exc).__name__}: {exc}"
+        del unprof_rows
         _log(
-            f"profiled train_rows: {prof_train_s:.3f}s ({train_summary['tokens_s']:.1f} tok/s) "
-            f"cuda={train_summary['total_cuda_kernel_s']:.3f}s idle={train_summary['idle_gap_share']*100:.1f}%"
+            f"unprofiled train_rows: {unp_train_s:.3f}s ({total_tokens / max(unp_train_s, 1e-9):.1f} tok/s) "
+            f"trained_tokens={unp_trained} loss={unp_loss:.4f}"
         )
-    finally:
-        restore_scopes()
-
-    custom_triton_used = bool(
-        kern_score["fla_chunk_gated_delta_rule_used"]
-        or kern_train["fla_chunk_gated_delta_rule_used"]
-        or kern_score["causal_conv1d_used"]
-        or kern_train["causal_conv1d_used"]
-    )
-    flop_count_report = None
-    if getattr(args, "flop_count", False):
-        _log("running FlopCounterMode validation over score_old and one train_rows update")
-        flop_count_report = _run_flop_counter_validation(
-            replica,
-            selected,
-            recipe,
-            args.base,
-            score_fn,
-            train_fn,
-            torch,
-            custom_triton_used=custom_triton_used,
-        )
-        _log(
-            f"flop_count score_old: measured+triton={flop_count_report['score_old']['measured_plus_triton_flops']/1e12:.2f} TF "
-            f"vs budget={flop_count_report['score_old']['predicted_budget_flops']/1e12:.2f} TF "
-            f"(ratio={flop_count_report['score_old']['ratio_to_budget']:.3f})"
-        )
-        _log(
-            f"flop_count train_rows: measured+triton={flop_count_report['train_rows']['measured_plus_triton_flops']/1e12:.2f} TF "
-            f"vs budget={flop_count_report['train_rows']['predicted_budget_flops']/1e12:.2f} TF "
-            f"remat={flop_count_report['train_rows']['predicted_with_remat_flops']/1e12:.2f} TF "
-            f"(ratio_remat={flop_count_report['train_rows']['ratio_to_remat']:.3f})"
-        )
-
-    summary: dict[str, Any] = {
-        "seat": args.batch.name,
-        "base_dir": str(args.base),
-        "contract": str(args.contract),
-        "gpu": int(args.gpu),
-        "seed": int(args.seed),
-        "pack": int(getattr(recipe, "pack", 0)),
-        "logit_chunk": int(train_job.LOGIT_CHUNK),
-        "load_s": round(load_s, 3),
-        "warm_up_s": round(warm_s, 3),
-        "total_tokens": total_tokens,
-        "output_tokens": output_tokens,
-        "rows": row_meta,
-        "runtime": runtime_info,
-        "kernels": {
-            "imports": kern_inst.imports,
-            "resolved_bindings": kern_inst.resolved_bindings,
-            "score_old": kern_score,
-            "train_rows": kern_train,
-            "fla_chunk_gated_delta_rule_used": bool(
-                kern_score["fla_chunk_gated_delta_rule_used"] or kern_train["fla_chunk_gated_delta_rule_used"]
-            ),
-            "causal_conv1d_used": bool(
-                kern_score["causal_conv1d_used"] or kern_train["causal_conv1d_used"]
-            ),
-        },
-        "unprofiled": {
+        unprofiled_section = {
             "score_old": {
                 "wall_s": round(unp_score_s, 4),
                 "total_tokens": total_tokens,
@@ -1133,11 +1118,156 @@ def run_profile(args: argparse.Namespace) -> dict[str, Any]:
                 "output_tokens_s": round(output_tokens / max(unp_train_s, 1e-12), 2),
                 "trained_tokens_s": round(int(unp_trained) / max(unp_train_s, 1e-12), 2),
             },
+        }
+
+        # 2. Profiled passes with torch.profiler (CPU + CUDA, record_shapes=False).
+        restore_scopes = install_profiler_scopes(replica, train_job, packing, torch)
+        activities = [torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
+        try:
+            # (a) score_old
+            prof_rows = _fresh_rows(selected)
+            kern_inst.reset()
+            torch.cuda.reset_peak_memory_stats()
+            torch.cuda.synchronize()
+            t0 = time.monotonic()
+            with torch.profiler.profile(activities=activities, record_shapes=False) as prof_score:
+                score_fn(replica, prof_rows)
+                torch.cuda.synchronize()
+            prof_score_s = time.monotonic() - t0
+            peak_mem_score = int(torch.cuda.max_memory_allocated())
+            kern_score = kern_inst.snapshot()
+            score_summary, table_score = summarize_profiler(
+                prof_score, prof_score_s, total_tokens, output_tokens
+            )
+            score_summary["peak_memory_bytes"] = peak_mem_score
+            score_summary["peak_memory_gib"] = round(peak_mem_score / (1024**3), 3)
+            trace_score_path = args.out / "trace_score_old.json"
+            try:
+                prof_score.export_chrome_trace(str(trace_score_path))
+                score_summary["chrome_trace"] = trace_score_path.name
+            except Exception as exc:
+                score_summary["chrome_trace_error"] = f"{type(exc).__name__}: {exc}"
+            _log(
+                f"profiled score_old: {prof_score_s:.3f}s ({score_summary['tokens_s']:.1f} tok/s) "
+                f"cuda={score_summary['total_cuda_kernel_s']:.3f}s idle={score_summary['idle_gap_share']*100:.1f}%"
+            )
+
+            # (b) train_rows
+            kern_inst.reset()
+            torch.cuda.reset_peak_memory_stats()
+            torch.cuda.synchronize()
+            t0 = time.monotonic()
+            with torch.profiler.profile(activities=activities, record_shapes=False) as prof_train:
+                prof_loss, prof_trained = train_fn(replica, prof_rows, len(prof_rows))
+                torch.cuda.synchronize()
+            prof_train_s = time.monotonic() - t0
+            peak_mem_train = int(torch.cuda.max_memory_allocated())
+            kern_train = kern_inst.snapshot()
+            _zero_grads(replica)
+            train_summary, table_train = summarize_profiler(
+                prof_train, prof_train_s, total_tokens, output_tokens, trained_tokens=prof_trained
+            )
+            train_summary["loss"] = round(float(prof_loss), 6)
+            train_summary["peak_memory_bytes"] = peak_mem_train
+            train_summary["peak_memory_gib"] = round(peak_mem_train / (1024**3), 3)
+            trace_train_path = args.out / "trace_train_rows.json"
+            try:
+                prof_train.export_chrome_trace(str(trace_train_path))
+                train_summary["chrome_trace"] = trace_train_path.name
+            except Exception as exc:
+                train_summary["chrome_trace_error"] = f"{type(exc).__name__}: {exc}"
+            _log(
+                f"profiled train_rows: {prof_train_s:.3f}s ({train_summary['tokens_s']:.1f} tok/s) "
+                f"cuda={train_summary['total_cuda_kernel_s']:.3f}s idle={train_summary['idle_gap_share']*100:.1f}%"
+            )
+            profiled_section = {
+                "score_old": score_summary,
+                "train_rows": train_summary,
+            }
+        finally:
+            restore_scopes()
+    else:
+        _log("skipping timing and torch.profiler passes (--skip-timing)")
+
+    custom_triton_used: bool | None = None
+    if kern_score is not None and kern_train is not None:
+        custom_triton_used = bool(
+            kern_score["fla_chunk_gated_delta_rule_used"]
+            or kern_train["fla_chunk_gated_delta_rule_used"]
+            or kern_score["causal_conv1d_used"]
+            or kern_train["causal_conv1d_used"]
+        )
+
+    flop_count_report = None
+    if getattr(args, "flop_count", False):
+        _log("running FLOP count validation over score_old and one train_rows update")
+        flop_count_report, fc_kern_score, fc_kern_train = _run_flop_counter_validation(
+            replica,
+            selected,
+            recipe,
+            args.base,
+            score_fn,
+            train_fn,
+            torch,
+            custom_triton_used=custom_triton_used,
+            kern_inst=kern_inst if kern_score is None else None,
+        )
+        if kern_score is None:
+            kern_score = fc_kern_score
+        if kern_train is None:
+            kern_train = fc_kern_train
+        _log(
+            f"flop_count score_old [{flop_count_report['score_old']['method']}]: "
+            f"measured+triton={flop_count_report['score_old']['measured_plus_triton_flops']/1e12:.2f} TF "
+            f"vs budget={flop_count_report['score_old']['predicted_budget_flops']/1e12:.2f} TF "
+            f"(ratio={flop_count_report['score_old']['ratio_to_budget']:.3f})"
+        )
+        _log(
+            f"flop_count train_rows [{flop_count_report['train_rows']['method']}]: "
+            f"measured+triton={flop_count_report['train_rows']['measured_plus_triton_flops']/1e12:.2f} TF "
+            f"vs budget={flop_count_report['train_rows']['predicted_budget_flops']/1e12:.2f} TF "
+            f"remat={flop_count_report['train_rows']['predicted_with_remat_flops']/1e12:.2f} TF "
+            f"(ratio_remat={flop_count_report['train_rows']['ratio_to_remat']:.3f})"
+        )
+
+    empty_kern = {
+        "counts": {},
+        "fla_chunk_gated_delta_rule_used": False,
+        "fla_fused_recurrent_gated_delta_rule_used": False,
+        "causal_conv1d_used": False,
+        "torch_fallback_gated_delta_rule_used": False,
+        "torch_fallback_causal_conv1d_used": False,
+    }
+    ks = kern_score or empty_kern
+    kt = kern_train or empty_kern
+
+    summary: dict[str, Any] = {
+        "seat": args.batch.name,
+        "base_dir": str(args.base),
+        "contract": str(args.contract),
+        "gpu": int(args.gpu),
+        "seed": int(args.seed),
+        "pack": int(getattr(recipe, "pack", 0)),
+        "skip_timing": bool(getattr(args, "skip_timing", False)),
+        "logit_chunk": int(train_job.LOGIT_CHUNK),
+        "load_s": round(load_s, 3),
+        "warm_up_s": round(warm_s, 3),
+        "total_tokens": total_tokens,
+        "output_tokens": output_tokens,
+        "rows": row_meta,
+        "runtime": runtime_info,
+        "kernels": {
+            "imports": kern_inst.imports,
+            "resolved_bindings": kern_inst.resolved_bindings,
+            "score_old": ks,
+            "train_rows": kt,
+            "fla_chunk_gated_delta_rule_used": bool(
+                ks["fla_chunk_gated_delta_rule_used"] or kt["fla_chunk_gated_delta_rule_used"]
+            ),
+            "causal_conv1d_used": bool(ks["causal_conv1d_used"] or kt["causal_conv1d_used"]),
         },
-        "profiled": {
-            "score_old": score_summary,
-            "train_rows": train_summary,
-        },
+        "unprofiled": unprofiled_section,
+        "profiled": profiled_section,
         **({"flop_count": flop_count_report} if flop_count_report is not None else {}),
     }
 
@@ -1164,7 +1294,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--flop-count",
         action="store_true",
-        help="Run torch.utils.flop_counter.FlopCounterMode over score_old and one train_rows update and compare with budget.py",
+        help="Run FlopCounterMode over score_old and one train_rows update and compare with budget.py",
+    )
+    parser.add_argument(
+        "--skip-timing",
+        action="store_true",
+        help="Skip unprofiled timing and torch.profiler trace passes (useful with --flop-count)",
     )
     args = parser.parse_args(argv)
     if args.rows < 1:
