@@ -1,4 +1,4 @@
-"""Independent epoch ratings. A game is (left index, right index, sign)."""
+"""Optional TrueSkill leaderboard ratings. Crowning comes from duel.py."""
 
 import math
 import random

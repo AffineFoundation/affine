@@ -13,7 +13,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import rating, report
+from . import duel, rating, report
 from .timing import end, phase, start
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -323,7 +323,8 @@ def run(a):
             raise ValueError("incomplete pod outcomes")
     with phase(phases, "rate"):
         result = rating.rate(rows, players)
-        winner = rating.crown(result["players"], positions)
+        winner, duel_scores = duel.paired_advantage_winner(rows, players, positions=positions)
+        result["duel"] = duel_scores
         result["winner"] = winner
         (out / "rating.json").write_text(json.dumps(result, indent=2))
     if not a.skip_boot:
