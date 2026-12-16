@@ -1675,6 +1675,7 @@ class UniformPolicy(_PairedStatsMixin, EvalPolicy):
         self._done = False
         self._since_check = 0
         self._check_every = max(16, 4 * len(self.players))
+        self.skip_base = False
 
     def done(self) -> bool:
         return self._done
@@ -1682,11 +1683,12 @@ class UniformPolicy(_PairedStatsMixin, EvalPolicy):
     def pull(self, n: int) -> list[tuple[int, int, str]]:
         if self._done or n <= 0:
             return []
+        active = self.batch_players if self.skip_base else self.players
         while len(self._pending) < n:
             tid = self._next_task
             self._next_task += 1
             for s in range(self.samples_per_task):
-                for p in self.players:
+                for p in active:
                     self._pending.append((tid, s, p))
         out = []
         for _ in range(min(n, len(self._pending))):
@@ -2174,6 +2176,114 @@ class TwoStagePolicy(_PairedStatsMixin, EvalPolicy):
         return self._crown_bt(self._surviving)
 
 
+class ElimPolicy(_PairedStatsMixin, EvalPolicy):
+    """Gentle confidence-based sequential elimination on paired-complete tasks.
+
+    Runs task-major uniform over surviving players. Once at least
+    ``min_paired_units`` paired-complete tasks accumulate among survivors,
+    eliminates any player trailing the current leader by ``>= z_elim`` McNemar
+    standard errors (with at least 20 discordant pairs), cancelling its
+    in-flight requests while retaining all prior paired data among survivors.
+    """
+
+    def __init__(
+        self,
+        players: list[str],
+        *,
+        base_player: str = "base",
+        samples_per_task: int = 1,
+        z_elim: float = 1.65,
+        min_paired_units: int = 128,
+        min_survivors: int = 2,
+        skip_base: bool = False,
+        seed: int = 0,
+    ):
+        self._init_stats(players, base_player, seed)
+        self.samples_per_task = max(1, int(samples_per_task))
+        self.z_elim = float(z_elim)
+        self.min_paired_units = int(min_paired_units)
+        self.min_survivors = max(2, int(min_survivors))
+        self.skip_base = bool(skip_base)
+        self._surviving: list[str] = list(self.batch_players)
+        self._pending: deque[tuple[int, int, str]] = deque()
+        self._next_task = 0
+        self._since_check = 0
+        self._check_every = max(96, 12 * len(self.players))
+
+    def _active_players(self) -> list[str]:
+        if self._has_base and not self.skip_base:
+            return [self.base_player, *self._surviving]
+        return list(self._surviving)
+
+    def pull(self, n: int) -> list[tuple[int, int, str]]:
+        if n <= 0:
+            return []
+        active = self._active_players()
+        while len(self._pending) < n:
+            tid = self._next_task
+            self._next_task += 1
+            for s in range(self.samples_per_task):
+                for p in active:
+                    self._pending.append((tid, s, p))
+        out = []
+        for _ in range(min(n, len(self._pending))):
+            out.append(self._pending.popleft())
+        return out
+
+    def record(
+        self, task_idx: int, sample_idx: int, player: str, correct: int | None
+    ) -> list[str]:
+        self._record_obs(task_idx, sample_idx, player, correct)
+        self._since_check += 1
+        if self._since_check < self._check_every or len(self._surviving) <= self.min_survivors:
+            return []
+        self._since_check = 0
+        pc_keys = self._paired_complete_keys(self._surviving)
+        if len(pc_keys) < self.min_paired_units:
+            return []
+
+        # Compute paired-complete score per survivor to identify current leader.
+        pc_corr = {p: 0 for p in self._surviving}
+        for key in pc_keys:
+            obs = self._pair_obs[key]
+            for p in self._surviving:
+                pc_corr[p] += int(obs[p])
+        ranked = sorted(self._surviving, key=lambda p: (-pc_corr[p], -self._tie_key[p]))
+        leader = ranked[0]
+
+        eliminated: list[str] = []
+        max_drop = len(self._surviving) - self.min_survivors
+        for p in ranked[1:]:
+            if len(eliminated) >= max_drop:
+                break
+            w = 0
+            l = 0
+            for key in pc_keys:
+                obs = self._pair_obs[key]
+                vl = int(obs[leader])
+                vp = int(obs[p])
+                if vl > vp:
+                    w += 1
+                elif vp > vl:
+                    l += 1
+            d = w + l
+            if d >= 20 and (w - l) / math.sqrt(d) >= self.z_elim:
+                eliminated.append(p)
+
+        if eliminated:
+            elim_set = set(eliminated)
+            self._surviving = [p for p in self._surviving if p not in elim_set]
+            self._pending = deque(item for item in self._pending if item[2] not in elim_set)
+            self._check_every = max(96, 12 * len(self._active_players()))
+        return eliminated
+
+    def paired_complete_count(self) -> int:
+        return len(self._paired_complete_keys(self._surviving))
+
+    def crown(self) -> str:
+        return self._crown_bt(self._surviving)
+
+
 @dataclass(frozen=True)
 class AlgoConfig:
     """Parsed algorithm + serving configuration."""
@@ -2193,6 +2303,8 @@ class AlgoConfig:
     prio: str = "none"
     mtp: int = 0
     score: str = "bt"
+    z_elim: float = 1.65
+    skip_base: bool = False
 
     @property
     def time_dependent(self) -> bool:
@@ -2200,12 +2312,12 @@ class AlgoConfig:
 
     @classmethod
     def parse(cls, spec: str) -> "AlgoConfig":
-        """Parse specs like 'uniform:C=384:M=32k:mtp=2:score=surv', 'sh:eta=3', 'two-stage:f=0.4:k=2'."""
+        """Parse specs like 'uniform:C=384:M=48k:mtp=2:score=surv1', 'elim:z=1.5:C=320:M=48k:mtp=2'."""
         raw_parts = [x.strip() for x in spec.split(":") if x.strip()]
         if not raw_parts:
             raise ValueError("empty algo spec")
         raw_algo = raw_parts[0].lower().replace("-", "_")
-        if raw_algo not in ("uniform", "uniform_glr", "ttts", "lucb", "sh", "two_stage"):
+        if raw_algo not in ("uniform", "uniform_glr", "ttts", "lucb", "sh", "two_stage", "elim"):
             raise ValueError(f"unknown algo: {raw_parts[0]}")
         S = 1
         M: int | None = None
@@ -2220,6 +2332,8 @@ class AlgoConfig:
         prio = "none"
         mtp = 0
         score = "bt"
+        z_elim = 1.65
+        skip_base = False
 
         # Support both key=val (e.g. drain=5, prio=long) and colon pairs (drain:5, prio:long).
         idx = 1
@@ -2270,6 +2384,10 @@ class AlgoConfig:
                 score = v.lower()
                 if score not in ("bt", "mean", "lfe", "surv", "surv1", "tok", "surv_tok"):
                     raise ValueError(f"unknown score mode: {v}")
+            elif k == "Z":
+                z_elim = float(v)
+            elif k == "NOBASE":
+                skip_base = v.lower() in ("1", "true", "yes")
             else:
                 raise ValueError(f"unknown algo parameter: {k}={v}")
         return cls(
@@ -2288,6 +2406,8 @@ class AlgoConfig:
             prio=prio,
             mtp=mtp,
             score=score,
+            z_elim=z_elim,
+            skip_base=skip_base,
         )
 
     def make_policy(
@@ -2299,11 +2419,24 @@ class AlgoConfig:
         seed: int = 0,
     ) -> EvalPolicy:
         if self.algo == "uniform":
-            return UniformPolicy(
+            pol = UniformPolicy(
                 players,
                 base_player=base_player,
                 samples_per_task=self.samples_per_task,
                 glr_stop=False,
+                seed=seed,
+            )
+            pol.skip_base = self.skip_base
+            return pol
+        if self.algo == "elim":
+            return ElimPolicy(
+                players,
+                base_player=base_player,
+                samples_per_task=self.samples_per_task,
+                z_elim=self.z_elim,
+                min_paired_units=self.min_paired_units,
+                min_survivors=max(2, self.top_k),
+                skip_base=self.skip_base,
                 seed=seed,
             )
         if self.algo == "uniform_glr":

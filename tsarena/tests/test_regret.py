@@ -374,6 +374,11 @@ class RegretTests(unittest.TestCase):
             res = regret.simulate_fixed_time(pool, cfg, time_limit_s=120.0, seed=1)
             self.assertIn(res["crowned"], pool.batch_players)
 
+        # ElimPolicy eliminates clearly weaker players and still crowns a valid batch.
+        ecfg = regret.AlgoConfig.parse("elim:z=1.5:min=16:C=16:mtp=2:nobase=1")
+        eres = regret.simulate_fixed_time(pool, ecfg, time_limit_s=180.0, seed=1)
+        self.assertIn(eres["crowned"], pool.batch_players)
+
 
 if __name__ == "__main__":
     unittest.main()
