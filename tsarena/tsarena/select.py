@@ -1,0 +1,82 @@
+"""Read only staged paid seats. Freeze the bytes actually checked."""
+
+import json
+import re
+from pathlib import Path
+
+from sn120_v2.admission import check_batch
+from sn120_v2.canonical import canonical_json, sha256_hex
+from sn120_v2.errors import ContractError
+
+from .hparams import validate
+
+
+def select(directory, n, params, out):
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    ordered = []
+    skipped = []
+    selected = []
+    seen = set()
+    for path in sorted(Path(directory).iterdir()):
+        if not path.is_dir():
+            continue
+        try:
+            meta = json.loads((path / "seat.json").read_bytes())
+            seat = str(meta["seat"])
+            if not re.fullmatch(r"[a-zA-Z0-9_-]+", seat) or seat == "base":
+                raise ValueError("invalid seat")
+            if (
+                type(meta["position"]) != int
+                or type(meta["uid"]) != int
+                or not isinstance(meta["hotkey"], str)
+                or len(meta["hotkey"]) <= 4
+            ):
+                raise ValueError("invalid metadata")
+            ordered.append((meta["position"], path, seat, meta))
+        except (OSError, ValueError, KeyError, TypeError):
+            skipped.append({"directory": path.name, "reason": "invalid seat metadata"})
+    for _, path, seat, meta in sorted(ordered):
+        if len(selected) == n:
+            break
+        try:
+            if meta.get("eligible") is False or meta.get("paid") is False:
+                raise ValueError("ineligible or unpaid")
+            with (path / "batch.json").open("rb") as f:
+                raw = f.read(params.max_batch_bytes + 1)
+            if len(raw) > params.max_batch_bytes:
+                raise ValueError("too large")
+            if sha256_hex(raw) != meta["batch_sha256"]:
+                raise ValueError("batch digest mismatch")
+            batch = json.loads(raw)
+            if not isinstance(batch, dict):
+                raise TypeError("invalid batch")
+            digest = sha256_hex(canonical_json({k: v for k, v in batch.items() if k != "hotkey"}))
+            if digest in seen:
+                raise ValueError("duplicate apart from hotkey")
+            seen.add(digest)
+            check_batch(raw, meta["hotkey"], params)
+            ok, reasons = validate(batch, params, size=len(raw))
+            if not ok:
+                raise ValueError(", ".join(reasons))
+            if any(s["seat"] == seat for s in selected):
+                raise ValueError("duplicate seat")
+        except (
+            ContractError,
+            ValueError,
+            OSError,
+            KeyError,
+            TypeError,
+            RecursionError,
+            OverflowError,
+        ) as exc:
+            skipped.append({"seat": seat, "reason": str(exc)})
+            continue
+        dest = out / "batches" / seat
+        dest.mkdir(parents=True)
+        meta["seat"] = seat
+        (dest / "seat.json").write_text(json.dumps(meta))
+        (dest / "batch.json").write_bytes(raw)
+        selected.append(meta)
+    (out / "selection.json").write_text(json.dumps({"selected": selected, "skipped": skipped}, indent=2))
+    return selected
