@@ -8,12 +8,13 @@ under 200 random-order bootstrap replays and split-half partitions.
 from __future__ import annotations
 
 import argparse
+import heapq
 import json
 import random
 from pathlib import Path
 from statistics import fmean
 
-from .duel import DuelScheduler, paired_advantage_winner
+from .duel import DuelRequestSource, DuelScheduler, paired_advantage_winner
 
 
 def _load_outcomes(path: Path) -> list[dict]:
@@ -125,6 +126,75 @@ def _run_one_replay(
     return sched.winner(), sched.state(), used_rows
 
 
+def _run_one_saturating_replay(
+    task_ids: list,
+    players: list[str],
+    by_key: dict[tuple, dict],
+    *,
+    base_player: str,
+    wave_size: int,
+    delta: float,
+    min_waves: int,
+    seed: int,
+    slots: int,
+    wave_requests: int | None = None,
+) -> tuple[str, dict, list[dict], float, float]:
+    """Event-driven replay through DuelRequestSource keeping ``slots`` in-flight."""
+    sched = DuelScheduler(
+        task_ids,
+        players,
+        base_player=base_player,
+        wave_size=wave_size,
+        delta=delta,
+        min_waves=min_waves,
+        seed=seed,
+    )
+    source = DuelRequestSource(
+        sched,
+        wave_requests=wave_requests if wave_requests is not None else max(slots, wave_size * len(players)),
+    )
+    in_flight: list[tuple[float, int, dict]] = []
+    used_rows: list[dict] = []
+    seq = 0
+    t_now = 0.0
+    idle_slot_time = 0.0
+    total_slot_time = 0.0
+    drain_idle_time = 0.0
+    drain_total_time = 0.0
+
+    while not source.done():
+        if len(in_flight) < slots:
+            reqs = source.pull(slots - len(in_flight))
+            for tid, _req_seed, p in reqs:
+                row = by_key.get((tid, p))
+                if row is None:
+                    continue
+                lat = float(row.get("latency_s") or 1.0)
+                if lat <= 0.0:
+                    lat = 1e-3
+                seq += 1
+                heapq.heappush(in_flight, (t_now + lat, seq, row))
+        if not in_flight:
+            break
+        t_next, _, row = heapq.heappop(in_flight)
+        dt = max(0.0, t_next - t_now)
+        active_before = len(in_flight) + 1
+        idle_before = max(0, slots - active_before)
+        if dt > 0.0:
+            drain_idle_time += idle_before * dt
+            drain_total_time += slots * dt
+            if source.has_budget():
+                idle_slot_time += idle_before * dt
+                total_slot_time += slots * dt
+        t_now = t_next
+        used_rows.append(row)
+        source.record(row)
+
+    idle_frac = idle_slot_time / total_slot_time if total_slot_time > 0.0 else 0.0
+    drain_idle_frac = drain_idle_time / drain_total_time if drain_total_time > 0.0 else 0.0
+    return source.winner(), source.state(), used_rows, idle_frac, drain_idle_frac
+
+
 def replay_rows(
     rows: list[dict],
     *,
@@ -138,8 +208,10 @@ def replay_rows(
     bootstrap: int = 200,
     splits: int = 200,
     full_gpu_minutes: float | None = None,
+    saturating: bool = False,
+    slots: int = 64,
 ) -> dict:
-    """Replay outcome rows through DuelScheduler and compute stability metrics."""
+    """Replay outcome rows through DuelScheduler (or DuelRequestSource) and compute stability metrics."""
     inferred_tasks, inferred_players, by_key = _extract_order_and_players(
         rows, base_player=base_player
     )
@@ -151,16 +223,31 @@ def replay_rows(
     full_winner, full_scores = paired_advantage_winner(
         rows, players, base_player=base_player
     )
-    duel_winner, st, used_rows = _run_one_replay(
-        task_ids,
-        players,
-        by_key,
-        base_player=base_player,
-        wave_size=wave_size,
-        delta=delta,
-        min_waves=min_waves,
-        seed=seed,
-    )
+    if saturating:
+        duel_winner, st, used_rows, idle_frac, drain_idle_frac = _run_one_saturating_replay(
+            task_ids,
+            players,
+            by_key,
+            base_player=base_player,
+            wave_size=wave_size,
+            delta=delta,
+            min_waves=min_waves,
+            seed=seed,
+            slots=slots,
+        )
+    else:
+        duel_winner, st, used_rows = _run_one_replay(
+            task_ids,
+            players,
+            by_key,
+            base_player=base_player,
+            wave_size=wave_size,
+            delta=delta,
+            min_waves=min_waves,
+            seed=seed,
+        )
+        idle_frac = None
+        drain_idle_frac = None
 
     gens_used = len(used_rows)
     gens_full = len(players) * len(task_ids)
@@ -187,20 +274,35 @@ def replay_rows(
     boot_flips = 0
     boot_gens: list[int] = []
     boot_token_saved: list[float] = []
+    boot_idle_fracs: list[float] = []
     for b in range(bootstrap):
         rng = random.Random(seed + 1 + b)
         shuffled = list(task_ids)
         rng.shuffle(shuffled)
-        bw, _, brows = _run_one_replay(
-            shuffled,
-            players,
-            by_key,
-            base_player=base_player,
-            wave_size=wave_size,
-            delta=delta,
-            min_waves=min_waves,
-            seed=seed + 1 + b,
-        )
+        if saturating:
+            bw, _, brows, bif, _ = _run_one_saturating_replay(
+                shuffled,
+                players,
+                by_key,
+                base_player=base_player,
+                wave_size=wave_size,
+                delta=delta,
+                min_waves=min_waves,
+                seed=seed + 1 + b,
+                slots=slots,
+            )
+            boot_idle_fracs.append(bif)
+        else:
+            bw, _, brows = _run_one_replay(
+                shuffled,
+                players,
+                by_key,
+                base_player=base_player,
+                wave_size=wave_size,
+                delta=delta,
+                min_waves=min_waves,
+                seed=seed + 1 + b,
+            )
         boot_winners[bw] = boot_winners.get(bw, 0) + 1
         if bw != full_winner:
             boot_flips += 1
@@ -267,11 +369,16 @@ def replay_rows(
         "full_gpu_minutes": full_gpu_minutes,
         "estimated_gpu_minutes_used": est_gpu_min_used,
         "estimated_gpu_minutes_saved": est_gpu_min_saved,
+        "saturating": saturating,
+        "slots": slots if saturating else None,
+        "idle_slot_fraction": idle_frac,
+        "drain_idle_slot_fraction": drain_idle_frac,
         "bootstrap": {
             "replays": bootstrap,
             "winner_flip_rate": boot_flips / bootstrap if bootstrap else 0.0,
             "mean_generations_used": fmean(boot_gens) if boot_gens else 0.0,
             "mean_token_saved_fraction": fmean(boot_token_saved) if boot_token_saved else 0.0,
+            "mean_idle_slot_fraction": fmean(boot_idle_fracs) if boot_idle_fracs else None,
             "winner_counts": boot_winners,
         },
         "split_half": {
@@ -294,6 +401,8 @@ def replay_file(
     bootstrap: int = 200,
     splits: int = 200,
     full_gpu_minutes: float | None = None,
+    saturating: bool = False,
+    slots: int = 64,
 ) -> dict:
     outcomes_path = Path(outcomes_path)
     rows = _load_outcomes(outcomes_path)
@@ -315,6 +424,8 @@ def replay_file(
         bootstrap=bootstrap,
         splits=splits,
         full_gpu_minutes=full_gpu_minutes,
+        saturating=saturating,
+        slots=slots,
     )
 
 
@@ -328,6 +439,8 @@ def main() -> None:
     parser.add_argument("--bootstrap", type=int, default=200)
     parser.add_argument("--splits", type=int, default=200)
     parser.add_argument("--full-gpu-minutes", type=float, default=None)
+    parser.add_argument("--saturating", action="store_true")
+    parser.add_argument("--slots", type=int, default=64)
     parser.add_argument("--json", action="store_true", dest="as_json")
     args = parser.parse_args()
 
@@ -340,6 +453,8 @@ def main() -> None:
         bootstrap=args.bootstrap,
         splits=args.splits,
         full_gpu_minutes=args.full_gpu_minutes,
+        saturating=args.saturating,
+        slots=args.slots,
     )
     if args.as_json:
         print(json.dumps(res, indent=2))
@@ -355,6 +470,11 @@ def main() -> None:
         f"tokens={res['tokens_used']}/{res['tokens_full']} "
         f"({res['token_saved_fraction']:.1%} saved)"
     )
+    if res["saturating"]:
+        print(
+            f"saturating(slots={res['slots']}): idle_slot_fraction={res['idle_slot_fraction']:.4f} "
+            f"drain_idle_slot_fraction={res['drain_idle_slot_fraction']:.4f}"
+        )
     if res["full_gpu_minutes"] is not None:
         print(
             f"gpu_minutes={res['estimated_gpu_minutes_used']:.2f}/{res['full_gpu_minutes']:.2f} "

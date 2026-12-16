@@ -191,12 +191,14 @@ Reports generations and output-token-proportional GPU-minutes to crown vs full `
 
 ### Wiring into `run_pod.py`
 
-To enable wave-based adaptive sampling in `run_pod.py` without restructuring training or server startup, replace the flat `generate(p)` fan-out with `DuelScheduler` and `run_duel_waves` from `tsarena.duel`:
+Two integration surfaces are provided in `tsarena.duel`:
 
-1. After servers are ready and trained LoRAs are loaded on all 8 GPUs, build `sched = DuelScheduler([t.task_id for t, _ in self.tasks], ["base", *loaded], wave_size=64, delta=0.05, seed=draw_seed)`.
-2. Define `async def run_wave(task_ids, active_players)`: dispatch `(p, idx, task, seed)` across all 8 GPUs (`g = idx % 8`) for `tid in task_ids` and `p in active_players`, grade the wave's replies with `self.grader.grade_many`, append the graded rows to `outcomes.jsonl`, and return them.
-3. Define `async def on_retire(retired_players)`: for each retired LoRA `p` (never `"base"`), unload it from all 8 vLLM servers via `POST http://127.0.0.1:{8100 + g}/v1/unload_lora_adapter` with JSON `{"lora_name": p}`.
-4. Call `final_state = await run_duel_waves(sched, run_wave, on_retire=on_retire, on_wave=log_wave)` and record `final_state` into `timings.json` / `heartbeat.json`. On the controller, allow partial `outcomes.jsonl` rows when adaptive mode is enabled and crown from `duel.paired_advantage_winner`.
+- **Saturating work-queue adapter (`DuelRequestSource`)** — for `run_pod.py`'s shared work queue keeping each vLLM server's in-flight count at target `S`:
+  1. Construct `src = DuelRequestSource(sched, task_seeds=..., wave_requests=S, on_retire=schedule_unload)`.
+  2. Whenever in-flight drops below `S` and `not src.done()`, call `src.pull(S - in_flight)` to get `(task_id, seed, player)` tuples. `pull()` prefetches the next wave before stragglers drain, keeps wave size in requests constant (`~wave_requests`) as contenders shrink, and issues every task to all current survivors + `base` with the same seed.
+  3. As each request finishes grading, call `src.record(outcome)` for incremental posterior updates; `on_retire(retired_players)` triggers `POST http://127.0.0.1:{8100 + g}/v1/unload_lora_adapter` with `{"lora_name": p}` on all 8 servers and prunes unsent queued requests for retired LoRAs.
+  4. Simulate/replay saturating dispatch with `python3.12 -B -m tsarena.sim --suite --saturating --slots 128` or `python3.12 -B -m tsarena.replay outcomes.jsonl --saturating --slots 64` (achieves `idle_slot_fraction = 0.0000` until stop/budget exhaustion).
+- **Wave-barrier helper (`run_duel_waves`)** — for synchronous wave-by-wave execution: `await run_duel_waves(sched, run_wave, on_retire=on_retire, on_wave=log_wave)`.
 
 ## Boundary before live use
 

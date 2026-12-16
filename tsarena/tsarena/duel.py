@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import math
 import random
+from collections import deque
 from statistics import NormalDist
 
 _NORMAL = NormalDist()
@@ -100,6 +101,7 @@ def bt_laplace(
     players: list[str],
     *,
     task_outcomes: dict | None = None,
+    init_theta: list[float] | None = None,
     ridge: float = 0.05,
     max_iters: int = 25,
 ) -> tuple[list[float], list[list[float]]]:
@@ -132,7 +134,7 @@ def bt_laplace(
             d[i][j] = tot
             d[j][i] = tot
 
-    theta = [0.0] * n
+    theta = list(init_theta) if init_theta is not None and len(init_theta) == n else [0.0] * n
 
     def log_post(th: list[float]) -> float:
         val = -0.5 * ridge * sum(x * x for x in th)
@@ -661,10 +663,12 @@ class DuelScheduler:
         ) > 0
 
     def _update_model(self) -> None:
+        init_theta = [self._theta[p] for p in self.players]
         theta, cov = bt_laplace(
             self._wins,
             self.players,
             task_outcomes=self._task_outcomes,
+            init_theta=init_theta,
             ridge=self.ridge,
         )
         self._cov = cov
@@ -869,3 +873,311 @@ async def run_duel_waves(
         if on_retire is not None and st["newly_retired"]:
             await on_retire(st["newly_retired"])
     return scheduler.state()
+
+
+class DuelRequestSource:
+    """Saturating request-source adapter around DuelScheduler for run_pod's work queue.
+
+    Feeds a shared dispatcher that keeps each vLLM server's in-flight count at a
+    target:
+    - ``pull(n)`` returns up to ``n`` ``(task_id, seed, player)`` tuples and never
+      returns empty while unissued task budget remains and ``not done()``.
+    - Wave size in requests stays constant (``wave_requests``, defaulting to
+      ``scheduler.wave_size * len(scheduler.players)``): as contenders retire,
+      surviving contenders receive proportionally more tasks per wave.
+    - Prefetches the next wave before the current wave drains so stragglers stay
+      in-flight without idling GPU slots.
+    - Every issued task is issued to all current survivors (+ ``base`` if present)
+      with the exact same ``seed`` so pairs remain complete.
+    - ``record(outcome)`` streams single completed outcomes, updating the
+      discordant-only BT Laplace posterior incrementally and invoking
+      ``on_retire(retired_players)`` (e.g. ``/v1/unload_lora_adapter``).
+    """
+
+    def __init__(
+        self,
+        scheduler: DuelScheduler,
+        *,
+        task_seeds: dict | None = None,
+        wave_requests: int | None = None,
+        update_every: int | None = None,
+        on_retire=None,
+    ):
+        self.scheduler = scheduler
+        if task_seeds is None:
+            self.task_seeds = {tid: idx for idx, tid in enumerate(scheduler.task_ids)}
+        else:
+            self.task_seeds = dict(task_seeds)
+        self.wave_requests = (
+            int(wave_requests)
+            if wave_requests is not None
+            else scheduler.wave_size * len(scheduler.players)
+        )
+        if self.wave_requests < 1:
+            raise ValueError("wave_requests must be >= 1")
+        self.update_every = (
+            int(update_every)
+            if update_every is not None
+            else max(1, len(scheduler.players))
+        )
+        if self.update_every < 1:
+            raise ValueError("update_every must be >= 1")
+        self.on_retire = on_retire
+
+        self._pending: deque[tuple] = deque()
+        self._in_flight: set[tuple] = set()
+        self._issued_tasks: set = set()
+        self._issued_waves: list[dict] = []
+        self._outcomes_since_update = 0
+        self._retired_queue: list[str] = []
+        self._halving_min_tasks = min(scheduler.wave_size, len(scheduler.task_ids))
+        self._duel_min_tasks = min(
+            scheduler.min_waves * scheduler.wave_size, len(scheduler.task_ids)
+        )
+
+    def done(self) -> bool:
+        return self.scheduler.done()
+
+    def winner(self) -> str:
+        return self.scheduler.winner()
+
+    def in_flight_count(self) -> int:
+        return len(self._in_flight)
+
+    def pending_count(self) -> int:
+        return len(self._pending)
+
+    def drain_newly_retired(self) -> list[str]:
+        out = list(self._retired_queue)
+        self._retired_queue.clear()
+        return out
+
+    def _current_wave_players(self) -> list[str]:
+        """All current survivors (+ base) so every issued task stays fully paired."""
+        s = self.scheduler
+        if s._has_base:
+            return [s.base_player, *s._surviving_batches]
+        return list(s._surviving_batches)
+
+    def _select_unissued_tasks(self, n_tasks: int, wave_players: list[str]) -> list:
+        """Select up to n_tasks unissued tasks favoring middle-difficulty splitters."""
+        s = self.scheduler
+        wave_set = set(wave_players)
+        lo_ext, hi_ext = s.skip_extreme
+        candidates = []
+        skipped = 0
+
+        for idx, tid in enumerate(s.task_ids):
+            if tid in self._issued_tasks:
+                continue
+            obs = s._task_outcomes.get(tid)
+            if obs is not None and any(p in obs for p in wave_set):
+                continue
+
+            other_vals = (
+                [v for p, v in obs.items() if p not in wave_set and v is not None]
+                if obs
+                else []
+            )
+            if len(other_vals) >= s.skip_min_answers:
+                r = sum(other_vals) / len(other_vals)
+                if r <= 0.0 or r >= 1.0:
+                    skipped += 1
+                    continue
+                score = 4.0 * r * (1.0 - r)
+            elif other_vals:
+                r = sum(other_vals) / len(other_vals)
+                score = 0.5 + 0.5 * (4.0 * r * (1.0 - r))
+            elif tid in s.task_priors:
+                r = float(s.task_priors[tid])
+                if r <= lo_ext or r >= hi_ext:
+                    skipped += 1
+                    continue
+                score = 4.0 * r * (1.0 - r)
+            else:
+                score = 0.5
+            candidates.append((-score, idx, tid))
+
+        s._skipped_tasks = skipped
+        if not candidates:
+            return []
+        candidates.sort()
+        return [tid for _, _, tid in candidates[:n_tasks]]
+
+    def has_budget(self) -> bool:
+        """True if unissued non-skipped tasks or queued requests remain."""
+        if self._pending:
+            return True
+        if self.done():
+            return False
+        return bool(self._select_unissued_tasks(1, self._current_wave_players()))
+
+    def _enqueue_next_wave(self) -> bool:
+        """Prefetch the next wave sized to keep request count constant = wave_requests."""
+        if self.done():
+            return False
+        wave_players = self._current_wave_players()
+        if not wave_players:
+            return False
+        tasks_per_wave = max(1, math.ceil(self.wave_requests / len(wave_players)))
+        wave_tasks = self._select_unissued_tasks(tasks_per_wave, wave_players)
+        if not wave_tasks:
+            return False
+        for tid in wave_tasks:
+            self._issued_tasks.add(tid)
+            seed = self.task_seeds.get(tid, self.scheduler._task_index[tid])
+            for p in wave_players:
+                self._pending.append((tid, seed, p))
+        self._issued_waves.append(
+            {
+                "wave": len(self._issued_waves) + 1,
+                "tasks": len(wave_tasks),
+                "players": list(wave_players),
+                "requests": len(wave_tasks) * len(wave_players),
+            }
+        )
+        return True
+
+    def pull(self, n: int) -> list[tuple]:
+        """Pull up to ``n`` ``(task_id, seed, player)`` requests for dispatch.
+
+        Prefetches new waves before the current wave drains so GPU slots stay
+        saturated even with stragglers. Never returns empty while budget remains
+        and ``not done()``.
+        """
+        if n <= 0 or self.done():
+            return []
+        while len(self._pending) < n and not self.done():
+            if not self._enqueue_next_wave():
+                break
+        batch = []
+        while len(batch) < n and self._pending:
+            req = self._pending.popleft()
+            self._in_flight.add((req[0], req[2]))
+            batch.append(req)
+        return batch
+
+    def _prune_retired_from_pending(self, retired_set: set[str]) -> None:
+        if not self._pending or not retired_set:
+            return
+        self._pending = deque(req for req in self._pending if req[2] not in retired_set)
+
+    def _paired_tasks_completed(self) -> int:
+        """Number of tasks with >= 2 valid batch-player outcomes."""
+        s = self.scheduler
+        batch_set = set(s.batch_players)
+        count = 0
+        for obs in s._task_outcomes.values():
+            valid_batches = sum(
+                1 for p, v in obs.items() if p in batch_set and v is not None
+            )
+            if valid_batches >= 2:
+                count += 1
+        return count
+
+    def _refresh_posterior(self) -> None:
+        s = self.scheduler
+        s._newly_retired = []
+        s._update_model()
+
+        if s._leader is None:
+            s._glr_vs_leader = {}
+            s._lucb_vs_leader = {}
+            s._min_glr = None
+            return
+
+        paired_done = self._paired_tasks_completed()
+        newly_retired: list[str] = []
+
+        # Successive-halving cut once halving_min_tasks have paired completions.
+        if s._phase == "halving" and paired_done >= self._halving_min_tasks:
+            keep_n = max(s.halving_cap, math.ceil(len(s._surviving_batches) / 2))
+            ranked = sorted(
+                s._surviving_batches,
+                key=lambda p: (-s._theta[p], s.positions[p]),
+            )
+            kept_set = set(ranked[:keep_n])
+            for p in s._surviving_batches:
+                if p not in kept_set:
+                    s._retired[p] = len(self._issued_waves)
+                    newly_retired.append(p)
+            s._surviving_batches = [p for p in s._surviving_batches if p in kept_set]
+            if len(s._surviving_batches) <= s.halving_cap:
+                s._phase = "duel"
+            s._leader = max(
+                s._surviving_batches,
+                key=lambda p: (s._theta[p], -s.positions[p]),
+            )
+
+        # Discordant GLR and LUCB intervals against empirical leader.
+        contenders = [p for p in s._surviving_batches if p != s._leader]
+        glrs: dict[str, float] = {}
+        lucbs: dict[str, tuple[float, float]] = {}
+        for c in contenders:
+            wl = s._wins[s._leader][c]
+            wc = s._wins[c][s._leader]
+            glrs[c] = mixture_glr(wl, wc)
+            lucbs[c] = lucb_interval(wc, wl, s.glr_threshold)
+        s._glr_vs_leader = glrs
+        s._lucb_vs_leader = lucbs
+        s._min_glr = min(glrs.values()) if glrs else float("inf")
+
+        if s._phase == "duel" and paired_done >= self._duel_min_tasks:
+            for c in list(contenders):
+                if glrs[c] >= s.glr_threshold:
+                    s._retired[c] = len(self._issued_waves)
+                    newly_retired.append(c)
+            if newly_retired:
+                ret_set = set(newly_retired)
+                s._surviving_batches = [
+                    p for p in s._surviving_batches if p not in ret_set
+                ]
+
+            if len(s._surviving_batches) <= 1 or (
+                s._min_glr is not None and s._min_glr >= s.glr_threshold
+            ):
+                s._stop_reason = "glr_stop"
+                self._pending.clear()
+
+        if newly_retired:
+            s._newly_retired = list(newly_retired)
+            self._prune_retired_from_pending(set(newly_retired))
+            self._retired_queue.extend(newly_retired)
+            if self.on_retire is not None:
+                self.on_retire(list(newly_retired))
+
+    def record(self, outcome: dict) -> dict:
+        """Record one completed outcome as it streams in and update incrementally."""
+        s = self.scheduler
+        self._in_flight.discard((outcome["task_id"], outcome["player"]))
+        s._ingest([outcome])
+        self._outcomes_since_update += 1
+
+        budget_drained = (
+            not self._pending
+            and not self._in_flight
+            and not self._select_unissued_tasks(1, self._current_wave_players())
+        )
+        if self._outcomes_since_update >= self.update_every or budget_drained:
+            self._outcomes_since_update = 0
+            self._refresh_posterior()
+
+        if budget_drained and s._stop_reason is None:
+            s._stop_reason = "budget_exhausted"
+
+        return self.state()
+
+    def state(self) -> dict:
+        st = self.scheduler.state()
+        st.update(
+            {
+                "wave_requests": self.wave_requests,
+                "issued_waves": len(self._issued_waves),
+                "issued_wave_history": list(self._issued_waves),
+                "issued_tasks": len(self._issued_tasks),
+                "pending_requests": len(self._pending),
+                "in_flight_requests": len(self._in_flight),
+            }
+        )
+        return st
+

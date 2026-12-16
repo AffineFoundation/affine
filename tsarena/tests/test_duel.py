@@ -245,6 +245,130 @@ class DuelTests(unittest.TestCase):
         self.assertGreaterEqual(res["p_duel_correct"], 0.9)
         self.assertGreaterEqual(res["agreement_with_full"], 0.9)
 
+    def test_request_source_never_empty_and_paired_same_seed(self):
+        """pull(n) never returns empty while budget remains, and issues paired tasks with same seed."""
+        names = ["base", "p1", "p2", "p3"]
+        task_ids = list(range(40))
+        task_seeds = {t: 1000 + t * 7 for t in task_ids}
+        sched = duel.DuelScheduler(task_ids, names, wave_size=8, delta=0.05, min_waves=2, seed=0)
+        src = duel.DuelRequestSource(sched, task_seeds=task_seeds, wave_requests=32)
+
+        pulled = []
+        while src.has_budget() and not src.done():
+            batch = src.pull(10)
+            self.assertTrue(len(batch) > 0)
+            pulled.extend(batch)
+
+        # Every task issued must be issued to all 4 players with the exact same seed.
+        by_task = {}
+        for tid, req_seed, p in pulled:
+            by_task.setdefault(tid, []).append((req_seed, p))
+        self.assertEqual(len(by_task), 40)
+        for tid, entries in by_task.items():
+            self.assertEqual({p for _, p in entries}, set(names))
+            self.assertEqual({s for s, _ in entries}, {task_seeds[tid]})
+
+    def test_request_source_prefetch_stragglers_and_constant_wave_requests(self):
+        """Prefetches next wave while stragglers run; scales tasks/wave when contenders shrink."""
+        names, by_key, _ = _synth_outcomes([0.55, 0.15, 0.20, 0.90], k=512, seed=21)
+        retired_cb = []
+        sched = duel.DuelScheduler(range(512), names, wave_size=32, delta=0.05, min_waves=2, seed=21)
+        wave_reqs = 64
+        src = duel.DuelRequestSource(
+            sched,
+            wave_requests=wave_reqs,
+            update_every=4,
+            on_retire=retired_cb.extend,
+        )
+
+        # Pull wave 1 + prefetch into wave 2 while holding back 3 stragglers from wave 1.
+        first_batch = src.pull(wave_reqs)
+        stragglers = first_batch[:3]
+        rest = first_batch[3:]
+        # Pull more BEFORE stragglers finish -> must prefetch next wave without blocking.
+        second_batch = src.pull(16)
+        self.assertEqual(len(second_batch), 16)
+        self.assertEqual(src.in_flight_count(), wave_reqs + 16)
+
+        # Stream results (leaving stragglers in flight until later).
+        for tid, _, p in rest:
+            src.record(by_key[(tid, p)])
+        for tid, _, p in second_batch:
+            src.record(by_key[(tid, p)])
+        # Now finish the stragglers; they must ingest cleanly.
+        for tid, _, p in stragglers:
+            src.record(by_key[(tid, p)])
+
+        # Continue driving until GLR stop.
+        while not src.done():
+            reqs = src.pull(32)
+            if not reqs:
+                break
+            for tid, _, p in reqs:
+                src.record(by_key[(tid, p)])
+                if src.done():
+                    break
+
+        st = src.state()
+        self.assertTrue(src.done())
+        self.assertEqual(src.winner(), "p3")
+        self.assertEqual(st["stop_reason"], "glr_stop")
+        self.assertIn("p1", retired_cb)
+        self.assertIn("p2", retired_cb)
+        self.assertNotIn("base", retired_cb)
+
+        # Verify waves issued after contenders shrank have MORE tasks per wave
+        # to keep request count ~= wave_requests.
+        hist = st["issued_wave_history"]
+        initial_tasks = hist[0]["tasks"]
+        shrunk_waves = [w for w in hist if len(w["players"]) < len(names)]
+        if shrunk_waves:
+            self.assertGreater(shrunk_waves[0]["tasks"], initial_tasks)
+            self.assertGreaterEqual(shrunk_waves[0]["requests"], wave_reqs)
+
+    def test_saturating_replay_zero_idle_slots(self):
+        """Saturating replay keeps idle_slot_fraction == 0.0 with heterogeneous latencies."""
+        rng = random.Random(31)
+        _, _, rows = _synth_outcomes([0.55, 0.25, 0.45, 0.88], k=256, seed=31)
+        for r in rows:
+            r["latency_s"] = rng.lognormvariate(0.0, 0.7)
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            outcomes_path = p / "outcomes.jsonl"
+            outcomes_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+            res = replay.replay_file(
+                outcomes_path,
+                wave_size=32,
+                delta=0.05,
+                min_waves=2,
+                seed=0,
+                bootstrap=10,
+                splits=10,
+                saturating=True,
+                slots=32,
+            )
+            self.assertTrue(res["saturating"])
+            self.assertEqual(res["idle_slot_fraction"], 0.0)
+            self.assertEqual(res["bootstrap"]["mean_idle_slot_fraction"], 0.0)
+            self.assertTrue(res["same_winner_as_full"])
+            self.assertLess(res["generations_used"], res["generations_full"])
+
+    def test_sim_compare_saturating_smoke(self):
+        res = sim.compare_saturating(
+            [0.55, 0.25, 0.50, 0.85],
+            k=256,
+            epochs=10,
+            wave_size=32,
+            delta=0.05,
+            min_waves=2,
+            slots=32,
+            seed=0,
+            workers=1,
+        )
+        self.assertEqual(res["idle_slot_fraction"], 0.0)
+        self.assertGreater(res["generations_saved_fraction"], 0.0)
+        self.assertGreaterEqual(res["p_duel_correct"], 0.9)
+
 
 if __name__ == "__main__":
     unittest.main()
