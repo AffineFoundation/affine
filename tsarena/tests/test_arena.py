@@ -1710,3 +1710,125 @@ class SingleLayoutSchedule(unittest.IsolatedAsyncioTestCase):
         first_gpu0_answer_idx = next(i for i, e in enumerate(events) if e[0] == "answer" and e[1] == 0)
         self.assertLess(gpu0_server_idx, slow_done_idx)
         self.assertLess(first_gpu0_answer_idx, slow_done_idx)
+
+    def test_train_schedules_flops_and_dp_equivalence(self):
+        import random
+        import struct
+
+        from tsarena.pod.train_schedule import (
+            finalize_train_plan_metrics,
+            plan_train_schedule,
+            seat_compute_size,
+        )
+
+        # 1) seat_compute_size calls tsarena.budget.batch_flops when present
+        fake_budget = SimpleNamespace(
+            batch_flops=lambda seat_dir, params: {"flops": 1.23e16, "weighted_tokens": 650_000}
+        )
+        with patch.dict(sys.modules, {"tsarena.budget": fake_budget}):
+            sz = seat_compute_size(Path("dummy"), Params())
+        self.assertEqual(sz["flops"], 1.23e16)
+        self.assertEqual(sz["weighted_tokens"], 650_000)
+
+        # 2) parallel-lpt, serial-dp8, and hybrid on pass0-like FLOPs skew
+        scale = 1.8e10 * 3.0  # FLOPs per active token (approx)
+        jobs = [
+            {"seat": "seat-197", "flops": 2_000_000 * scale, "weighted_tokens": 6_000_000},
+            {"seat": "seat-337", "flops": 10_900_000 * scale, "weighted_tokens": 32_700_000},
+            {"seat": "seat-201", "flops": 6_000_000 * scale, "weighted_tokens": 18_000_000},
+            {"seat": "seat-205", "flops": 5_500_000 * scale, "weighted_tokens": 16_500_000},
+            {"seat": "seat-214", "flops": 5_000_000 * scale, "weighted_tokens": 15_000_000},
+            {"seat": "seat-228", "flops": 4_500_000 * scale, "weighted_tokens": 13_500_000},
+            {"seat": "seat-240", "flops": 3_800_000 * scale, "weighted_tokens": 11_400_000},
+            {"seat": "seat-255", "flops": 3_200_000 * scale, "weighted_tokens": 9_600_000},
+        ]
+        gpus = list(range(8))
+        p_lpt = plan_train_schedule(jobs, gpus, mode="parallel-lpt")
+        s_dp8 = plan_train_schedule(jobs, gpus, mode="serial-dp8")
+        hyb = plan_train_schedule(jobs, gpus, mode="hybrid", dp_slack=1.20)
+
+        self.assertTrue(all(e["n_gpus"] == 1 for e in p_lpt["seats"]))
+        self.assertTrue(all(e["n_gpus"] == 8 for e in s_dp8["seats"]))
+        by_seat = {e["seat"]: e for e in hyb["seats"]}
+        # Outlier seat-337 gets power-of-2 DP (2 or 4); normal seats stay on 1 GPU
+        self.assertIn(by_seat["seat-337"]["n_gpus"], (2, 4, 8))
+        self.assertEqual(by_seat["seat-197"]["n_gpus"], 1)
+        self.assertLess(hyb["makespan_est_s"], p_lpt["makespan_est_s"] * 0.70)
+
+        # 3) finalize_train_plan_metrics computes per_gpu_flops_s and makespan_vs_ideal
+        for e in hyb["seats"]:
+            e["actual"] = e["predicted"]
+        fin = finalize_train_plan_metrics(hyb, 8, hyb["makespan_est_s"])
+        self.assertGreater(fin["achieved_single_gpu_flops"], 0)
+        self.assertGreater(fin["ideal_makespan_s"], 0)
+        self.assertGreater(fin["makespan_vs_ideal"], 0)
+        self.assertEqual(len(fin["per_gpu_flops_s"]), 8)
+
+        # 4) 2-GPU DP vs 1-GPU gradient & Adam update equivalence (float32 simulation of v2's LoRA step)
+        def f32(x):
+            return struct.unpack("f", struct.pack("f", float(x)))[0]
+
+        rng = random.Random(42)
+        d_in, d_out, rank = 4, 3, 2
+        # Synthetic minibatch of 6 rows: (x vector, target vector)
+        group = [
+            ([rng.uniform(-1, 1) for _ in range(d_in)], [rng.uniform(-1, 1) for _ in range(d_out)])
+            for _ in range(6)
+        ]
+
+        def run_step(n_replicas):
+            g_init = random.Random(123)
+            A = [[f32(g_init.uniform(-0.5, 0.5)) for _ in range(d_in)] for _ in range(rank)]
+            B = [[f32(0.0) for _ in range(rank)] for _ in range(d_out)]
+            scale_lora = f32(2.0)
+
+            def shard_grads(rows, n_rows):
+                gA = [[f32(0.0) for _ in range(d_in)] for _ in range(rank)]
+                gB = [[f32(0.0) for _ in range(rank)] for _ in range(d_out)]
+                for x, y in rows:
+                    # h = A @ x; out = scale * (B @ h); loss = 0.5 * sum((out - y)^2) / n_rows
+                    h = [f32(sum(f32(A[r][j] * x[j]) for j in range(d_in))) for r in range(rank)]
+                    out = [f32(scale_lora * sum(f32(B[o][r] * h[r]) for r in range(rank))) for o in range(d_out)]
+                    dout = [f32((out[o] - y[o]) / n_rows) for o in range(d_out)]
+                    for o in range(d_out):
+                        for r in range(rank):
+                            gB[o][r] = f32(gB[o][r] + f32(scale_lora * dout[o] * h[r]))
+                    dh = [f32(scale_lora * sum(f32(B[o][r] * dout[o]) for o in range(d_out))) for r in range(rank)]
+                    for r in range(rank):
+                        for j in range(d_in):
+                            gA[r][j] = f32(gA[r][j] + f32(dh[r] * x[j]))
+                return gA, gB
+
+            shares = [group[i::n_replicas] for i in range(n_replicas)]
+            # Sum gradients across replicas (matching v2 train_job.py)
+            tot_gA = [[f32(0.0) for _ in range(d_in)] for _ in range(rank)]
+            tot_gB = [[f32(0.0) for _ in range(rank)] for _ in range(d_out)]
+            for sh in shares:
+                gA, gB = shard_grads(sh, len(group))
+                for r in range(rank):
+                    for j in range(d_in):
+                        tot_gA[r][j] = f32(tot_gA[r][j] + gA[r][j])
+                for o in range(d_out):
+                    for r in range(rank):
+                        tot_gB[o][r] = f32(tot_gB[o][r] + gB[o][r])
+
+            # Single Adam step (m=0, v=0 initially, beta1=0.9, beta2=0.999, lr=1e-3, eps=1e-8)
+            lr, b1, b2, eps = 1e-3, 0.9, 0.999, 1e-8
+            for W, gW in ((A, tot_gA), (B, tot_gB)):
+                for i in range(len(W)):
+                    for j in range(len(W[i])):
+                        g = gW[i][j]
+                        m = (1 - b1) * g
+                        v = (1 - b2) * g * g
+                        m_hat = m / (1 - b1)
+                        v_hat = v / (1 - b2)
+                        W[i][j] = f32(W[i][j] - lr * m_hat / (v_hat**0.5 + eps))
+            return A, B
+
+        A1, B1 = run_step(1)
+        A2, B2 = run_step(2)
+        max_delta = max(
+            max(abs(A1[r][j] - A2[r][j]) for r in range(rank) for j in range(d_in)),
+            max(abs(B1[o][r] - B2[o][r]) for o in range(d_out) for r in range(rank)),
+        )
+        self.assertLess(max_delta, 1e-6)

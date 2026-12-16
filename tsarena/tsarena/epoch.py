@@ -309,6 +309,15 @@ def run(a):
             cmd.extend(["--train-gpus", str(a.train_gpus)])
         if getattr(a, "eval_gpus", None):
             cmd.extend(["--eval-gpus", str(a.eval_gpus)])
+        train_schedule = getattr(a, "train_schedule", "hybrid")
+        if train_schedule != "hybrid":
+            cmd.extend(["--train-schedule", train_schedule])
+        dp_slack = getattr(a, "dp_slack", 1.20)
+        if dp_slack != 1.20:
+            cmd.extend(["--dp-slack", str(dp_slack)])
+        dp_eff = getattr(a, "dp_eff", 0.85)
+        if dp_eff != 0.85:
+            cmd.extend(["--dp-eff", str(dp_eff)])
         if getattr(a, "force_pack", False):
             cmd.append("--force-pack")
         if getattr(a, "persistent_trainers", False):
@@ -477,6 +486,9 @@ def main():
     parser.add_argument("--train-overhead-s", type=float, default=70.0)
     parser.add_argument("--train-gpus")
     parser.add_argument("--eval-gpus")
+    parser.add_argument("--train-schedule", choices=["parallel-lpt", "serial-dp8", "hybrid"], default="hybrid")
+    parser.add_argument("--dp-slack", type=float, default=1.20)
+    parser.add_argument("--dp-eff", type=float, default=0.85)
     parser.add_argument("--force-pack", action="store_true")
     parser.add_argument("--persistent-trainers", action="store_true")
     parser.add_argument("--reuse-train")

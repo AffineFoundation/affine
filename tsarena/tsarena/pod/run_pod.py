@@ -395,6 +395,10 @@ class Arena:
         self.est_score_tok_s = float(getattr(a, "est_score_tok_s", DEFAULT_EST_SCORE_TOK_S))
         self.est_train_tok_s = float(getattr(a, "est_train_tok_s", DEFAULT_EST_TRAIN_TOK_S))
         self.train_overhead_s = float(getattr(a, "train_overhead_s", DEFAULT_TRAIN_OVERHEAD_S))
+        self.train_schedule = getattr(a, "train_schedule", "hybrid")
+        self.dp_slack = float(getattr(a, "dp_slack", 1.20))
+        self.dp_eff = float(getattr(a, "dp_eff", 0.85))
+        self.train_plan = {}
         self.train_estimates = {}
         self.force_pack = bool(getattr(a, "force_pack", False))
         self.persistent_trainers = bool(getattr(a, "persistent_trainers", False))
@@ -1062,54 +1066,64 @@ class Arena:
             await asyncio.gather(*tasks)
             self.queue.put_nowait(None)
 
-    def _order_seats_longest_first(self):
-        """Order seats longest-estimated-train-time-first (1 batch per GPU, always)."""
-        from tsarena.train_cap import check_train_cap
+    def _build_train_plan(self, train_gpus):
+        """Build FLOPs-based schedule (parallel-lpt | serial-dp8 | hybrid) using budget.batch_flops."""
+        from tsarena.pod.train_schedule import plan_train_schedule, seat_compute_size
 
+        by_name = {p.name: p for p in self.seats}
+        mode = getattr(self, "train_schedule", "hybrid")
         if hasattr(self, "params") and hasattr(self, "a") and getattr(self.a, "base", None) is not None:
             tok = None
             with suppress(Exception):
                 import transformers
 
                 tok = transformers.AutoTokenizer.from_pretrained(str(self.a.base), local_files_only=True)
-            scored = []
+            jobs = []
             for p in self.seats:
                 try:
-                    meta = read(p / "seat.json")
-                    raw = (p / "batch.json").read_bytes()
-                    info = check_train_cap(
-                        raw,
-                        meta["hotkey"],
-                        self.params,
-                        cap_min=getattr(self, "train_cap_min", 20.0),
-                        est_score_tok_s=getattr(self, "est_score_tok_s", 13600.0),
-                        est_train_tok_s=getattr(self, "est_train_tok_s", 6400.0),
-                        overhead_s=getattr(self, "train_overhead_s", 70.0),
-                        tokenizer=tok,
-                    )
-                    est_s = info["est_s"]
-                    tot_tok = info["score_old_tokens"] + info["train_tokens"]
-                    self.train_estimates[p.name] = info
+                    sz = seat_compute_size(p, self.params, tokenizer=tok)
                 except Exception:
-                    est_s = 0.0
-                    tot_tok = 0
-                scored.append((p, est_s, tot_tok))
-            scored.sort(key=lambda item: (-item[1], -item[2], item[0].name))
-            self.train_order = [p.name for p, _, _ in scored]
-            log(
-                "train lpt order (1 batch/GPU): "
-                + ", ".join(f"{p.name}({est:.0f}s)" for p, est, _ in scored)
+                    sz = {"flops": 0.0, "weighted_tokens": 0.0}
+                jobs.append({"seat": p.name, "flops": sz["flops"], "weighted_tokens": sz["weighted_tokens"]})
+            plan = plan_train_schedule(
+                jobs,
+                train_gpus,
+                mode=mode,
+                dp_slack=getattr(self, "dp_slack", 1.20),
+                dp_eff=getattr(self, "dp_eff", 0.85),
+                overhead_s=getattr(self, "train_overhead_s", 70.0),
             )
-            return [p for p, _, _ in scored]
+            self.train_plan = plan
+            self.train_order = [e["seat"] for e in plan["seats"]]
+            log(
+                f"train plan mode={plan['mode']} makespan_est={plan['makespan_est_s']:.1f}s: "
+                + ", ".join(
+                    f"{e['seat']}(k={e['n_gpus']},pred={e['predicted']:.0f}s)" for e in plan["seats"]
+                )
+            )
+            return [(by_name[e["seat"]], e) for e in plan["seats"]]
         self.train_order = [p.name for p in self.seats]
-        return list(self.seats)
+        entries = [
+            {
+                "seat": p.name,
+                "flops": 0.0,
+                "weighted_tokens": 0.0,
+                "n_gpus": len(train_gpus) if mode == "serial-dp8" else 1,
+                "gpus": [],
+                "start": 0.0,
+                "predicted": 0.0,
+                "actual": None,
+            }
+            for p in self.seats
+        ]
+        self.train_plan = {"mode": mode, "makespan_est_s": 0.0, "total_flops": 0.0, "seats": entries}
+        return [(p, e) for p, e in zip(self.seats, entries)]
 
     async def pipeline(self):
         if getattr(self, "serve_layout", "multi") == "single":
             return await self.pipeline_single()
-        from collections import deque
-
         from tsarena.pod.eval_dispatch import EvalDispatcher, EvalUtilSampler, FullKRequestSource
+        from tsarena.pod.train_schedule import finalize_train_plan_metrics
         from tsarena.timing import phase
 
         train_gpus = list(getattr(self, "train_gpus", GPUS))
@@ -1123,56 +1137,91 @@ class Arena:
                     for g in gpus_to_start:
                         servers_group.create_task(self.server(g))
 
+        async def run_planned_pool(group, *, on_trained=None, on_gpu_done=None):
+            planned = self._build_train_plan(train_gpus)
+            free_gpus = set(train_gpus)
+            cond = asyncio.Condition()
+            next_idx = [0]
+            total_jobs = len(planned)
+            t_phase0 = time.monotonic()
+            gpu_handed_off: set[int] = set()
+
+            async def maybe_handoff_idle_gpus():
+                if on_gpu_done is None:
+                    return
+                to_handoff = []
+                async with cond:
+                    if next_idx[0] >= total_jobs:
+                        for g in sorted(free_gpus):
+                            if g not in gpu_handed_off:
+                                gpu_handed_off.add(g)
+                                to_handoff.append(g)
+                for g in to_handoff:
+                    group.create_task(on_gpu_done(g))
+
+            async def run_one(idx, path, entry):
+                k = max(1, min(int(entry["n_gpus"]), len(train_gpus)))
+                async with cond:
+                    while next_idx[0] != idx or len(free_gpus) < k:
+                        await cond.wait()
+                    chosen = sorted(free_gpus)[:k]
+                    for g in chosen:
+                        free_gpus.remove(g)
+                    next_idx[0] += 1
+                    cond.notify_all()
+                await maybe_handoff_idle_gpus()
+                entry["gpus"] = chosen
+                entry["start"] = round(time.monotonic() - t_phase0, 2)
+                t0 = time.monotonic()
+                res = None
+                try:
+                    arg = chosen[0] if len(chosen) == 1 else chosen
+                    res = await self.train(arg, path)
+                    return res
+                finally:
+                    entry["actual"] = round(time.monotonic() - t0, 2)
+                    async with cond:
+                        for g in chosen:
+                            free_gpus.add(g)
+                        cond.notify_all()
+                    if res and on_trained is not None:
+                        await on_trained(res)
+                    await maybe_handoff_idle_gpus()
+
+            t_start = time.monotonic()
+            jobs = [group.create_task(run_one(i, path, entry)) for i, (path, entry) in enumerate(planned)]
+            if total_jobs == 0:
+                await maybe_handoff_idle_gpus()
+            results = await asyncio.gather(*jobs)
+            self.train_plan = finalize_train_plan_metrics(
+                self.train_plan, len(train_gpus), time.monotonic() - t_start
+            )
+            return results
+
         if use_legacy_generate:
             async with asyncio.TaskGroup() as group:
                 ready = group.create_task(servers(eval_gpus)) if self.full else None
+                plays = []
 
-                async def play(job=None):
-                    p = await job if job else "base"
+                async def play_ready(p):
                     if p:
-                        await ready
-                        await self.generate(await self.load(p) if job else p)
+                        if ready is not None:
+                            await ready
+                        await self.generate(await self.load(p) if p != "base" else p)
 
                 if self.full:
                     group.create_task(self.grade())
-                    plays = [group.create_task(play())]
+                    plays.append(group.create_task(play_ready("base")))
+
+                async def _schedule_play(p):
+                    plays.append(group.create_task(play_ready(p)))
+
                 with phase(self.phases, "train"):
-                    ordered = self._order_seats_longest_first()
-                    pending = deque(ordered)
+                    trained = await run_planned_pool(
+                        group,
+                        on_trained=_schedule_play if self.full else None,
+                    )
 
-                    async def train_worker(gpu):
-                        done = []
-                        while pending:
-                            path = pending.popleft()
-                            res = await self.train(gpu, path)
-                            done.append(res)
-                            if self.full and res:
-                                plays.append(group.create_task(play_ready(res)))
-                        return done
-
-                    async def play_ready(p):
-                        await ready
-                        await self.generate(await self.load(p))
-
-                    if self.full:
-                        # Schedule one task per seat in full mode when legacy generate is mocked.
-                        gpu_q = asyncio.Queue()
-                        for g in train_gpus:
-                            gpu_q.put_nowait(g)
-
-                        async def one_seat(path):
-                            g = await gpu_q.get()
-                            try:
-                                return await self.train(g, path)
-                            finally:
-                                gpu_q.put_nowait(g)
-
-                        jobs = [group.create_task(one_seat(path)) for path in ordered]
-                        plays.extend(group.create_task(play(j)) for j in jobs)
-                        trained = await asyncio.gather(*jobs)
-                    else:
-                        worker_results = await asyncio.gather(*(train_worker(g) for g in train_gpus))
-                        trained = [r for sub in worker_results for r in sub]
                 if not self.full:
                     await servers(eval_gpus)
                     loaded = await asyncio.gather(*(self.load(p) for p in trained if p))
@@ -1189,8 +1238,6 @@ class Arena:
         async def _dispatch_answer(req, gpu):
             return await self.answer(req.player, req.task_index, req.task, req.seed, gpu=gpu)
 
-        # Start dispatcher with no GPUs yet; each GPU joins the instant its vLLM server is ready
-        # (no global barrier between training and eval).
         dispatcher = EvalDispatcher(
             [],
             source,
@@ -1214,9 +1261,9 @@ class Arena:
         loaded_on_gpu: dict[int, set[str]] = {g: set() for g in eval_gpus}
         enqueued_players: set[str] = set()
         sampler_started = [False]
+        eval_server_tasks: list[asyncio.Task] = []
 
         async def ensure_gpu_serving(gpu):
-            """Start vLLM on ``gpu``, load all already-trained LoRAs, and join the shared eval queue."""
             await self.server(gpu)
             if util_sampler is not None and not sampler_started[0]:
                 sampler_started[0] = True
@@ -1235,7 +1282,6 @@ class Arena:
             await dispatcher.add_gpu(gpu)
 
         async def on_lora_trained(p):
-            """Hot-load a newly trained LoRA onto all currently-ready eval servers and enqueue it."""
             async with sync_lock:
                 trained_loras.append(p)
                 targets = sorted(ready_eval_gpus)
@@ -1251,36 +1297,29 @@ class Arena:
                     enqueued_players.add(p)
                     await dispatcher.add_player(p)
 
+        async def on_train_gpu_idle(gpu):
+            if not self.full and gpu in eval_set:
+                await ensure_gpu_serving(gpu)
+
         async with asyncio.TaskGroup() as group:
             group.create_task(self.grade())
             await dispatcher.add_player("base")
             enqueued_players.add("base")
             eval_task = group.create_task(dispatcher.run())
 
-            # GPUs that can start serving immediately:
-            # - all eval_gpus in overlap=full
-            # - disjoint eval_gpus (eval_gpus - train_gpus) in overlap=none
             immediate_eval = list(eval_gpus) if self.full else [g for g in eval_gpus if g not in set(train_gpus)]
-            early_server_tasks = [group.create_task(ensure_gpu_serving(g)) for g in immediate_eval]
-
-            ordered = self._order_seats_longest_first()
-            pending = deque(ordered)
-
-            async def train_gpu_worker(gpu):
-                # One batch per GPU, always. When no batches remain, immediately transition to vLLM + eval.
-                while pending:
-                    path = pending.popleft()
-                    p = await self.train(gpu, path)
-                    if p:
-                        await on_lora_trained(p)
-                if not self.full and gpu in eval_set:
-                    await ensure_gpu_serving(gpu)
+            for g in immediate_eval:
+                eval_server_tasks.append(group.create_task(ensure_gpu_serving(g)))
 
             with phase(self.phases, "train"):
-                await asyncio.gather(*(train_gpu_worker(g) for g in train_gpus))
+                await run_planned_pool(
+                    group,
+                    on_trained=on_lora_trained,
+                    on_gpu_done=on_train_gpu_idle,
+                )
 
-            if early_server_tasks:
-                await asyncio.gather(*early_server_tasks)
+            if eval_server_tasks:
+                await asyncio.gather(*eval_server_tasks)
             await dispatcher.finish_players()
             try:
                 with phase(self.phases, "generate"):
@@ -1375,6 +1414,7 @@ class Arena:
                 "max_loras": self.max_loras,
                 "max_lora_rank": self.max_lora_rank,
                 "train_order": list(self.train_order),
+                "train_plan": self.train_plan,
                 "train_estimates": self.train_estimates,
             }
             (self.a.out / "timings.json").write_text(json.dumps(timings, indent=2))
@@ -1696,11 +1736,131 @@ async def _run_verify_persistent_locked(a, gpu_ids, contract):
     return result
 
 
+def _compare_safetensors_max_delta(path_a, path_b):
+    """Compare two LoRA adapter_model.safetensors files and return max/mean |delta|."""
+    try:
+        from safetensors.torch import load_file
+
+        ta = load_file(str(path_a))
+        tb = load_file(str(path_b))
+        keys = sorted(ta.keys())
+        if keys != sorted(tb.keys()):
+            raise ValueError("adapter tensor keys differ between 1-GPU and DP2")
+        max_delta = 0.0
+        sum_delta = 0.0
+        n_elem = 0
+        for k in keys:
+            diff = (ta[k].float() - tb[k].float()).abs()
+            max_delta = max(max_delta, float(diff.max().item()))
+            sum_delta += float(diff.sum().item())
+            n_elem += int(diff.numel())
+        return max_delta, (sum_delta / n_elem if n_elem else 0.0), len(keys)
+    except ImportError:
+        from safetensors.numpy import load_file
+
+        ta = load_file(str(path_a))
+        tb = load_file(str(path_b))
+        keys = sorted(ta.keys())
+        if keys != sorted(tb.keys()):
+            raise ValueError("adapter tensor keys differ between 1-GPU and DP2")
+        max_delta = 0.0
+        sum_delta = 0.0
+        n_elem = 0
+        for k in keys:
+            diff = abs(ta[k].astype("float32") - tb[k].astype("float32"))
+            max_delta = max(max_delta, float(diff.max()))
+            sum_delta += float(diff.sum())
+            n_elem += int(diff.size)
+        return max_delta, (sum_delta / n_elem if n_elem else 0.0), len(keys)
+
+
+async def run_dp_check(a):
+    """GPU check mode: train one small real batch single-GPU vs DP2 and report max |delta| of LoRA weights."""
+    from tsarena.hparams import contract
+    from tsarena.pod.gpu_lock import DEFAULT_GPU_WAIT_S, GpuLockPool
+
+    gpu_ids = _parse_gpus(a.gpus)
+    if len(gpu_ids) < 2:
+        raise ValueError("--dp-check requires at least 2 GPUs in --gpus (e.g. --gpus 0,1)")
+    gpu_locks = GpuLockPool(wait_s=getattr(a, "gpu_wait_s", DEFAULT_GPU_WAIT_S), log_fn=log)
+    await gpu_locks.acquire(gpu_ids[:2])
+    try:
+        params = contract(a.contract)
+        a.out.mkdir(parents=True, exist_ok=True)
+        job, recipe = make_job(
+            a.batch,
+            a.base,
+            params,
+            a.seed,
+            pack=a.pack,
+            rows_limit=a.rows_limit,
+        )
+        cache_root = getattr(a, "vllm_cache_dir", DEFAULT_VLLM_CACHE_DIR)
+        d1 = a.out / "dp-check-1gpu"
+        d2 = a.out / "dp-check-dp2"
+        for d in (d1, d2):
+            (d / "lora").mkdir(parents=True, exist_ok=True)
+            (d / "job.json").write_text(json.dumps(job))
+
+        env1 = build_train_env(gpu_ids[:1], a.out, cache_root)
+        env2 = build_train_env(gpu_ids[:2], a.out, cache_root)
+        if a.train_frac is not None:
+            env1["TSARENA_TRAIN_FRAC"] = str(a.train_frac)
+            env2["TSARENA_TRAIN_FRAC"] = str(a.train_frac)
+
+        log(f"dp-check start seat={a.batch.name} gpus={gpu_ids[:2]} rows_limit={a.rows_limit}")
+        t0 = time.monotonic()
+        p1 = await spawn([sys.executable, str(TRAIN_WRAP), str(d1)], env1, d1 / "log")
+        try:
+            rc1 = await asyncio.wait_for(p1.wait(), a.train_cap_s)
+        finally:
+            await stop(p1)
+        if rc1 != 0:
+            raise RuntimeError(f"dp-check 1-GPU training failed (rc={rc1})")
+        s1 = round(time.monotonic() - t0, 3)
+
+        t1 = time.monotonic()
+        p2 = await spawn([sys.executable, str(TRAIN_WRAP), str(d2)], env2, d2 / "log")
+        try:
+            rc2 = await asyncio.wait_for(p2.wait(), a.train_cap_s)
+        finally:
+            await stop(p2)
+        if rc2 != 0:
+            raise RuntimeError(f"dp-check DP2 training failed (rc={rc2})")
+        s2 = round(time.monotonic() - t1, 3)
+
+        max_delta, mean_delta, n_tensors = _compare_safetensors_max_delta(
+            d1 / "lora" / "adapter_model.safetensors",
+            d2 / "lora" / "adapter_model.safetensors",
+        )
+        result = {
+            "seat": a.batch.name,
+            "gpus": gpu_ids[:2],
+            "pack": getattr(recipe, "pack", 0),
+            "rows_limit": a.rows_limit,
+            "single_gpu_s": s1,
+            "dp2_s": s2,
+            "tensors_compared": n_tensors,
+            "max_abs_delta": max_delta,
+            "mean_abs_delta": mean_delta,
+        }
+        (a.out / "dp_check.json").write_text(json.dumps(result, indent=2))
+        log(
+            f"dp-check done seat={a.batch.name} single_s={s1} dp2_s={s2} "
+            f"max_abs_delta={max_delta:.3e} mean_abs_delta={mean_delta:.3e}"
+        )
+        return result
+    finally:
+        gpu_locks.release_all()
+
+
 async def run_bench_train(a):
     from tsarena.hparams import contract
     from tsarena.pod.gpu_lock import DEFAULT_GPU_WAIT_S, GpuLockPool
     from tsarena.pod.train_wrap import parse_progress_summary
 
+    if getattr(a, "dp_check", False):
+        return await run_dp_check(a)
     if getattr(a, "verify_persistent", False):
         return await run_verify_persistent(a)
 
@@ -1814,8 +1974,17 @@ def _build_arena_parser():
     parser.add_argument("--est-train-tok-s", type=float, default=6400.0)
     parser.add_argument("--train-overhead-s", type=float, default=70.0)
     parser.add_argument(
+        "--train-schedule",
+        choices=["parallel-lpt", "serial-dp8", "hybrid"],
+        default="hybrid",
+        help="Training schedule: parallel-lpt (1 batch/GPU), serial-dp8 (DP across all train GPUs), "
+        "or hybrid (power-of-2 DP only for batches > total/N * dp-slack, rest 1/GPU).",
+    )
+    parser.add_argument("--dp-slack", type=float, default=1.20)
+    parser.add_argument("--dp-eff", type=float, default=0.85)
+    parser.add_argument(
         "--train-gpus",
-        help="Comma-separated GPU IDs used for training (default: 0,1,2,3,4,5,6,7). One batch per GPU.",
+        help="Comma-separated GPU IDs used for training (default: 0,1,2,3,4,5,6,7).",
     )
     parser.add_argument(
         "--eval-gpus",
@@ -1879,6 +2048,11 @@ def main():
             "--verify-persistent",
             action="store_true",
             help="Self-check: train the same job fresh and twice in a persistent worker, comparing adapter sha256.",
+        )
+        parser.add_argument(
+            "--dp-check",
+            action="store_true",
+            help="GPU check mode: train one small batch single-GPU vs DP2 and report max |delta| of LoRA weights.",
         )
         a = parser.parse_args(sys.argv[2:])
         if a.rows_limit is not None and a.rows_limit < 1:
