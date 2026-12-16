@@ -299,6 +299,8 @@ def run(a):
             cmd.append("--force-pack")
         if getattr(a, "persistent_trainers", False):
             cmd.append("--persistent-trainers")
+        if getattr(a, "reuse_train", None) is not None:
+            cmd.extend(["--reuse-train", str(a.reuse_train)])
         serve_layout = getattr(a, "serve_layout", "multi")
         if serve_layout != "multi":
             cmd.extend(["--serve-layout", serve_layout])
@@ -456,6 +458,7 @@ def main():
     parser.add_argument("--train-gpus-per-lora", default="1")
     parser.add_argument("--force-pack", action="store_true")
     parser.add_argument("--persistent-trainers", action="store_true")
+    parser.add_argument("--reuse-train")
     parser.add_argument("--mem-frac", type=float, default=0.40)
     parser.add_argument("--train-frac", type=float)
     parser.add_argument("--usd-per-hour", type=float, default=0)

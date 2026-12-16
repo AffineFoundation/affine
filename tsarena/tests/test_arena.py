@@ -1552,3 +1552,32 @@ class SingleLayoutSchedule(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(summ["per_gpu"]["1"]["idle_s"], 4.0)
             self.assertAlmostEqual(summ["per_gpu"]["0"]["mean_sm_pct"], 97.0)
             self.assertAlmostEqual(summ["per_gpu"]["0"]["tokens_s"], 1000.0)
+
+    async def test_reuse_train(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            prev = d / "prev"
+            (prev / "train" / "seat_ok" / "lora").mkdir(parents=True)
+            (prev / "train" / "seat_ok" / "lora" / "adapter_model.safetensors").write_bytes(b"weights")
+            (prev / "train" / "seat_ok" / "report.json").write_text(json.dumps({"status": "ok", "step_norm": 0.5}))
+            (prev / "train" / "seat_bad" / "lora").mkdir(parents=True)
+            (prev / "train" / "seat_bad" / "report.json").write_text(json.dumps({"status": "failed"}))
+
+            out = d / "cur"
+            arena = object.__new__(Arena)
+            arena.a = SimpleNamespace(out=out)
+            arena.reuse_train = prev
+            arena.phases = {}
+            arena.trained = []
+            arena.reused_train = []
+
+            # seat_ok is reused without touching any GPU or spawning a process
+            res = await arena.train(0, d / "batches" / "seat_ok")
+            self.assertEqual(res, "seat_ok")
+            self.assertTrue(arena.phases["train/seat_ok"]["reused"])
+            self.assertEqual(arena.reused_train, ["seat_ok"])
+            self.assertTrue((out / "train" / "seat_ok" / "lora" / "adapter_model.safetensors").exists())
+            self.assertEqual(json.loads((out / "train" / "seat_ok" / "report.json").read_text())["status"], "ok")
+
+            # seat_bad (status != ok) is NOT reused
+            self.assertFalse(arena._try_reuse_train("seat_bad", out / "train" / "seat_bad"))

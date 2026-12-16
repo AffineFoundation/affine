@@ -38,6 +38,8 @@ def build(out, rating, timings, seats, excluded, usd_per_hour, base_hash):
         }
     if "train_order" in timings:
         safe["train_order"] = [labels.get(s, s) for s in timings["train_order"]]
+    if "reused_train" in timings:
+        safe["reused_train"] = [labels.get(s, s) for s in timings["reused_train"]]
     safe["longest"] = dict(timings["longest"], player=labels[timings["longest"]["player"]])
     seconds = phases["epoch"]["seconds"]
     winner = labels[rating["winner"]]

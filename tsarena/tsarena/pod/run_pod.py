@@ -385,6 +385,9 @@ class Arena:
         self.train_gpus_per_lora_spec = getattr(a, "train_gpus_per_lora", "1")
         self.force_pack = bool(getattr(a, "force_pack", False))
         self.persistent_trainers = bool(getattr(a, "persistent_trainers", False))
+        reuse = getattr(a, "reuse_train", None)
+        self.reuse_train = Path(reuse) if reuse is not None else None
+        self.reused_train = []
         self._train_workers = {}
         self.phases = {}
         self.failed = {}
@@ -486,6 +489,28 @@ class Arena:
             self._train_workers[key] = worker
         return worker
 
+    def _try_reuse_train(self, seat_name, dest_dir):
+        reuse_root = getattr(self, "reuse_train", None)
+        if reuse_root is None:
+            return False
+        src = reuse_root / "train" / seat_name
+        src_lora = src / "lora"
+        src_report = src / "report.json"
+        if not (src_lora.is_dir() and src_report.is_file()):
+            return False
+        try:
+            rep = read(src_report)
+        except Exception:
+            return False
+        if rep.get("status") != "ok":
+            return False
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest_lora = dest_dir / "lora"
+        if not dest_lora.exists():
+            os.symlink(src_lora.resolve(), dest_lora)
+        (dest_dir / "report.json").write_bytes(src_report.read_bytes())
+        return True
+
     async def train(self, gpus, path):
         from sn120_v2.gpu.trainer import LoraTrainer
         from tsarena.timing import phase
@@ -494,6 +519,14 @@ class Arena:
         gpu_label = ",".join(str(g) for g in gpu_list)
         p = path.name
         d = self.a.out / "train" / p
+        if self._try_reuse_train(p, d):
+            with phase(self.phases, "train/" + p):
+                pass
+            self.phases["train/" + p]["reused"] = True
+            self.trained.append(p)
+            self.reused_train.append(p)
+            log(f"train reused seat={p} from={self.reuse_train / 'train' / p}")
+            return p
         (d / "lora").mkdir(parents=True)
         t0 = time.monotonic()
         log(f"train start gpu={gpu_label} seat={p}")
@@ -1236,6 +1269,7 @@ class Arena:
                 "longest": self.longest,
                 "force_pack": self.force_pack,
                 "persistent_trainers": self.persistent_trainers,
+                "reused_train": list(self.reused_train),
                 "train_gpus": self.train_gpus,
                 "eval_gpus": self.eval_gpus,
                 "train_gpus_per_lora": self.train_gpus_per_lora,
@@ -1679,6 +1713,11 @@ def _build_arena_parser():
         action="store_true",
         help="Keep one long-lived trainer worker process per training GPU slot across jobs, "
         "caching the frozen base head and stripping/re-adding LoRA layers per job.",
+    )
+    parser.add_argument(
+        "--reuse-train",
+        type=Path,
+        help="Directory of a previous run: reuse train/<seat>/{lora,report.json} when status==ok.",
     )
     parser.add_argument("--grade-workers", type=int, default=16)
     parser.add_argument("--mem-frac", type=float, default=0.4)
