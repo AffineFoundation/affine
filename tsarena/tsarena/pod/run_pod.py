@@ -155,6 +155,7 @@ def build_server_argv(
     priority_mode="none",
     mem_frac=None,
     vllm_extra="",
+    spec_config=None,
 ):
     from sn120_v2.gpu.evaluator import server_argv
 
@@ -186,6 +187,10 @@ def build_server_argv(
         argv += ["--gpu-memory-utilization", str(mem_frac)]
     if max_num_batched_tokens is not None:
         argv += ["--max-num-batched-tokens", str(max_num_batched_tokens)]
+    if spec_config is not None:
+        spec_obj = json.loads(spec_config) if isinstance(spec_config, str) else spec_config
+        if spec_obj:
+            argv += ["--speculative-config", json.dumps(spec_obj, separators=(",", ":"))]
     if vllm_extra:
         argv += shlex.split(vllm_extra)
     return argv
@@ -484,6 +489,13 @@ class Arena:
         self.enable_chunked_prefill = getattr(a, "enable_chunked_prefill", True)
         self.kv_cache_dtype = getattr(a, "kv_cache_dtype", None)
         self.enforce_eager = bool(getattr(a, "enforce_eager", False))
+        from tsarena.pod.spec_bench import parse_spec_flag
+
+        self.spec_config = parse_spec_flag(
+            getattr(a, "spec_config", None),
+            batch_schedule=getattr(a, "spec_batch_schedule", None),
+            rejection_sample_method=getattr(a, "spec_rejection_method", None),
+        )
         self.eval_inflight_per_gpu = getattr(a, "eval_inflight_per_gpu", None)
         self.eval_inflight_mult = float(getattr(a, "eval_inflight_mult", 2.0))
         self.util_sample_s = float(getattr(a, "util_sample_s", 2.0))
@@ -875,6 +887,7 @@ class Arena:
             if (self.full and self.serve_layout == "multi" and gpu in train_set)
             else None,
             vllm_extra=getattr(self, "vllm_extra", ""),
+            spec_config=getattr(self, "spec_config", None),
         )
         env = build_server_env(gpu, self.a.out, getattr(self, "vllm_cache_dir", DEFAULT_VLLM_CACHE_DIR))
         log_file = self.a.out / (log_name or f"server-{gpu}.log")
@@ -1802,6 +1815,7 @@ class Arena:
                 "train_plan": self.train_plan,
                 "train_estimates": self.train_estimates,
                 "fast_config": self.fast_config.to_dict() if getattr(self, "fast_config", None) else None,
+                "spec_config": getattr(self, "spec_config", None),
             }
             (self.a.out / "timings.json").write_text(json.dumps(timings, indent=2))
             _write_heartbeat(self.a.out / "heartbeat.json", self._heartbeat_payload(status))
@@ -2788,6 +2802,16 @@ def _build_arena_parser():
     parser.add_argument("--enable-chunked-prefill", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--kv-cache-dtype")
     parser.add_argument("--enforce-eager", action="store_true")
+    parser.add_argument(
+        "--spec-config",
+        help="Speculative decoding config passthrough: off, mtp:K, ngram:K:min:max, suffix[:K], or raw JSON.",
+    )
+    parser.add_argument(
+        "--spec-batch-schedule",
+        help="Optional batch-size-dependent schedule for num_speculative_tokens_per_batch_size "
+        "(e.g. '1:16:3,17:64:1,65:4096:0' or JSON list).",
+    )
+    parser.add_argument("--spec-rejection-method", help="Optional rejection_sample_method for SpeculativeConfig.")
     parser.add_argument("--eval-inflight-per-gpu", type=int)
     parser.add_argument("--eval-inflight-mult", type=float, default=2.0)
     parser.add_argument("--util-sample-s", type=float, default=2.0)
@@ -2892,6 +2916,51 @@ def main():
         a = parser.parse_args(sys.argv[2:])
         _setup_code_path(a.code)
         warm.main(sys.argv[2:])
+        return
+    if cmd == "bench-spec":
+        from tsarena.pod.spec_bench import run_bench_spec
+
+        parser = argparse.ArgumentParser(prog="run_pod.py bench-spec")
+        for name in ("base", "tasks", "contract", "out"):
+            parser.add_argument("--" + name, type=Path, required=True)
+        parser.add_argument("--code", type=Path, default=Path("/root/ts/code"))
+        parser.add_argument("--gpu", type=int, required=True)
+        parser.add_argument("--loras-dir", type=Path, help="Directory containing <seat>/lora or <seat> adapters.")
+        parser.add_argument(
+            "--spec",
+            action="append",
+            help="Speculative config shorthand (repeatable): off, mtp:K, ngram:K:min:max, suffix[:K], or JSON.",
+        )
+        parser.add_argument("--spec-json", help="Raw JSON string (or @file.json) for --speculative-config.")
+        parser.add_argument("--spec-batch-schedule", help="Batch-size schedule: min:max:k,... or JSON list.")
+        parser.add_argument("--spec-rejection-method", help="Optional rejection_sample_method.")
+        parser.add_argument("--concurrency", help="Comma-separated concurrency levels (default: 8,64,1024; 16 in --tail-mode).")
+        parser.add_argument("--tasks-limit", type=int, default=64)
+        parser.add_argument("--seed", type=int, default=0)
+        parser.add_argument("--tail-mode", action="store_true", help="Filter to long-answer tasks from --tail-outcomes.")
+        parser.add_argument("--tail-outcomes", type=Path, help="Prior outcomes.jsonl for --tail-mode filtering.")
+        parser.add_argument("--tail-min-tokens", type=int, default=32768)
+        parser.add_argument("--max-tokens", type=int)
+        parser.add_argument("--max-loras", type=int)
+        parser.add_argument("--max-lora-rank", type=int)
+        parser.add_argument("--max-num-seqs", type=int)
+        parser.add_argument("--max-num-batched-tokens", type=int, default=16384)
+        parser.add_argument("--enable-prefix-caching", action=argparse.BooleanOptionalAction, default=True)
+        parser.add_argument("--enable-chunked-prefill", action=argparse.BooleanOptionalAction, default=True)
+        parser.add_argument("--kv-cache-dtype")
+        parser.add_argument("--enforce-eager", action="store_true")
+        parser.add_argument("--mem-frac", type=float)
+        parser.add_argument("--vllm-extra", default="")
+        parser.add_argument("--vllm-cache-dir", type=Path, default=DEFAULT_VLLM_CACHE_DIR)
+        parser.add_argument("--grade-workers", type=int, default=16)
+        parser.add_argument("--reserve-dir", type=Path)
+        parser.add_argument("--swe-refs", type=Path)
+        parser.add_argument("--gpu-wait-s", type=float, default=600.0)
+        a = parser.parse_args(sys.argv[2:])
+        if a.tasks_limit is not None and a.tasks_limit < 1:
+            parser.error("invalid --tasks-limit")
+        _setup_code_path(a.code)
+        asyncio.run(run_bench_spec(a))
         return
     if cmd == "bench-fast":
         from tsarena.pod.fast import add_fast_args
