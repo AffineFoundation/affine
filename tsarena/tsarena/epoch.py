@@ -178,7 +178,7 @@ def run(a):
     sys.path.insert(0, str(a.v2_dir))
     from .hparams import contract
     from .select import select
-    from .tasks import draw
+    from .tasks import DEFAULT_GEN_ACCEPTED_DIR, draw, mark_used
 
     pod_root = getattr(a, "pod_root", POD).rstrip("/")
     pod_venv = (getattr(a, "pod_venv", None) or f"{pod_root}/venv").rstrip("/")
@@ -210,8 +210,17 @@ def run(a):
         )
         if len(seats) != a.n:
             raise ValueError("too few eligible seats, see selection.json")
+    burn_on_draw = getattr(a, "sampler", "full") == "full"
     with phase(phases, "draw"):
-        excluded = draw(out, a.k)
+        excluded = draw(
+            out,
+            a.k,
+            source=getattr(a, "task_source", "generator"),
+            used_ledger=getattr(a, "used_ledger", None),
+            gen_accepted_dir=getattr(a, "gen_accepted_dir", DEFAULT_GEN_ACCEPTED_DIR),
+            reserve_dir=reserve_dir,
+            burn_on_draw=burn_on_draw,
+        )
     with phase(phases, "stage"):
         pod = Remote(a)
         (out / "remote.txt").write_text(pod.path)
@@ -410,6 +419,9 @@ def run(a):
                 raise ValueError("incomplete pod outcomes")
         elif not rows or not {r["task_id"] for r in rows} <= expected:
             raise ValueError("incomplete pod outcomes")
+        if not burn_on_draw:
+            issued_ids = list(dict.fromkeys(r["task_id"] for r in rows))
+            mark_used(issued_ids, getattr(a, "used_ledger", None), out_dir=out, run_id=out.name)
     with phase(phases, "rate"):
         result = rating.rate(rows, players)
         winner, duel_scores = duel.paired_advantage_winner(rows, players, positions=positions)
@@ -478,6 +490,13 @@ def main():
     parser.add_argument("--pod", required=True)
     parser.add_argument("--v2-dir", type=Path, default=ROOT / "v2")
     parser.add_argument("--reserve-dir", type=Path)
+    parser.add_argument("--used-ledger", type=Path)
+    parser.add_argument(
+        "--gen-accepted-dir",
+        type=Path,
+        default=Path("/home/const/sn120-liquid/gen/pull/stage"),
+    )
+    parser.add_argument("--task-source", choices=["generator", "all"], default="generator")
     parser.add_argument("--pod-root", default=POD)
     parser.add_argument("--pod-venv")
     parser.add_argument("--pod-base")

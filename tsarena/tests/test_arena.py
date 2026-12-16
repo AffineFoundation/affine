@@ -211,7 +211,9 @@ class Files(unittest.TestCase):
 
     def test_draw(self):
         with patch.dict("os.environ", SN120_RESERVE_DIR=str(ROOT / "v2/sn120_v2/envs/reserve")):
-            draw(self.dir, 8)
+            with self.assertRaisesRegex(ValueError, "not enough eligible generator tasks"):
+                draw(self.dir, 8)
+            draw(self.dir, 8, source="all")
         tasks = (self.dir / "tasks.json").read_text()
         self.assertNotIn((self.dir / "private.seed").read_text(), tasks)
         self.assertEqual(len({r["task_id"] for r in json.loads(tasks)["tasks"]}), 8)
@@ -297,6 +299,7 @@ class Files(unittest.TestCase):
             mem_frac=0.4,
             usd_per_hour=0,
             train_cap_s=900,
+            task_source="all",
         )
         synced = []
 
@@ -465,6 +468,7 @@ class Files(unittest.TestCase):
             mem_frac=0.4,
             usd_per_hour=2,
             train_cap_s=900,
+            task_source="all",
         )
 
         def sync(local, remote, **kwargs):
