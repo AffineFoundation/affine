@@ -18,6 +18,7 @@ from .attention import AttentionStatus, VALID_ATTN_BACKENDS, install_attention, 
 from .bucketing import BucketStats, bucket_length, enumerate_buckets, install_bucketing, parse_bucket_spec
 from .caches import AutotuneDiskCache, DEFAULT_SHARED_CACHE_DIR, apply_cache_env, build_shared_cache_env, install_autotune_disk_cache
 from .fusion import FusionStatus, VALID_FUSION_MODES, install_fusion, parse_fusion_mode, probe_liger_support
+from .recompute import RecomputeStatus, VALID_RECOMPUTE_MODES, install_recompute, parse_recompute_mode
 
 ENV_BUCKET = "TSARENA_FAST_BUCKET"
 ENV_BUCKET_MASK = "TSARENA_FAST_BUCKET_MASK"
@@ -25,6 +26,7 @@ ENV_SHARED_CACHE = "TSARENA_FAST_SHARED_CACHE"
 ENV_CACHE_DIR = "TSARENA_FAST_CACHE_DIR"
 ENV_FUSION = "TSARENA_FAST_FUSION"
 ENV_ATTN = "TSARENA_FAST_ATTN"
+ENV_RECOMPUTE = "TSARENA_FAST_RECOMPUTE"
 
 
 @dataclass(frozen=True)
@@ -37,6 +39,7 @@ class FastConfig:
     cache_dir: Path = DEFAULT_SHARED_CACHE_DIR
     fusion: str = "off"
     attn: str = "off"
+    recompute: str = "on"
 
     def is_enabled(self) -> bool:
         return bool(
@@ -44,6 +47,7 @@ class FastConfig:
             or self.shared_cache
             or self.fusion != "off"
             or self.attn != "off"
+            or self.recompute != "on"
         )
 
     def to_env(self) -> dict[str, str]:
@@ -59,6 +63,8 @@ class FastConfig:
             env[ENV_FUSION] = self.fusion
         if self.attn != "off":
             env[ENV_ATTN] = self.attn
+        if self.recompute != "on":
+            env[ENV_RECOMPUTE] = self.recompute
         return env
 
     def to_dict(self) -> dict[str, Any]:
@@ -69,6 +75,7 @@ class FastConfig:
             "cache_dir": str(self.cache_dir),
             "fusion": self.fusion,
             "attn": self.attn,
+            "recompute": self.recompute,
         }
 
     @classmethod
@@ -83,6 +90,7 @@ class FastConfig:
         cache_dir = Path(raw_cache_dir) if raw_cache_dir else DEFAULT_SHARED_CACHE_DIR
         fusion = parse_fusion_mode(src.get(ENV_FUSION))
         attn = parse_attn_backend(src.get(ENV_ATTN))
+        recompute = parse_recompute_mode(src.get(ENV_RECOMPUTE))
         return cls(
             bucket=bucket,
             bucket_mask=bucket_mask,
@@ -90,6 +98,7 @@ class FastConfig:
             cache_dir=cache_dir,
             fusion=fusion,
             attn=attn,
+            recompute=recompute,
         )
 
     @classmethod
@@ -101,6 +110,7 @@ class FastConfig:
         cache_dir = Path(raw_cache_dir) if raw_cache_dir else DEFAULT_SHARED_CACHE_DIR
         fusion = parse_fusion_mode(getattr(args, "fast_fusion", "off"))
         attn = parse_attn_backend(getattr(args, "fast_attn", "off"))
+        recompute = parse_recompute_mode(getattr(args, "recompute", getattr(args, "fast_recompute", "on")))
         return cls(
             bucket=bucket,
             bucket_mask=bucket_mask,
@@ -108,6 +118,7 @@ class FastConfig:
             cache_dir=cache_dir,
             fusion=fusion,
             attn=attn,
+            recompute=recompute,
         )
 
 
@@ -146,6 +157,14 @@ def add_fast_args(parser: argparse.ArgumentParser) -> None:
         default="off",
         help=f"Force full-attention backend: {', '.join(VALID_ATTN_BACKENDS)} (default: off).",
     )
+    parser.add_argument(
+        "--recompute",
+        "--fast-recompute",
+        dest="recompute",
+        choices=list(VALID_RECOMPUTE_MODES),
+        default="on",
+        help="Activation recompute (gradient checkpointing): on (default, stock Replay), auto (skip when fits VRAM), off.",
+    )
 
 
 @dataclass
@@ -156,6 +175,7 @@ class FastRuntime:
     autotune_cache: AutotuneDiskCache | None = None
     attention_status: AttentionStatus | None = None
     fusion_status: FusionStatus | None = None
+    recompute_status: RecomputeStatus | None = None
     bucket_stats: BucketStats | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -164,6 +184,7 @@ class FastRuntime:
             "autotune_cache": self.autotune_cache.to_dict() if self.autotune_cache else None,
             "attention": self.attention_status.to_dict() if self.attention_status else None,
             "fusion": self.fusion_status.to_dict() if self.fusion_status else None,
+            "recompute": self.recompute_status.to_dict() if self.recompute_status else None,
             "bucketing": self.bucket_stats.to_dict() if self.bucket_stats else None,
         }
 
@@ -180,15 +201,17 @@ def apply_fast_patches(
     *,
     compile_backend: str = "inductor",
     compile_fn: Any = None,
+    recompute_budget_bytes: int | None = None,
 ) -> FastRuntime:
     """Install all enabled fast patches in safe composition order (before train_wrap telemetry).
 
     Order:
     1. Shared NVMe cache env + disk-backed Triton/FLA Autotuner cache.
     2. Attention backend (``load_head``, ``Replica.hidden``, ``hidden_batch``, ``Replay.backward``).
-    3. Elementwise fusion (``add_lora``, optionally ``token_scores``).
-    4. Length bucketing (outermost on ``Replica.hidden`` / ``hidden_batch`` so padding wraps
-       the attention context manager, while ``train_wrap`` wraps outside bucketing to count real tokens).
+    3. Elementwise fusion (``add_lora``, fused chunked ``lm_head -> logprob``, ``token_scores``).
+    4. Adaptive recompute (``keep_one_graph``, ``Replica.hidden``, ``hidden_batch``).
+    5. Length bucketing (outermost on ``Replica.hidden`` / ``hidden_batch`` so padding wraps
+       recompute and attention, while ``train_wrap`` wraps outside bucketing to count real tokens).
     """
     rt = FastRuntime(config=config)
     if not config.is_enabled():
@@ -215,6 +238,14 @@ def apply_fast_patches(
             compile_fn=compile_fn,
         )
 
+    if config.recompute != "on":
+        rt.recompute_status = install_recompute(
+            train_job_mod,
+            packing_mod=packing_mod,
+            mode=config.recompute,
+            budget_bytes=recompute_budget_bytes,
+        )
+
     if config.bucket is not None:
         rt.bucket_stats = install_bucketing(
             train_job_mod,
@@ -234,8 +265,10 @@ __all__ = [
     "FastConfig",
     "FastRuntime",
     "FusionStatus",
+    "RecomputeStatus",
     "VALID_ATTN_BACKENDS",
     "VALID_FUSION_MODES",
+    "VALID_RECOMPUTE_MODES",
     "add_fast_args",
     "apply_cache_env",
     "apply_fast_patches",
@@ -246,9 +279,11 @@ __all__ = [
     "install_autotune_disk_cache",
     "install_bucketing",
     "install_fusion",
+    "install_recompute",
     "parse_attn_backend",
     "parse_bucket_spec",
     "parse_fusion_mode",
+    "parse_recompute_mode",
     "probe_attention_backends",
     "probe_liger_support",
 ]
