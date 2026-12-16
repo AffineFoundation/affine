@@ -1581,3 +1581,52 @@ class SingleLayoutSchedule(unittest.IsolatedAsyncioTestCase):
 
             # seat_bad (status != ok) is NOT reused
             self.assertFalse(arena._try_reuse_train("seat_bad", out / "train" / "seat_bad"))
+
+    async def test_gpu_preflight_and_lock(self):
+        from tsarena.pod.gpu_lock import (
+            GpuLockPool,
+            foreign_apps_on_gpu,
+            parse_compute_apps,
+            parse_gpu_uuids,
+        )
+
+        # 1) Parse nvidia-smi GPU UUIDs and compute apps
+        uuids = parse_gpu_uuids("0, GPU-aaa\n1, GPU-bbb\n")
+        self.assertEqual(uuids, {"GPU-aaa": 0, "GPU-bbb": 1})
+        apps = parse_compute_apps("GPU-aaa, 999999, python, 4096\nGPU-bbb, 1, init, 100\n", uuids)
+        self.assertEqual(apps[0][0]["pid"], 999999)
+        # Own PID is excluded from foreign apps
+        self.assertEqual(foreign_apps_on_gpu(0, {0: [{"pid": __import__("os").getpid(), "name": "self", "used_mib": "10"}]}), [])
+        self.assertEqual(len(foreign_apps_on_gpu(0, apps)), 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_dir = Path(tmp)
+            # 2) Exclusive flock blocks second pool until timeout, succeeds after release
+            p1 = GpuLockPool(wait_s=0.1, poll_s=0.05, lock_dir=lock_dir, query_fn=lambda: {})
+            p2 = GpuLockPool(wait_s=0.15, poll_s=0.05, lock_dir=lock_dir, query_fn=lambda: {})
+            try:
+                await p1.acquire([0, 1])
+                # Same pool re-acquiring its own GPU succeeds immediately (overlap full)
+                await p1.acquire([0])
+                with self.assertRaisesRegex(RuntimeError, "held by another process"):
+                    await p2.acquire([1])
+            finally:
+                p1.release_all()
+            # After release, p2 acquires cleanly
+            try:
+                await p2.acquire([1])
+            finally:
+                p2.release_all()
+
+            # 3) Foreign compute app triggers wait then clear error
+            p3 = GpuLockPool(
+                wait_s=0.15,
+                poll_s=0.05,
+                lock_dir=lock_dir,
+                query_fn=lambda: {0: [{"pid": 999999, "name": "rogue_bench", "used_mib": "8192"}]},
+            )
+            try:
+                with self.assertRaisesRegex(RuntimeError, "foreign compute process.*rogue_bench"):
+                    await p3.acquire([0])
+            finally:
+                p3.release_all()

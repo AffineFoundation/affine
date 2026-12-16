@@ -389,6 +389,10 @@ class Arena:
         self.reuse_train = Path(reuse) if reuse is not None else None
         self.reused_train = []
         self._train_workers = {}
+        from tsarena.pod.gpu_lock import DEFAULT_GPU_WAIT_S, GpuLockPool
+
+        self.gpu_wait_s = float(getattr(a, "gpu_wait_s", DEFAULT_GPU_WAIT_S))
+        self.gpu_locks = GpuLockPool(wait_s=self.gpu_wait_s, log_fn=log)
         self.phases = {}
         self.failed = {}
         self.servers = []
@@ -532,6 +536,8 @@ class Arena:
         log(f"train start gpu={gpu_label} seat={p}")
         with phase(self.phases, "train/" + p):
             try:
+                if getattr(self, "gpu_locks", None) is not None:
+                    await self.gpu_locks.acquire(gpu_list)
                 async with asyncio.timeout(self.a.train_cap_s):
                     pack = 1 if self.force_pack else None
                     job, recipe = await asyncio.to_thread(
@@ -639,6 +645,8 @@ class Arena:
         import aiohttp
 
         port = 8100 + gpu
+        if getattr(self, "gpu_locks", None) is not None:
+            await self.gpu_locks.acquire([gpu])
         t0 = time.monotonic()
         model_path = self.a.base if model_dir is None else model_dir
         eff_max_loras = getattr(self, "max_loras", 9) if max_loras is None else max_loras
@@ -1225,6 +1233,8 @@ class Arena:
                 signal.signal(sig, signal.SIG_IGN)
             await asyncio.gather(*(w.close() for w in self._train_workers.values()))
             await asyncio.gather(*(stop(p) for p in self.servers))
+            if getattr(self, "gpu_locks", None) is not None:
+                self.gpu_locks.release_all()
             if self.grader:
                 await asyncio.to_thread(self.grader.close)
             throughput = {
@@ -1510,8 +1520,18 @@ def _sha256_file(path):
 async def run_verify_persistent(a):
     """Self-check: train the same job fresh vs persistent (first + reused) and compare adapter sha256."""
     from tsarena.hparams import contract
+    from tsarena.pod.gpu_lock import DEFAULT_GPU_WAIT_S, GpuLockPool
 
     gpu_ids = _parse_gpus(a.gpus)
+    gpu_locks = GpuLockPool(wait_s=getattr(a, "gpu_wait_s", DEFAULT_GPU_WAIT_S), log_fn=log)
+    await gpu_locks.acquire(gpu_ids)
+    try:
+        return await _run_verify_persistent_locked(a, gpu_ids, contract)
+    finally:
+        gpu_locks.release_all()
+
+
+async def _run_verify_persistent_locked(a, gpu_ids, contract):
     params = contract(a.contract)
     a.out.mkdir(parents=True, exist_ok=True)
     job, recipe = make_job(
@@ -1588,12 +1608,22 @@ async def run_verify_persistent(a):
 
 async def run_bench_train(a):
     from tsarena.hparams import contract
+    from tsarena.pod.gpu_lock import DEFAULT_GPU_WAIT_S, GpuLockPool
     from tsarena.pod.train_wrap import parse_progress_summary
 
     if getattr(a, "verify_persistent", False):
         return await run_verify_persistent(a)
 
     gpu_ids = _parse_gpus(a.gpus)
+    gpu_locks = GpuLockPool(wait_s=getattr(a, "gpu_wait_s", DEFAULT_GPU_WAIT_S), log_fn=log)
+    await gpu_locks.acquire(gpu_ids)
+    try:
+        return await _run_bench_train_locked(a, gpu_ids, contract, parse_progress_summary)
+    finally:
+        gpu_locks.release_all()
+
+
+async def _run_bench_train_locked(a, gpu_ids, contract, parse_progress_summary):
     gpu_label = ",".join(str(g) for g in gpu_ids)
     params = contract(a.contract)
     a.out.mkdir(parents=True, exist_ok=True)
@@ -1727,6 +1757,7 @@ def _build_arena_parser():
     parser.add_argument("--reserve-dir", type=Path)
     parser.add_argument("--swe-refs", type=Path)
     parser.add_argument("--heartbeat-s", type=float, default=30.0)
+    parser.add_argument("--gpu-wait-s", type=float, default=600.0)
     return parser
 
 
@@ -1754,6 +1785,7 @@ def main():
         parser.add_argument("--seed", type=int, default=0)
         parser.add_argument("--train-cap-s", type=float, default=3600)
         parser.add_argument("--train-frac", type=float)
+        parser.add_argument("--gpu-wait-s", type=float, default=600.0)
         parser.add_argument("--vllm-cache-dir", type=Path, default=DEFAULT_VLLM_CACHE_DIR)
         parser.add_argument(
             "--verify-persistent",

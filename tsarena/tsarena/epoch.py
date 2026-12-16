@@ -336,6 +336,9 @@ def run(a):
         heartbeat_s = getattr(a, "heartbeat_s", 30.0)
         if heartbeat_s != 30.0:
             cmd.extend(["--heartbeat-s", str(heartbeat_s)])
+        gpu_wait_s = getattr(a, "gpu_wait_s", 600.0)
+        if gpu_wait_s != 600.0:
+            cmd.extend(["--gpu-wait-s", str(gpu_wait_s)])
         pod.launch("arena", cmd)
         pod.wait("arena")
     with phase(phases, "fetch"):
@@ -435,6 +438,7 @@ def main():
     parser.add_argument("--pod-master")
     parser.add_argument("--swe-refs")
     parser.add_argument("--heartbeat-s", type=float, default=30.0)
+    parser.add_argument("--gpu-wait-s", type=float, default=600.0)
     parser.add_argument("--ssh-opts", default="")
     parser.add_argument("--overlap", choices=["none", "full"], default="none")
     parser.add_argument("--serve-layout", choices=["multi", "single"], default="multi")
