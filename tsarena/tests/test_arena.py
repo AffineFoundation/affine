@@ -623,45 +623,6 @@ class Schedule(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(hb["grade_done"], 1)
             self.assertEqual(hb["gen_total"], 2)
 
-    async def test_train_gpus_per_lora_slots(self):
-        arena = object.__new__(Arena)
-        arena.full = False
-        arena.phases = {}
-        arena.queue = asyncio.Queue()
-        arena.train_gpus_per_lora = 4
-        arena.seats = [Path(f"seat{i}") for i in range(4)]
-        assigned = []
-        active = 0
-        max_active = 0
-
-        async def train(gpus, path):
-            nonlocal active, max_active
-            active += 1
-            max_active = max(max_active, active)
-            assigned.append((path.name, list(gpus)))
-            await asyncio.sleep(0.02)
-            active -= 1
-            return path.name
-
-        async def noop(*_a, **_kw):
-            pass
-
-        async def load(p):
-            return p
-
-        arena.train, arena.server, arena.load, arena.generate, arena.grade = (
-            train,
-            noop,
-            load,
-            noop,
-            noop,
-        )
-        await arena.pipeline()
-        self.assertEqual(max_active, 2)
-        self.assertEqual(len(assigned), 4)
-        for _, gpus in assigned:
-            self.assertIn(gpus, ([0, 1, 2, 3], [4, 5, 6, 7]))
-
 
 class _StubTokenizer:
     unk_token_id = 0
@@ -862,8 +823,8 @@ class TrainTelemetryAndBench(unittest.TestCase):
                 "c",
             ]
         )
-        self.assertEqual(a.train_cap_s, 3600)
-        self.assertEqual(a.train_gpus_per_lora, "1")
+        self.assertEqual(a.train_cap_min, 20.0)
+        self.assertIsNone(a.train_cap_s)
         self.assertFalse(a.force_pack)
 
         captured = {}
@@ -886,8 +847,8 @@ class TrainTelemetryAndBench(unittest.TestCase):
                 ],
             ):
                 epoch.main()
-        self.assertEqual(captured["a"].train_cap_s, 3600)
-        self.assertEqual(captured["a"].train_gpus_per_lora, "1")
+        self.assertEqual(captured["a"].train_cap_min, 20.0)
+        self.assertIsNone(captured["a"].train_cap_s)
         self.assertFalse(captured["a"].force_pack)
 
     def test_make_job_pack_and_rows_limit(self):
@@ -1263,15 +1224,7 @@ class SingleLayoutSchedule(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(base_gpus, [5])
 
     async def test_decoupled_pools_n16_lpt_and_full_overlap(self):
-        from tsarena.pod.run_pod import resolve_gpus_per_lora, schedule_seats_lpt
-
-        # Auto GPU-per-LoRA resolution
-        self.assertEqual(resolve_gpus_per_lora("auto", 2, 8), 4)
-        self.assertEqual(resolve_gpus_per_lora("auto", 3, 8), 2)
-        self.assertEqual(resolve_gpus_per_lora("auto", 16, 4), 1)
-        self.assertEqual(resolve_gpus_per_lora("2", 4, 8), 2)
-        with self.assertRaises(ValueError):
-            resolve_gpus_per_lora("5", 4, 4)
+        from tsarena.pod.run_pod import schedule_seats_lpt
 
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
@@ -1340,7 +1293,6 @@ class SingleLayoutSchedule(unittest.IsolatedAsyncioTestCase):
                 overlap="full",
                 train_gpus="0,1,2,3",
                 eval_gpus="4,5,6,7",
-                train_gpus_per_lora="auto",
             )
             with patch.dict(sys.modules, {"sn120_v2.envs.math_grader": SimpleNamespace(GradePool=None)}):
                 arena = Arena(args_ok)
@@ -1349,7 +1301,8 @@ class SingleLayoutSchedule(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(arena.max_lora_rank, 16)
             self.assertEqual(arena.train_gpus, [0, 1, 2, 3])
             self.assertEqual(arena.eval_gpus, [4, 5, 6, 7])
-            self.assertEqual(arena.train_gpus_per_lora, 1)
+            self.assertEqual(arena.train_cap_min, 20.0)
+            self.assertEqual(arena.train_cap_s, 1200.0)
 
             args_bad = SimpleNamespace(**vars(args_ok), max_loras=16)
             with patch.dict(sys.modules, {"sn120_v2.envs.math_grader": SimpleNamespace(GradePool=None)}):
@@ -1631,33 +1584,129 @@ class SingleLayoutSchedule(unittest.IsolatedAsyncioTestCase):
             finally:
                 p3.release_all()
 
-    def test_dp_lpt_pass0_makespan(self):
-        from tsarena.pod.train_schedule import estimate_job_seconds, plan_train_schedule
+    async def test_train_cap_selection_and_cap_table_and_no_barrier_transition(self):
+        from tsarena.train_cap import cap_table_rows, check_train_cap, format_cap_table
 
-        # Pass0-like token counts: seat 197 = 2.0M, seat 337 = 10.9M, others ~3-6M
-        jobs = [
-            ("seat-197", 2_000_000),
-            ("seat-337", 10_900_000),
-            ("seat-201", 6_000_000),
-            ("seat-205", 5_500_000),
-            ("seat-214", 5_000_000),
-            ("seat-228", 4_500_000),
-            ("seat-240", 3_800_000),
-            ("seat-255", 3_200_000),
-        ]
-        gpus = list(range(8))
-        lpt = plan_train_schedule(jobs, gpus, mode="lpt", fixed_gpus_per_lora=1, dp_eff=0.85, overhead_s=70.0)
-        dp = plan_train_schedule(jobs, gpus, mode="dp-lpt", dp_eff=0.85, overhead_s=70.0)
+        # 1) cap-table for 10/15/20/30 min
+        rows = cap_table_rows((10, 15, 20, 30), est_score_tok_s=13600.0, est_train_tok_s=6400.0, overhead_s=70.0)
+        self.assertEqual([r["cap_min"] for r in rows], [10, 15, 20, 30])
+        self.assertTrue(all(r["max_active_tokens_s1_mb1"] > r["max_active_tokens_s1_mbN"] > r["max_active_tokens_s2_mbN"] for r in rows))
+        tbl = format_cap_table()
+        self.assertIn("13600", tbl)
+        self.assertIn("6400", tbl)
+        self.assertIn("20", tbl)
 
-        ideal_lower_bound = sum(estimate_job_seconds(t, 1, overhead_s=70.0) for _, t in jobs) / 8.0
-        # Naive 1-GPU LPT is bottlenecked by seat-337 (1160s); DP-LPT brings makespan near total/8 (~581s)
-        self.assertAlmostEqual(lpt["makespan_est_s"], 1160.0, delta=1.0)
-        self.assertLess(dp["makespan_est_s"], lpt["makespan_est_s"] * 0.65)
-        self.assertLess(dp["makespan_est_s"], ideal_lower_bound * 1.25)
+        # 2) Selection pre-check: over_train_cap rejected, near_train_cap flagged, ok accepted
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            seats_dir = d / "seats"
+            out_dir = d / "out"
+            params = Params(min_signal_rollouts=2)
 
-        by_seat = {e["seat"]: e for e in dp["seats"]}
-        self.assertGreaterEqual(by_seat["seat-337"]["n_gpus"], 2)
-        for e in dp["seats"]:
-            self.assertEqual(len(e["gpus"]), e["n_gpus"])
-            self.assertGreaterEqual(e["start"], 0.0)
-            self.assertGreater(e["est"], 0.0)
+            def write_seat(name, pos, n_words):
+                sd = seats_dir / name
+                sd.mkdir(parents=True)
+                hotkey = name + "_hotkey"
+                text = " ".join(["w"] * n_words)
+                batch = {
+                    "version": "affine-batch-v2",
+                    "hotkey": hotkey,
+                    "train": {"minibatches": 2, "steps": 1},
+                    "groups": [
+                        {
+                            "prompt": f"p-{name}",
+                            "rollouts": [
+                                {"output": text, "reward": 1},
+                                {"output": text, "reward": 0},
+                            ],
+                        }
+                    ],
+                }
+                raw = json.dumps(batch).encode()
+                (sd / "batch.json").write_bytes(raw)
+                (sd / "seat.json").write_text(
+                    json.dumps(
+                        {
+                            "uid": pos,
+                            "seat": name,
+                            "position": pos,
+                            "hotkey": hotkey,
+                            "batch_sha256": hashlib.sha256(raw).hexdigest(),
+                        }
+                    )
+                )
+                return raw, hotkey
+
+            # With cap_min=2.0 (120s), overhead=70s -> 50s compute budget.
+            # Using est_score=100, est_train=100 -> 2500 active tokens = 50s (120s total).
+            write_seat("s_huge", 1, 2000)   # > 4000 active tokens -> over_train_cap
+            write_seat("s_near", 2, 1100)   # ~2200 active tokens -> ~114s >= 108s (within 10% of 120s)
+            write_seat("s_fast", 3, 100)    # ~200 active tokens -> ~74s -> ok
+
+            selected = select(
+                seats_dir,
+                2,
+                params,
+                out_dir,
+                train_cap_min=2.0,
+                est_score_tok_s=100.0,
+                est_train_tok_s=100.0,
+                overhead_s=70.0,
+                tokenizer=_StubTokenizer(),
+            )
+            self.assertEqual([s["seat"] for s in selected], ["s_near", "s_fast"])
+            self.assertTrue(selected[0].get("near_train_cap"))
+            self.assertFalse(selected[1].get("near_train_cap", False))
+            sel_doc = json.loads((out_dir / "selection.json").read_text())
+            self.assertEqual(sel_doc["skipped"][0]["seat"], "s_huge")
+            self.assertEqual(sel_doc["skipped"][0]["reason"], "over_train_cap")
+            self.assertGreater(sel_doc["skipped"][0]["est_s"], 120.0)
+
+        # 3) No global barrier: fast GPU finishes training -> immediately starts vLLM & evaluates
+        #    BEFORE slow GPU finishes training!
+        arena = object.__new__(Arena)
+        arena.full = False
+        arena.serve_layout = "multi"
+        arena.train_gpus = [0, 1]
+        arena.eval_gpus = [0, 1]
+        arena.target_inflight = 2
+        arena.phases = {}
+        arena.queue = asyncio.Queue()
+        arena.seats = [Path("fast"), Path("slow")]
+        arena.tasks = [(f"t{i}", i) for i in range(4)]
+
+        events = []
+
+        async def mock_train(gpu, path):
+            await asyncio.sleep(0.06 if path.name == "slow" else 0.005)
+            events.append(("train_done", gpu, path.name))
+            return path.name
+
+        async def mock_server(gpu):
+            events.append(("server_ready", gpu))
+
+        async def mock_load(p, *, gpus=None):
+            events.append(("load", p, list(gpus)))
+            return p
+
+        async def mock_answer(p, i, task, seed, *, gpu=None):
+            events.append(("answer", gpu, p, i))
+            await asyncio.sleep(0.002)
+            return {"player": p, "task_index": i}
+
+        async def mock_grade():
+            await arena.queue.get()
+
+        arena.train = mock_train
+        arena.server = mock_server
+        arena.load = mock_load
+        arena.answer = mock_answer
+        arena.grade = mock_grade
+        await arena.pipeline()
+
+        # GPU 0 started its vLLM server and answered eval requests BEFORE GPU 1 finished training!
+        slow_done_idx = events.index(("train_done", 1, "slow"))
+        gpu0_server_idx = events.index(("server_ready", 0))
+        first_gpu0_answer_idx = next(i for i, e in enumerate(events) if e[0] == "answer" and e[1] == 0)
+        self.assertLess(gpu0_server_idx, slow_done_idx)
+        self.assertLess(first_gpu0_answer_idx, slow_done_idx)

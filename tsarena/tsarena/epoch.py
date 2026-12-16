@@ -198,7 +198,16 @@ def run(a):
     with phase(phases, "select"):
         shutil.copyfile(a.contract, out / "mining.json")
         params = contract(out / "mining.json")
-        seats = select(a.seats_dir, a.n, params, out)
+        seats = select(
+            a.seats_dir,
+            a.n,
+            params,
+            out,
+            train_cap_min=getattr(a, "train_cap_min", None),
+            est_score_tok_s=getattr(a, "est_score_tok_s", 13600.0),
+            est_train_tok_s=getattr(a, "est_train_tok_s", 6400.0),
+            overhead_s=getattr(a, "train_overhead_s", 70.0),
+        )
         if len(seats) != a.n:
             raise ValueError("too few eligible seats, see selection.json")
     with phase(phases, "draw"):
@@ -275,11 +284,19 @@ def run(a):
             "batches",
             "--overlap",
             a.overlap,
-            "--train-cap-s",
-            str(a.train_cap_s),
+            "--train-cap-min",
+            str(getattr(a, "train_cap_min", 20.0)),
             "--mem-frac",
             str(a.mem_frac),
         ]
+        if getattr(a, "train_cap_s", None) is not None:
+            cmd.extend(["--train-cap-s", str(a.train_cap_s)])
+        if getattr(a, "est_score_tok_s", 13600.0) != 13600.0:
+            cmd.extend(["--est-score-tok-s", str(a.est_score_tok_s)])
+        if getattr(a, "est_train_tok_s", 6400.0) != 6400.0:
+            cmd.extend(["--est-train-tok-s", str(a.est_train_tok_s)])
+        if getattr(a, "train_overhead_s", 70.0) != 70.0:
+            cmd.extend(["--train-overhead-s", str(a.train_overhead_s)])
         if a.train_frac is not None:
             cmd.extend(["--train-frac", str(a.train_frac)])
         if reserve_dir is not None:
@@ -292,18 +309,6 @@ def run(a):
             cmd.extend(["--train-gpus", str(a.train_gpus)])
         if getattr(a, "eval_gpus", None):
             cmd.extend(["--eval-gpus", str(a.eval_gpus)])
-        train_gpus_per_lora = str(getattr(a, "train_gpus_per_lora", "1"))
-        if train_gpus_per_lora != "1":
-            cmd.extend(["--train-gpus-per-lora", train_gpus_per_lora])
-        train_schedule = getattr(a, "train_schedule", "dp-lpt")
-        if train_schedule != "dp-lpt":
-            cmd.extend(["--train-schedule", train_schedule])
-        dp_eff = getattr(a, "dp_eff", 0.85)
-        if dp_eff != 0.85:
-            cmd.extend(["--dp-eff", str(dp_eff)])
-        train_overhead_s = getattr(a, "train_overhead_s", 70.0)
-        if train_overhead_s != 70.0:
-            cmd.extend(["--train-overhead-s", str(train_overhead_s)])
         if getattr(a, "force_pack", False):
             cmd.append("--force-pack")
         if getattr(a, "persistent_trainers", False):
@@ -465,13 +470,13 @@ def main():
     parser.add_argument("--max-loras", type=int)
     parser.add_argument("--max-lora-rank", type=int)
     parser.add_argument("--vllm-cache-dir")
-    parser.add_argument("--train-cap-s", type=float, default=3600)
+    parser.add_argument("--train-cap-min", type=float, default=20.0)
+    parser.add_argument("--train-cap-s", type=float)
+    parser.add_argument("--est-score-tok-s", type=float, default=13600.0)
+    parser.add_argument("--est-train-tok-s", type=float, default=6400.0)
+    parser.add_argument("--train-overhead-s", type=float, default=70.0)
     parser.add_argument("--train-gpus")
     parser.add_argument("--eval-gpus")
-    parser.add_argument("--train-gpus-per-lora", default="1")
-    parser.add_argument("--train-schedule", choices=["lpt", "dp-lpt"], default="dp-lpt")
-    parser.add_argument("--dp-eff", type=float, default=0.85)
-    parser.add_argument("--train-overhead-s", type=float, default=70.0)
     parser.add_argument("--force-pack", action="store_true")
     parser.add_argument("--persistent-trainers", action="store_true")
     parser.add_argument("--reuse-train")
@@ -500,8 +505,10 @@ def main():
         parser.error("--pod-base and --pod-master require --skip-boot")
     if not a.skip_boot and not a.freeze_file.is_file():
         parser.error("supply --freeze-file or --skip-boot")
-    if a.n < 1 or a.k < 2 or a.workers < 1 or a.train_cap_s <= 0 or a.heartbeat_s <= 0:
+    if a.n < 1 or a.k < 2 or a.workers < 1 or a.train_cap_min <= 0 or a.heartbeat_s <= 0:
         parser.error("invalid count or cap")
+    if a.train_cap_s is not None and a.train_cap_s <= 0:
+        parser.error("invalid --train-cap-s")
     if a.max_tokens is not None and a.max_tokens < 1:
         parser.error("invalid --max-tokens")
     os.umask(0o077)

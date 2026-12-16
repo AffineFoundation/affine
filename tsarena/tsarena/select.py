@@ -9,9 +9,26 @@ from sn120_v2.canonical import canonical_json, sha256_hex
 from sn120_v2.errors import ContractError
 
 from .hparams import validate
+from .train_cap import (
+    DEFAULT_EST_SCORE_TOK_S,
+    DEFAULT_EST_TRAIN_TOK_S,
+    DEFAULT_TRAIN_OVERHEAD_S,
+    check_train_cap,
+)
 
 
-def select(directory, n, params, out):
+def select(
+    directory,
+    n,
+    params,
+    out,
+    *,
+    train_cap_min=None,
+    est_score_tok_s=DEFAULT_EST_SCORE_TOK_S,
+    est_train_tok_s=DEFAULT_EST_TRAIN_TOK_S,
+    overhead_s=DEFAULT_TRAIN_OVERHEAD_S,
+    tokenizer=None,
+):
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     ordered = []
@@ -61,6 +78,30 @@ def select(directory, n, params, out):
                 raise ValueError(", ".join(reasons))
             if any(s["seat"] == seat for s in selected):
                 raise ValueError("duplicate seat")
+            cap_info = None
+            if train_cap_min is not None:
+                cap_info = check_train_cap(
+                    raw,
+                    meta["hotkey"],
+                    params,
+                    cap_min=train_cap_min,
+                    est_score_tok_s=est_score_tok_s,
+                    est_train_tok_s=est_train_tok_s,
+                    overhead_s=overhead_s,
+                    tokenizer=tokenizer,
+                )
+                if cap_info["status"] == "over_train_cap":
+                    skipped.append(
+                        {
+                            "seat": seat,
+                            "reason": "over_train_cap",
+                            "est_s": cap_info["est_s"],
+                            "cap_s": cap_info["cap_s"],
+                            "score_old_tokens": cap_info["score_old_tokens"],
+                            "train_tokens": cap_info["train_tokens"],
+                        }
+                    )
+                    continue
         except (
             ContractError,
             ValueError,
@@ -75,6 +116,10 @@ def select(directory, n, params, out):
         dest = out / "batches" / seat
         dest.mkdir(parents=True)
         meta["seat"] = seat
+        if cap_info is not None:
+            meta["train_est_s"] = cap_info["est_s"]
+            if cap_info["status"] == "near_train_cap":
+                meta["near_train_cap"] = True
         (dest / "seat.json").write_text(json.dumps(meta))
         (dest / "batch.json").write_bytes(raw)
         selected.append(meta)
