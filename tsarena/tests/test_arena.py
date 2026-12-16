@@ -935,21 +935,22 @@ class TrainTelemetryAndBench(unittest.TestCase):
     def test_build_server_argv_and_env(self):
         from tsarena.pod.run_pod import build_server_argv, build_server_env
 
-        # Multi layout (LoRA enabled, max_loras=9, max_lora_rank=64)
+        # Multi layout (LoRA enabled, custom max_loras=17, max_lora_rank=32)
         argv_multi = build_server_argv(
             "/base",
             8100,
             self.params,
             model_name="base",
             merged=False,
-            max_loras=9,
+            max_loras=17,
+            max_lora_rank=32,
             max_num_seqs=64,
             max_num_batched_tokens=32768,
             vllm_extra="--enforce-eager --disable-log-requests",
         )
         self.assertIn("--enable-lora", argv_multi)
-        self.assertEqual(argv_multi[argv_multi.index("--max-loras") + 1], "9")
-        self.assertEqual(argv_multi[argv_multi.index("--max-lora-rank") + 1], "64")
+        self.assertEqual(argv_multi[argv_multi.index("--max-loras") + 1], "17")
+        self.assertEqual(argv_multi[argv_multi.index("--max-lora-rank") + 1], "32")
         self.assertEqual(argv_multi[argv_multi.index("--max-num-seqs") + 1], "64")
         self.assertEqual(argv_multi[argv_multi.index("--max-num-batched-tokens") + 1], "32768")
         self.assertIn("--enforce-eager", argv_multi)

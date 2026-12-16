@@ -27,6 +27,7 @@ def build_server_argv(
     model_name="base",
     merged=False,
     max_loras=9,
+    max_lora_rank=64,
     max_num_seqs=None,
     max_num_batched_tokens=None,
     mem_frac=None,
@@ -44,8 +45,8 @@ def build_server_argv(
         model_name=model_name,
         merged=merged,
     )
-    if not merged and "--max-lora-rank" in argv:
-        argv[argv.index("--max-lora-rank") + 1] = "64"
+    if not merged and "--max-lora-rank" in argv and max_lora_rank is not None:
+        argv[argv.index("--max-lora-rank") + 1] = str(max_lora_rank)
     if mem_frac is not None:
         argv += ["--gpu-memory-utilization", str(mem_frac)]
     if max_num_batched_tokens is not None:
@@ -228,6 +229,10 @@ class Arena:
         self.vllm_extra = getattr(a, "vllm_extra", "") or ""
         self.max_num_seqs = getattr(a, "max_num_seqs", None)
         self.max_num_batched_tokens = getattr(a, "max_num_batched_tokens", None)
+        self.max_loras_opt = getattr(a, "max_loras", None)
+        self.max_lora_rank = getattr(a, "max_lora_rank", None)
+        if self.max_lora_rank is None:
+            self.max_lora_rank = 64
         self.vllm_cache_dir = Path(getattr(a, "vllm_cache_dir", DEFAULT_VLLM_CACHE_DIR))
         self.grade_workers = getattr(a, "grade_workers", 16)
         self.heartbeat_s = getattr(a, "heartbeat_s", 30.0)
@@ -273,6 +278,13 @@ class Arena:
         self.seats = sorted(p for p in a.batches.iterdir() if p.is_dir())
         if not 1 <= len(self.seats) <= 8:
             raise ValueError("expected 1-8 seats")
+        min_loras = len(self.seats) + 1
+        if self.max_loras_opt is not None:
+            if self.serve_layout == "multi" and self.max_loras_opt < min_loras:
+                raise ValueError(f"--max-loras ({self.max_loras_opt}) must be >= N+1 ({min_loras})")
+            self.max_loras = self.max_loras_opt
+        else:
+            self.max_loras = max(9, min_loras)
         self.grade_expected = (1 + len(self.seats)) * len(self.tasks)
         self.grader_factory = lambda: build_grader(
             lambda: GradePool(workers=self.grade_workers, timeout_s=60)
@@ -406,7 +418,7 @@ class Arena:
         model_dir=None,
         model_name="base",
         merged=False,
-        max_loras=9,
+        max_loras=None,
         player=None,
         log_name=None,
     ):
@@ -415,7 +427,8 @@ class Arena:
         port = 8100 + gpu
         t0 = time.monotonic()
         model_path = self.a.base if model_dir is None else model_dir
-        mode_tag = "merged" if merged else f"lora(max={max_loras})"
+        eff_max_loras = getattr(self, "max_loras", 9) if max_loras is None else max_loras
+        mode_tag = "merged" if merged else f"lora(max={eff_max_loras})"
         log(f"server start gpu={gpu} port={port} model={model_name} mode={mode_tag}")
         argv = build_server_argv(
             model_path,
@@ -423,7 +436,8 @@ class Arena:
             self.params,
             model_name=model_name,
             merged=merged,
-            max_loras=max_loras,
+            max_loras=eff_max_loras,
+            max_lora_rank=getattr(self, "max_lora_rank", 64),
             max_num_seqs=getattr(self, "max_num_seqs", None),
             max_num_batched_tokens=getattr(self, "max_num_batched_tokens", None),
             mem_frac=self.a.mem_frac if (self.full and self.serve_layout == "multi") else None,
@@ -1168,6 +1182,8 @@ def _build_arena_parser():
     parser.add_argument("--vllm-extra", default="")
     parser.add_argument("--max-num-seqs", type=int)
     parser.add_argument("--max-num-batched-tokens", type=int)
+    parser.add_argument("--max-loras", type=int)
+    parser.add_argument("--max-lora-rank", type=int)
     parser.add_argument("--vllm-cache-dir", type=Path, default=DEFAULT_VLLM_CACHE_DIR)
     parser.add_argument("--train-cap-s", type=float, default=3600)
     parser.add_argument(
@@ -1299,6 +1315,10 @@ def main():
         parser.error("invalid max-num-seqs")
     if a.max_num_batched_tokens is not None and a.max_num_batched_tokens < 1:
         parser.error("invalid max-num-batched-tokens")
+    if a.max_loras is not None and a.max_loras < 1:
+        parser.error("invalid max-loras")
+    if a.max_lora_rank is not None and a.max_lora_rank < 1:
+        parser.error("invalid max-lora-rank")
     if not math.isfinite(a.heartbeat_s) or a.heartbeat_s <= 0:
         parser.error("invalid heartbeat-s")
     a.out.mkdir(parents=True, exist_ok=True)

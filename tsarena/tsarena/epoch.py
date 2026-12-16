@@ -303,6 +303,10 @@ def run(a):
             cmd.extend(["--max-num-seqs", str(a.max_num_seqs)])
         if getattr(a, "max_num_batched_tokens", None) is not None:
             cmd.extend(["--max-num-batched-tokens", str(a.max_num_batched_tokens)])
+        if getattr(a, "max_loras", None) is not None:
+            cmd.extend(["--max-loras", str(a.max_loras)])
+        if getattr(a, "max_lora_rank", None) is not None:
+            cmd.extend(["--max-lora-rank", str(a.max_lora_rank)])
         if getattr(a, "vllm_cache_dir", None) is not None:
             cmd.extend(["--vllm-cache-dir", str(a.vllm_cache_dir)])
         heartbeat_s = getattr(a, "heartbeat_s", 30.0)
@@ -413,6 +417,8 @@ def main():
     parser.add_argument("--vllm-extra", default="")
     parser.add_argument("--max-num-seqs", type=int)
     parser.add_argument("--max-num-batched-tokens", type=int)
+    parser.add_argument("--max-loras", type=int)
+    parser.add_argument("--max-lora-rank", type=int)
     parser.add_argument("--vllm-cache-dir")
     parser.add_argument("--train-cap-s", type=float, default=3600)
     parser.add_argument("--train-gpus-per-lora", type=int, default=1)
