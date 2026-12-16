@@ -389,6 +389,9 @@ class Arena:
         self.train_plan = {}
         self.force_pack = bool(getattr(a, "force_pack", False))
         self.persistent_trainers = bool(getattr(a, "persistent_trainers", False))
+        from tsarena.pod.fast import FastConfig
+
+        self.fast_config = FastConfig.from_args(a)
         reuse = getattr(a, "reuse_train", None)
         self.reuse_train = Path(reuse) if reuse is not None else None
         self.reused_train = []
@@ -551,6 +554,8 @@ class Arena:
                     env = build_train_env(
                         gpu_list, self.a.out, getattr(self, "vllm_cache_dir", DEFAULT_VLLM_CACHE_DIR)
                     )
+                    if getattr(self, "fast_config", None) is not None and self.fast_config.is_enabled():
+                        env.update(self.fast_config.to_env())
                     eval_set = set(getattr(self, "eval_gpus", GPUS))
                     shares_with_eval = bool(set(gpu_list) & eval_set)
                     if self.a.train_frac is not None:
@@ -1322,6 +1327,7 @@ class Arena:
                 "max_lora_rank": self.max_lora_rank,
                 "train_order": list(self.train_order),
                 "train_plan": self.train_plan,
+                "fast_config": self.fast_config.to_dict() if getattr(self, "fast_config", None) else None,
             }
             (self.a.out / "timings.json").write_text(json.dumps(timings, indent=2))
             _write_heartbeat(self.a.out / "heartbeat.json", self._heartbeat_payload(status))
@@ -1674,7 +1680,12 @@ async def _run_bench_train_locked(a, gpu_ids, contract, parse_progress_summary):
         rows_limit=a.rows_limit,
     )
     (a.out / "job.json").write_text(json.dumps(job))
+    from tsarena.pod.fast import FastConfig
+
+    fast_cfg = FastConfig.from_args(a)
     env = build_train_env(gpu_ids, a.out, getattr(a, "vllm_cache_dir", DEFAULT_VLLM_CACHE_DIR))
+    if fast_cfg.is_enabled():
+        env.update(fast_cfg.to_env())
     if a.train_frac is not None:
         env["TSARENA_TRAIN_FRAC"] = str(a.train_frac)
 
@@ -1721,6 +1732,7 @@ async def _run_bench_train_locked(a, gpu_ids, contract, parse_progress_summary):
         "phase_tokens_s": prog_summary["phase_tokens_s"],
         "peak_memory_bytes": prog_summary["peak_memory_bytes"],
         "peak_memory_gib": prog_summary["peak_memory_gib"],
+        "fast_config": fast_cfg.to_dict(),
         "report": report,
     }
     (a.out / "bench.json").write_text(json.dumps(bench, indent=2))
@@ -1802,6 +1814,9 @@ def _build_arena_parser():
     parser.add_argument("--swe-refs", type=Path)
     parser.add_argument("--heartbeat-s", type=float, default=30.0)
     parser.add_argument("--gpu-wait-s", type=float, default=600.0)
+    from tsarena.pod.fast import add_fast_args
+
+    add_fast_args(parser)
     return parser
 
 
@@ -1815,10 +1830,69 @@ def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     if cmd == "train":
         from tsarena.pod import train_wrap
+        from tsarena.pod.fast import FastConfig, add_fast_args
 
-        train_wrap.main(Path(sys.argv[2]))
+        parser = argparse.ArgumentParser(prog="run_pod.py train")
+        parser.add_argument("job_dir", type=Path)
+        add_fast_args(parser)
+        a = parser.parse_args(sys.argv[2:])
+        fast_cfg = FastConfig.from_args(a)
+        if fast_cfg.is_enabled():
+            os.environ.update(fast_cfg.to_env())
+        train_wrap.main(a.job_dir)
+        return
+    if cmd == "warm-train":
+        from tsarena.pod.fast import warm
+
+        parser = warm.build_parser()
+        a = parser.parse_args(sys.argv[2:])
+        _setup_code_path(a.code)
+        warm.main(sys.argv[2:])
+        return
+    if cmd == "bench-fast":
+        from tsarena.pod.fast import add_fast_args
+        from tsarena.pod.fast.bench import run_bench_fast
+
+        parser = argparse.ArgumentParser(prog="run_pod.py bench-fast")
+        for name in ("batch", "base", "contract", "out"):
+            parser.add_argument("--" + name, type=Path, required=True)
+        parser.add_argument("--code", type=Path, default=Path("/root/ts/code"))
+        parser.add_argument("--gpus", required=True)
+        parser.add_argument("--pack", type=int, choices=[0, 1])
+        parser.add_argument("--rows-limit", type=int)
+        parser.add_argument("--seed", type=int, default=0)
+        parser.add_argument("--train-cap-s", type=float, default=3600)
+        parser.add_argument("--train-frac", type=float)
+        parser.add_argument("--gpu-wait-s", type=float, default=600.0)
+        parser.add_argument("--vllm-cache-dir", type=Path, default=DEFAULT_VLLM_CACHE_DIR)
+        parser.add_argument(
+            "--repeat",
+            action="store_true",
+            help="Also run a second pass (warm cache or --persistent-trainers) after the fresh first pass.",
+        )
+        parser.add_argument(
+            "--persistent-trainers",
+            action="store_true",
+            help="Use a persistent worker for --repeat so the second pass runs in-process with cached head.",
+        )
+        parser.add_argument(
+            "--verify-parity",
+            action="store_true",
+            help="Also run a baseline (unflagged) fresh pass on the same rows and report max |delta LoRA|.",
+        )
+        parser.add_argument("--parity-tol", type=float, default=1e-3)
+        add_fast_args(parser)
+        a = parser.parse_args(sys.argv[2:])
+        if a.rows_limit is not None and a.rows_limit < 1:
+            parser.error("invalid --rows-limit")
+        if not math.isfinite(a.train_cap_s) or a.train_cap_s <= 0:
+            parser.error("invalid --train-cap-s")
+        _setup_code_path(a.code)
+        asyncio.run(run_bench_fast(a))
         return
     if cmd == "bench-train":
+        from tsarena.pod.fast import add_fast_args
+
         parser = argparse.ArgumentParser(prog="run_pod.py bench-train")
         for name in ("batch", "base", "contract", "out"):
             parser.add_argument("--" + name, type=Path, required=True)
@@ -1836,6 +1910,7 @@ def main():
             action="store_true",
             help="Self-check: train the same job fresh and twice in a persistent worker, comparing adapter sha256.",
         )
+        add_fast_args(parser)
         a = parser.parse_args(sys.argv[2:])
         if a.rows_limit is not None and a.rows_limit < 1:
             parser.error("invalid --rows-limit")

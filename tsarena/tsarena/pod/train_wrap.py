@@ -646,10 +646,22 @@ def _cleanup_cuda() -> None:
         pass
 
 
+def _prepare_fast_env():
+    """Read FastConfig from env and apply shared cache env BEFORE importing torch/triton."""
+    from tsarena.pod.fast import FastConfig, apply_cache_env
+
+    cfg = FastConfig.from_env()
+    if cfg.shared_cache:
+        apply_cache_env(cfg.cache_dir)
+    return cfg
+
+
 def worker_main() -> None:
     """Long-lived persistent trainer worker: reads JSON job requests on stdin, replies on stdout."""
     proto_out = sys.stdout
     sys.stdout = sys.stderr
+
+    fast_cfg = _prepare_fast_env()
 
     from sn120_v2.gpu import train_job
 
@@ -663,6 +675,12 @@ def worker_main() -> None:
         staged = None
 
     apply_memory_fraction(train_job)
+    fast_rt = None
+    if fast_cfg.is_enabled():
+        from tsarena.pod.fast import apply_fast_patches
+
+        fast_rt = apply_fast_patches(fast_cfg, train_job, packing_mod=packing, staged_mod=staged)
+
     cache = PersistentModelCache()
     cache.install(train_job)
 
@@ -682,6 +700,8 @@ def worker_main() -> None:
         cache.begin_job()
         try:
             train_job.main(job_dir)
+            if fast_rt is not None:
+                fast_rt.write_meta(job_dir / "fast_meta.json")
             resp = {"ok": True, "job_dir": str(job_dir)}
         except Exception as exc:  # noqa: BLE001 - report error over protocol and keep worker alive
             resp = {"ok": False, "job_dir": str(job_dir), "error": f"{type(exc).__name__}: {exc}"}
@@ -712,6 +732,8 @@ def apply_memory_fraction(train_job_mod: Any) -> float | None:
 
 
 def main(job_dir: Path) -> None:
+    fast_cfg = _prepare_fast_env()
+
     from sn120_v2.gpu import train_job
 
     try:
@@ -724,10 +746,21 @@ def main(job_dir: Path) -> None:
         staged = None
 
     apply_memory_fraction(train_job)
+    fast_rt = None
+    if fast_cfg.is_enabled():
+        from tsarena.pod.fast import apply_fast_patches
+
+        fast_rt = apply_fast_patches(fast_cfg, train_job, packing_mod=packing, staged_mod=staged)
+
     interval_s = float(os.environ.get("TSARENA_PROGRESS_INTERVAL_S", str(DEFAULT_INTERVAL_S)))
     tracker = ProgressTracker(job_dir / "progress.jsonl", interval_s=interval_s)
     install_patches(tracker, train_job, packing_mod=packing, staged_mod=staged)
-    train_job.main(job_dir)
+    try:
+        train_job.main(job_dir)
+    finally:
+        if fast_rt is not None:
+            with suppress(OSError):
+                fast_rt.write_meta(job_dir / "fast_meta.json")
 
 
 if __name__ == "__main__":

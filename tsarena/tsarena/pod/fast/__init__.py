@@ -1,0 +1,254 @@
+"""Single-GPU training speed monkeypatches/wrappers for tsarena (A/B-testable behind flags).
+
+All patches live here under ``tsarena/tsarena/pod/fast/`` and are applied in
+memory by ``train_wrap.py`` without editing ``v2/``. Every optimization is
+disabled by default so baseline vs flagged runs can be A/B-tested cleanly.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Mapping
+
+from .attention import AttentionStatus, VALID_ATTN_BACKENDS, install_attention, parse_attn_backend, probe_attention_backends
+from .bucketing import BucketStats, bucket_length, enumerate_buckets, install_bucketing, parse_bucket_spec
+from .caches import AutotuneDiskCache, DEFAULT_SHARED_CACHE_DIR, apply_cache_env, build_shared_cache_env, install_autotune_disk_cache
+from .fusion import FusionStatus, VALID_FUSION_MODES, install_fusion, parse_fusion_mode, probe_liger_support
+
+ENV_BUCKET = "TSARENA_FAST_BUCKET"
+ENV_BUCKET_MASK = "TSARENA_FAST_BUCKET_MASK"
+ENV_SHARED_CACHE = "TSARENA_FAST_SHARED_CACHE"
+ENV_CACHE_DIR = "TSARENA_FAST_CACHE_DIR"
+ENV_FUSION = "TSARENA_FAST_FUSION"
+ENV_ATTN = "TSARENA_FAST_ATTN"
+
+
+@dataclass(frozen=True)
+class FastConfig:
+    """Configuration for single-GPU training fast-path flags."""
+
+    bucket: str | None = None
+    bucket_mask: str = "causal"
+    shared_cache: bool = False
+    cache_dir: Path = DEFAULT_SHARED_CACHE_DIR
+    fusion: str = "off"
+    attn: str = "off"
+
+    def is_enabled(self) -> bool:
+        return bool(
+            self.bucket is not None
+            or self.shared_cache
+            or self.fusion != "off"
+            or self.attn != "off"
+        )
+
+    def to_env(self) -> dict[str, str]:
+        env: dict[str, str] = {}
+        if self.bucket is not None:
+            env[ENV_BUCKET] = self.bucket
+            env[ENV_BUCKET_MASK] = self.bucket_mask
+        if self.shared_cache:
+            env[ENV_SHARED_CACHE] = "1"
+            env[ENV_CACHE_DIR] = str(self.cache_dir)
+            env.update(build_shared_cache_env(self.cache_dir))
+        if self.fusion != "off":
+            env[ENV_FUSION] = self.fusion
+        if self.attn != "off":
+            env[ENV_ATTN] = self.attn
+        return env
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "bucket": self.bucket or "off",
+            "bucket_mask": self.bucket_mask,
+            "shared_cache": self.shared_cache,
+            "cache_dir": str(self.cache_dir),
+            "fusion": self.fusion,
+            "attn": self.attn,
+        }
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None) -> "FastConfig":
+        src = os.environ if env is None else env
+        bucket = parse_bucket_spec(src.get(ENV_BUCKET))
+        bucket_mask = (src.get(ENV_BUCKET_MASK) or "causal").strip().lower()
+        if bucket_mask not in ("causal", "explicit"):
+            raise ValueError(f"invalid {ENV_BUCKET_MASK}: {bucket_mask!r}")
+        shared_cache = (src.get(ENV_SHARED_CACHE) or "").strip().lower() in ("1", "true", "yes", "on")
+        raw_cache_dir = src.get(ENV_CACHE_DIR)
+        cache_dir = Path(raw_cache_dir) if raw_cache_dir else DEFAULT_SHARED_CACHE_DIR
+        fusion = parse_fusion_mode(src.get(ENV_FUSION))
+        attn = parse_attn_backend(src.get(ENV_ATTN))
+        return cls(
+            bucket=bucket,
+            bucket_mask=bucket_mask,
+            shared_cache=shared_cache,
+            cache_dir=cache_dir,
+            fusion=fusion,
+            attn=attn,
+        )
+
+    @classmethod
+    def from_args(cls, args: Any) -> "FastConfig":
+        bucket = parse_bucket_spec(getattr(args, "fast_bucket", None))
+        bucket_mask = getattr(args, "fast_bucket_mask", "causal") or "causal"
+        shared_cache = bool(getattr(args, "fast_shared_cache", False))
+        raw_cache_dir = getattr(args, "fast_cache_dir", None)
+        cache_dir = Path(raw_cache_dir) if raw_cache_dir else DEFAULT_SHARED_CACHE_DIR
+        fusion = parse_fusion_mode(getattr(args, "fast_fusion", "off"))
+        attn = parse_attn_backend(getattr(args, "fast_attn", "off"))
+        return cls(
+            bucket=bucket,
+            bucket_mask=bucket_mask,
+            shared_cache=shared_cache,
+            cache_dir=cache_dir,
+            fusion=fusion,
+            attn=attn,
+        )
+
+
+def add_fast_args(parser: argparse.ArgumentParser) -> None:
+    """Register all single-GPU fast-training CLI flags on an argparse parser."""
+    parser.add_argument(
+        "--fast-bucket",
+        default="off",
+        help="Length bucketing spec: off (default), 2048, 4096, step:N, geom, geom:2048:1.25, or list:...",
+    )
+    parser.add_argument(
+        "--fast-bucket-mask",
+        choices=["causal", "explicit"],
+        default="causal",
+        help="Padding mask mode when --fast-bucket is active (default: causal, preserves Flash/cuDNN is_causal=True).",
+    )
+    parser.add_argument(
+        "--fast-shared-cache",
+        action="store_true",
+        help="Enable shared local NVMe Triton/FLA/Inductor + disk-backed Triton Autotuner cache across processes.",
+    )
+    parser.add_argument(
+        "--fast-cache-dir",
+        type=Path,
+        default=DEFAULT_SHARED_CACHE_DIR,
+        help=f"Shared NVMe cache directory for --fast-shared-cache (default: {DEFAULT_SHARED_CACHE_DIR}).",
+    )
+    parser.add_argument(
+        "--fast-fusion",
+        choices=list(VALID_FUSION_MODES),
+        default="off",
+        help="Elementwise kernel fusion: off (default), auto (liger -> compile-blocks), liger, compile-blocks, compile-all.",
+    )
+    parser.add_argument(
+        "--fast-attn",
+        default="off",
+        help=f"Force full-attention backend: {', '.join(VALID_ATTN_BACKENDS)} (default: off).",
+    )
+
+
+@dataclass
+class FastRuntime:
+    """Holds live diagnostics/stats for installed fast patches."""
+
+    config: FastConfig
+    autotune_cache: AutotuneDiskCache | None = None
+    attention_status: AttentionStatus | None = None
+    fusion_status: FusionStatus | None = None
+    bucket_stats: BucketStats | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "config": self.config.to_dict(),
+            "autotune_cache": self.autotune_cache.to_dict() if self.autotune_cache else None,
+            "attention": self.attention_status.to_dict() if self.attention_status else None,
+            "fusion": self.fusion_status.to_dict() if self.fusion_status else None,
+            "bucketing": self.bucket_stats.to_dict() if self.bucket_stats else None,
+        }
+
+    def write_meta(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
+
+
+def apply_fast_patches(
+    config: FastConfig,
+    train_job_mod: Any,
+    packing_mod: Any | None = None,
+    staged_mod: Any | None = None,
+    *,
+    compile_backend: str = "inductor",
+    compile_fn: Any = None,
+) -> FastRuntime:
+    """Install all enabled fast patches in safe composition order (before train_wrap telemetry).
+
+    Order:
+    1. Shared NVMe cache env + disk-backed Triton/FLA Autotuner cache.
+    2. Attention backend (``load_head``, ``Replica.hidden``, ``hidden_batch``, ``Replay.backward``).
+    3. Elementwise fusion (``add_lora``, optionally ``token_scores``).
+    4. Length bucketing (outermost on ``Replica.hidden`` / ``hidden_batch`` so padding wraps
+       the attention context manager, while ``train_wrap`` wraps outside bucketing to count real tokens).
+    """
+    rt = FastRuntime(config=config)
+    if not config.is_enabled():
+        return rt
+
+    if config.shared_cache:
+        apply_cache_env(config.cache_dir)
+        rt.autotune_cache = install_autotune_disk_cache(config.cache_dir)
+
+    if config.attn != "off":
+        rt.attention_status = install_attention(
+            train_job_mod,
+            packing_mod=packing_mod,
+            backend=config.attn,
+        )
+
+    if config.fusion != "off":
+        rt.fusion_status = install_fusion(
+            train_job_mod,
+            packing_mod=packing_mod,
+            staged_mod=staged_mod,
+            mode=config.fusion,
+            compile_backend=compile_backend,
+            compile_fn=compile_fn,
+        )
+
+    if config.bucket is not None:
+        rt.bucket_stats = install_bucketing(
+            train_job_mod,
+            packing_mod=packing_mod,
+            spec=config.bucket,
+            mask_mode=config.bucket_mask,
+        )
+
+    return rt
+
+
+__all__ = [
+    "AttentionStatus",
+    "AutotuneDiskCache",
+    "BucketStats",
+    "DEFAULT_SHARED_CACHE_DIR",
+    "FastConfig",
+    "FastRuntime",
+    "FusionStatus",
+    "VALID_ATTN_BACKENDS",
+    "VALID_FUSION_MODES",
+    "add_fast_args",
+    "apply_cache_env",
+    "apply_fast_patches",
+    "bucket_length",
+    "build_shared_cache_env",
+    "enumerate_buckets",
+    "install_attention",
+    "install_autotune_disk_cache",
+    "install_bucketing",
+    "install_fusion",
+    "parse_attn_backend",
+    "parse_bucket_spec",
+    "parse_fusion_mode",
+    "probe_attention_backends",
+    "probe_liger_support",
+]
