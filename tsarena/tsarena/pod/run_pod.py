@@ -82,6 +82,7 @@ def build_server_argv(
     enable_chunked_prefill=True,
     kv_cache_dtype=None,
     enforce_eager=False,
+    priority_mode="none",
     mem_frac=None,
     vllm_extra="",
     spec_config=None,
@@ -110,6 +111,8 @@ def build_server_argv(
         argv.append("--enable-chunked-prefill")
     if enforce_eager and "--enforce-eager" not in argv:
         argv.append("--enforce-eager")
+    if priority_mode != "none" and "--scheduling-policy" not in argv:
+        argv += ["--scheduling-policy", "priority"]
     if mem_frac is not None:
         argv += ["--gpu-memory-utilization", str(mem_frac)]
     if max_num_batched_tokens is not None:
@@ -417,6 +420,8 @@ class Arena:
         self.serve_layout = getattr(a, "serve_layout", "multi")
         self.single_mode = getattr(a, "single_mode", "merged")
         self.sampler = getattr(a, "sampler", "full")
+        self.priority_mode = getattr(a, "priority", "none") or "none"
+        self.samples_per_task = int(getattr(a, "samples_per_task", 1) or 1)
         self._graded_hook = None
         self.duel_state = None
         self.vllm_extra = getattr(a, "vllm_extra", "") or ""
@@ -544,7 +549,7 @@ class Arena:
             if self.eval_inflight_per_gpu is not None
             else max(1, int(round(eff_seqs * self.eval_inflight_mult)))
         )
-        self.grade_expected = (1 + len(self.seats)) * len(self.tasks)
+        self.grade_expected = (1 + len(self.seats)) * len(self.tasks) * self.samples_per_task
         self.grader_factory = lambda: build_grader(
             lambda: GradePool(workers=self.grade_workers, timeout_s=60)
         )
@@ -773,6 +778,7 @@ class Arena:
             enable_chunked_prefill=getattr(self, "enable_chunked_prefill", True),
             kv_cache_dtype=getattr(self, "kv_cache_dtype", None),
             enforce_eager=getattr(self, "enforce_eager", False),
+            priority_mode=getattr(self, "priority_mode", "none"),
             mem_frac=self.a.mem_frac
             if (self.full and self.serve_layout == "multi" and gpu in train_set)
             else None,
@@ -856,7 +862,7 @@ class Arena:
         await asyncio.gather(*(one(g) for g in target_gpus), return_exceptions=True)
         log(f"lora unloaded seat={p} gpus={len(target_gpus)}")
 
-    async def answer(self, p, i, task, seed, *, gpu=None):
+    async def answer(self, p, i, task, seed, *, gpu=None, sample=0, priority=None):
         from sn120_v2.gpu.evaluator import chat_body, read_reply
         from tsarena.timing import end, start
 
@@ -867,11 +873,15 @@ class Arena:
             "kind": task.slice,
             "gpu": g,
             "player": p,
+            "sample": int(sample),
+            "seed": int(seed),
             "correct": None,
             "finish_reason": None,
             "output_tokens": 0,
             "error": None,
         }
+        if priority is not None:
+            row["priority"] = int(priority)
         start(self.phases, f"gpu/{g}")
         t = time.monotonic()
         text = None
@@ -879,6 +889,8 @@ class Arena:
             body = chat_body(p, task.messages(), seed, self.params)
             if getattr(self.a, "max_tokens", None) is not None:
                 body["max_tokens"] = self.a.max_tokens
+            if priority is not None:
+                body["priority"] = int(priority)
             async with self._http_for(g).post(
                 f"http://127.0.0.1:{8100 + g}/v1/chat/completions", json=body
             ) as r:
@@ -1375,11 +1387,26 @@ class Arena:
             source = duel_source
             self._graded_hook = duel_source.record_outcome
         else:
-            source = FullKRequestSource(self.tasks)
+            source = FullKRequestSource(
+                self.tasks, samples_per_task=getattr(self, "samples_per_task", 1)
+            )
         target_inflight = getattr(self, "target_inflight", 40)
+        priority_mode = getattr(self, "priority_mode", "none")
 
-        async def _dispatch_answer(req, gpu):
-            return await self.answer(req.player, req.task_index, req.task, req.seed, gpu=gpu)
+        async def _dispatch_answer(req, gpu, priority=None):
+            if priority is None:
+                return await self.answer(
+                    req.player, req.task_index, req.task, req.seed, gpu=gpu, sample=req.sample
+                )
+            return await self.answer(
+                req.player,
+                req.task_index,
+                req.task,
+                req.seed,
+                gpu=gpu,
+                sample=req.sample,
+                priority=priority,
+            )
 
         dispatcher = EvalDispatcher(
             [],
@@ -1389,6 +1416,7 @@ class Arena:
             expected_gpus=len(eval_gpus),
             low_water=target_inflight * max(1, len(eval_gpus)),
             wave_size=target_inflight * max(1, len(eval_gpus)),
+            priority_mode=priority_mode,
             watchdog_s=20.0,
             log_interval_s=30.0,
             log_fn=log,
@@ -1568,6 +1596,8 @@ class Arena:
                 "serve_layout": self.serve_layout,
                 "single_mode": self.single_mode if self.serve_layout == "single" else None,
                 "sampler": getattr(self, "sampler", "full"),
+                "priority": getattr(self, "priority_mode", "none"),
+                "samples_per_task": getattr(self, "samples_per_task", 1),
                 "duel_state": getattr(self, "duel_state", None),
                 "phases": self.phases,
                 "failed": self.failed,
@@ -2248,6 +2278,8 @@ def _build_arena_parser():
     parser.add_argument("--serve-layout", choices=["multi", "single"], default="multi")
     parser.add_argument("--single-mode", choices=["merged", "lora"], default="merged")
     parser.add_argument("--sampler", choices=["full", "duel"], default="full")
+    parser.add_argument("--priority", choices=["none", "task", "submit"], default="none")
+    parser.add_argument("--samples-per-task", type=int, default=1)
     parser.add_argument("--vllm-extra", default="")
     parser.add_argument("--max-num-seqs", type=int)
     parser.add_argument("--max-num-batched-tokens", type=int, default=16384)

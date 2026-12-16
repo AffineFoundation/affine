@@ -15,6 +15,7 @@ Designed for high-utilization multi-LoRA evaluation:
 from __future__ import annotations
 
 import asyncio
+import heapq
 import json
 import math
 import re
@@ -32,6 +33,16 @@ class EvalRequest:
     task_index: int
     task: Any
     seed: int
+    sample: int = 0
+
+
+def sample_seed(base_seed: int | str, task_id: Any, sample: int, samples_per_task: int = 1) -> int:
+    """Paired per-sample rollout seed: preserves tasks.json seed when S==1, uses v2 rollout_seed for S>1."""
+    if samples_per_task <= 1 and sample == 0 and isinstance(base_seed, int):
+        return base_seed
+    from sn120_v2.sampling import rollout_seed
+
+    return rollout_seed(str(base_seed), str(task_id), int(sample))
 
 
 class RequestSource(Protocol):
@@ -45,16 +56,29 @@ class RequestSource(Protocol):
 
 
 class FullKRequestSource:
-    """Default request source: every added player answers all K tasks with paired seeds."""
+    """Default request source: task-major across ALL players (task 0 for every player, then task 1, ...).
 
-    def __init__(self, tasks: Sequence[tuple[Any, int]]):
+    With ``samples_per_task > 1``, samples are interleaved within each task:
+    ``(task 0, s=0, all players), (task 0, s=1, all players), ..., (task 1, s=0, all players)``.
+    """
+
+    def __init__(self, tasks: Sequence[tuple[Any, int]], *, samples_per_task: int = 1):
         self.tasks = list(tasks)
-        self._pending: deque[EvalRequest] = deque()
+        self.samples_per_task = max(1, int(samples_per_task))
+        self._slots: list[tuple[int, Any, int, int]] = []
+        for i, (task, base_seed) in enumerate(self.tasks):
+            tid = getattr(task, "task_id", str(i))
+            for s in range(self.samples_per_task):
+                seed = sample_seed(base_seed, tid, s, self.samples_per_task)
+                self._slots.append((i, task, seed, s))
+        self._players: list[str] = []
+        self._cursor: dict[str, int] = {}
         self._players_finished = False
 
     def add_player(self, player: str) -> None:
-        for i, (task, seed) in enumerate(self.tasks):
-            self._pending.append(EvalRequest(player=player, task_index=i, task=task, seed=seed))
+        if player not in self._cursor:
+            self._players.append(player)
+            self._cursor[player] = 0
 
     def finish_players(self) -> None:
         self._players_finished = True
@@ -64,16 +88,31 @@ class FullKRequestSource:
 
     def next_wave(self, want: int) -> list[EvalRequest]:
         n = max(1, int(want))
+        total = len(self._slots)
+        if total == 0 or not self._players:
+            return []
         out: list[EvalRequest] = []
-        while len(out) < n and self._pending:
-            out.append(self._pending.popleft())
+        while len(out) < n:
+            active = [p for p in self._players if self._cursor[p] < total]
+            if not active:
+                break
+            min_c = min(self._cursor[p] for p in active)
+            for p in active:
+                if len(out) >= n:
+                    break
+                if self._cursor[p] == min_c:
+                    idx, task, seed, samp = self._slots[min_c]
+                    self._cursor[p] = min_c + 1
+                    out.append(EvalRequest(player=p, task_index=idx, task=task, seed=seed, sample=samp))
         return out
 
     def is_exhausted(self) -> bool:
-        return self._players_finished and not self._pending
+        total = len(self._slots)
+        return self._players_finished and all(self._cursor[p] >= total for p in self._players)
 
     def pending_estimate(self) -> int:
-        return len(self._pending)
+        total = len(self._slots)
+        return sum(max(0, total - self._cursor[p]) for p in self._players)
 
 
 class DuelDispatcherSource:
@@ -199,12 +238,13 @@ class EvalDispatcher:
         self,
         eval_gpus: Sequence[int],
         source: RequestSource,
-        answer_fn: Callable[[EvalRequest, int], Awaitable[dict | None]],
+        answer_fn: Callable[..., Awaitable[dict | None]],
         *,
         target_inflight: int = 32,
         expected_gpus: int | None = None,
         low_water: int | None = None,
         wave_size: int | None = None,
+        priority_mode: str = "none",
         watchdog_s: float = 20.0,
         log_interval_s: float = 30.0,
         log_fn: Callable[[str], None] | None = None,
@@ -217,11 +257,18 @@ class EvalDispatcher:
         total_cap = self.target_inflight * self.expected_gpus
         self.low_water = max(1, total_cap if low_water is None else int(low_water))
         self.wave_size = max(1, total_cap if wave_size is None else int(wave_size))
+        if priority_mode not in ("none", "task", "submit"):
+            raise ValueError(f"invalid priority_mode: {priority_mode!r}")
+        self.priority_mode = priority_mode
         self.watchdog_s = max(0.05, float(watchdog_s))
         self.log_interval_s = max(0.1, float(log_interval_s))
         self.log_fn = log_fn
 
-        self._queue: deque[EvalRequest] = deque()
+        # Min-heap keyed by (task_index, sample, push_seq, req) so task-major fairness
+        # holds even when players are hot-loaded mid-eval.
+        self._queue: list[tuple[int, int, int, EvalRequest]] = []
+        self._push_seq = 0
+        self._submit_seq = 0
         self._cond = asyncio.Condition()
         self._inflight: dict[int, int] = {g: 0 for g in self.eval_gpus}
         self._completed = 0
@@ -235,13 +282,22 @@ class EvalDispatcher:
         self._running = False
         self.watchdog_respawns = 0
 
+    def _push_req_locked(self, req: EvalRequest) -> None:
+        heapq.heappush(self._queue, (req.task_index, req.sample, self._push_seq, req))
+        self._push_seq += 1
+
     def _refill_locked(self) -> int:
+        # Defer pulling from source until the dispatcher is running with at least one GPU
+        # so all pre-registered players interleave task-major from task 0.
+        if not self._running or not self.eval_gpus:
+            return 0
         added = 0
         if len(self._queue) < self.low_water and not self.source.is_exhausted():
             want = max(self.wave_size, self.low_water - len(self._queue))
             wave = self.source.next_wave(want)
             if wave:
-                self._queue.extend(wave)
+                for req in wave:
+                    self._push_req_locked(req)
                 added = len(wave)
         return added
 
@@ -281,7 +337,12 @@ class EvalDispatcher:
     async def add_player(self, player: str) -> None:
         async with self._cond:
             self.source.add_player(player)
-            self._refill_locked()
+            # If already running with active GPUs, immediately pull early tasks for the new
+            # player into the task-major heap so it catches up ahead of later tasks.
+            if self._running and self.eval_gpus and not self.source.is_exhausted():
+                wave = self.source.next_wave(self.wave_size)
+                for req in wave:
+                    self._push_req_locked(req)
             self._cond.notify_all()
 
     async def finish_players(self) -> None:
@@ -295,9 +356,19 @@ class EvalDispatcher:
         ret_set = set(retired)
         async with self._cond:
             if ret_set and self._queue:
-                self._queue = deque(req for req in self._queue if req.player not in ret_set)
+                self._queue = [item for item in self._queue if item[3].player not in ret_set]
+                heapq.heapify(self._queue)
             self._refill_locked()
             self._cond.notify_all()
+
+    def _priority_for_locked(self, req: EvalRequest) -> int | None:
+        if self.priority_mode == "none":
+            return None
+        if self.priority_mode == "task":
+            return int(req.task_index)
+        val = self._submit_seq
+        self._submit_seq += 1
+        return val
 
     def _pick_gpu_locked(self) -> int | None:
         """Pick the active GPU with the fewest in-flight requests below the effective cap."""
@@ -317,11 +388,14 @@ class EvalDispatcher:
             self._rr_cursor = (self.eval_gpus.index(best_gpu) + 1) % n
         return best_gpu
 
-    def _spawn_request(self, req: EvalRequest, gpu: int) -> None:
+    def _spawn_request(self, req: EvalRequest, gpu: int, priority: int | None) -> None:
         async def run_one() -> None:
             row: dict | None = None
             try:
-                row = await self.answer_fn(req, gpu)
+                if priority is None:
+                    row = await self.answer_fn(req, gpu)
+                else:
+                    row = await self.answer_fn(req, gpu, priority)
             except Exception as exc:  # noqa: BLE001 - never kill dispatcher on single request error
                 if self.log_fn:
                     self.log_fn(f"ERROR eval answer failed gpu={gpu} player={req.player}: {type(exc).__name__}: {exc}")
@@ -343,18 +417,19 @@ class EvalDispatcher:
 
     async def _dispatch_loop(self) -> None:
         while True:
-            to_spawn: list[tuple[EvalRequest, int]] = []
+            to_spawn: list[tuple[EvalRequest, int, int | None]] = []
             async with self._cond:
                 self._refill_locked()
-                # Dispatch in balanced least-loaded order across all active GPUs.
+                # Dispatch in task-major order across balanced least-loaded active GPUs.
                 while self._queue:
                     gpu = self._pick_gpu_locked()
                     if gpu is None:
                         break
-                    req = self._queue.popleft()
+                    _, _, _, req = heapq.heappop(self._queue)
+                    prio = self._priority_for_locked(req)
                     self._inflight[gpu] += 1
                     self._gpu_zero_since.pop(gpu, None)
-                    to_spawn.append((req, gpu))
+                    to_spawn.append((req, gpu, prio))
                     self._refill_locked()
                 if to_spawn:
                     pass
@@ -362,8 +437,8 @@ class EvalDispatcher:
                     break
                 else:
                     await self._cond.wait()
-            for req, gpu in to_spawn:
-                self._spawn_request(req, gpu)
+            for req, gpu, prio in to_spawn:
+                self._spawn_request(req, gpu, prio)
             if to_spawn:
                 await asyncio.sleep(0)
 

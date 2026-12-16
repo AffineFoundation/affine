@@ -347,6 +347,11 @@ def run(a):
         sampler = getattr(a, "sampler", "full")
         if sampler != "full":
             cmd.extend(["--sampler", sampler])
+        priority = getattr(a, "priority", "none")
+        if priority != "none":
+            cmd.extend(["--priority", priority])
+        if getattr(a, "samples_per_task", 1) != 1:
+            cmd.extend(["--samples-per-task", str(a.samples_per_task)])
         if getattr(a, "vllm_extra", ""):
             cmd.extend(["--vllm-extra", a.vllm_extra])
         if getattr(a, "max_num_seqs", None) is not None:
@@ -411,8 +416,9 @@ def run(a):
         positions = {s["seat"]: s["position"] for s in seats if s["seat"] not in timings["failed"]}
         players = ["base", *positions]
         expected = {r["task_id"] for r in json.loads((out / "tasks.json").read_bytes())["tasks"]}
+        samples_per_task = getattr(a, "samples_per_task", 1)
         if getattr(a, "sampler", "full") == "full":
-            if len(rows) != len(players) * a.k or {r["task_id"] for r in rows} != expected:
+            if len(rows) != len(players) * a.k * samples_per_task or {r["task_id"] for r in rows} != expected:
                 raise ValueError("incomplete pod outcomes")
         elif not rows or not {r["task_id"] for r in rows} <= expected:
             raise ValueError("incomplete pod outcomes")
@@ -496,6 +502,8 @@ def main():
     parser.add_argument("--serve-layout", choices=["multi", "single"], default="multi")
     parser.add_argument("--single-mode", choices=["merged", "lora"], default="merged")
     parser.add_argument("--sampler", choices=["full", "duel"], default="full")
+    parser.add_argument("--priority", choices=["none", "task", "submit"], default="none")
+    parser.add_argument("--samples-per-task", type=int, default=1)
     parser.add_argument("--vllm-extra", default="")
     parser.add_argument("--max-num-seqs", type=int)
     parser.add_argument("--max-num-batched-tokens", type=int)
