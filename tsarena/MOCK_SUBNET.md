@@ -231,5 +231,5 @@ Run via `python -m tsarena.mock_subnet.soak --profile endurance-long --epochs 15
 | `ledger_history` | `50` | `100` | `150` | `O(epochs)` by design (~100 B/epoch) |
 
 ### Exact Timing Boundary Contract
-- **Stall limit (`stall_minutes`, default `30.0m`)**: Inclusive `>= 30.0m` effective idle trims (`29.9m` survives; `30.0m` and `30.1m` trim). Effective idle excludes accumulated infra-recovery pauses (`effective_idle = (now - last_progress_at) - infra_pause_s`), so `25m` idle + `10m` engine restart (`effective_idle = 25m`) survives while `25m` + `10m` restart + `6m` idle (`effective_idle = 31m`) trims.
-- **Seat cap (`seat_minutes`, default `200.0m`)**: Inclusive `>= 200.0m` times out (`199.9m` finishes; `200.0m` and `200.1m` time out).
+- **Stall limit (`stall_minutes`, default `30.0m`)**: Inclusive `>= 30.0m` effective idle trims (`29.9m` survives; `30.0m` and `30.1m` trim). Effective idle subtracts the **merged wall-time union** of infra-recovery pause intervals (`effective_idle = (now - last_progress_at) - union(infra_pause_intervals)`), so 8 parallel tasks hitting a 10m restart receive 10m credit (never 80m), `25m` idle + `10m` restart (`effective_idle = 25m`) survives, and `25m` + `10m` restart + `6m` idle (`effective_idle = 31m`) trims.
+- **Seat cap (`seat_minutes`, default `200.0m`)**: Hard wall/sim cap, inclusive `>= 200.0m` times out (`199.9m` finishes; `200.0m` and `200.1m` time out). Infra pauses do **not** extend the hard 200m per-batch cap.
