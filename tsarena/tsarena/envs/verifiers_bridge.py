@@ -385,6 +385,8 @@ class _StdioProcessTransport:
                     await asyncio.wait_for(proc.wait(), timeout=2.0)
                 except Exception:
                     pass
+            # Allow event loop to finalize subprocess pipe transports cleanly
+            await asyncio.sleep(0)
         if self._stderr_task is not None and not self._stderr_task.done():
             self._stderr_task.cancel()
             try:

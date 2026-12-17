@@ -34,6 +34,12 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
+# Avoid shadowing the installed ``verifiers`` package when executed directly from
+# ``tsarena/tsarena/envs/verifiers_worker.py`` (which sits next to ``envs/verifiers.py``).
+if __name__ == "__main__":
+    _this_dir = os.path.dirname(os.path.abspath(__file__))
+    sys.path[:] = [p for p in sys.path if os.path.abspath(p or ".") != _this_dir]
+
 PROTOCOL_VERSION = "1.0"
 MAX_LINE_BYTES = 16 * 1024 * 1024  # 16 MiB safety cap
 
@@ -748,7 +754,6 @@ class VerifiersWorker:
             raise IndexError(f"task_index {task_index} out of range (0..{len(self.dataset) - 1})")
         row = dict(self.dataset[task_index])
         row.setdefault("example_id", task_index)
-        row.setdefault("task", self.env_id or "default")
         row.setdefault("answer", "")
         row.setdefault("info", {})
 
