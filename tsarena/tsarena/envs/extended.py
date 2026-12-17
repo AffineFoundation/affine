@@ -9,6 +9,7 @@ import re
 from typing import Any, Mapping
 
 from .agentic import _BaseContainerAgenticEnv
+from .extra import extract_json_text
 from .base import (
     EnvRegistry,
     EvalContext,
@@ -175,7 +176,7 @@ class SQLDataVerifierEnv:
                 details={"reason": f"rollout_status_{rollout.status}"},
             )
         try:
-            got = json.loads(rollout.output.strip())
+            got = json.loads(extract_json_text(rollout.output))
         except Exception as exc:
             return Grade(
                 task_id=task.task_id,
