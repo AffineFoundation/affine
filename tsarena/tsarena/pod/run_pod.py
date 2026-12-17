@@ -2696,6 +2696,13 @@ def _build_train_many_parser():
     parser.add_argument("--skip-seats", help="Comma-separated seat names to skip.")
     parser.add_argument("--gpus", default="0,1,2,3,4,5,6,7")
     parser.add_argument("--code", type=Path, default=Path("/root/ts/code"))
+    parser.add_argument("--king-model", help="Registered king model key; auto-detected from --base if omitted.")
+    parser.add_argument(
+        "--moe-lora-targets",
+        choices=["attn", "attn+experts"],
+        default="attn+experts",
+        help="MoE LoRA target set: attn (attention + linear-attn only) or attn+experts (+ shared_expert + 3D routed experts, rank <= 16).",
+    )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--train-schedule", choices=["parallel-lpt", "serial-dp8", "hybrid"], default="parallel-lpt")
     parser.add_argument("--dp-slack", type=float, default=1.20)
@@ -2825,6 +2832,8 @@ async def run_train_many(a):
                 str(fast_cfg.fusion),
                 "--fast-attn",
                 str(fast_cfg.attn),
+                "--moe-lora-targets",
+                str(getattr(a, "moe_lora_targets", "attn+experts")),
                 "--out",
                 str(warm_out),
             ]
@@ -2923,6 +2932,15 @@ async def run_train_many(a):
                     await asyncio.to_thread(lambda: (d / "job.json").write_text(json.dumps(job)))
                     env = build_train_env(chosen, a.out, a.vllm_cache_dir)
                     env.update(fast_cfg.to_env())
+                    from tsarena.models import detect_king_model, get_king_model
+
+                    king_arg = getattr(a, "king_model", None)
+                    king_spec = get_king_model(king_arg) if king_arg else detect_king_model(a.base)
+                    if king_spec.is_moe:
+                        env["TSARENA_MOE_LORA_TARGETS"] = getattr(a, "moe_lora_targets", "attn+experts")
+                        if king_spec.experts_implementation:
+                            env["TSARENA_EXPERTS_IMPL"] = king_spec.experts_implementation
+                        env["TSARENA_MOE_LORA_DTYPE"] = king_spec.default_lora_dtype
                     if workers_per_gpu > 1 and k == 1 and "TSARENA_TRAIN_FRAC" not in env:
                         env["TSARENA_TRAIN_FRAC"] = f"{min(0.92 / workers_per_gpu, 0.90):.4f}"
                     if a.persistent_trainers:

@@ -656,7 +656,7 @@ def _prepare_fast_env():
     return cfg
 
 
-def _install_moe_patches_from_env(train_job_mod: Any) -> None:
+def _install_moe_patches_from_env(train_job_mod: Any, *, staged_mod: Any = None) -> None:
     """Install MoE 3D expert LoRA training patches (no-op when base model is dense 9B)."""
     from tsarena.moe_lora import (
         DEFAULT_EXPERTS_IMPL,
@@ -669,6 +669,7 @@ def _install_moe_patches_from_env(train_job_mod: Any) -> None:
     dtype = os.environ.get("TSARENA_MOE_LORA_DTYPE", "bfloat16")
     install_moe_train_patches(
         train_job_mod,
+        staged_mod=staged_mod,
         moe_lora_targets=targets,
         experts_implementation=impl,
         lora_save_dtype=dtype,
@@ -694,7 +695,7 @@ def worker_main() -> None:
         staged = None
 
     apply_memory_fraction(train_job)
-    _install_moe_patches_from_env(train_job)
+    _install_moe_patches_from_env(train_job, staged_mod=staged)
     fast_rt = None
     if fast_cfg.is_enabled():
         from tsarena.pod.fast import apply_fast_patches
@@ -771,10 +772,13 @@ def install_diag_dump_hooks(train_job_mod: Any, diag_dir: Path) -> None:
                 state["dumped_w0"] = True
                 tensors = {}
                 for path, layer in self.layers.items():
-                    for name, weight in (("lora_A", layer.lora_A), ("lora_B", layer.lora_B)):
-                        tensors[f"base_model.model.{path}.{name}.weight"] = (
-                            weight.detach().to("cpu", torch.float32).contiguous()
-                        )
+                    if hasattr(layer, "export_vllm_tensors"):
+                        tensors.update(layer.export_vllm_tensors(path, dtype=torch.float32))
+                    else:
+                        for name, weight in (("lora_A", layer.lora_A), ("lora_B", layer.lora_B)):
+                            tensors[f"base_model.model.{path}.{name}.weight"] = (
+                                weight.detach().to("cpu", torch.float32).contiguous()
+                            )
                 save_file(tensors, str(diag_dir / "w0.safetensors"))
             return res
 
@@ -789,13 +793,22 @@ def install_diag_dump_hooks(train_job_mod: Any, diag_dir: Path) -> None:
             rep = state["first_replica"]
             grads = {}
             for path, layer in rep.layers.items():
-                for name, weight in (("lora_A", layer.lora_A), ("lora_B", layer.lora_B)):
-                    g = weight.grad
-                    grads[f"base_model.model.{path}.{name}.weight"] = (
-                        torch.zeros_like(weight, device="cpu", dtype=torch.float32)
-                        if g is None
-                        else g.detach().to("cpu", torch.float32).contiguous()
-                    )
+                if hasattr(layer, "lora_parameters"):
+                    for idx, weight in enumerate(layer.lora_parameters()):
+                        g = weight.grad
+                        grads[f"base_model.model.{path}.expert_p{idx}.weight"] = (
+                            torch.zeros_like(weight, device="cpu", dtype=torch.float32)
+                            if g is None
+                            else g.detach().to("cpu", torch.float32).contiguous()
+                        )
+                else:
+                    for name, weight in (("lora_A", layer.lora_A), ("lora_B", layer.lora_B)):
+                        g = weight.grad
+                        grads[f"base_model.model.{path}.{name}.weight"] = (
+                            torch.zeros_like(weight, device="cpu", dtype=torch.float32)
+                            if g is None
+                            else g.detach().to("cpu", torch.float32).contiguous()
+                        )
             save_file(grads, str(diag_dir / "grad_step0.safetensors"))
         return orig_clip(parameters, *args, **kwargs)
 
@@ -817,7 +830,7 @@ def main(job_dir: Path) -> None:
         staged = None
 
     apply_memory_fraction(train_job)
-    _install_moe_patches_from_env(train_job)
+    _install_moe_patches_from_env(train_job, staged_mod=staged)
     diag_dir_raw = os.environ.get("TSARENA_DUMP_DIAG_DIR")
     if diag_dir_raw:
         install_diag_dump_hooks(train_job, Path(diag_dir_raw))

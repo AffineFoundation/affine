@@ -320,11 +320,12 @@ def _is_moe_experts_module(mod: nn.Module) -> bool:
 def install_moe_train_patches(
     train_job_mod: Any,
     *,
+    staged_mod: Any = None,
     moe_lora_targets: str = DEFAULT_MOE_LORA_TARGETS,
     experts_implementation: str = DEFAULT_EXPERTS_IMPL,
     lora_save_dtype: str = "bfloat16",
 ) -> None:
-    """Monkeypatch ``sn120_v2.gpu.train_job`` in memory to support 35B MoE training.
+    """Monkeypatch ``sn120_v2.gpu.train_job`` (and ``staged``) in memory for 35B MoE training.
 
     Completely transparent no-op when ``base_dir`` is a dense model (9B).
     When ``base_dir`` is a ``qwen3_5_moe`` model:
@@ -334,22 +335,46 @@ def install_moe_train_patches(
         - ``"attn"``: attention + linear-attn projections only (no shared/routed experts).
         - ``"attn+experts"``: attention + linear-attn + shared_expert MLP + fused 3D routed experts
           (``LoraExpert3D``), enforcing ``rank <= 16``.
-      - Updates ``check_names``, ``_replayed``, and ``save`` to handle ``LoraExpert3D``
-        and emit vLLM 0.32 fused 3D ``ParamWrapper`` safetensors + ``target_parameters``.
+      - Replaces ``Replica.__init__`` so ``self.weights`` collects both ``LoraLinear``
+        and ``LoraExpert3D`` parameters without touching ``layer.lora_A`` on ``LoraExpert3D``.
+      - Updates ``check_names``, ``_replayed``, and ``save`` (on both ``train_job`` and
+        ``staged``) to handle ``LoraExpert3D`` and emit vLLM 0.32 fused 3D ``ParamWrapper``
+        safetensors + ``target_parameters``.
     """
     if moe_lora_targets not in VALID_MOE_LORA_TARGETS:
         raise ValueError(f"invalid moe_lora_targets={moe_lora_targets!r}; expected {VALID_MOE_LORA_TARGETS}")
-    if getattr(train_job_mod, "_tsarena_moe_patched", False):
+
+    if staged_mod is None:
+        try:
+            from sn120_v2.gpu import staged as staged_mod
+        except ImportError:
+            staged_mod = None
+
+    cfg_state = getattr(train_job_mod, "_tsarena_moe_cfg", None)
+    if cfg_state is not None:
+        cfg_state["moe_lora_targets"] = moe_lora_targets
+        cfg_state["experts_implementation"] = experts_implementation
+        cfg_state["lora_save_dtype"] = lora_save_dtype
+        if staged_mod is not None:
+            staged_mod.check_names = train_job_mod.check_names
+            staged_mod.save = train_job_mod.save
         return
 
-    orig_load_head = train_job_mod.load_head
-    orig_add_lora = train_job_mod.add_lora
-    orig_check_names = train_job_mod.check_names
-    orig_replayed = train_job_mod._replayed
-    orig_save = train_job_mod.save
-    orig_replica_init = train_job_mod.Replica.__init__
-    lora_linear_cls = train_job_mod.LoraLinear
-    save_dtype = getattr(torch, lora_save_dtype)
+    cfg_state = {
+        "moe_lora_targets": moe_lora_targets,
+        "experts_implementation": experts_implementation,
+        "lora_save_dtype": lora_save_dtype,
+    }
+    train_job_mod._tsarena_moe_cfg = cfg_state
+
+    orig_load_head = getattr(train_job_mod, "load_head", None)
+    orig_add_lora = getattr(train_job_mod, "add_lora", None)
+    orig_check_names = getattr(train_job_mod, "check_names", None)
+    orig_replayed = getattr(train_job_mod, "_replayed", None)
+    orig_save = getattr(train_job_mod, "save", None)
+    lora_linear_cls = getattr(train_job_mod, "LoraLinear", None)
+    if orig_load_head is None or orig_add_lora is None:
+        return
 
     @functools.wraps(orig_load_head)
     def moe_load_head(base_dir: str, dtype: str):
@@ -362,7 +387,8 @@ def install_moe_train_patches(
         cls = getattr(transformers, str((cfg.get("architectures") or [""])[0]), None)
         if cls is None:
             return orig_load_head(base_dir, dtype)
-        impl_order = [experts_implementation] + [c for c in ("grouped_mm", "batched_mm", "eager") if c != experts_implementation]
+        pref_impl = cfg_state["experts_implementation"]
+        impl_order = [pref_impl] + [c for c in ("grouped_mm", "batched_mm", "eager") if c != pref_impl]
         last_err: Exception | None = None
         for impl in impl_order:
             try:
@@ -393,22 +419,27 @@ def install_moe_train_patches(
         if not is_moe_model:
             return orig_add_lora(model, recipe, seed)
 
-        if moe_lora_targets == "attn+experts" and int(recipe.rank) > MOE_EXPERT_MAX_RANK:
+        active_targets = cfg_state["moe_lora_targets"]
+        if active_targets == "attn+experts" and int(recipe.rank) > MOE_EXPERT_MAX_RANK:
             raise ValueError(
                 f"MoE expert LoRA rank {recipe.rank} exceeds maximum allowed rank {MOE_EXPERT_MAX_RANK}"
             )
 
         # In attn-only mode, exclude shared_expert MLP modules (gate_proj/up_proj/down_proj).
         orig_targets = tuple(recipe.target_modules)
-        if moe_lora_targets == "attn":
+        if active_targets == "attn":
             attn_only = tuple(t for t in orig_targets if t not in ("gate_proj", "up_proj", "down_proj"))
-            effective_recipe = type(recipe)(**{**recipe.__dict__, "target_modules": attn_only}) if hasattr(recipe, "__dict__") else recipe
+            effective_recipe = (
+                type(recipe)(**{**recipe.__dict__, "target_modules": attn_only})
+                if hasattr(recipe, "__dict__")
+                else recipe
+            )
         else:
             effective_recipe = recipe
 
         layers = orig_add_lora(model, effective_recipe, seed)
 
-        if moe_lora_targets == "attn+experts":
+        if active_targets == "attn+experts":
             gen = torch.Generator().manual_seed(seed + 1)
             scale = recipe.alpha / recipe.rank
             for path, module in list(model.named_modules()):
@@ -419,24 +450,30 @@ def install_moe_train_patches(
                         layers[f"{path}.{name}"] = wrapped
         return layers
 
-    @functools.wraps(orig_replica_init)
     def moe_replica_init(self, base_dir: str, device: str, dtype: str, recipe: Any, seed: int):
-        orig_replica_init(self, base_dir, device, dtype, recipe, seed)
-        # Rebuild self.weights to include LoraExpert3D parameters as well as LoraLinear.
-        weights = []
+        leave_room = getattr(train_job_mod, "leave_room_for_the_driver", None)
+        if leave_room is not None:
+            leave_room(device)
+        self.model = train_job_mod.load_head(base_dir, dtype).to(device).eval().requires_grad_(False)
+        self.device = device
+        self.recipe = recipe
+        self.layers = train_job_mod.add_lora(self.model, recipe, seed)
+        weights: list[nn.Parameter] = []
         for layer in self.layers.values():
             if isinstance(layer, LoraExpert3D):
                 weights.extend(layer.lora_parameters())
             else:
                 weights.extend((layer.lora_A, layer.lora_B))
         self.weights = weights
+        if not train_job_mod.keep_one_graph(self.model, self.layers):
+            err_cls = getattr(train_job_mod, "InfraError", RuntimeError)
+            raise err_cls("the head has no list of decoder layers")
 
-    @functools.wraps(orig_replayed)
     def moe_replayed(block: nn.Module):
         forward = block.forward
         weights: list[nn.Parameter] = []
         for module in block.modules():
-            if isinstance(module, lora_linear_cls):
+            if lora_linear_cls is not None and isinstance(module, lora_linear_cls):
                 weights.extend((module.lora_A, module.lora_B))
             elif isinstance(module, LoraExpert3D):
                 weights.extend(module.lora_parameters())
@@ -444,17 +481,17 @@ def install_moe_train_patches(
         @functools.wraps(forward)
         def replayed(hidden_states, *args, **kwargs):
             if kwargs.get("past_key_values") is not None:
-                raise train_job_mod.InfraError("the training job runs the head without a cache")
+                err_cls = getattr(train_job_mod, "InfraError", RuntimeError)
+                raise err_cls("the training job runs the head without a cache")
             if not torch.is_grad_enabled() or not (weights or hidden_states.requires_grad):
                 return forward(hidden_states, *args, **kwargs)
             return train_job_mod.Replay.apply(lambda hidden: forward(hidden, *args, **kwargs), hidden_states, *weights)
 
         return replayed
 
-    @functools.wraps(orig_check_names)
     def moe_check_names(base_dir: str, layers: Sequence[str]) -> None:
         spec = detect_king_model(base_dir)
-        if not spec.is_moe:
+        if not spec.is_moe and orig_check_names is not None:
             return orig_check_names(base_dir, layers)
         stored: set[str] = set()
         for shard in sorted(Path(base_dir).glob("*.safetensors")):
@@ -466,21 +503,31 @@ def install_moe_train_patches(
                 continue
             if f"{path}.gate_up_proj" in stored and f"{path}.down_proj" in stored:
                 continue
+            if (
+                f"{path}.0.gate_proj.weight" in stored
+                and f"{path}.0.up_proj.weight" in stored
+                and f"{path}.0.down_proj.weight" in stored
+            ):
+                continue
             missing.append(path)
         if missing:
-            raise train_job_mod.InfraError(
+            err_cls = getattr(train_job_mod, "InfraError", RuntimeError)
+            raise err_cls(
                 f"{len(missing)} LoRA layers match no tensor of the head's weight files, for example {missing[0]}"
             )
 
-    @functools.wraps(orig_save)
     def moe_save(replica: Any, recipe: Any, job: dict, out_dir: Path, facts: dict) -> dict:
         has_3d = any(isinstance(layer, LoraExpert3D) for layer in replica.layers.values())
-        if not has_3d:
+        if not has_3d and orig_save is not None:
             return orig_save(replica, recipe, job, out_dir, facts)
 
         from sn120_v2.canonical import canonical_json
         from sn120_v2.errors import BatchRejected
         from sn120_v2.gpu.schedule import option_values
+
+        save_dtype_name = cfg_state["lora_save_dtype"]
+        save_dtype = getattr(torch, save_dtype_name)
+        active_targets = cfg_state["moe_lora_targets"]
 
         scale = recipe.alpha / recipe.rank
         squares = []
@@ -536,14 +583,24 @@ def install_moe_train_patches(
             "step_norm": norm,
             "step_norm_before_cap": uncapped,
             "recipe_values": used,
-            "moe_lora_targets": moe_lora_targets,
-            "lora_save_dtype": lora_save_dtype,
+            "moe_lora_targets": active_targets,
+            "lora_save_dtype": save_dtype_name,
             **facts,
         }
+        if "stages" in facts:
+            report["recipe_values"] = {
+                "top_level_shape": {
+                    key: getattr(recipe, key) for key in ("rank", "alpha", "max_grad_norm", "global_norm_cap")
+                },
+                "stages": [row["recipe"] for row in facts["stages"]],
+            }
         out_dir.mkdir(parents=True, exist_ok=True)
         save_file(tensors, str(out_dir / "adapter_model.safetensors"))
         (out_dir / "adapter_config.json").write_bytes(canonical_json(config))
         (out_dir / "train_report.json").write_bytes(canonical_json(report))
+        # Ensure exact vLLM 0.32 multimodal fused-3D prefix/key layout
+        if any(".layers." in k and ".language_model.layers." not in k for k in tensors):
+            convert_peft_to_vllm_moe_adapter(out_dir, out_dir, ensure_multimodal_prefix=True)
         gpu_class = torch.cuda.get_device_name(0) if replica.device != "cpu" else "cpu"
         result = {"status": "ok", "loss": facts["losses"][-1], "step_norm": norm, "step_norm_before_cap": uncapped}
         return {
@@ -556,8 +613,15 @@ def install_moe_train_patches(
 
     train_job_mod.load_head = moe_load_head
     train_job_mod.add_lora = moe_add_lora
-    train_job_mod.check_names = moe_check_names
-    train_job_mod._replayed = moe_replayed
-    train_job_mod.save = moe_save
-    train_job_mod.Replica.__init__ = moe_replica_init
+    if orig_check_names is not None:
+        train_job_mod.check_names = moe_check_names
+    if orig_replayed is not None:
+        train_job_mod._replayed = moe_replayed
+    if orig_save is not None:
+        train_job_mod.save = moe_save
+    if hasattr(train_job_mod, "Replica"):
+        train_job_mod.Replica.__init__ = moe_replica_init
+    if staged_mod is not None and orig_check_names is not None and orig_save is not None:
+        staged_mod.check_names = moe_check_names
+        staged_mod.save = moe_save
     train_job_mod._tsarena_moe_patched = True

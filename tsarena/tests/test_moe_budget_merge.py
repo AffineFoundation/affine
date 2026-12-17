@@ -320,3 +320,203 @@ def test_peft_to_vllm_moe_adapter_converter(tmp_path: Path):
     )
     torch.testing.assert_close(a_unp, gu_a3.to(torch.bfloat16))
     torch.testing.assert_close(b_unp, gu_b3.to(torch.bfloat16))
+
+
+class _TinyTokenizer:
+    unk_token_id = -1
+
+    def convert_tokens_to_ids(self, token: str) -> int:
+        return 2
+
+    def apply_chat_template(self, messages, **_kwargs):
+        return " ".join(m.get("content", "") for m in messages)
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        return [5 + (ord(c) % 20) for c in text][:12] or [5, 6]
+
+
+def _save_tiny_hf_qwen3_5_moe(base_dir: Path, *, num_experts: int = 4, hidden: int = 32, inter: int = 16) -> None:
+    """Instantiate and save a real tiny Qwen3_5MoeForConditionalGeneration to disk (CPU)."""
+    from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import (
+        Qwen3_5MoeConfig,
+        Qwen3_5MoeTextConfig,
+        Qwen3_5MoeVisionConfig,
+    )
+    from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (
+        Qwen3_5MoeForConditionalGeneration,
+    )
+
+    torch.manual_seed(7)
+    tcfg = Qwen3_5MoeTextConfig(
+        vocab_size=64,
+        hidden_size=hidden,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=16,
+        attn_output_gate=True,
+        moe_intermediate_size=inter,
+        shared_expert_intermediate_size=inter,
+        num_experts=num_experts,
+        num_experts_per_tok=2,
+        layer_types=["linear_attention", "full_attention"],
+        full_attention_interval=2,
+        linear_num_key_heads=2,
+        linear_key_head_dim=8,
+        linear_num_value_heads=2,
+        linear_value_head_dim=8,
+        linear_conv_kernel_dim=4,
+        tie_word_embeddings=False,
+    )
+    vcfg = Qwen3_5MoeVisionConfig(
+        depth=1,
+        hidden_size=16,
+        intermediate_size=16,
+        num_heads=2,
+        out_hidden_size=hidden,
+    )
+    cfg = Qwen3_5MoeConfig(text_config=tcfg, vision_config=vcfg)
+    model = Qwen3_5MoeForConditionalGeneration(cfg).to(torch.float32)
+    base_dir.mkdir(parents=True, exist_ok=True)
+    model.save_pretrained(str(base_dir), safe_serialization=True)
+
+
+@pytest.mark.parametrize("moe_targets", ["attn+experts", "attn"])
+def test_real_v2_train_job_e2e_on_tiny_qwen3_5_moe_cpu(tmp_path: Path, monkeypatch, moe_targets: str):
+    """End-to-end CPU test of the REAL v2 train_job.run + train_wrap MoE patches.
+
+    Catches Replica.__init__ LoraExpert3D attribute bugs, Replay checkpointing with
+    3D expert LoRAs, check_names on 3D expert tensors, vLLM 0.32 fused-3D export,
+    train_report.json fields, and rank > 16 rejection.
+    """
+    import transformers
+    from sn120_v2.gpu import train_job
+    from sn120_v2.params import Recipe
+    from tsarena.moe_lora import install_moe_train_patches
+
+    base_dir = tmp_path / f"tiny_moe_{moe_targets.replace('+', '_')}"
+    _save_tiny_hf_qwen3_5_moe(base_dir, num_experts=4, hidden=32, inter=16)
+
+    # Patch only tokenizer lookup and device selection (CPU instead of CUDA)
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", classmethod(lambda cls, *a, **kw: _TinyTokenizer()))
+    install_moe_train_patches(
+        train_job,
+        moe_lora_targets=moe_targets,
+        experts_implementation="eager",
+        lora_save_dtype="bfloat16",
+    )
+
+    recipe = Recipe(
+        rank=4,
+        alpha=8,
+        steps=1,
+        minibatches=1,
+        lora_lr=1e-2,
+        target_modules=("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"),
+    )
+    job = {
+        "base_dir": str(base_dir),
+        "base_hash": compute_dir_base_hash(base_dir),
+        "dtype": "float32",
+        "seed": 42,
+        "recipe": recipe.to_dict(),
+        "rows": [
+            {"prompt": "solve 1+1", "output": "answer is 2", "advantage": 1.0},
+            {"prompt": "solve 1+1", "output": "answer is 9", "advantage": -1.0},
+        ],
+    }
+
+    out_dir = tmp_path / f"lora_{moe_targets.replace('+', '_')}"
+    result = train_job.run(job, out_dir, devices=["cpu"])
+
+    assert result["status"] == "ok"
+    assert result["tokens"] > 0
+    assert result["step_norm"] > 0 and result["step_norm"] == result["step_norm"]
+    assert (out_dir / "adapter_model.safetensors").is_file()
+    assert (out_dir / "adapter_config.json").is_file()
+    assert (out_dir / "train_report.json").is_file()
+
+    train_rep = json.loads((out_dir / "train_report.json").read_text(encoding="utf-8"))
+    assert train_rep["step_norm"] > 0
+    assert train_rep["trained_tokens"] > 0
+    assert len(train_rep["losses"]) == 1
+
+    v = validate_vllm_moe_adapter(out_dir, num_experts=4, hidden_size=32, moe_intermediate_size=16)
+    assert v["ok"], v["errors"]
+    if moe_targets == "attn+experts":
+        assert v["expert_layers"] == 2
+        # Verify expert LoRA rank cap (> 16) is rejected in add_lora
+        bad_recipe = Recipe(
+            rank=32,
+            alpha=64,
+            steps=1,
+            minibatches=1,
+            target_modules=("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"),
+        )
+        bad_job = {**job, "recipe": bad_recipe.to_dict()}
+        with pytest.raises(ValueError, match="exceeds maximum allowed rank 16"):
+            train_job.run(bad_job, tmp_path / "lora_bad_rank", devices=["cpu"])
+    else:
+        assert v["expert_layers"] == 0
+        # Ensure shared_expert MLP was excluded in attn-only mode
+        saved = load_file(str(out_dir / "adapter_model.safetensors"))
+        assert not any("shared_expert" in k or "mlp.experts" in k for k in saved)
+
+
+def test_persistent_trainer_cache_and_train_many_moe_flag(tmp_path: Path, monkeypatch):
+    """Verify PersistentModelCache strips/re-adds LoraExpert3D across 2 jobs and train-many accepts --moe-lora-targets."""
+    import transformers
+    from sn120_v2.gpu import train_job
+    from sn120_v2.params import Recipe
+    from tsarena.moe_lora import install_moe_train_patches
+    from tsarena.pod.run_pod import _build_train_many_parser
+    from tsarena.pod.train_wrap import PersistentModelCache
+
+    # 1. train-many CLI accepts --moe-lora-targets attn|attn+experts
+    p = _build_train_many_parser()
+    a = p.parse_args([
+        "--base", str(tmp_path),
+        "--contract", str(tmp_path / "m.json"),
+        "--out", str(tmp_path / "o"),
+        "--moe-lora-targets", "attn",
+    ])
+    assert a.moe_lora_targets == "attn"
+
+    # 2. PersistentModelCache runs 2 consecutive MoE jobs without reloading or crashing
+    base_dir = tmp_path / "tiny_moe_persist"
+    _save_tiny_hf_qwen3_5_moe(base_dir, num_experts=4, hidden=32, inter=16)
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", classmethod(lambda cls, *a, **kw: _TinyTokenizer()))
+    install_moe_train_patches(train_job, moe_lora_targets="attn+experts", experts_implementation="eager")
+
+    orig_load = train_job.load_head
+    cache = PersistentModelCache()
+    cache.install(train_job)
+    try:
+        recipe = Recipe(
+            rank=4,
+            alpha=8,
+            steps=1,
+            minibatches=1,
+            lora_lr=1e-2,
+            target_modules=("q_proj", "o_proj", "gate_proj", "up_proj", "down_proj"),
+        )
+        job = {
+            "base_dir": str(base_dir),
+            "base_hash": compute_dir_base_hash(base_dir),
+            "dtype": "float32",
+            "seed": 7,
+            "recipe": recipe.to_dict(),
+            "rows": [
+                {"prompt": "p1", "output": "good", "advantage": 1.0},
+                {"prompt": "p1", "output": "bad", "advantage": -1.0},
+            ],
+        }
+        cache.begin_job()
+        r1 = train_job.run(job, tmp_path / "p_lora1", devices=["cpu"])
+        cache.begin_job()
+        r2 = train_job.run(job, tmp_path / "p_lora2", devices=["cpu"])
+        assert r1["status"] == "ok" and r2["status"] == "ok"
+        assert len(cache.models) == 1  # cached model reused across both jobs
+    finally:
+        train_job.load_head = orig_load
+

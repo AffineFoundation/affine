@@ -292,11 +292,12 @@ def _adaptive_replayed(
 ):
     forward = block.forward
     lora_cls = getattr(train_job_mod, "LoraLinear", None)
-    weights = (
-        [w for m in block.modules() if isinstance(m, lora_cls) for w in (m.lora_A, m.lora_B)]
-        if lora_cls is not None
-        else []
-    )
+    weights = []
+    for m in block.modules():
+        if lora_cls is not None and isinstance(m, lora_cls):
+            weights.extend((m.lora_A, m.lora_B))
+        elif hasattr(m, "lora_parameters"):
+            weights.extend(m.lora_parameters())
     replay_cls = getattr(train_job_mod, "Replay", None)
 
     @functools.wraps(forward)

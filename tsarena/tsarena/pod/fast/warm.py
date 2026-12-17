@@ -87,6 +87,7 @@ def warm_buckets(
     packing_mod: Any | None = None,
     compile_backend: str = "inductor",
     compile_fn: Any = None,
+    moe_lora_targets: str = "attn+experts",
 ) -> dict[str, Any]:
     """Load the model once and run no_grad + forward/backward for every bucket length."""
     if fast_config.shared_cache:
@@ -101,6 +102,10 @@ def warm_buckets(
             from sn120_v2.gpu import packing as packing_mod
         except ImportError:
             packing_mod = None
+
+    from tsarena.moe_lora import install_moe_train_patches
+
+    install_moe_train_patches(train_job_mod, moe_lora_targets=moe_lora_targets)
 
     rt = apply_fast_patches(
         fast_config,
@@ -186,6 +191,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--fast-cache-dir", type=Path, default=DEFAULT_SHARED_CACHE_DIR)
     parser.add_argument("--fast-fusion", choices=list(VALID_FUSION_MODES), default="off")
     parser.add_argument("--fast-attn", default="off", help=f"Attention backend: {', '.join(VALID_ATTN_BACKENDS)}")
+    parser.add_argument(
+        "--moe-lora-targets",
+        choices=["attn", "attn+experts"],
+        default="attn+experts",
+        help="MoE LoRA target set: attn or attn+experts (no-op for 9B dense).",
+    )
     parser.add_argument("--out", type=Path)
     return parser
 
@@ -222,6 +233,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         dtype=a.dtype,
         rank=a.rank,
         alpha=a.alpha,
+        moe_lora_targets=a.moe_lora_targets,
     )
     if a.out is not None:
         a.out.parent.mkdir(parents=True, exist_ok=True)
