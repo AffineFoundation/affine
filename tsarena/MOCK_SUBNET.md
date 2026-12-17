@@ -145,19 +145,21 @@ python -m tsarena.mock_subnet.soak --profile <default|scale> --epochs <N> --seed
 
 ### 1. Default Profile (14 families, 36 tasks/epoch, 10 consecutive epochs × seeds 1..5)
 
-| Chaos | Seed | Epochs | Crown Acc | Inj | Rec | Abs Infra | Rej Val | Trim | Unacc | Retries | Resumes | Peak Ctrs | Cache Hit | False DQs | Leaked | Wall (s) |
+| Chaos | Seed | Epochs | Crown Acc | Inj | Rec | Abs Infra | Rej Val | Trim (Stalling Only) | Unacc | Retries | Resumes | Peak Ctrs | Cache Hit | False DQs | Leaked | Wall (s) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `off` | 1–5 (each) | 10/10 | 1.000 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 21 | 0.990 | 0 | 0 | 0.41 |
-| `heavy` | 1 | 10/10 | 1.000 | 501 | 437 | 0 | 20 | 44 | 0 | 667 | 9 | 21 | 0.989 | 0 | 0 | 0.51 |
-| `heavy` | 2 | 10/10 | 1.000 | 515 | 445 | 0 | 20 | 50 | 0 | 654 | 6 | 21 | 0.989 | 0 | 0 | 0.49 |
-| `heavy` | 3 | 10/10 | 1.000 | 465 | 427 | 8 | 20 | 10 | 0 | 628 | 3 | 21 | 0.989 | 0 | 0 | 0.48 |
-| `heavy` | 4 | 10/10 | 1.000 | 487 | 436 | 0 | 20 | 31 | 0 | 677 | 5 | 21 | 0.989 | 0 | 0 | 0.49 |
-| `heavy` | 5 | 10/10 | 1.000 | 516 | 462 | 0 | 20 | 34 | 0 | 704 | 6 | 21 | 0.989 | 0 | 0 | 0.50 |
-| `extreme` | 1 | 10/10 | 1.000 | 1080 | 309 | 716 | 20 | 35 | 0 | 829 | 7 | 21 | 0.986 | 0 | 0 | 0.49 |
-| `extreme` | 2 | 10/10 | 1.000 | 948 | 261 | 647 | 20 | 20 | 0 | 835 | 4 | 21 | 0.985 | 0 | 0 | 0.48 |
-| `extreme` | 3 | 10/10 | 1.000 | 1079 | 325 | 719 | 20 | 15 | 0 | 855 | 4 | 21 | 0.987 | 0 | 0 | 0.47 |
-| `extreme` | 4 | 10/10 | 1.000 | 1083 | 330 | 692 | 20 | 41 | 0 | 849 | 8 | 21 | 0.988 | 0 | 0 | 0.50 |
-| `extreme` | 5 | 10/10 | 1.000 | 1082 | 324 | 721 | 20 | 17 | 0 | 869 | 3 | 21 | 0.987 | 0 | 0 | 0.47 |
+| `off` | 1–5 (each) | 10/10 | 1.000 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 21 | 0.990 | 0 | 0 | 0.42 |
+| `heavy` | 1 | 10/10 | 1.000 | 505 | 483 | 0 | 20 | 2 (`e5,e7-stalling`) | 0 | 667 | 9 | 21 | 0.989 | 0 | 0 | 0.52 |
+| `heavy` | 2 | 10/10 | 1.000 | 512 | 491 | 0 | 20 | 1 (`e9-stalling`) | 0 | 663 | 6 | 21 | 0.989 | 0 | 0 | 0.50 |
+| `heavy` | 3 | 10/10 | 1.000 | 465 | 437 | 8 | 20 | 0 | 0 | 628 | 3 | 21 | 0.989 | 0 | 0 | 0.47 |
+| `heavy` | 4 | 10/10 | 1.000 | 488 | 467 | 0 | 20 | 1 (`e9-stalling`) | 0 | 682 | 5 | 21 | 0.989 | 0 | 0 | 0.51 |
+| `heavy` | 5 | 10/10 | 1.000 | 517 | 497 | 0 | 20 | 0 | 0 | 697 | 5 | 21 | 0.989 | 0 | 0 | 0.50 |
+| `extreme` | 1 | 10/10 | 1.000 | 1050 | 347 | 682 | 20 | 1 (`e3-stalling`) | 0 | 839 | 4 | 21 | 0.983 | 0 | 0 | 0.48 |
+| `extreme` | 2 | 10/10 | 1.000 | 948 | 281 | 647 | 20 | 0 | 0 | 835 | 4 | 21 | 0.985 | 0 | 0 | 0.48 |
+| `extreme` | 3 | 10/10 | 1.000 | 1033 | 335 | 677 | 20 | 1 (`e3-stalling`) | 0 | 854 | 5 | 21 | 0.987 | 0 | 0 | 0.46 |
+| `extreme` | 4 | 10/10 | 1.000 | 1086 | 377 | 688 | 20 | 1 (`e3-stalling`) | 0 | 828 | 8 | 21 | 0.986 | 0 | 0 | 0.52 |
+| `extreme` | 5 | 10/10 | 1.000 | 1102 | 356 | 725 | 20 | 1 (`e3-stalling`) | 0 | 879 | 3 | 21 | 0.984 | 0 | 0 | 0.48 |
+
+*(Infra-recovery wait time on pod recovery, sandbox replay, and vLLM engine restarts is exempt from each seat's `stall_minutes` timer, and mid-epoch orchestrator-crash cancellations resolve as `recovered` upon checkpoint resume. Every `trimmed` fault outcome belongs 100% to a deliberately stalling seat.)*
 
 ### 2. Scale Profile (32 seats/epoch, 14 families, 1,050 tasks/epoch = 33,600 rollouts/epoch, 2 epochs)
 
@@ -184,14 +186,26 @@ python -m tsarena.mock_subnet.soak --profile <default|scale> --epochs <N> --seed
 | `orchestrator_crash` | 9 / 9 / 0 / 0 / 0 | 7 / 7 / 0 / 0 / 0 | 2 / 2 / 0 / 0 / 0 | 0 |
 | **TOTAL** | **501 / 437 / 0 / 20 / 44** | **1080 / 309 / 716 / 20 / 35** | **25166 / 24556 / 520 / 4 / 86** | **0** |
 
-### 4. Close-Race Crown Accuracy by Gap (Measured in Mock Soak, 200 Tasks/Epoch, 20 Seeds)
+### 4. Unbiased Close-Race Crown Accuracy by Gap & Safe-Gap Scaling (Measured in Mock Soak, 20 Seeds)
 
-Challenger at `0.65 + gap` vs 3 peers at `0.65` across 4 families (`swe`, `math`, `code`, `llm_judge`, 50 tasks/family). Measured score margin std against max-of-3 peers is `~0.042`; the derived `>= 2.5σ` separation threshold is `gap >= 0.15` (`0.1097 / 0.0362 = 3.03σ`).
+1v1 head-to-head race (`challenger` at `0.65 + gap` vs `peer-1` at `0.65`) across 4 families (`swe`, `math`, `code`, `llm_judge`, unit slope across all families).
 
-| Quality Gap | Clean Acc (20 seeds) | Clean Margin Mean ± Std | Heavy Acc (20 seeds) | Heavy Margin Mean ± Std | Chaos == Clean Seat |
-|---:|---:|---:|---:|---:|---:|
-| `0.01` | 0.30 | −0.0210 ± 0.0426 | 0.30 | −0.0205 ± 0.0426 | 1.00 |
-| `0.02` | 0.45 | −0.0094 ± 0.0445 | 0.45 | −0.0089 ± 0.0445 | 1.00 |
-| `0.05` | 0.75 | +0.0192 ± 0.0460 | 0.75 | +0.0197 ± 0.0460 | 1.00 |
-| `0.10` | 0.90 | +0.0657 ± 0.0417 | 0.90 | +0.0662 ± 0.0419 | 1.00 |
-| `0.15` | **1.00** | **+0.1097 ± 0.0362** | **1.00** | **+0.1102 ± 0.0363** | **1.00** |
+#### 200 Tasks/Epoch (50/family × 4 families, 20 seeds)
+
+| Quality Gap | Clean Acc | Clean Margin Mean ± SE (Std) | Bias | Heavy Acc | Heavy Margin Mean | Chaos == Clean Seat |
+|---:|---:|---:|---:|---:|---:|---:|
+| `0.01` | 0.75 | +0.0108 ± 0.0103 (0.0462) | +0.0008 | 0.75 | +0.0112 | 1.00 |
+| `0.02` | 0.80 | +0.0228 ± 0.0107 (0.0479) | +0.0028 | 0.80 | +0.0232 | 1.00 |
+| `0.03` | 0.80 | +0.0326 ± 0.0105 (0.0468) | +0.0026 | 0.80 | +0.0330 | 1.00 |
+| `0.05` | 0.90 | +0.0526 ± 0.0104 (0.0466) | +0.0026 | 0.90 | +0.0530 | 1.00 |
+| `0.10` | 0.95 | +0.1011 ± 0.0095 (0.0427) | +0.0011 | 0.95 | +0.1015 | 1.00 |
+
+#### Safe-Gap Scaling vs Tasks/Epoch (20 Seeds, Clean & Heavy)
+
+| Tasks / Epoch | Margin Std (`gap=0.02`) | Acc at `gap=0.01` | Acc at `gap=0.02` | Acc at `gap=0.03` | Acc at `gap=0.05` | Derived Safe Gap (`acc == 1.0`, 20 seeds) |
+|---:|---:|---:|---:|---:|---:|---:|
+| `200` | `0.0479` | 0.75 | 0.80 | 0.80 | 0.90 | `~0.12` (0.95 at `0.10`) |
+| `1,000` | `0.0172` | 0.75 | 0.90 | **1.00** | **1.00** | **`0.03`** |
+| `3,000` | `0.0098` | 0.90 | **1.00** | **1.00** | **1.00** | **`0.02`** |
+
+Margin standard deviation scales cleanly as $1/\sqrt{N}$ (`0.048 -> 0.017 -> 0.010`). Separating miners within a **2–3 percentage point** true quality gap reliably requires **1,000–3,000 tasks/epoch**.
