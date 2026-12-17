@@ -221,9 +221,62 @@ class RegretTests(unittest.TestCase):
         md = regret.format_markdown(rep)
         self.assertIn("Infinite-data floor", md)
         self.assertIn("Unweighted full-data crown regret", md)
-        self.assertIn("Paired-Complete Tasks", md)
+        self.assertIn("Paired-Complete", md)
+        self.assertIn("Preempts", md)
+        self.assertIn("Peak KV%", md)
         self.assertIn("Holdout split", md)
         self.assertIn("not-available", md)
+
+    def test_kv_capacity_preemption_and_task_priority(self):
+        """KV block cap triggers recompute preemptions; prio=task preempts highest task_idx first."""
+        # Small KV cap: 10 blocks x 100 tokens (+1 mamba block/seq).
+        # At prompt=100, start_blocks=2; after 500 generated tokens -> 7 blocks.
+        kv = regret.KVCapacity(num_gpu_blocks=10, block_size=100, mamba_blocks_per_seq=1, default_prompt_tokens=100)
+        self.assertEqual(kv.blocks_for(100, 0), 2)
+        self.assertEqual(kv.blocks_for(100, 500), 7)
+
+        curve = regret.ThroughputCurve([(0, 0.0), (1, 1000.0), (4, 1000.0)])
+        srv = regret._KVGPUServer(0, capacity=4, curve=curve, kv=kv, prio="task")
+        # Add task 10 first (older req_id=1), then task 2 second (newer req_id=2).
+        # Under prio=task, task 2 has HIGHER priority (lower task_idx) so task 10 must be preempted!
+        r_low_prio = regret._RunningReq(0.0, 1, 10, 0, "p1", 1, 800, prompt_tokens=100)
+        r_high_prio = regret._RunningReq(0.0, 2, 2, 0, "p2", 1, 800, prompt_tokens=100)
+        srv.add(r_low_prio, 0.0)
+        srv.add(r_high_prio, 0.0)
+
+        t = 0.0
+        completed = []
+        for _ in range(50):
+            tn = srv.next_completion_time(t)
+            if tn == float("inf"):
+                break
+            t = tn
+            done = srv.pop_completed(t)
+            if done is not None:
+                completed.append(done.task_idx)
+        # Task 2 must finish BEFORE task 10 because task 10 was preempted when KV filled!
+        self.assertGreater(srv.preemptions, 0)
+        self.assertEqual(completed, [2, 10])
+
+    def test_kv_peak_tracking_at_low_concurrency(self):
+        """Regression test: C=128 with ~27k-token sequences must report >20% peak KV, not 1.8%."""
+        kv = regret.KVCapacity()  # B300 fp8: 13906 blocks x 1056 tokens
+        curve = regret.ThroughputCurve([(0, 0.0), (128, 128 * 50.0)])
+        srv = regret._KVGPUServer(0, capacity=128, curve=curve, kv=kv, prio="none")
+        for i in range(128):
+            srv.add(regret._RunningReq(0.0, i + 1, i, 0, "p1", 1, 27000, prompt_tokens=1024), 0.0)
+        # Advance through ~500s (25k tokens/seq -> ~26 blocks/seq -> 128*26/13906 ~= 23.9%).
+        t = 0.0
+        while t < 500.0:
+            tn = srv.next_completion_time(t)
+            if tn > 500.0:
+                srv.sync_kv(500.0)
+                break
+            t = tn
+            srv.pop_completed(t)
+        peak_util = srv.peak_blocks_used / kv.num_gpu_blocks
+        self.assertGreater(peak_util, 0.20)
+        self.assertLess(peak_util, 0.35)
 
     def test_validate_live_run_exact_match(self):
         """Part E: validate_live_run reproduces exact completed counts on a PS-generated trace."""
@@ -245,6 +298,81 @@ class RegretTests(unittest.TestCase):
         self.assertEqual([m["actual_completed"] for m in marks], [0, 2, 4])
         self.assertEqual([m["simulated_completed"] for m in marks], [0, 2, 4])
         self.assertTrue(all(m["abs_error"] == 0 for m in marks))
+
+    def test_none_policy_drop_task_vs_wrong(self):
+        rows = [
+            {"task_id": "t0", "player": "base", "sample": 0, "correct": 1, "output_tokens": 100},
+            {"task_id": "t0", "player": "p1", "sample": 0, "correct": 1, "output_tokens": 100},
+            {"task_id": "t0", "player": "p2", "sample": 0, "correct": 0, "output_tokens": 100},
+            # t1 has a grader timeout (correct=None) for p2
+            {"task_id": "t1", "player": "base", "sample": 0, "correct": 1, "output_tokens": 100},
+            {"task_id": "t1", "player": "p1", "sample": 0, "correct": 1, "output_tokens": 100},
+            {"task_id": "t1", "player": "p2", "sample": 0, "correct": None, "error": "grader-timeout", "output_tokens": 100},
+        ]
+        pool_drop = regret.OutcomePool.from_rows(rows)  # default = drop_task
+        self.assertEqual(pool_drop.none_policy, "drop_task")
+        self.assertEqual(pool_drop.dropped_none_tasks, 1)
+        self.assertEqual(pool_drop.task_ids, ["t0"])
+
+        pool_wrong = regret.OutcomePool.from_rows(rows, none_policy="wrong")
+        self.assertEqual(pool_wrong.dropped_none_tasks, 0)
+        self.assertEqual(pool_wrong.task_ids, ["t0", "t1"])
+        self.assertEqual(pool_wrong.task_records[1]["p2"][0][1], 0)
+
+        # Policy-level paired-complete also drops units where any active candidate has None.
+        pol = regret.UniformPolicy(["base", "p1", "p2"], base_player="base", seed=0)
+        pol.record(0, 0, "p1", 1)
+        pol.record(0, 0, "p2", 0)
+        pol.record(1, 0, "p1", 1)
+        pol.record(1, 0, "p2", None)
+        self.assertEqual(pol.paired_complete_count(), 1)
+
+    def test_grade_jobs_with_timeout_retry(self):
+        from types import SimpleNamespace
+        from tsarena.pod.run_pod import grade_jobs_with_timeout_retry
+
+        calls = []
+
+        class FakeGrader:
+            def grade_many(self, jobs):
+                calls.append(len(jobs))
+                if len(calls) == 1:
+                    return [
+                        SimpleNamespace(code="C", reward=1, rule="ok"),
+                        SimpleNamespace(code="E", reward=0, rule="grader-timeout"),
+                        SimpleNamespace(code="E", reward=0, rule="grader-error"),
+                        SimpleNamespace(code="E", reward=0, rule="grader-timeout"),
+                    ]
+                # Retry returns one recovered grade and one persistent timeout.
+                return [
+                    SimpleNamespace(code="C", reward=1, rule="ok"),
+                    SimpleNamespace(code="E", reward=0, rule="grader-timeout"),
+                ]
+
+        jobs = [("t0", "a0", False), ("t1", "a1", False), ("t2", "a2", False), ("t3", "a3", False)]
+        out = grade_jobs_with_timeout_retry(FakeGrader(), jobs)
+        self.assertEqual(calls, [4, 2])
+        self.assertEqual([(g.code, g.reward, g.rule) for g in out], [
+            ("C", 1, "ok"),
+            ("C", 1, "ok"),
+            ("E", 0, "grader-error"),
+            ("E", 0, "grader-timeout"),
+        ])
+
+    def test_mtp_k2_curve_and_scoring_rules(self):
+        base = regret.ThroughputCurve([(0.0, 0.0), (16.0, 1000.0), (384.0, 9000.0)])
+        mtp = base.with_mtp_k2()
+        # Tail speedup ~1.705x at C=16, load speedup ~1.304x at C=384 (calibrated to live v1).
+        self.assertAlmostEqual(mtp.total_rate(16) / base.total_rate(16), 1.705, delta=0.02)
+        self.assertAlmostEqual(mtp.total_rate(384) / base.total_rate(384), 1.304, delta=0.02)
+
+        # All pluggable scoring rules run cleanly via AlgoConfig.parse + simulate_fixed_time.
+        rows = regret.make_synthetic_outcomes([0.50, 0.55, 0.70], n_tasks=64, samples_per_task=1, seed=3)
+        pool = regret.OutcomePool.from_rows(rows)
+        for mode in ("bt", "mean", "lfe", "surv", "surv1", "tok", "surv_tok"):
+            cfg = regret.AlgoConfig.parse(f"uniform:C=16:mtp=2:score={mode}")
+            res = regret.simulate_fixed_time(pool, cfg, time_limit_s=120.0, seed=1)
+            self.assertIn(res["crowned"], pool.batch_players)
 
 
 if __name__ == "__main__":

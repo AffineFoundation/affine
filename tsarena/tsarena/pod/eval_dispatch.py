@@ -15,6 +15,7 @@ Designed for high-utilization multi-LoRA evaluation:
 from __future__ import annotations
 
 import asyncio
+import heapq
 import json
 import math
 import re
@@ -56,8 +57,11 @@ class RequestSource(Protocol):
 
 
 class FullKRequestSource:
-    """Default request source: task-major (task, sample) interleaving across all players."""
+    """Default request source: task-major across ALL players (task 0 for every player, then task 1, ...).
 
+    With ``samples_per_task > 1``, samples are interleaved within each task:
+    ``(task 0, s=0, all players), (task 0, s=1, all players), ..., (task 1, s=0, all players)``.
+    """
     def __init__(self, tasks: Sequence[tuple[Any, int]], *, samples_per_task: int = 1):
         self.tasks = list(tasks)
         self.samples_per_task = max(1, int(samples_per_task))
@@ -292,7 +296,11 @@ class EvalDispatcher:
         self.log_interval_s = max(0.1, float(log_interval_s))
         self.log_fn = log_fn
 
-        self._queue: deque[EvalRequest] = deque()
+        # Min-heap keyed by (task_index, sample, push_seq, req) so task-major fairness
+        # holds even when players are hot-loaded mid-eval.
+        self._queue: list[tuple[int, int, int, EvalRequest]] = []
+        self._push_seq = 0
+        self._submit_seq = 0
         self._cond = asyncio.Condition()
         self._inflight: dict[int, int] = {g: 0 for g in self.eval_gpus}
         self._players_seen: set[str] = set()
@@ -311,15 +319,22 @@ class EvalDispatcher:
         self._running = False
         self.watchdog_respawns = 0
 
+    def _push_req_locked(self, req: EvalRequest) -> None:
+        heapq.heappush(self._queue, (req.task_index, req.sample, self._push_seq, req))
+        self._push_seq += 1
+
     def _refill_locked(self) -> int:
-        if self._timed_out:
+        # Defer pulling from source until the dispatcher is running with at least one GPU
+        # so all pre-registered players interleave task-major from task 0.
+        if self._timed_out or not self._running or not self.eval_gpus:
             return 0
         added = 0
         if len(self._queue) < self.low_water and not self.source.is_exhausted():
             want = max(self.wave_size, self.low_water - len(self._queue))
             wave = self.source.next_wave(want)
             if wave:
-                self._queue.extend(wave)
+                for req in wave:
+                    self._push_req_locked(req)
                 added = len(wave)
         return added
 
@@ -360,8 +375,12 @@ class EvalDispatcher:
         async with self._cond:
             self._players_seen.add(player)
             self.source.add_player(player)
-            if self._running:
-                self._refill_locked()
+            # If already running with active GPUs, immediately pull early tasks for the new
+            # player into the task-major heap so it catches up ahead of later tasks.
+            if not self._timed_out and self._running and self.eval_gpus and not self.source.is_exhausted():
+                wave = self.source.next_wave(self.wave_size)
+                for req in wave:
+                    self._push_req_locked(req)
             self._cond.notify_all()
 
     async def finish_players(self) -> None:
@@ -376,9 +395,19 @@ class EvalDispatcher:
         ret_set = set(retired)
         async with self._cond:
             if ret_set and self._queue:
-                self._queue = deque(req for req in self._queue if req.player not in ret_set)
+                self._queue = [item for item in self._queue if item[3].player not in ret_set]
+                heapq.heapify(self._queue)
             self._refill_locked()
             self._cond.notify_all()
+
+    def _priority_for_locked(self, req: EvalRequest) -> int | None:
+        if self.priority_mode == "none":
+            return None
+        if self.priority_mode == "task":
+            return int(req.task_index)
+        val = self._submit_seq
+        self._submit_seq += 1
+        return val
 
     def _pick_gpu_locked(self) -> int | None:
         """Pick the active GPU with the fewest in-flight requests below the effective cap."""
@@ -397,15 +426,6 @@ class EvalDispatcher:
         if best_gpu is not None:
             self._rr_cursor = (self.eval_gpus.index(best_gpu) + 1) % n
         return best_gpu
-
-    def _priority_for_locked(self, req: EvalRequest) -> int | None:
-        if self.priority_mode == "none":
-            return None
-        if self.priority_mode == "task":
-            return int(req.issue_rank)
-        val = self._submit_seq
-        self._submit_seq += 1
-        return val
 
     def _paired_counts_locked(self) -> tuple[int, int]:
         n_players = max(self.expected_players, len(self._players_seen))
@@ -459,12 +479,12 @@ class EvalDispatcher:
                     self._queue.clear()
                     break
                 self._refill_locked()
-                # Dispatch in balanced least-loaded order across all active GPUs.
+                # Dispatch in task-major order across balanced least-loaded active GPUs.
                 while self._queue and not self._timed_out:
                     gpu = self._pick_gpu_locked()
                     if gpu is None:
                         break
-                    req = self._queue.popleft()
+                    _, _, _, req = heapq.heappop(self._queue)
                     prio = self._priority_for_locked(req)
                     self._inflight[gpu] += 1
                     self._gpu_zero_since.pop(gpu, None)

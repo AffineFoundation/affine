@@ -2282,3 +2282,88 @@ class SingleLayoutSchedule(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(crown["paired_complete_tasks"], 2)
         self.assertGreater(crown["censored_rows"], 0)
         self.assertEqual(crown["completed_rows"], 6)
+
+    async def test_task_major_dispatch_prefix_fairness_and_priority(self):
+        from tsarena.pod.eval_dispatch import EvalDispatcher, FullKRequestSource
+        from tsarena.pod.run_pod import build_server_argv
+
+        # 1) vLLM server gets --scheduling-policy priority when priority != none
+        params = Params()
+        self.assertNotIn("--scheduling-policy", build_server_argv("/base", 8100, params, priority_mode="none"))
+        argv_p = build_server_argv("/base", 8100, params, priority_mode="task")
+        self.assertEqual(argv_p[argv_p.index("--scheduling-policy") + 1], "priority")
+
+        # 2) 9 players x 20 tasks x 2 samples = 360 requests on 8 fake GPU servers with per-GPU inflight cap
+        players = ["base", "337", "914", "p3", "p4", "p5", "p6", "p7", "p8"]
+        tasks = [(SimpleNamespace(task_id=f"t{i}"), 1000 + i) for i in range(20)]
+        source = FullKRequestSource(tasks, samples_per_task=2)
+
+        submissions = []
+        inflight = {g: 0 for g in range(8)}
+        max_inflight = {g: 0 for g in range(8)}
+        per_gpu_count = {g: 0 for g in range(8)}
+
+        async def fake_server_answer(req, gpu, priority=None):
+            submissions.append((req.player, req.task_index, req.sample, priority, gpu))
+            inflight[gpu] += 1
+            max_inflight[gpu] = max(max_inflight[gpu], inflight[gpu])
+            await asyncio.sleep(0.002)
+            inflight[gpu] -= 1
+            per_gpu_count[gpu] += 1
+            return {"player": req.player, "task_id": req.task.task_id, "sample": req.sample, "correct": 1}
+
+        disp = EvalDispatcher(
+            [],
+            source,
+            fake_server_answer,
+            target_inflight=16,
+            expected_gpus=8,
+            priority_mode="task",
+            watchdog_s=1.0,
+            log_interval_s=1.0,
+        )
+        # Register all 9 players before GPUs finish starting (simulating --reuse-train / --overlap none)
+        for p in players:
+            await disp.add_player(p)
+        await disp.finish_players()
+
+        run_task = asyncio.create_task(disp.run())
+        # Bring all 8 GPUs online (staggered)
+        for g in (0, 2, 4, 5, 7):
+            await disp.add_gpu(g)
+        await asyncio.sleep(0.005)
+        for g in (1, 3, 6):
+            await disp.add_gpu(g)
+        stats = await run_task
+
+        self.assertEqual(stats["completed"], len(players) * len(tasks) * 2)
+        # Every GPU received requests and respected target_inflight cap
+        for g in range(8):
+            self.assertGreater(per_gpu_count[g], 0)
+            self.assertLessEqual(max_inflight[g], 16)
+
+        # Prefix fairness invariant: after ANY prefix of submissions, per-player submitted counts
+        # (and distinct submitted task counts) differ by at most 1!
+        counts = {p: 0 for p in players}
+        tasks_seen = {p: set() for p in players}
+        for idx, (p, ti, sa, prio, _g) in enumerate(submissions):
+            # vLLM priority == task index for every request
+            self.assertEqual(prio, ti)
+            counts[p] += 1
+            tasks_seen[p].add(ti)
+            self.assertLessEqual(
+                max(counts.values()) - min(counts.values()),
+                1,
+                f"unfair submission counts at prefix {idx + 1}: {counts}",
+            )
+            task_counts = [len(s) for s in tasks_seen.values()]
+            self.assertLessEqual(
+                max(task_counts) - min(task_counts),
+                1,
+                f"unfair task counts at prefix {idx + 1}: {task_counts}",
+            )
+
+        # Samples are interleaved within each task: first 9 are (task 0, s=0), next 9 are (task 0, s=1), next 9 are (task 1, s=0)
+        self.assertTrue(all(ti == 0 and sa == 0 for _, ti, sa, _, _ in submissions[:9]))
+        self.assertTrue(all(ti == 0 and sa == 1 for _, ti, sa, _, _ in submissions[9:18]))
+        self.assertTrue(all(ti == 1 and sa == 0 for _, ti, sa, _, _ in submissions[18:27]))
