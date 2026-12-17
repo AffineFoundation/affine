@@ -27,6 +27,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 
+from .planner import PodDiskState
 from .transport import PodTransport, TransportError
 
 log = logging.getLogger("sandbox_fleet.router")
@@ -152,6 +153,10 @@ class PodSlot:
     active_execs: int = 0
     exec_queue_depth: int = 0
     cached_images: set[str] = field(default_factory=set)
+    warm_containers_by_image: dict[str, int] = field(default_factory=dict)
+    required_now: set[str] = field(default_factory=set)
+    required_next: set[str] = field(default_factory=set)
+    evictable_images: set[str] = field(default_factory=set)
     consecutive_failures: int = 0
     last_health_at: float = 0.0
     draining: bool = False
@@ -159,6 +164,19 @@ class PodSlot:
     @property
     def effective_live(self) -> int:
         return self.live_containers + self.pending_creates
+
+    @property
+    def active_exec_headroom(self) -> float:
+        cap = max(1, self.active_exec_cap)
+        return max(0.0, (cap - self.active_execs - self.exec_queue_depth) / cap)
+
+    @property
+    def live_container_headroom(self) -> float:
+        cap = max(1, self.max_containers)
+        return max(0.0, (cap - self.effective_live) / cap)
+
+    def warm_ready_for(self, image: str) -> int:
+        return int(self.warm_containers_by_image.get(image, 0))
 
     def public_dict(self) -> dict[str, Any]:
         return {
@@ -174,8 +192,52 @@ class PodSlot:
             "exec_queue_depth": self.exec_queue_depth,
             "free_ram_gb": round(self.free_ram_gb, 2),
             "total_ram_gb": round(self.total_ram_gb, 2),
+            "disk_free_gb": round(self.disk_free_gb, 2),
             "cached_images_count": len(self.cached_images),
+            "warm_containers_total": sum(self.warm_containers_by_image.values()),
             "consecutive_failures": self.consecutive_failures,
+        }
+
+
+class FleetCatalog:
+    """Live fleet image catalog built from pod ``/health`` heartbeats."""
+
+    def __init__(self, pods: Mapping[str, PodSlot]) -> None:
+        self._pods = pods
+
+    def pods_with_image(self, image: str, *, healthy_only: bool = True) -> list[PodSlot]:
+        out: list[PodSlot] = []
+        for slot in self._pods.values():
+            if healthy_only and (slot.status != PodHealthStatus.HEALTHY or slot.draining):
+                continue
+            if image in slot.cached_images:
+                out.append(slot)
+        return out
+
+    def pods_with_warm(self, image: str, *, healthy_only: bool = True) -> list[PodSlot]:
+        return [
+            s
+            for s in self.pods_with_image(image, healthy_only=healthy_only)
+            if s.warm_ready_for(image) > 0
+        ]
+
+    def image_to_pods(self, *, healthy_only: bool = True) -> dict[str, list[str]]:
+        mapping: dict[str, list[str]] = {}
+        for slot in sorted(self._pods.values(), key=lambda s: s.pod_id):
+            if healthy_only and (slot.status != PodHealthStatus.HEALTHY or slot.draining):
+                continue
+            for img in sorted(slot.cached_images):
+                mapping.setdefault(img, []).append(slot.pod_id)
+        return mapping
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "images": self.image_to_pods(healthy_only=True),
+            "warm_by_pod": {
+                pid: dict(slot.warm_containers_by_image)
+                for pid, slot in sorted(self._pods.items())
+                if slot.warm_containers_by_image
+            },
         }
 
 
@@ -230,6 +292,7 @@ class FleetRouter:
         self._clock = clock
 
         self._pods: dict[str, PodSlot] = {}
+        self.catalog = FleetCatalog(self._pods)
         self._handles: dict[str, SandboxHandle] = {}
         self._waiters: list[_Waiter] = []
         self._waiter_seq: int = 0
@@ -299,6 +362,19 @@ class FleetRouter:
     def total_capacity(self) -> int:
         return sum(p.max_containers for p in self.healthy_pods())
 
+    def pod_disk_states(self) -> list[PodDiskState]:
+        return [
+            PodDiskState(
+                pod_id=p.pod_id,
+                cached_images=frozenset(p.cached_images),
+                disk_free_gb=p.disk_free_gb,
+                active_exec_cap=p.active_exec_cap,
+                live_containers=p.live_containers,
+                max_containers=p.max_containers,
+            )
+            for p in self.healthy_pods()
+        ]
+
     # ---- background loops ----
     def start(self) -> None:
         if self._health_task is None:
@@ -350,6 +426,16 @@ class FleetRouter:
             slot.active_execs = int(h.get("active_execs", slot.active_execs))
             slot.exec_queue_depth = int(h.get("exec_queue_depth", 0))
             slot.cached_images = set(h.get("cached_images") or [])
+            warm_map = h.get("warm_containers_by_image")
+            if isinstance(warm_map, Mapping):
+                slot.warm_containers_by_image = {
+                    str(k): int(v) for k, v in warm_map.items() if int(v) > 0
+                }
+            img_classes = h.get("image_classes")
+            if isinstance(img_classes, Mapping):
+                slot.required_now = set(img_classes.get("required_now") or [])
+                slot.required_next = set(img_classes.get("required_next") or [])
+                slot.evictable_images = set(img_classes.get("evictable") or [])
             slot.draining = bool(h.get("draining", slot.draining))
             if slot.draining:
                 slot.status = PodHealthStatus.DRAINING
@@ -424,35 +510,48 @@ class FleetRouter:
         )
 
     def _select_candidates(self, image: str) -> tuple[list[PodSlot], set[str]]:
-        """Return ordered candidate pods (cached replicas -> other cached -> cold fallback)."""
+        """Cache-first, load-aware candidate ordering; HRW is tie-break / cold-pod hint.
+
+        1. Any healthy admissible pod that has ``image`` cached, ranked by:
+           (warm_ready > 0, active_exec_headroom, live_container_headroom, -load_score, hrw_tie).
+        2. Cold fallback: remaining healthy admissible pods ranked by headroom + HRW hint.
+        """
         admissible = [p for p in self._pods.values() if self._can_admit(p)]
         if not admissible:
             return [], set()
 
-        all_healthy_ids = [p.pod_id for p in self.healthy_pods()]
-        hrw_replicas = set(
-            hrw_rank_pods(image, all_healthy_ids)[: max(1, self.config.image_replicas)]
-        )
-
-        cached_replicas: list[PodSlot] = []
-        cached_other: list[PodSlot] = []
+        cached: list[PodSlot] = []
         cold: list[PodSlot] = []
         for slot in admissible:
             if image in slot.cached_images:
-                if slot.pod_id in hrw_replicas:
-                    cached_replicas.append(slot)
-                else:
-                    cached_other.append(slot)
+                cached.append(slot)
             else:
                 cold.append(slot)
 
-        key_fn = lambda s: (self._load_score(s), s.pod_id)
-        cached_replicas.sort(key=key_fn)
-        cached_other.sort(key=key_fn)
-        cold.sort(key=key_fn)
+        def _cached_key(s: PodSlot) -> tuple[Any, ...]:
+            return (
+                -(1 if s.warm_ready_for(image) > 0 else 0),
+                -round(s.active_exec_headroom, 6),
+                -round(s.live_container_headroom, 6),
+                round(self._load_score(s), 6),
+                -_hrw_weight(image, s.pod_id),
+                s.pod_id,
+            )
+
+        def _cold_key(s: PodSlot) -> tuple[Any, ...]:
+            return (
+                -round(s.active_exec_headroom, 6),
+                -round(s.live_container_headroom, 6),
+                round(self._load_score(s), 6),
+                -_hrw_weight(image, s.pod_id),
+                s.pod_id,
+            )
+
+        cached.sort(key=_cached_key)
+        cold.sort(key=_cold_key)
 
         cold_ids = {s.pod_id for s in cold}
-        return cached_replicas + cached_other + cold, cold_ids
+        return cached + cold, cold_ids
 
     # ---- preemption & autoscale ----
     async def _try_preempt_gen(self) -> bool:
@@ -602,6 +701,12 @@ class FleetRouter:
             slot.pending_creates = max(0, slot.pending_creates - 1)
             slot.live_containers += 1
             slot.cached_images.add(image)
+            if res.get("warm_hit"):
+                cur_warm = slot.warm_containers_by_image.get(image, 0)
+                if cur_warm > 1:
+                    slot.warm_containers_by_image[image] = cur_warm - 1
+                else:
+                    slot.warm_containers_by_image.pop(image, None)
             if slot.pod_id in cold_ids:
                 self.cold_pull_events += 1
 
