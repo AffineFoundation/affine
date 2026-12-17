@@ -752,8 +752,8 @@ class FleetRouter:
                     if handle is not None:
                         return handle
 
-        # Enter priority wait queue
-        deadline = self._clock() + timeout
+        # Enter priority wait queue (use monotonic wall clock for asyncio timeout)
+        deadline = time.monotonic() + timeout
         self._waiter_seq += 1
         waiter = _Waiter(
             priority_rank=prio_rank,
@@ -785,7 +785,7 @@ class FleetRouter:
                             self._wake_waiters()
                             return handle
 
-                remaining = deadline - self._clock()
+                remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise AcquireTimeoutError(
                         f"timed out after {timeout}s acquiring sandbox for {image} (priority={priority})"
