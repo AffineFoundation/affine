@@ -146,6 +146,7 @@ def build_server_argv(
     merged=False,
     max_loras=9,
     max_lora_rank=64,
+    max_cpu_loras=None,
     max_num_seqs=None,
     max_num_batched_tokens=16384,
     enable_prefix_caching=True,
@@ -175,6 +176,11 @@ def build_server_argv(
     )
     if not merged and "--max-lora-rank" in argv and max_lora_rank is not None:
         argv[argv.index("--max-lora-rank") + 1] = str(max_lora_rank)
+    if not merged and max_cpu_loras is not None:
+        if "--max-cpu-loras" in argv:
+            argv[argv.index("--max-cpu-loras") + 1] = str(max_cpu_loras)
+        else:
+            argv += ["--max-cpu-loras", str(max_cpu_loras)]
     if not enable_prefix_caching and "--enable-prefix-caching" in argv:
         argv.remove("--enable-prefix-caching")
     if enable_chunked_prefill and "--enable-chunked-prefill" not in argv:
@@ -217,6 +223,8 @@ def build_server_env(
         d = gpu_cache / sub
         d.mkdir(parents=True, exist_ok=True)
         env[key] = str(d)
+    if enable_lora:
+        env["VLLM_ALLOW_RUNTIME_LORA_UPDATING"] = "1"
     env.update(moe_vllm_env(king_spec, enable_lora=enable_lora))
     return env
 
@@ -704,6 +712,28 @@ class Arena:
             if self.max_lora_rank_opt is not None
             else compute_max_lora_rank(self.seats, self.params, self.lora_paths)
         )
+        self.max_cpu_loras = None
+        self.gpu_lora_plan = None
+        self.player_gpus = None
+        l_max_opt = getattr(a, "max_loras_per_gpu", None)
+        if l_max_opt is None and self.king_spec.is_moe:
+            l_max_opt = self.king_spec.default_max_loras_per_gpu
+        if l_max_opt is not None and self.serve_layout == "multi":
+            from tsarena.pod.eval_dispatch import assign_loras_to_gpus
+
+            self.gpu_lora_plan = assign_loras_to_gpus(
+                [s.name for s in self.seats],
+                self.eval_gpus,
+                l_max=int(l_max_opt),
+                lora_rank=self.max_lora_rank,
+            )
+            self.player_gpus = self.gpu_lora_plan.player_gpus
+            if self.max_loras_opt is None:
+                self.max_loras = self.gpu_lora_plan.max_loras_per_gpu
+            self.max_cpu_loras = self.gpu_lora_plan.max_cpu_loras_per_gpu
+        hot_load_gate_opt = getattr(a, "hot_load_gate", None)
+        self.hot_load_gate = bool(self.king_spec.is_moe) if hot_load_gate_opt is None else bool(hot_load_gate_opt)
+        self.eval_policy_name = getattr(a, "eval_policy", "fixed_t") or "fixed_t"
         self.lora_memory = estimate_lora_memory(self.lora_paths, self.max_lora_rank, len(self.seats))
         gpu_gib = _probe_gpu_mem_gib()
         if gpu_gib is not None and self.lora_memory["est_vram_gib"] > gpu_gib * 0.35:
@@ -969,6 +999,7 @@ class Arena:
             merged=merged,
             max_loras=eff_max_loras,
             max_lora_rank=getattr(self, "max_lora_rank", 64),
+            max_cpu_loras=getattr(self, "max_cpu_loras", None),
             max_num_seqs=getattr(self, "max_num_seqs", None),
             max_num_batched_tokens=getattr(self, "max_num_batched_tokens", 16384),
             enable_prefix_caching=getattr(self, "enable_prefix_caching", True),
@@ -1020,7 +1051,14 @@ class Arena:
     async def load(self, p, *, gpus=None):
         from tsarena.timing import end, start
 
-        target_gpus = list(getattr(self, "eval_gpus", GPUS)) if gpus is None else list(gpus)
+        if gpus is None:
+            pg = getattr(self, "player_gpus", None)
+            if pg is not None and p in pg:
+                target_gpus = list(pg[p])
+            else:
+                target_gpus = list(getattr(self, "eval_gpus", GPUS))
+        else:
+            target_gpus = list(gpus)
         t0 = time.monotonic()
         log(f"lora load start seat={p} gpus={len(target_gpus)}")
         start(self.phases, "load")
@@ -1623,6 +1661,8 @@ class Arena:
             return
 
         sampler_mode = getattr(self, "sampler", "full")
+        eval_policy_name = getattr(self, "eval_policy_name", "fixed_t")
+        stop_policy = None
         duel_source = None
         if getattr(self, "request_source", None) is not None:
             source = self.request_source
@@ -1645,6 +1685,17 @@ class Arena:
             duel_source = DuelDispatcherSource(self.tasks, positions=positions, on_retire=_on_retire)
             source = duel_source
             self._graded_hook = duel_source.record_outcome
+        elif eval_policy_name and eval_policy_name != "fixed_t":
+            from tsarena.policy import get_policy
+
+            epol = get_policy(
+                eval_policy_name,
+                tasks=self.tasks,
+                samples_per_task=getattr(self, "samples_per_task", 1),
+                time_limit_s=getattr(self, "eval_time_limit_s", None),
+            )
+            source = epol.task_policy
+            stop_policy = epol.stop_policy
         else:
             source = FullKRequestSource(
                 self.tasks, samples_per_task=getattr(self, "samples_per_task", 1)
@@ -1682,6 +1733,9 @@ class Arena:
             priority_mode=priority_mode,
             time_limit_s=eval_time_limit_s,
             on_time_limit=_mark_eval_timed_out,
+            player_gpus=getattr(self, "player_gpus", None),
+            gate_until_players_ready=getattr(self, "hot_load_gate", False),
+            stop_policy=stop_policy,
             watchdog_s=20.0,
             log_interval_s=30.0,
             log_fn=log,
@@ -2996,6 +3050,14 @@ def _build_arena_parser():
     parser.add_argument("--serve-layout", choices=["multi", "single"], default="multi")
     parser.add_argument("--single-mode", choices=["merged", "lora"], default="merged")
     parser.add_argument("--sampler", choices=["full", "duel"], default="full")
+    parser.add_argument("--eval-policy", default="fixed_t", help="Registered TaskPolicy/StopPolicy name (default: fixed_t).")
+    parser.add_argument("--max-loras-per-gpu", type=int, help="Per-GPU LoRA cap L_max (default: 8 for 35B MoE, uncapped for 9B).")
+    parser.add_argument(
+        "--hot-load-gate",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Gate eval dispatch until all box LoRAs are hot-loaded or failed (default: true for MoE).",
+    )
     parser.add_argument("--priority", choices=["none", "task", "submit"], default="none")
     parser.add_argument("--eval-time-limit-s", type=float)
     parser.add_argument("--vllm-extra", default="")

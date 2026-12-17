@@ -24,7 +24,101 @@ from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Protocol, Sequence
+from typing import Any, Awaitable, Callable, Mapping, Protocol, Sequence
+
+
+@dataclass(frozen=True)
+class GpuLoraPlan:
+    """Per-box LoRA-to-GPU assignment honoring a per-GPU ``l_max`` cap with >=2x replication."""
+
+    l_max: int
+    num_groups: int
+    gpu_groups: tuple[tuple[int, ...], ...]
+    gpu_loras: dict[int, tuple[str, ...]]
+    player_gpus: dict[str, tuple[int, ...]]
+    max_loras_per_gpu: int
+    max_cpu_loras_per_gpu: int
+    max_lora_rank: int
+
+
+def assign_loras_to_gpus(
+    loras: Sequence[str],
+    gpus: Sequence[int],
+    *,
+    l_max: int = 8,
+    min_replicas: int = 2,
+    lora_rank: int = 16,
+) -> GpuLoraPlan:
+    """Assign a box's LoRAs to its eval GPUs so no GPU serves more than ``l_max`` adapters.
+
+    - If ``len(loras) <= l_max``: every GPU serves all box LoRAs (1 group).
+    - If ``len(loras) > l_max``: split LoRAs into ``G = ceil(len(loras) / l_max)``
+      balanced groups, each served by a disjoint GPU group of size ``>= min_replicas``
+      (raises ``ValueError`` if ``len(gpus) < G * min_replicas`` when ``len(gpus) >= min_replicas``).
+    - Sets ``max_loras_per_gpu`` and ``max_cpu_loras_per_gpu`` from the assignment.
+    """
+    gpu_list = [int(g) for g in gpus]
+    lora_list = list(loras)
+    if not gpu_list:
+        raise ValueError("need at least one eval GPU")
+    if l_max < 1:
+        raise ValueError(f"l_max must be >= 1, got {l_max}")
+
+    if len(lora_list) <= l_max:
+        groups = (tuple(gpu_list),)
+        gpu_loras = {g: tuple(lora_list) for g in gpu_list}
+        player_gpus = {l: tuple(gpu_list) for l in lora_list}
+        max_on_gpu = max(1, len(lora_list))
+        return GpuLoraPlan(
+            l_max=l_max,
+            num_groups=1,
+            gpu_groups=groups,
+            gpu_loras=gpu_loras,
+            player_gpus=player_gpus,
+            max_loras_per_gpu=max_on_gpu + 1,
+            max_cpu_loras_per_gpu=max_on_gpu + 1,
+            max_lora_rank=int(lora_rank),
+        )
+
+    num_groups = math.ceil(len(lora_list) / l_max)
+    eff_min_rep = min(min_replicas, len(gpu_list))
+    if len(gpu_list) < num_groups * eff_min_rep:
+        raise ValueError(
+            f"cannot shard {len(lora_list)} LoRAs across {len(gpu_list)} GPUs with "
+            f"l_max={l_max} (needs {num_groups} groups) and min_replicas={min_replicas}"
+        )
+
+    # Split GPUs evenly into num_groups disjoint groups (each >= eff_min_rep GPUs).
+    gpu_groups_mut: list[list[int]] = [[] for _ in range(num_groups)]
+    for idx, g in enumerate(gpu_list):
+        gpu_groups_mut[idx % num_groups].append(g)
+    gpu_groups = tuple(tuple(sorted(grp)) for grp in gpu_groups_mut)
+
+    # Distribute LoRAs evenly across groups (each group <= l_max).
+    group_loras: list[list[str]] = [[] for _ in range(num_groups)]
+    for idx, l in enumerate(lora_list):
+        group_loras[idx % num_groups].append(l)
+
+    gpu_loras = {}
+    player_gpus = {}
+    for g_idx, grp in enumerate(gpu_groups):
+        ls = tuple(group_loras[g_idx])
+        for g in grp:
+            gpu_loras[g] = ls
+        for l in ls:
+            player_gpus[l] = grp
+
+    max_on_gpu = max(len(ls) for ls in group_loras)
+    return GpuLoraPlan(
+        l_max=l_max,
+        num_groups=num_groups,
+        gpu_groups=gpu_groups,
+        gpu_loras=gpu_loras,
+        player_gpus=player_gpus,
+        max_loras_per_gpu=max_on_gpu + 1,
+        max_cpu_loras_per_gpu=max_on_gpu + 1,
+        max_lora_rank=int(lora_rank),
+    )
 
 
 @dataclass(frozen=True)
@@ -274,6 +368,9 @@ class EvalDispatcher:
         priority_mode: str = "none",
         time_limit_s: float | None = None,
         on_time_limit: Callable[[], None] | None = None,
+        player_gpus: Mapping[str, Sequence[int]] | None = None,
+        gate_until_players_ready: bool = False,
+        stop_policy: Any = None,
         watchdog_s: float = 20.0,
         log_interval_s: float = 30.0,
         log_fn: Callable[[str], None] | None = None,
@@ -292,6 +389,18 @@ class EvalDispatcher:
         self.priority_mode = priority_mode
         self.time_limit_s = float(time_limit_s) if time_limit_s is not None else None
         self.on_time_limit = on_time_limit
+        self.player_gpus: dict[str, tuple[int, ...]] | None = (
+            {str(p): tuple(int(g) for g in gs) for p, gs in player_gpus.items()}
+            if player_gpus is not None
+            else None
+        )
+        self.gate_until_players_ready = bool(gate_until_players_ready)
+        self._players_ready = not self.gate_until_players_ready
+        self._gate_open_event = asyncio.Event()
+        if self._players_ready:
+            self._gate_open_event.set()
+        self.stop_policy = stop_policy
+        self.stop_reason: str = ""
         self.watchdog_s = max(0.05, float(watchdog_s))
         self.log_interval_s = max(0.1, float(log_interval_s))
         self.log_fn = log_fn
@@ -324,9 +433,9 @@ class EvalDispatcher:
         self._push_seq += 1
 
     def _refill_locked(self) -> int:
-        # Defer pulling from source until the dispatcher is running with at least one GPU
-        # so all pre-registered players interleave task-major from task 0.
-        if self._timed_out or not self._running or not self.eval_gpus:
+        # Defer pulling from source until the dispatcher is running, players gate is open,
+        # and at least one GPU is active so all players interleave task-major from task 0.
+        if self._timed_out or not self._running or not self._players_ready or not self.eval_gpus:
             return 0
         added = 0
         if len(self._queue) < self.low_water and not self.source.is_exhausted():
@@ -375,9 +484,9 @@ class EvalDispatcher:
         async with self._cond:
             self._players_seen.add(player)
             self.source.add_player(player)
-            # If already running with active GPUs, immediately pull early tasks for the new
-            # player into the task-major heap so it catches up ahead of later tasks.
-            if not self._timed_out and self._running and self.eval_gpus and not self.source.is_exhausted():
+            # If already running (and fairness gate open) with active GPUs, immediately pull early
+            # tasks for the new player into the task-major heap so it catches up ahead of later tasks.
+            if not self._timed_out and self._running and self._players_ready and self.eval_gpus and not self.source.is_exhausted():
                 wave = self.source.next_wave(self.wave_size)
                 for req in wave:
                     self._push_req_locked(req)
@@ -386,6 +495,8 @@ class EvalDispatcher:
     async def finish_players(self) -> None:
         async with self._cond:
             self.source.finish_players()
+            self._players_ready = True
+            self._gate_open_event.set()
             if self._running:
                 self._refill_locked()
             self._cond.notify_all()
@@ -409,23 +520,61 @@ class EvalDispatcher:
         self._submit_seq += 1
         return val
 
-    def _pick_gpu_locked(self) -> int | None:
-        """Pick the active GPU with the fewest in-flight requests below the effective cap."""
-        if not self.eval_gpus:
+    def _pick_gpu_locked(self, allowed_gpus: Sequence[int] | None = None) -> int | None:
+        """Pick the active GPU (optionally filtered to ``allowed_gpus``) with fewest in-flight requests below cap."""
+        candidates = (
+            [g for g in self.eval_gpus if g in allowed_gpus]
+            if allowed_gpus is not None
+            else self.eval_gpus
+        )
+        if not candidates:
             return None
         cap = self._effective_gpu_cap_locked()
-        n = len(self.eval_gpus)
+        n = len(candidates)
         best_gpu = None
         best_load = cap
         for offset in range(n):
-            g = self.eval_gpus[(self._rr_cursor + offset) % n]
+            g = candidates[(self._rr_cursor + offset) % n]
             load = self._inflight[g]
             if load < best_load:
                 best_load = load
                 best_gpu = g
         if best_gpu is not None:
-            self._rr_cursor = (self.eval_gpus.index(best_gpu) + 1) % n
+            self._rr_cursor = (self._rr_cursor + 1) % max(1, len(self.eval_gpus))
         return best_gpu
+
+    def _allowed_gpus_for(self, player: str) -> tuple[int, ...] | None:
+        if self.player_gpus is None or player == "base":
+            return None
+        return self.player_gpus.get(player)
+
+    def _check_stop_policy_locked(self) -> bool:
+        if self.stop_policy is None or self._timed_out or not self._running or not self._players_ready:
+            return False
+        from tsarena.policy import PolicyState
+
+        elapsed = (time.monotonic() - self._started_t) if self._started_t is not None else 0.0
+        paired_units, paired_tasks = self._paired_counts_locked()
+        state = PolicyState(
+            elapsed_s=elapsed,
+            completed=self._completed,
+            censored=self._censored,
+            paired_complete_units=paired_units,
+            paired_complete_tasks=paired_tasks,
+            players_seen=tuple(sorted(self._players_seen)),
+            source_exhausted=self.source.is_exhausted(),
+        )
+        should_stop, reason = self.stop_policy.should_stop(state)
+        if should_stop:
+            self._timed_out = True
+            self.stop_reason = reason or "stop_policy"
+            self._queue.clear()
+            if self.on_time_limit is not None:
+                self.on_time_limit()
+            for t in list(self._in_flight_tasks):
+                t.cancel()
+            return True
+        return False
 
     def _paired_counts_locked(self) -> tuple[int, int]:
         n_players = max(self.expected_players, len(self._players_seen))
@@ -464,7 +613,8 @@ class EvalDispatcher:
                     self._gpu_last_done[gpu] = now
                     if not is_censored:
                         self.source.on_result(req, row or {})
-                        self._refill_locked()
+                        if not self._check_stop_policy_locked():
+                            self._refill_locked()
                     self._cond.notify_all()
 
         t = asyncio.create_task(run_one())
@@ -478,18 +628,41 @@ class EvalDispatcher:
                 if self._timed_out:
                     self._queue.clear()
                     break
+                if not self._players_ready:
+                    await self._cond.wait()
+                    continue
                 self._refill_locked()
                 # Dispatch in task-major order across balanced least-loaded active GPUs.
-                while self._queue and not self._timed_out:
-                    gpu = self._pick_gpu_locked()
-                    if gpu is None:
-                        break
-                    _, _, _, req = heapq.heappop(self._queue)
-                    prio = self._priority_for_locked(req)
-                    self._inflight[gpu] += 1
-                    self._gpu_zero_since.pop(gpu, None)
-                    to_spawn.append((req, gpu, prio))
-                    self._refill_locked()
+                if self.player_gpus is None:
+                    while self._queue and not self._timed_out:
+                        gpu = self._pick_gpu_locked()
+                        if gpu is None:
+                            break
+                        _, _, _, req = heapq.heappop(self._queue)
+                        prio = self._priority_for_locked(req)
+                        self._inflight[gpu] += 1
+                        self._gpu_zero_since.pop(gpu, None)
+                        to_spawn.append((req, gpu, prio))
+                        self._refill_locked()
+                else:
+                    # LoRA-routed dispatch: pop the lowest task-major request whose allowed GPU group has capacity.
+                    skipped: list[tuple[int, int, int, EvalRequest]] = []
+                    while self._queue and not self._timed_out:
+                        item = heapq.heappop(self._queue)
+                        req = item[3]
+                        allowed = self._allowed_gpus_for(req.player)
+                        gpu = self._pick_gpu_locked(allowed)
+                        if gpu is None:
+                            skipped.append(item)
+                            continue
+                        prio = self._priority_for_locked(req)
+                        self._inflight[gpu] += 1
+                        self._gpu_zero_since.pop(gpu, None)
+                        to_spawn.append((req, gpu, prio))
+                    for item in skipped:
+                        heapq.heappush(self._queue, item)
+                    if to_spawn:
+                        self._refill_locked()
                 if to_spawn:
                     pass
                 elif self._timed_out or (not self._queue and self.source.is_exhausted()):
@@ -503,6 +676,8 @@ class EvalDispatcher:
 
     async def _time_limit_loop(self) -> None:
         assert self.time_limit_s is not None
+        if self.gate_until_players_ready:
+            await self._gate_open_event.wait()
         await asyncio.sleep(max(0.0, self.time_limit_s))
         async with self._cond:
             if not self._running or self._timed_out:
