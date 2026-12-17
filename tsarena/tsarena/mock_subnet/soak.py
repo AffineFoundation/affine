@@ -255,6 +255,9 @@ async def run_soak_async(
     state_snapshots: dict[str, dict[str, int]] = {}
     prev_sim_time = -1.0
 
+    # Track bundle_id -> blob_sha for active 5-epoch king hold dedupe pinning
+    bundle_sha_by_id: dict[str, str] = {}
+
     generator.start()
     try:
         for epoch_id in range(1, epochs + 1):
@@ -369,6 +372,7 @@ async def run_soak_async(
                 epoch_submissions.append(stalling)
 
             for b in epoch_submissions:
+                bundle_sha_by_id[b.bundle_id] = b.computed_sha256()
                 queue.submit(b)
 
             # Inject corrupted LoRA and byte-identical duplicate (guaranteed >=1/epoch in heavy/extreme)
@@ -501,6 +505,17 @@ async def run_soak_async(
                 grade_retries += int(g.details.get("retries", 0))
 
             crowned_id = result.crown.bundle_id if result.crown is not None else None
+            # Sync pinned dedupe blobs: protect current king + every bundle inside 5-epoch hold
+            active_hold_pins = {
+                bundle_sha_by_id[rec.bundle_id]: rec.bundle_id
+                for rec in ledger.active_holds(epoch_id)
+                if rec.bundle_id in bundle_sha_by_id
+            }
+            queue.sync_pinned_blobs(active_hold_pins)
+            # Keep bundle_sha_by_id bounded to active holds only
+            if len(bundle_sha_by_id) > 64:
+                active_ids = {rec.bundle_id for rec in ledger.active_holds(epoch_id)}
+                bundle_sha_by_id = {k: v for k, v in bundle_sha_by_id.items() if k in active_ids}
             crown_total_count += 1
             is_correct = crowned_id == gt_best.bundle_id
             if is_correct:

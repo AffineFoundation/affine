@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+import hashlib
 import json
 import os
 import random
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -72,6 +74,34 @@ class EpochConfig:
     )
 
 
+def _merged_interval_union(
+    intervals: Sequence[tuple[float, float]],
+    floor_s: float,
+    cap_s: float,
+) -> float:
+    """Return total duration of the union of [start, end] intervals clipped to [floor_s, cap_s]."""
+    clipped: list[tuple[float, float]] = []
+    for s, e in intervals:
+        cs = max(floor_s, float(s))
+        ce = min(cap_s, float(e))
+        if ce > cs:
+            clipped.append((cs, ce))
+    if not clipped:
+        return 0.0
+    clipped.sort()
+    total = 0.0
+    cur_s, cur_e = clipped[0]
+    for s, e in clipped[1:]:
+        if s <= cur_e:
+            if e > cur_e:
+                cur_e = e
+        else:
+            total += cur_e - cur_s
+            cur_s, cur_e = s, e
+    total += cur_e - cur_s
+    return total
+
+
 @dataclass
 class SeatProgress:
     bundle_id: str
@@ -79,12 +109,16 @@ class SeatProgress:
     status: str = "running"  # running | finished | stalled | timed_out
     started_at: float = 0.0
     last_progress_at: float = 0.0
-    infra_pause_s: float = 0.0
+    infra_pause_intervals: list[tuple[float, float]] = field(default_factory=list)
     max_observed_idle_s: float = 0.0
     finished_at: float | None = None
     completed_tasks: int = 0
     infra_error_tasks: int = 0
     reason: str | None = None
+
+    def effective_idle(self, now: float) -> float:
+        paused = _merged_interval_union(self.infra_pause_intervals, self.last_progress_at, now)
+        return max(0.0, (now - self.last_progress_at) - paused)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -93,7 +127,7 @@ class SeatProgress:
             "status": self.status,
             "started_at": self.started_at,
             "last_progress_at": self.last_progress_at,
-            "infra_pause_s": self.infra_pause_s,
+            "infra_pause_intervals": [list(iv) for iv in self.infra_pause_intervals],
             "finished_at": self.finished_at,
             "completed_tasks": self.completed_tasks,
             "infra_error_tasks": self.infra_error_tasks,
@@ -102,13 +136,15 @@ class SeatProgress:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "SeatProgress":
+        raw_ivs = data.get("infra_pause_intervals") or ()
+        ivs = [(float(iv[0]), float(iv[1])) for iv in raw_ivs if len(iv) == 2]
         return cls(
             bundle_id=str(data["bundle_id"]),
             hotkey=str(data["hotkey"]),
             status=str(data.get("status", "running")),
             started_at=float(data.get("started_at", 0.0)),
             last_progress_at=float(data.get("last_progress_at", 0.0)),
-            infra_pause_s=float(data.get("infra_pause_s", 0.0)),
+            infra_pause_intervals=ivs,
             finished_at=None if data.get("finished_at") is None else float(data["finished_at"]),
             completed_tasks=int(data.get("completed_tasks", 0)),
             infra_error_tasks=int(data.get("infra_error_tasks", 0)),
@@ -136,7 +172,11 @@ class EpochResult:
 
 
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
-    """Atomic versioned JSON checkpoint write via temp file + fsync + ``os.replace`` with ``.prev`` backup."""
+    """Atomic versioned JSON checkpoint write via temp file + fsync + ``os.replace``.
+
+    Copies the existing checkpoint to ``.prev.json`` before replacing so ``path``
+    is never absent even if ``os.replace`` fails mid-flight.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_suffix(path.suffix + ".tmp")
     prev_path = path.with_suffix(".prev.json")
@@ -151,7 +191,7 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
         os.fsync(f.fileno())
     if path.exists():
         try:
-            os.replace(path, prev_path)
+            shutil.copy2(path, prev_path)
         except OSError:
             pass
     os.replace(tmp_path, path)
@@ -203,6 +243,7 @@ class EpochController:
         self.checkpoint_dir = checkpoint_dir
         self.fault_injector = fault_injector
         self.perturber = perturber
+        self.seed = seed
         self.rng = random.Random(seed)
 
         self.checkpoints_written: int = 0
@@ -426,18 +467,22 @@ class EpochController:
             return
 
         def _on_infra_wait(wait_s: float) -> None:
-            # Exempt infra-recovery wait time from the seat's stall/no-progress timer
-            # without wiping out prior idle time before the infra pause.
+            # Record [now, now + wait_s] interval so concurrent pauses merge as a union!
             if wait_s > 0.0:
-                sp.infra_pause_s += float(wait_s)
+                now_t = self.clock.now
+                sp.infra_pause_intervals.append((now_t, now_t + float(wait_s)))
 
+        task_seed = int.from_bytes(
+            hashlib.sha256(f"{self.seed}|{epoch_id}|{seat_id}|{task.task_id}".encode("utf-8")).digest()[:8],
+            "big",
+        )
         adapter = ENV_REGISTRY.create(task.family)
         ctx = EvalContext(
             seat_id=seat_id,
             epoch_id=epoch_id,
             fleet=self.fleet,
             judge_pool=self.judge_pool,
-            rng=random.Random(self.rng.getrandbits(64)),
+            rng=random.Random(task_seed),
             clock=self.clock,
             max_replay_retries=self.config.max_replay_retries,
             max_restart_retries=self.config.max_restart_retries,
@@ -462,11 +507,11 @@ class EpochController:
         grade = await adapter.grade(task, rollout, ctx)
         grades_map[key] = grade
 
-        task_idle_s = (self.clock.now - sp.last_progress_at) - sp.infra_pause_s
+        task_idle_s = sp.effective_idle(self.clock.now)
         if task_idle_s > sp.max_observed_idle_s:
             sp.max_observed_idle_s = task_idle_s
         sp.last_progress_at = self.clock.now
-        sp.infra_pause_s = 0.0
+        sp.infra_pause_intervals.clear()
         if grade.status == "infra_error":
             sp.infra_error_tasks += 1
         else:
@@ -556,7 +601,7 @@ class EpochController:
                     await worker_gather
                     return
 
-                effective_idle_s = (now - sp.last_progress_at) - sp.infra_pause_s
+                effective_idle_s = sp.effective_idle(now)
                 if effective_idle_s >= stall_limit_s - 1e-9:
                     sp.status = "stalled"
                     sp.finished_at = now
@@ -658,7 +703,8 @@ class EpochController:
         def _cluster_infra_wait(sid: str, wait_s: float) -> None:
             sp = seat_progress.get(sid)
             if sp is not None and wait_s > 0.0:
-                sp.infra_pause_s += float(wait_s)
+                now_t = self.clock.now
+                sp.infra_pause_intervals.append((now_t, now_t + float(wait_s)))
 
         self.cluster.cancel_outcome = _epoch_cancel_outcome
         self.cluster.on_infra_wait = _cluster_infra_wait
@@ -776,6 +822,12 @@ class EpochController:
                 rollouts_map=rollouts_map,
                 grades_map=grades_map,
                 speculative_top2=speculative_top2,
+                crown_dict={
+                    "epoch_id": epoch_id,
+                    "bundle_id": winner_id,
+                    "hotkey": bundle_by_id[winner_id].hotkey,
+                    "score": winner_score,
+                },
             )
             # Commit winner via sleep_reload (~21.8 s)
             handoff_duration_s = await self.cluster.sleep_reload_king(winner_id)

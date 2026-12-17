@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import heapq
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Callable, Mapping, Sequence
@@ -128,13 +129,30 @@ class MockSandboxFleet:
         self.pre_created_total: int = 0
         self.manifests_applied: int = 0
         self.acquire_wait_polls: int = 0
-        self._slot_freed_event: asyncio.Event | None = None
+        self._waiter_seq: int = 0
+        self._waiters: dict[str, list[tuple[int, int, asyncio.Event]]] = {"eval": [], "grading": []}
+        self._active_waiter_seqs: dict[str, set[int]] = {"eval": set(), "grading": set()}
+        self._granted_waiter: dict[str, int | None] = {"eval": None, "grading": None}
 
-    def _notify_slot_freed(self) -> None:
-        ev = self._slot_freed_event
-        if ev is not None:
-            ev.set()
-            self._slot_freed_event = None
+    @staticmethod
+    def _priority_rank(priority: str) -> int:
+        return 0 if priority in ("eval", "high", "grading") else 1
+
+    @staticmethod
+    def _role_for_priority(priority: str) -> str:
+        return "grading" if priority == "grading" else "eval"
+
+    def _notify_slot_freed(self, role: str) -> None:
+        heap = self._waiters.get(role)
+        active = self._active_waiter_seqs.get(role)
+        if not heap or active is None:
+            return
+        while heap:
+            prio, wseq, ev = heapq.heappop(heap)
+            if wseq in active:
+                self._granted_waiter[role] = wseq
+                ev.set()
+                return
 
     def _refresh_pod_recoveries(self) -> None:
         now = self.clock.now
@@ -249,98 +267,139 @@ class MockSandboxFleet:
         deadline = self.clock.now + max(0.01, timeout)
         backoff = 0.5
         max_backoff = 8.0
-        while True:
-            if self.perturber is not None:
-                await self.perturber.perturb("fleet.acquire.loop")
-            pod, cache_hit, warm_hit = self._select_pod(image, priority)
-            if pod is None:
-                # If all healthy pods with container space are disk_full and lack the image, fail fast
-                cands = self._candidate_pods(priority)
-                with_space = [p for p in cands if p.live_containers < p.max_containers]
-                if with_space and all(p.disk_full and image not in p.cached_images for p in with_space):
-                    raise SandboxLost("fleet", "none", "disk_full_cannot_pull")
-            if pod is None and priority in ("eval", "high"):
-                victim = self._try_preempt_generator()
-                if victim is not None:
+        role = self._role_for_priority(priority)
+        prio_rank = self._priority_rank(priority)
+        self._waiter_seq += 1
+        arrival_seq = self._waiter_seq
+        my_wseq: int | None = None
+        my_ev: asyncio.Event | None = None
+        try:
+            while True:
+                if self.perturber is not None:
+                    await self.perturber.perturb("fleet.acquire.loop")
+
+                # Respect priority-FIFO handoff token: if another waiter was granted the next slot
+                # (or a higher-priority waiter is queued ahead of us), do not steal the slot!
+                granted = self._granted_waiter.get(role)
+                can_try = (granted is None) or (my_wseq is not None and granted == my_wseq)
+                if can_try and my_wseq is None and self._waiters[role]:
+                    # Peek highest-priority live waiter
+                    while self._waiters[role] and self._waiters[role][0][1] not in self._active_waiter_seqs[role]:
+                        heapq.heappop(self._waiters[role])
+                    if self._waiters[role] and self._waiters[role][0][0] <= prio_rank:
+                        can_try = False
+
+                pod = None
+                cache_hit = False
+                warm_hit = False
+                if can_try:
                     pod, cache_hit, warm_hit = self._select_pod(image, priority)
+                    if pod is None:
+                        cands = self._candidate_pods(priority)
+                        with_space = [p for p in cands if p.live_containers < p.max_containers]
+                        if with_space and all(p.disk_full and image not in p.cached_images for p in with_space):
+                            raise SandboxLost("fleet", "none", "disk_full_cannot_pull")
+                    if pod is None and priority in ("eval", "high"):
+                        victim = self._try_preempt_generator()
+                        if victim is not None:
+                            pod, cache_hit, warm_hit = self._select_pod(image, priority)
 
-            if pod is not None:
-                if warm_hit:
-                    pod.warm_containers[image] = max(0, pod.warm_for(image) - 1)
-                    self.warm_hits += 1
-                    self.cache_hits += 1
-                    create_delay = 0.02
-                elif cache_hit:
-                    self.cache_hits += 1
-                    rate = create_rate_per_s(pod.live_containers)
-                    create_delay = 1.0 / rate
+                if pod is not None:
+                    if my_wseq is not None and self._granted_waiter.get(role) == my_wseq:
+                        self._granted_waiter[role] = None
+                    if my_wseq is not None:
+                        self._active_waiter_seqs[role].discard(my_wseq)
+                        my_wseq = None
+                    if warm_hit:
+                        pod.warm_containers[image] = max(0, pod.warm_for(image) - 1)
+                        self.warm_hits += 1
+                        self.cache_hits += 1
+                        create_delay = 0.02
+                    elif cache_hit:
+                        self.cache_hits += 1
+                        rate = create_rate_per_s(pod.live_containers)
+                        create_delay = 1.0 / rate
+                    else:
+                        self.cold_pulls += 1
+                        pod.cached_images.add(image)
+                        rate = create_rate_per_s(pod.live_containers)
+                        create_delay = 1.5 + (1.0 / rate)
+
+                    pod.live_containers += 1
+                    self._seq += 1
+                    hid = f"h-{self._seq}"
+                    cid = f"c-{pod.pod_id}-{self._seq}"
+                    handle = SandboxHandle(
+                        handle_id=hid,
+                        pod_id=pod.pod_id,
+                        container_id=cid,
+                        image=image,
+                        task_id=task_id,
+                        priority=priority,
+                        lease_id=f"lease-{self._seq}",
+                        created_at=self.clock.now,
+                        on_preempt=on_preempt,
+                    )
+                    self._active_handles[hid] = handle
+                    self._handle_pod_map[hid] = pod.pod_id
+                    self.acquired_total += 1
+                    live_now = len(self._active_handles)
+                    if live_now > self.peak_live_containers:
+                        self.peak_live_containers = live_now
+                    try:
+                        await self.clock.sleep(create_delay)
+                    except BaseException:
+                        await self.release(handle)
+                        raise
+                    return handle
+
+                if self.clock.now >= deadline:
+                    raise AcquireTimeoutError(
+                        f"timed out acquiring {image} for task={task_id} priority={priority}"
+                    )
+
+                self.acquire_wait_polls += 1
+                if my_wseq is None:
+                    my_wseq = arrival_seq
+                    my_ev = asyncio.Event()
+                    self._active_waiter_seqs[role].add(my_wseq)
+                    heapq.heappush(self._waiters[role], (prio_rank, my_wseq, my_ev))
                 else:
-                    self.cold_pulls += 1
-                    pod.cached_images.add(image)
-                    rate = create_rate_per_s(pod.live_containers)
-                    create_delay = 1.5 + (1.0 / rate)
+                    assert my_ev is not None
+                    if my_ev.is_set():
+                        # Re-enqueue if we woke up during a blackout (still no healthy pod)
+                        my_ev.clear()
+                        heapq.heappush(self._waiters[role], (prio_rank, my_wseq, my_ev))
 
-                pod.live_containers += 1
-                self._seq += 1
-                hid = f"h-{self._seq}"
-                cid = f"c-{pod.pod_id}-{self._seq}"
-                handle = SandboxHandle(
-                    handle_id=hid,
-                    pod_id=pod.pod_id,
-                    container_id=cid,
-                    image=image,
-                    task_id=task_id,
-                    priority=priority,
-                    lease_id=f"lease-{self._seq}",
-                    created_at=self.clock.now,
-                    on_preempt=on_preempt,
-                )
-                self._active_handles[hid] = handle
-                self._handle_pod_map[hid] = pod.pod_id
-                self.acquired_total += 1
-                live_now = len(self._active_handles)
-                if live_now > self.peak_live_containers:
-                    self.peak_live_containers = live_now
+                remaining = max(0.01, deadline - self.clock.now)
+                sleep_s = min(backoff, remaining)
+                sleep_task = asyncio.create_task(self.clock.sleep(sleep_s))
+                ev_task = asyncio.create_task(my_ev.wait())
                 try:
-                    await self.clock.sleep(create_delay)
-                except BaseException:
-                    # Roll back handle registration if cancelled during container creation
-                    await self.release(handle)
+                    done, pending = await asyncio.wait(
+                        {sleep_task, ev_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for p_task in pending:
+                        p_task.cancel()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
+                    if ev_task in done:
+                        backoff = 0.5
+                    else:
+                        backoff = min(max_backoff, backoff * 2.0)
+                except asyncio.CancelledError:
+                    for t in (sleep_task, ev_task):
+                        if not t.done():
+                            t.cancel()
+                    await asyncio.gather(sleep_task, ev_task, return_exceptions=True)
                     raise
-                return handle
-
-            if self.clock.now >= deadline:
-                raise AcquireTimeoutError(
-                    f"timed out acquiring {image} for task={task_id} priority={priority}"
-                )
-            self.acquire_wait_polls += 1
-            remaining = max(0.01, deadline - self.clock.now)
-            sleep_s = min(backoff, remaining)
-            if self._slot_freed_event is None:
-                self._slot_freed_event = asyncio.Event()
-            ev = self._slot_freed_event
-            sleep_task = asyncio.create_task(self.clock.sleep(sleep_s))
-            ev_task = asyncio.create_task(ev.wait())
-            try:
-                done, pending = await asyncio.wait(
-                    {sleep_task, ev_task},
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                for p_task in pending:
-                    p_task.cancel()
-                if pending:
-                    await asyncio.gather(*pending, return_exceptions=True)
-                if ev_task in done:
-                    # A slot actually freed -> reset backoff for fair acquisition
-                    backoff = 0.5
-                else:
-                    backoff = min(max_backoff, backoff * 2.0)
-            except asyncio.CancelledError:
-                for t in (sleep_task, ev_task):
-                    if not t.done():
-                        t.cancel()
-                await asyncio.gather(sleep_task, ev_task, return_exceptions=True)
-                raise
+        finally:
+            if my_wseq is not None:
+                self._active_waiter_seqs[role].discard(my_wseq)
+                if self._granted_waiter.get(role) == my_wseq:
+                    self._granted_waiter[role] = None
+                    self._notify_slot_freed(role)
 
     async def exec(
         self,
@@ -485,7 +544,11 @@ class MockSandboxFleet:
                 pod = self.pods.get(handle.pod_id)
                 if pod is not None and pod.live_containers > 0:
                     pod.live_containers -= 1
-            self._notify_slot_freed()
+                    self._notify_slot_freed(pod.role)
+                else:
+                    self._notify_slot_freed(self._role_for_priority(handle.priority))
+            else:
+                self._notify_slot_freed(self._role_for_priority(handle.priority))
 
     @asynccontextmanager
     async def sandbox(

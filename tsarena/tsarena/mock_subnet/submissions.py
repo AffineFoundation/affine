@@ -224,12 +224,38 @@ class MockChainQueue:
         self._queue_seq: int = 0
         self._seen_reg_keys: OrderedDict[tuple[str, str], None] = OrderedDict()
         self._seen_blob_sha: OrderedDict[str, str] = OrderedDict()  # blob sha256 -> earliest bundle_id
+        self._pinned_blob_sha: dict[str, str] = {}  # protected king / hold / active blobs (never evicted!)
         self._pending: list[SyntheticLoRABundle] = []
         self.records: list[SubmissionRecord] = []
         self.rejected_corrupted: int = 0
         self.rejected_duplicates: int = 0
         self.rejected_rate_limit: int = 0
 
+    def pin_blob(self, blob_sha: str, bundle_id: str) -> None:
+        """Pin a blob hash (e.g. current king or active 5-epoch hold) so FIFO eviction never drops it."""
+        self._pinned_blob_sha[blob_sha] = bundle_id
+
+    def unpin_blob(self, blob_sha: str) -> None:
+        self._pinned_blob_sha.pop(blob_sha, None)
+
+    def sync_pinned_blobs(self, active_pins: Mapping[str, str]) -> None:
+        """Replace pinned set with current active king / hold / epoch blob hashes."""
+        self._pinned_blob_sha = dict(active_pins)
+
+    def _evict_unpinned_sha_if_needed(self) -> None:
+        if self.max_dedupe_entries <= 0:
+            return
+        while len(self._seen_blob_sha) > self.max_dedupe_entries:
+            # Find oldest unpinned key (pending bundles are also implicitly protected)
+            pending_shas = {b.computed_sha256() for b in self._pending}
+            evicted = False
+            for sha in list(self._seen_blob_sha.keys()):
+                if sha not in self._pinned_blob_sha and sha not in pending_shas:
+                    del self._seen_blob_sha[sha]
+                    evicted = True
+                    break
+            if not evicted:
+                break
     def _append_record(self, rec: SubmissionRecord) -> SubmissionRecord:
         self.records.append(rec)
         if self.max_records_history > 0 and len(self.records) > self.max_records_history:
@@ -270,7 +296,8 @@ class MockChainQueue:
 
         # 3. Byte-identical duplicate exclusion (earliest queued wins, ignoring hotkey)
         blob_sha = bundle.computed_sha256()
-        if blob_sha in self._seen_blob_sha:
+        existing_orig = self._pinned_blob_sha.get(blob_sha) or self._seen_blob_sha.get(blob_sha)
+        if existing_orig is not None:
             self.rejected_duplicates += 1
             return self._append_record(
                 SubmissionRecord(
@@ -278,13 +305,12 @@ class MockChainQueue:
                     queue_position=pos,
                     accepted=False,
                     reason="byte_identical_duplicate",
-                    duplicate_of=self._seen_blob_sha[blob_sha],
+                    duplicate_of=existing_orig,
                 )
             )
 
         self._seen_blob_sha[blob_sha] = bundle.bundle_id
-        if self.max_dedupe_entries > 0 and len(self._seen_blob_sha) > self.max_dedupe_entries:
-            self._seen_blob_sha.popitem(last=False)
+        self._evict_unpinned_sha_if_needed()
         self._pending.append(bundle)
         return self._append_record(
             SubmissionRecord(bundle=bundle, queue_position=pos, accepted=True, reason="accepted")
