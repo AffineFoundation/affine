@@ -7,7 +7,7 @@ import hashlib
 import json
 import random
 from dataclasses import dataclass, field
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from ..envs.base import PolicyResponse
 from .chaos import FaultInjector
@@ -65,6 +65,8 @@ class MockEvalCluster:
         self.seed = seed
         self.clock = clock or SimClock()
         self.fault_injector = fault_injector
+        self.cancel_outcome: Callable[[], str] | None = None
+        self.on_infra_wait: Callable[[str, float], None] | None = None
 
         self.engines: dict[str, MockEngine] = {}
         for b in range(self.num_boxes):
@@ -296,21 +298,27 @@ class MockEvalCluster:
         # Check engine restart fault injection & wait for restart on the SAME engine
         restart_fid: str | None = None
         if self.fault_injector is not None:
-            restart_fid = self.fault_injector.maybe_inject("vllm_engine_restart")
+            restart_fid = self.fault_injector.maybe_inject("vllm_engine_restart", seat_id=seat_id)
             if restart_fid is not None:
                 self.trigger_engine_restart(eng.engine_id)
 
         if eng.restarting_until > self.clock.now:
+            wait_s = eng.restarting_until - self.clock.now
+            if self.on_infra_wait is not None:
+                self.on_infra_wait(seat_id, wait_s)
             try:
-                await self.clock.sleep(eng.restarting_until - self.clock.now)
+                await self.clock.sleep(wait_s)
             except asyncio.CancelledError:
                 if restart_fid is not None and self.fault_injector is not None:
-                    self.fault_injector.resolve(restart_fid, "trimmed")
+                    outcome = self.cancel_outcome() if self.cancel_outcome is not None else "trimmed"
+                    self.fault_injector.resolve(restart_fid, outcome, seat_id=seat_id)
                 raise
+            if self.on_infra_wait is not None:
+                self.on_infra_wait(seat_id, 0.0)
             if restart_fid is not None and self.fault_injector is not None:
-                self.fault_injector.resolve(restart_fid, "recovered")
+                self.fault_injector.resolve(restart_fid, "recovered", seat_id=seat_id)
         elif restart_fid is not None and self.fault_injector is not None:
-            self.fault_injector.resolve(restart_fid, "recovered")
+            self.fault_injector.resolve(restart_fid, "recovered", seat_id=seat_id)
 
         tokens = min(max_tokens, 128 if family in ("math", "ifeval", "structured_output", "tool_use") else 256)
         lat_mult = bundle.profile.latency_multiplier if bundle is not None else 1.0

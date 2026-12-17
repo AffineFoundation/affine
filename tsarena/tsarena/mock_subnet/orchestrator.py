@@ -326,11 +326,17 @@ class EpochController:
         rollouts_map: dict[str, Rollout],
         grades_map: dict[str, Grade],
         sp: SeatProgress,
+        *,
+        cancel_outcome_fn: Any = None,
     ) -> None:
         key = f"{seat_id}::{task.task_id}"
         # Idempotent skip if already graded in checkpoint
         if key in grades_map:
             return
+
+        def _on_infra_wait(wait_s: float) -> None:
+            # Exempt infra-recovery wait time from the seat's stall/no-progress timer.
+            sp.last_progress_at = max(sp.last_progress_at, self.clock.now + max(0.0, wait_s))
 
         adapter = ENV_REGISTRY.create(task.family)
         ctx = EvalContext(
@@ -344,8 +350,12 @@ class EpochController:
             max_restart_retries=self.config.max_restart_retries,
             max_grade_retries=self.config.max_grade_retries,
             on_fault_resolved=(
-                self.fault_injector.resolve if self.fault_injector is not None else None
+                (lambda fid, out, _sid=seat_id: self.fault_injector.resolve(fid, out, seat_id=_sid))
+                if self.fault_injector is not None
+                else None
             ),
+            on_infra_wait=_on_infra_wait,
+            cancel_outcome=cancel_outcome_fn,
         )
 
         # Reuse checkpointed rollout if present; otherwise run rollout
@@ -392,12 +402,25 @@ class EpochController:
 
         num_workers = min(max(1, self.config.max_concurrent_tasks_per_seat), len(work_queue))
 
+        def _cancel_outcome() -> str:
+            if crash_trigger_event is not None and crash_trigger_event.is_set():
+                return "recovered"
+            return "trimmed"
+
         async def _worker() -> None:
             while work_queue:
                 if crash_trigger_event is not None and crash_trigger_event.is_set():
                     return
                 t = work_queue.popleft()
-                await self._run_one_task(epoch_id, bundle.bundle_id, t, rollouts_map, grades_map, sp)
+                await self._run_one_task(
+                    epoch_id,
+                    bundle.bundle_id,
+                    t,
+                    rollouts_map,
+                    grades_map,
+                    sp,
+                    cancel_outcome_fn=_cancel_outcome,
+                )
                 if (
                     crash_trigger_event is not None
                     and not crash_trigger_event.is_set()
@@ -514,6 +537,22 @@ class EpochController:
         total_pairs = len(seat_bundles) * len(epoch_tasks)
         crash_after = max(1, total_pairs // 3)
 
+        def _epoch_cancel_outcome() -> str:
+            if crash_event is not None and crash_event.is_set():
+                return "recovered"
+            return "trimmed"
+
+        def _cluster_infra_wait(sid: str, wait_s: float) -> None:
+            sp = seat_progress.get(sid)
+            if sp is not None:
+                sp.last_progress_at = max(sp.last_progress_at, self.clock.now + max(0.0, wait_s))
+
+        self.cluster.cancel_outcome = _epoch_cancel_outcome
+        self.cluster.on_infra_wait = _cluster_infra_wait
+        if hasattr(self.fleet, "cancel_outcome"):
+            self.fleet.cancel_outcome = _epoch_cancel_outcome
+        self.judge_pool.cancel_outcome = _epoch_cancel_outcome
+
         seat_coros = [
             self._run_seat(
                 epoch_id,
@@ -527,8 +566,15 @@ class EpochController:
             )
             for b in seat_bundles
         ]
-        if seat_coros:
-            await asyncio.gather(*seat_coros)
+        try:
+            if seat_coros:
+                await asyncio.gather(*seat_coros)
+        finally:
+            self.cluster.cancel_outcome = None
+            self.cluster.on_infra_wait = None
+            if hasattr(self.fleet, "cancel_outcome"):
+                self.fleet.cancel_outcome = None
+            self.judge_pool.cancel_outcome = None
 
         if crash_event is not None and crash_event.is_set():
             # Save durable mid-epoch checkpoint before simulating crash!

@@ -561,10 +561,11 @@ async def _run_single_gap_race(
     gap: float,
     seed: int,
     chaos: str,
-    tasks_per_family: int = 20,
+    tasks_per_family: int = 50,
     base_q: float = 0.65,
+    num_peers: int = 1,
 ) -> dict[str, Any]:
-    """Run one close-race epoch: challenger at ``base_q + gap`` vs 3 peers at ``base_q``."""
+    """Run one close-race epoch: challenger at ``base_q + gap`` vs ``num_peers`` peers at ``base_q``."""
     chaos_cfg = _chaos_config_for(chaos)
     clock = SimClock()
     faults = FaultInjector(chaos_cfg, seed=seed * 503 + 11)
@@ -606,7 +607,7 @@ async def _run_single_gap_race(
         generator=gen,
         ledger=ledger,
         clock=clock,
-        config=EpochConfig(family_mix=mix, max_concurrent_tasks_per_seat=8),
+        config=EpochConfig(family_mix=mix, max_concurrent_tasks_per_seat=16),
         fault_injector=faults,
         seed=seed,
     )
@@ -626,7 +627,7 @@ async def _run_single_gap_race(
             seed=seed * 10 + 1 + i,
             profile=make_profile("strong_overall", base_quality=base_q),
         )
-        for i in range(1, 4)
+        for i in range(1, num_peers + 1)
     ]
     try:
         res = await ctrl.run_epoch(1, bundles=[challenger, *peers], allow_crash_injection=False)
@@ -634,7 +635,7 @@ async def _run_single_gap_race(
         clock.close()
 
     scores = res.cohort_score.composite_scores
-    best_peer = max(scores[f"peer-{i}"] for i in range(1, 4))
+    best_peer = max(scores[f"peer-{i}"] for i in range(1, num_peers + 1))
     margin = scores["challenger"] - best_peer
     crowned = res.crown.bundle_id if res.crown else None
     return {
@@ -653,9 +654,10 @@ def run_crown_race_study(
     *,
     gaps: Sequence[float] = (0.01, 0.02, 0.05, 0.10),
     seeds: Sequence[int] = tuple(range(1, 21)),
-    tasks_per_family: int = 20,
+    tasks_per_family: int = 50,
+    num_peers: int = 1,
 ) -> dict[str, Any]:
-    """Measure crown accuracy & score margin mean/std across gaps and seeds (clean vs heavy)."""
+    """Measure unbiased crown accuracy & score margin mean/std/SE across gaps and seeds (clean vs heavy)."""
 
     async def _all() -> dict[str, Any]:
         summary: dict[str, Any] = {}
@@ -664,22 +666,38 @@ def run_crown_race_study(
             heavy_rows = []
             for s in seeds:
                 clean_rows.append(
-                    await _run_single_gap_race(gap=gap, seed=s, chaos="off", tasks_per_family=tasks_per_family)
+                    await _run_single_gap_race(
+                        gap=gap,
+                        seed=s,
+                        chaos="off",
+                        tasks_per_family=tasks_per_family,
+                        num_peers=num_peers,
+                    )
                 )
                 heavy_rows.append(
-                    await _run_single_gap_race(gap=gap, seed=s, chaos="heavy", tasks_per_family=tasks_per_family)
+                    await _run_single_gap_race(
+                        gap=gap,
+                        seed=s,
+                        chaos="heavy",
+                        tasks_per_family=tasks_per_family,
+                        num_peers=num_peers,
+                    )
                 )
 
             def _stats(rows: list[dict[str, Any]]) -> dict[str, Any]:
-                acc = sum(1 for r in rows if r["correct"]) / max(1, len(rows))
+                n = max(1, len(rows))
+                acc = sum(1 for r in rows if r["correct"]) / n
                 margins = [r["margin"] for r in rows]
-                mean_m = sum(margins) / len(margins)
-                var_m = sum((m - mean_m) ** 2 for m in margins) / len(margins)
+                mean_m = sum(margins) / n
+                var_m = sum((m - mean_m) ** 2 for m in margins) / n
                 std_m = math.sqrt(var_m)
+                se_m = std_m / math.sqrt(n)
                 return {
                     "crown_accuracy": round(acc, 4),
                     "mean_margin": round(mean_m, 6),
                     "std_margin": round(std_m, 6),
+                    "se_margin": round(se_m, 6),
+                    "bias": round(mean_m - gap, 6),
                     "leaked_containers": sum(r["leaked_containers"] for r in rows),
                     "unaccounted_faults": sum(r["unaccounted_faults"] for r in rows),
                 }
@@ -690,6 +708,8 @@ def run_crown_race_study(
             summary[f"{gap:.2f}"] = {
                 "gap": gap,
                 "seeds": len(seeds),
+                "tasks_total": tasks_per_family * 4,
+                "num_peers": num_peers,
                 "clean": _stats(clean_rows),
                 "heavy": _stats(heavy_rows),
                 "chaos_matches_clean_rate": round(same_winner, 4),

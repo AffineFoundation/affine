@@ -29,6 +29,12 @@ def _assert_fault_accounting_exact(report: dict[str, Any]) -> None:
             + bucket["rejected_at_validation"]
             + bucket["trimmed"]
         ), f"1:1 mismatch for {ftype}: {bucket}"
+    # Every trimmed fault outcome must belong exclusively to a deliberately stalling seat
+    for sid, count in fa.get("trimmed_by_seat", {}).items():
+        assert "stalling" in sid, f"non-stalling seat {sid!r} had {count} trimmed faults!"
+    for ep in report["epoch_summaries"]:
+        for sid in ep["trimmed_seats"]:
+            assert "stalling" in sid, f"non-stalling seat {sid!r} was trimmed in epoch {ep['epoch_id']}!"
 
 
 def test_soak_clean_six_epochs_king_continuity_and_five_epoch_hold(tmp_path: Path) -> None:

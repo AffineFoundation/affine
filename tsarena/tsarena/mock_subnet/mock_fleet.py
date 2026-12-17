@@ -83,6 +83,7 @@ class MockSandboxFleet:
     ) -> None:
         self.clock = clock or SimClock()
         self.fault_injector = fault_injector
+        self.cancel_outcome: Callable[[], str] | None = None
         self.image_replicas = max(1, image_replicas)
         self.pod_recovery_s = pod_recovery_s
 
@@ -341,7 +342,8 @@ class MockSandboxFleet:
                 try:
                     await self.clock.sleep(0.05)
                 except asyncio.CancelledError:
-                    self.fault_injector.resolve(oom_fid, "trimmed")
+                    outcome = self.cancel_outcome() if self.cancel_outcome is not None else "trimmed"
+                    self.fault_injector.resolve(oom_fid, outcome)
                     raise
                 return ExecResult(
                     stdout="",
@@ -357,7 +359,8 @@ class MockSandboxFleet:
                 try:
                     await self.clock.sleep(min(timeout, 1.0))
                 except asyncio.CancelledError:
-                    self.fault_injector.resolve(hang_fid, "trimmed")
+                    outcome = self.cancel_outcome() if self.cancel_outcome is not None else "trimmed"
+                    self.fault_injector.resolve(hang_fid, outcome)
                     raise
                 return ExecResult(
                     stdout="",

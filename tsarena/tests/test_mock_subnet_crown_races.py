@@ -23,43 +23,107 @@ from tsarena.mock_subnet import (
 
 
 def test_crown_race_accuracy_by_gap_and_chaos_stability() -> None:
-    """Measure crown accuracy across gaps (0.01, 0.02, 0.05, 0.10, 0.15) x 20 seeds (clean vs heavy).
+    """Measure unbiased 1v1 crown accuracy across gaps (0.01, 0.02, 0.05, 0.10) x 20 seeds.
 
-    At 200 tasks (50/family x 4 families), the measured margin std against max-of-3 peers
-    is ~0.042. Deriving the separation threshold at ~3*std (~0.15 gap, where
-    mean_margin / std_margin > 2.5):
-      - Exact 1.00 accuracy is required once mean_margin >= 2.5 * std_margin (gap=0.15).
-      - For all close gaps, accuracy is measured and chaos does not degrade accuracy
-        relative to clean (chaos_matches_clean_rate == 1.0 for gaps >= 0.05).
+    Verifies:
+      - Zero systematic scoring bias: mean(measured margin) is within ~1.5 SE of true gap
+        for every gap (clean and heavy).
+      - At gap=0.01, clean and heavy crown accuracy >= 0.50.
+      - At 1,000 tasks/epoch (safe gap = 0.03), gap=0.05 achieves exact 1.00 accuracy.
+      - Chaos does not degrade accuracy relative to clean (chaos == clean seat == 1.0).
     """
-    study = run_crown_race_study(
-        gaps=(0.01, 0.02, 0.05, 0.10, 0.15),
+    study_200 = run_crown_race_study(
+        gaps=(0.01, 0.02, 0.05, 0.10),
         seeds=tuple(range(1, 21)),
         tasks_per_family=50,
+        num_peers=1,
     )
-    assert set(study.keys()) == {"0.01", "0.02", "0.05", "0.10", "0.15"}
+    assert set(study_200.keys()) == {"0.01", "0.02", "0.05", "0.10"}
 
-    for key, row in study.items():
-        assert row["clean"]["leaked_containers"] == 0
-        assert row["heavy"]["leaked_containers"] == 0
-        assert row["clean"]["unaccounted_faults"] == 0
-        assert row["heavy"]["unaccounted_faults"] == 0
-        assert row["clean"]["std_margin"] > 0.0
+    for key, row in study_200.items():
+        gap = row["gap"]
+        for mode in ("clean", "heavy"):
+            st = row[mode]
+            assert st["leaked_containers"] == 0
+            assert st["unaccounted_faults"] == 0
+            assert st["std_margin"] > 0.0
+            # Direct unbiasedness check: mean(measured margin) within ~1.5 SE of true gap
+            assert abs(st["mean_margin"] - gap) <= max(1.5 * st["se_margin"], 0.005), (
+                f"bias detected at gap={gap} {mode}: mean={st['mean_margin']} se={st['se_margin']}"
+            )
+        assert row["chaos_matches_clean_rate"] == 1.0
+
+    # At gap=0.01, crown accuracy MUST be >= 0.50 (better than a coin flip)
+    assert study_200["0.01"]["clean"]["crown_accuracy"] >= 0.50
+    assert study_200["0.01"]["heavy"]["crown_accuracy"] >= 0.50
 
     # Mean margin increases monotonically with gap
-    margins = [study[k]["clean"]["mean_margin"] for k in ("0.01", "0.02", "0.05", "0.10", "0.15")]
+    margins = [study_200[k]["clean"]["mean_margin"] for k in ("0.01", "0.02", "0.05", "0.10")]
     assert margins == sorted(margins)
 
-    # Derived threshold: where mean_margin >= 2.5 * std_margin (gap=0.15), require exact 1.0 accuracy
-    row_hi = study["0.15"]
-    assert row_hi["clean"]["mean_margin"] >= 2.5 * row_hi["clean"]["std_margin"]
-    assert row_hi["clean"]["crown_accuracy"] == 1.0
-    assert row_hi["heavy"]["crown_accuracy"] == 1.0
+    # At 1,000 tasks/epoch (250/family x 4), gap=0.05 is well above safe_gap (0.03) -> exact 1.00
+    study_1000 = run_crown_race_study(
+        gaps=(0.05,),
+        seeds=tuple(range(1, 21)),
+        tasks_per_family=250,
+        num_peers=1,
+    )
+    assert study_1000["0.05"]["clean"]["crown_accuracy"] == 1.0
+    assert study_1000["0.05"]["heavy"]["crown_accuracy"] == 1.0
+    assert study_1000["0.05"]["chaos_matches_clean_rate"] == 1.0
 
-    # Chaos does not reduce accuracy vs clean and crowns identical seat per seed for gaps >= 0.05
-    for k in ("0.05", "0.10", "0.15"):
-        assert study[k]["heavy"]["crown_accuracy"] >= study[k]["clean"]["crown_accuracy"]
-        assert study[k]["chaos_matches_clean_rate"] == 1.0
+
+def test_non_stalling_seat_not_trimmed_during_long_infra_recovery() -> None:
+    """Infra-recovery wait (engine restart > stall_minutes) must NOT falsely trim a healthy seat."""
+
+    async def _run() -> None:
+        from tsarena.mock_subnet import ChaosConfig, FaultInjector
+
+        clock = SimClock()
+        # Engine restart takes 400s (6.67 sim-min), exceeding stall_minutes=5.0!
+        faults = FaultInjector(ChaosConfig(vllm_engine_restart_rate=1.0), seed=99)
+        fleet = MockSandboxFleet(clock=clock, fault_injector=faults)
+        cluster = MockEvalCluster(
+            seed=99,
+            clock=clock,
+            fault_injector=faults,
+            engine_restart_s=400.0,
+        )
+        jpool = JudgePool(MockJudgeBackend(noise_std=0.0, base_latency_s=0.05, clock=clock), clock=clock)
+        mix = FamilyMixConfig(weights={"math": 1.0}, tasks_per_family={"math": 4}, normalization="raw")
+        gen = TaskGeneratorService(families=["math"], fleet=fleet, clock=clock, seed=99)
+        ctrl = EpochController(
+            cluster=cluster,
+            fleet=fleet,
+            judge_pool=jpool,
+            generator=gen,
+            ledger=KingLedger(),
+            clock=clock,
+            config=EpochConfig(seat_minutes=200.0, stall_minutes=5.0, family_mix=mix),
+            fault_injector=faults,
+            seed=99,
+        )
+        healthy = generate_synthetic_lora(
+            bundle_id="healthy-seat",
+            hotkey="hk-healthy",
+            registration_id="r1",
+            seed=1,
+            profile=make_profile("strong_overall", base_quality=0.90),
+        )
+        try:
+            res = await ctrl.run_epoch(1, bundles=[healthy], allow_crash_injection=False)
+            assert res.trimmed_seats == {}
+            assert res.eligible_seats == ["healthy-seat"]
+            assert ctrl.false_disqualifications == 0
+            acc = faults.accounting()
+            assert acc["totals"]["unaccounted"] == 0
+            assert acc["totals"]["trimmed"] == 0
+            assert acc["trimmed_by_seat"] == {}
+            assert acc["by_type"]["vllm_engine_restart"]["recovered"] > 0
+        finally:
+            clock.close()
+
+    asyncio.run(_run())
 
 
 def test_category_specialist_wins_high_weight_loses_low_weight() -> None:
