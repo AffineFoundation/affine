@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Developers — Affine</title>
-<meta name="description" content="Read the Affine mining contract, inspect live evaluation rules and prepare a training batch."><link rel="icon" href="/favicon.ico" sizes="32x32"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><link rel="icon" href="/favicon.png" type="image/png" sizes="32x32"><link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180">
+<meta name="description" content="Read the Affine SN120 v2 mining and telemetry contract, inspect live evaluation rules, and prepare a training batch."><link rel="icon" href="/favicon.ico" sizes="32x32"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><link rel="icon" href="/favicon.png" type="image/png" sizes="32x32"><link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180">
 <link rel="stylesheet" href="base.css"><link rel="stylesheet" href="site.css"><link rel="stylesheet" href="research.css"><link rel="stylesheet" href="developers.css"></head>
 <body class="report guide" id="top"><header><a href="index.html#top" aria-label="Affine home"><svg class="affine-mark" width="28" height="28" viewBox="0 0 28 28" fill="none" stroke="currentColor" aria-hidden="true">
   <circle cx="14" cy="14" r="13" stroke-width="1.3"/>
@@ -12,347 +12,270 @@
 <nav id="links" aria-label="Main navigation">
 <a href="index.html#models">Models</a><a href="index.html#live">Live</a><a href="index.html#benchmarks">Benchmarks</a></nav>
 <a class="action" href="developers.html">Developers</a>
-<button class="toggle" aria-label="Menu" aria-controls="links" aria-expanded="false"><svg width="24" height="24" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path d="M4 5h16M4 12h16M4 19h16"/></svg></button></header><script src="navigation.js"></script><script defer src="inference.js"></script>
+<button class="toggle" aria-label="Menu" aria-controls="links" aria-expanded="false"><svg width="24" height="24" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path d="M4 5h16M4 12h16M4 19h16"/></svg></button></header><script src="navigation.js"></script>
 <main>
 <section class="guide-head">
-<div class="page-meta"><span>Affine / Developers</span><span>2026-12-15 03:54 UTC</span></div>
-<h1>Miner contract</h1>
+<div class="page-meta"><span>Affine / Developers</span><span>sn120-telemetry-v2.0</span></div>
+<h1>Miner &amp; telemetry contract</h1>
 <p class="lead">Give your agent this URL and ask it how to get started.</p>
 <div class="actions"><a id="agent-guide" class="report-link" href="https://affine.io/llms.txt?raw=1">https://affine.io/llms.txt?raw=1</a><button class="btn" data-copy="agent-guide" aria-live="polite">Copy URL</button><a class="btn light" href="#start">Quickstart</a></div>
 </section>
-<aside aria-label="Developer sections"><div class="label">Contents</div><a href="#start">Quickstart</a><a href="#register">Register</a><a href="#training">Train and upload</a><a href="#fees">Pay</a><a href="#live">Live rules</a><a href="#epochs">Epochs</a><a href="#payout">Payout</a><a href="#results">Live results</a><a href="#local">Local testing</a><a href="#source">Source</a><a href="#inference">Use the model</a></aside>
+<aside aria-label="Developer sections"><div class="label">Contents</div><a href="#start">Quickstart</a><a href="#live">Network & epochs</a><a href="#payout">Payout</a><a href="#register">Register</a><a href="#training">Submit a batch</a><a href="#telemetry">Telemetry</a><a href="#privacy">Privacy</a><a href="#local">Source</a></aside>
 <div class="reader">
-<select aria-label="Jump to section"><option value="" disabled>Jump to section</option><option value="start">Quickstart</option><option value="register">Register</option><option value="training">Train and upload</option><option value="fees">Pay</option><option value="live">Live rules</option><option value="epochs">Epochs</option><option value="payout">Payout</option><option value="results">Live results</option><option value="local">Local testing</option><option value="source">Source</option><option value="inference">Use the model</option></select>
-<p class="notice">Before submitting, check the <a href="https://affine.io/llms.txt?raw=1">latest contract ↗</a> for changes since this snapshot.</p>
-<section id="start"><h2>The flow in seven steps</h2><ol>
-<li>Register a hotkey on SN120 and activate its upload link (one time).</li>
-<li>Train and upload your batch.</li>
-<li>Pay 30 gamma from the coldkey that owns the hotkey. Each 30 gamma pays for one evaluation.</li>
-<li>At the next epoch's start, your batch runs if it is paid, not yet evaluated and uploaded before the start.</li>
-<li>The epoch closes by itself when every evaluation is finished; the highest eligible score is crowned.</li>
-<li>Winners are paid: the 10 most recent distinct winning UIDs get 1/N each while registered.</li>
-<li>Watch live status and every result on the public feed.</li>
+<select aria-label="Jump to section"><option value="" disabled>Jump to section</option><option value="start">Quickstart</option><option value="live">Network & epochs</option><option value="payout">Payout</option><option value="register">Register</option><option value="training">Submit a batch</option><option value="telemetry">Telemetry</option><option value="privacy">Privacy</option><option value="local">Source</option></select>
+<p class="notice">Before submitting, check the <a href="https://affine.io/llms.txt?raw=1">latest contract ↗</a> for live updates.</p>
+<section id="start"><h2>Quickstart</h2><ol>
+<li>Register an Ed25519 hotkey on Bittensor Finney (netuid 120) and activate its sealed upload link once.</li>
+<li>Fetch tasks from the live public telemetry feeds (<code>global_env_pool.json</code> / <code>eval_pool.json</code>) and build a training batch.</li>
+<li>Validate and upload your batch with <code>v2/miner/affine_miner.py</code> using your opened upload link.</li>
+<li>Pay the evaluation fee in gamma from the coldkey that owns the submitting hotkey before epoch open.</li>
+<li>Follow live evaluation progress, scores, rollouts, and crowns via <code>https://affine.io/public/telemetry/index.json</code>.</li>
 </ol>
-<a class="back" href="#top">Back to top ↑</a></section><section id="register"><h2>1. Register a hotkey</h2><ul>
-<li>Register a hotkey on Bittensor Finney, <strong>netuid 120</strong>. It must be an <strong>Ed25519</strong> key.</li>
-<li>Activate its sealed upload link once (it costs one chain commitment fee and shows after about 3 minutes):</li>
+<a class="back" href="#top">Back to top ↑</a></section><section id="live"><h2>1. Network, model, and epoch rules</h2><ul>
+<li><strong>Base model</strong>: <code>Qwen/Qwen3.6-35B-A3B</code> (<code>qwen3.6-35b-a3b</code>, MoE).</li>
+<li><strong>LoRA configuration</strong>: mode <code>attn+experts</code>, expert max rank <code>16</code> (allowed ranks <code>8</code>, <code>16</code>), <code>alpha &lt;= min(128, 2 * rank)</code>, dtype <code>bfloat16</code>, fixed-order merge kernel.</li>
+<li><strong>Eval infrastructure</strong>: <code>2x 8xB300</code> (<code>1/M</code> LoRA sharding, max <code>8</code> LoRAs/GPU).</li>
+<li><strong>Synchronous short epochs</strong>: at epoch open, the validator snapshots the available paid batches, rents machines, and starts every evaluation at once. Batches that fail to start are pushed to the next epoch.</li>
+<li><strong>Time limits</strong>: each batch/evaluation has a <code>200</code>-minute seat cap (<code>per_batch_train_cap_min: 200</code>), and any batch with no progress for <code>30</code> minutes (<code>stall_trim_min: 30</code>) is trimmed (marked failed/ineligible and its node released).</li>
+<li><strong>Auto-close and crowning</strong>: the epoch closes automatically the moment every evaluation finishes and crowns the highest eligible composite score (<code>highest_eligible_score</code>). The next epoch opens almost immediately.</li>
+<li><strong>Duplicate exclusion</strong>: only byte-identical duplicate batches are excluded (<code>byte_identical_only</code>).</li>
+<li><strong>Judge health</strong>: infrastructure errors drop the affected task without penalizing miners; judge circuit-breaker health and infra-error drop counts are published live.</li>
 </ul>
-<pre tabindex="0"><code>pip install -e &quot;v2[links,chain]&quot;
-python -m sn120_v2.links activate --wallet &lt;wallet name&gt; --hotkey &lt;hotkey name&gt; --execute
+<a class="back" href="#top">Back to top ↑</a></section><section id="payout"><h2>2. Payout and emission</h2><ul>
+<li><strong>King emission</strong>: a crowned king retains emission for <code>5</code> epochs (<code>king_emission_epochs: 5</code>).</li>
+<li><strong>Live telemetry</strong>: current king, crown history, and scores are published in <code>https://affine.io/public/telemetry/network_status.json</code> and <code>https://affine.io/public/telemetry/kings/latest.json</code>.</li>
+</ul>
+<a class="back" href="#top">Back to top ↑</a></section><section id="register"><h2>3. Register and activate</h2><p>Register an <strong>Ed25519</strong> hotkey on Bittensor Finney, <strong>netuid 120</strong>. Then install the miner package (<code>Python &gt;= 3.11</code>, recommended <code>3.12</code>) and activate your sealed upload link once on chain:</p>
+<pre tabindex="0"><code class="language-bash">git clone https://github.com/AffineFoundation/affine &amp;&amp; cd affine
+pip install -e &quot;v2[links,chain,miner]&quot;
+python -m sn120_v2.links activate --wallet &lt;wallet&gt; --hotkey &lt;hotkey&gt; --network finney --netuid 120 --execute
 </code></pre>
-<p>Run it without <code>--execute</code> first to see what it writes. An activation made earlier stays valid.</p>
+<p>Run <code>activate</code> without <code>--execute</code> first for a dry run. Add the <code>envs</code> extra (<code>pip install -e &quot;v2[links,chain,miner,envs]&quot;</code>) if you want local reward checking via <code>--grade</code>.</p>
+<a class="back" href="#top">Back to top ↑</a></section><section id="training"><h2>4. Build, check, and upload a batch</h2><h3>Get tasks</h3>
+<p>Fetch live task prompts and tests directly from the public telemetry feeds (send a custom <code>User-Agent</code> header on <code>https://affine.io</code> requests; Python's default <code>urllib</code> user agent receives HTTP 403):</p>
 <ul>
-<li>Your link file appears at <code>https://affine.io/ff/links/&lt;hotkey&gt;.json</code> within about 5 minutes. It is public, but only
-your hotkey's secret key opens it. Links are reissued every minute and each one works for 24 hours.</li>
-<li>A registered hotkey keeps its link after its batch is evaluated. To run another batch later, upload a new file and pay
-again; you never need to register again.</li>
+<li>Global environment pool: <code>https://affine.io/public/telemetry/global_env_pool.json</code></li>
+<li>Active eval pool: <code>https://affine.io/public/telemetry/eval_pool.json</code></li>
+<li>Active epoch tasks: <code>https://affine.io/public/telemetry/active_eval_tasks.json</code></li>
 </ul>
-<p>Install the code from a clone: <code>git clone https://github.com/AffineFoundation/affine &amp;&amp; cd affine &amp;&amp; git switch v2</code>, then
-<code>pip install -e &quot;v2[miner,envs]&quot;</code> (Python 3.12).</p>
-<a class="back" href="#top">Back to top ↑</a></section><section id="training"><h2>2. Train and upload your batch</h2><h3>Get the tasks</h3>
-<p>Every read of <code>https://affine.io</code> files needs your own <code>User-Agent</code> header (Python's default <code>urllib</code> name can get
-HTTP 403). This command fetches and checks the live task pool and writes ready-to-use prompts:</p>
-<pre tabindex="0"><code>python v2/miner/live_pool.py --out tasks.jsonl
+<h3>Format and hyperparameters</h3>
+<p>Batches are UTF-8 JSON (<code>affine-batch-v2</code>, <code>affine-batch-v3</code>, or <code>affine-batch-v4</code> with 1–5 ordered GRPO/SFT <code>stages</code>; see <code>v2/docs/affine-batch-v4.md</code> and <code>v2/examples/</code>). Inspect live contract bounds with:</p>
+<pre tabindex="0"><code class="language-bash">python v2/miner/affine_miner.py bounds --mining-json https://affine.io/mining.json
 </code></pre>
-<p>Use the live pool, not the bundled <code>math_pool_v2_1.jsonl</code> list (that file only supplies task bodies). The reference
-generator <code>miner/kit/generate.py</code> uses the live pool by default.</p>
-<h3>Make rollouts</h3>
-<ul>
-<li><strong>Model:</strong> sample from the current head. Signed download links for its files are in
-<code>https://affine.io/public/read_links.json</code> (check each file's <code>sha256</code> and <code>size</code>; fetch again after
-<code>expires_at</code>). In vLLM pass <code>--limit-mm-per-prompt '{&quot;image&quot;:0,&quot;video&quot;:0}'</code>.</li>
-<li><strong>Prompt:</strong> store the official prompt from <code>tasks.jsonl</code> (<code>task.batch_prompt()</code>: the official instruction, a blank
-line, then the problem). To sample, render system = the official instruction, user = the problem, and apply the
-head's chat template with <code>add_generation_prompt=True</code> and <code>enable_thinking=True</code>.</li>
-<li><strong>Sampling:</strong> temperature as in <code>train.sample_temperature</code> (default 1), top_k 20, then top_p 0.95.</li>
-<li><strong>Output:</strong> the text the model wrote, decoded with special tokens kept (so <code>&lt;think&gt;</code> and <code>&lt;/think&gt;</code> stay), without the
-final <code>&lt;|im_end|&gt;</code>. Let it end by itself or stop at 65536 tokens.</li>
-<li><strong>Reward:</strong> the official grade, 1.0 for a pass and 0.0 otherwise:
-<code>sn120_v2.envs.math_grader.grade(task, output, capped).reward</code> (<code>capped</code> true only for an output of exactly 65536
-tokens).</li>
-<li><strong>Signal:</strong> give each prompt two or more rollouts with different rewards. A group where every reward is equal trains
-nothing, and a file where nothing trains is invalid.</li>
-</ul>
-<h3>The file</h3>
-<pre tabindex="0"><code class="language-json">{
- &quot;version&quot;: &quot;affine-batch-v2&quot;,
- &quot;hotkey&quot;: &quot;&lt;your hotkey ss58 address&gt;&quot;,
- &quot;train&quot;: {
-  &quot;lora_lr&quot;: 1e-05
- },
- &quot;groups&quot;: [
-  {
-   &quot;prompt&quot;: &quot;&lt;official instruction&gt;\n\n&lt;problem text&gt;&quot;,
-   &quot;rollouts&quot;: [
-    {
-     &quot;output&quot;: &quot;&lt;reasoning&gt; \\boxed{&lt;right answer&gt;}&quot;,
-     &quot;reward&quot;: 1.0
-    },
-    {
-     &quot;output&quot;: &quot;&lt;reasoning&gt; \\boxed{&lt;wrong answer&gt;}&quot;,
-     &quot;reward&quot;: 0.0
-    }
-   ]
-  }
- ]
-}
+<p>Arena hyperparameter ceilings (<code>tsarena/tsarena/hparams.py</code>): <code>rank</code> in <code>{8, 16}</code> for MoE <code>attn+experts</code> (expert max rank 16), <code>0 &lt; alpha &lt;= min(128, 2 * rank)</code>, <code>lora_lr</code> in <code>[1e-6, 5e-4]</code>, <code>adam_eps</code> in <code>[1e-10, 1e-4]</code>, <code>minibatches</code> in <code>[1, 64]</code>, <code>target_len</code> in <code>[1, 40960]</code>, <code>warmup_steps</code> in <code>[0, 10]</code>, <code>lr_decay</code> in <code>{constant, cosine, linear}</code>, <code>min_lr_ratio</code> in <code>[0, 1]</code>, <code>length_penalty</code> in <code>[0, 1]</code>, <code>sft_weight</code> in <code>[0, 1]</code>, <code>global_norm_cap</code> in <code>(0, 10]</code>, and <code>pack</code> in <code>{0, 1}</code>.</p>
+<h3>Check, open upload link, and upload</h3>
+<pre tabindex="0"><code class="language-bash">python v2/miner/affine_miner.py check --mining-json https://affine.io/mining.json --hotkey &lt;ss58&gt; --tokenizer &lt;tokenizer_path_or_id&gt; batch.json
+export AFFINE_PUT_URL=&quot;$(python -m sn120_v2.links open --hotkey &lt;ss58&gt; --key &lt;ed25519_seed_or_hotkey_file&gt; --links-url https://affine.io/ff/links)&quot;
+python v2/miner/affine_miner.py upload --mining-json https://affine.io/mining.json --hotkey &lt;ss58&gt; --tokenizer &lt;tokenizer_path_or_id&gt; batch.json
 </code></pre>
-<p>Rules (the first one that fails makes the whole file invalid; nothing is repaired):</p>
-<ul>
-<li>UTF-8 JSON, at most 536870912 bytes. <code>version</code> is one of affine-batch-v1 to affine-batch-v4; <code>hotkey</code> is your hotkey.</li>
-<li><code>groups</code>: a non-empty list of <code>{prompt, rollouts}</code>; each prompt is unique and non-blank; each rollout is
-<code>{output, reward}</code>. No other keys.</li>
-<li><code>&lt;|im_start|&gt;</code>, <code>&lt;|im_end|&gt;</code> and <code>&lt;|endoftext|&gt;</code> may not appear in a prompt or output.</li>
-<li>At most 20000 prompts and 20000 rollouts (extra groups are dropped in file order).</li>
-<li>An output has at most 65536 tokens; prompt + output at most 69632.</li>
-<li>Reasoning (the text before the first <code>\boxed</code>): at most 5% of rollouts may have under 32 reasoning tokens, and at
-least half of all output tokens must be reasoning.</li>
-<li>One final answer (last <code>\boxed{}</code>) may appear in at most max(32, 10% of rollouts) rollouts.</li>
-<li>Every reward must equal the official grade exactly. One wrong reward makes the file invalid.</li>
-<li>A rollout the grader cannot grade within its time limit is not allowed (<code>grader_time_limit</code>).</li>
-</ul>
-<p><code>affine-batch-v4</code> replaces <code>groups</code> with <code>stages</code>: 1 to 5 ordered stages, each with optional <code>train</code>, GRPO <code>groups</code>
-and/or supervised <code>sft</code> traces (<code>{prompt, output}</code>, graded correct by the official grader). The full v4 rules and the
-training recipe are in mining.json (<code>params.recipe</code>).</p>
-<p>Optional <code>train</code> settings (v2 and later; every key is optional; a value outside its range, or any other key, makes the
-file invalid):</p>
+<p>Pass <code>--grade</code> (requires <code>--tokenizer</code> and the <code>envs</code> extra) to verify rewards with the official grader. <code>AFFINE_PUT_URL</code> is a secret presigned URL — never print, commit, or share it.</p>
+<h3>Pay the evaluation fee</h3>
+<p>Each batch must be paid in gamma from the coldkey that owns the submitting hotkey before epoch open so it is snapshotted into the epoch. Check the live contract (<code>https://affine.io/mining.json</code>) for active fee parameters before transferring.</p>
+<a class="back" href="#top">Back to top ↑</a></section><section id="telemetry"><h2>5. Public telemetry endpoints</h2><p>Start at the discovery root <code>https://affine.io/public/telemetry/index.json</code>. The live chart polls <code>index.json</code>, <code>epoch_status.json</code>, <code>live_series.json</code>, and <code>live_history.json</code> under <code>https://affine.io/public/telemetry/</code>.</p>
+<p>All paths below are relative to <code>https://affine.io</code> (<code>https://affine.io/&lt;path&gt;</code>), matching <code>tsarena/tsarena/telemetry/layout.py</code> (<code>TELEMETRY_ENDPOINTS</code>):</p>
 <div class="scrollbox" tabindex="0" role="region" aria-label="Reference table"><table>
 <thead>
 <tr>
-<th>key</th>
-<th>default</th>
-<th>allowed</th>
+<th>Feed</th>
+<th>R2 Key Path</th>
+<th>Format</th>
+<th>Cache-Control</th>
+<th>Update Cadence</th>
+<th>Description</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td><code>train.lora_lr</code></td>
-<td>1e-05</td>
-<td>a number from 1e-12 to 10, both ends included</td>
+<td><code>llms_txt</code></td>
+<td><code>public/llms.txt</code></td>
+<td><code>text</code></td>
+<td><code>public, max-age=5</code></td>
+<td>immediate on config or schema update</td>
+<td>Concise machine-readable SN120 v2 network overview, endpoints, schemas, and privacy policy.</td>
 </tr>
 <tr>
-<td><code>train.adam_eps</code></td>
-<td>1e-08</td>
-<td>a number from 1e-12 to 10, both ends included</td>
+<td><code>index</code></td>
+<td><code>public/telemetry/index.json</code></td>
+<td><code>json</code></td>
+<td><code>public, max-age=5</code></td>
+<td>immediate on phase transition</td>
+<td>Explorer root index linking every public SN120 v2 telemetry feed.</td>
 </tr>
 <tr>
-<td><code>train.steps</code></td>
-<td>1</td>
-<td>a whole number from 1 to 1e+06, both ends included</td>
+<td><code>network_status</code></td>
+<td><code>public/telemetry/network_status.json</code></td>
+<td><code>json</code></td>
+<td><code>public, max-age=5</code></td>
+<td>5-10s coalesced; immediate on phase transition or crown</td>
+<td>Live network status: current king, crown history, judge circuit-breaker health, infra-error drop counts.</td>
 </tr>
 <tr>
-<td><code>train.minibatches</code></td>
-<td>1</td>
-<td>a whole number from 1 to 1e+06, both ends included</td>
+<td><code>epoch_status</code></td>
+<td><code>public/telemetry/epoch_status.json</code></td>
+<td><code>json</code></td>
+<td><code>public, max-age=5</code></td>
+<td>5-10s coalesced; immediate on epoch open/close/crown</td>
+<td>Live epoch phase, UTC timestamps, active seats, task progress, rollout rate, and infra-error drops.</td>
 </tr>
 <tr>
-<td><code>train.group_size</code></td>
-<td>0</td>
-<td>a whole number from 2 to 1e+06, both ends included</td>
+<td><code>live_series</code></td>
+<td><code>public/telemetry/live_series.json</code></td>
+<td><code>json</code></td>
+<td><code>public, max-age=5</code></td>
+<td>5-10s coalesced; 60s buckets capped to 72h</td>
+<td>Trailing 72h rolling 60s time series of rollout rate (rollouts/min), queued hotkeys, and running seats.</td>
 </tr>
 <tr>
-<td><code>train.sample_temperature</code></td>
-<td>1</td>
-<td>a number from 1e-06 to 1e+06, both ends included</td>
+<td><code>live_history</code></td>
+<td><code>public/telemetry/live_history.json</code></td>
+<td><code>json</code></td>
+<td><code>public, max-age=5</code></td>
+<td>5-10s coalesced; immediate on epoch open/close or crown</td>
+<td>Compact trailing 72h cross-epoch king step-line and miner evaluation history for the live chart.</td>
 </tr>
 <tr>
-<td><code>train.rank</code></td>
-<td>16</td>
-<td>a whole number from 1 to 64, both ends included</td>
+<td><code>hparams</code></td>
+<td><code>public/telemetry/hparams.json</code></td>
+<td><code>json</code></td>
+<td><code>public, max-age=5</code></td>
+<td>immediate on update</td>
+<td>Network-wide hyperparameters: base model, LoRA config, epoch rules, env weights, judge and eval-box config.</td>
 </tr>
 <tr>
-<td><code>train.alpha</code></td>
-<td>32</td>
-<td>a number from 1e-06 to 1e+06, both ends included</td>
+<td><code>global_env_pool</code></td>
+<td><code>public/telemetry/global_env_pool.json</code></td>
+<td><code>json</code></td>
+<td><code>public, max-age=5</code></td>
+<td>immediate on pool update</td>
+<td>All tasks in the global environment pool with full prompts, tests, family, metadata, and content hashes.</td>
 </tr>
 <tr>
-<td><code>train.target_modules</code></td>
-<td>q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj</td>
-<td>a list: a non-empty subset of q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj, in_proj_qkv, in_proj_z, out_proj; a list with in_proj_z must hold in_proj_qkv too</td>
+<td><code>eval_pool</code></td>
+<td><code>public/telemetry/eval_pool.json</code></td>
+<td><code>json</code></td>
+<td><code>public, max-age=5</code></td>
+<td>immediate on pool update</td>
+<td>All tasks in the active environment eval pool with full prompts, tests, family, metadata, and content hashes.</td>
 </tr>
 <tr>
-<td><code>train.global_norm_cap</code></td>
-<td>1e+06</td>
-<td>a number from 1e-12 to 1e+06, both ends included</td>
+<td><code>active_eval_tasks</code></td>
+<td><code>public/telemetry/active_eval_tasks.json</code></td>
+<td><code>json</code></td>
+<td><code>public, max-age=5</code></td>
+<td>5-10s coalesced; immediate on epoch open/close</td>
+<td>Tasks currently being evaluated in the live epoch with full prompts, tests, and live completion progress.</td>
 </tr>
 <tr>
-<td><code>train.sft_weight</code></td>
-<td>1</td>
-<td>a number from 0 to 1e+06, both ends included</td>
+<td><code>machines</code></td>
+<td><code>public/telemetry/machines.json</code></td>
+<td><code>json</code></td>
+<td><code>public, max-age=5</code></td>
+<td>5-10s coalesced</td>
+<td>Counts and liveness of eval, generator, and env-runner machines with anonymized salted IDs and utilization.</td>
 </tr>
 <tr>
-<td><code>train.length_penalty</code></td>
-<td>0</td>
-<td>a number from 0 to 10, both ends included</td>
+<td><code>queue_and_training</code></td>
+<td><code>public/telemetry/queue_and_training.json</code></td>
+<td><code>json</code></td>
+<td><code>public, max-age=5</code></td>
+<td>5-10s coalesced</td>
+<td>Queued hotkey count, total batches trained, and per-batch training time statistics (no batch contents or URLs).</td>
 </tr>
 <tr>
-<td><code>train.target_len</code></td>
-<td>65536</td>
-<td>a whole number from 1 to 65536, both ends included</td>
+<td><code>scores_latest</code></td>
+<td><code>public/telemetry/scores/latest.json</code></td>
+<td><code>json</code></td>
+<td><code>public, max-age=5</code></td>
+<td>5-10s coalesced; immediate on epoch close</td>
+<td>Live pointer to the latest epoch per-task, per-family normalized, and composite scores.</td>
 </tr>
 <tr>
-<td><code>train.warmup_steps</code></td>
-<td>0</td>
-<td>a whole number from 0 to 1e+06, both ends included</td>
+<td><code>epoch_scores</code></td>
+<td><code>public/telemetry/epochs/{epoch_id}/scores.json</code></td>
+<td><code>json</code></td>
+<td><code>public, max-age=31536000, immutable</code></td>
+<td>5-10s coalesced while live (max-age=5); immutable on epoch close</td>
+<td>Per-epoch per-task results, per-family normalized scores, composite scores, margins, and trim/DQ reasons.</td>
 </tr>
 <tr>
-<td><code>train.lr_decay</code></td>
-<td>constant</td>
-<td>one of: constant, cosine, linear</td>
+<td><code>epoch_rollouts_manifest</code></td>
+<td><code>public/telemetry/epochs/{epoch_id}/rollouts/manifest.json</code></td>
+<td><code>json</code></td>
+<td><code>public, max-age=31536000, immutable</code></td>
+<td>5-10s coalesced while live (max-age=5); immutable on epoch close</td>
+<td>Manifest of all miner rollout JSONL streams for an epoch.</td>
 </tr>
 <tr>
-<td><code>train.min_lr_ratio</code></td>
-<td>0</td>
-<td>a number from 0 to 1, both ends included</td>
+<td><code>epoch_rollouts_seat</code></td>
+<td><code>public/telemetry/epochs/{epoch_id}/rollouts/seat_{seat_id}.jsonl</code></td>
+<td><code>jsonl</code></td>
+<td><code>public, max-age=31536000, immutable</code></td>
+<td>5-10s coalesced while live (max-age=5); immutable on epoch close</td>
+<td>Live and finalized JSONL rollouts for a single miner seat in an epoch (free text redacted).</td>
 </tr>
 <tr>
-<td><code>train.pack</code></td>
-<td>0</td>
-<td>a whole number from 0 to 1, both ends included</td>
+<td><code>kings_index</code></td>
+<td><code>public/telemetry/kings/index.json</code></td>
+<td><code>json</code></td>
+<td><code>public, max-age=5</code></td>
+<td>immediate on crown</td>
+<td>Index of all crowned kings in chronological order.</td>
+</tr>
+<tr>
+<td><code>kings_latest</code></td>
+<td><code>public/telemetry/kings/latest.json</code></td>
+<td><code>json</code></td>
+<td><code>public, max-age=5</code></td>
+<td>immediate on crown</td>
+<td>Manifest pointer to the most recently crowned king.</td>
+</tr>
+<tr>
+<td><code>king_manifest</code></td>
+<td><code>public/telemetry/kings/{king_id}/manifest.json</code></td>
+<td><code>json</code></td>
+<td><code>public, max-age=31536000, immutable</code></td>
+<td>immediate on crown (immutable)</td>
+<td>Immutable manifest for a crowned king including hashes and links to its batch and LoRA files.</td>
+</tr>
+<tr>
+<td><code>king_batch</code></td>
+<td><code>public/telemetry/kings/{king_id}/batch.json</code></td>
+<td><code>json</code></td>
+<td><code>public, max-age=31536000, immutable</code></td>
+<td>immediate on crown (immutable)</td>
+<td>Immutable training batch of a crowned king (only crowned kings are ever published).</td>
+</tr>
+<tr>
+<td><code>king_lora_file</code></td>
+<td><code>public/telemetry/kings/{king_id}/lora/{filename}</code></td>
+<td><code>binary</code></td>
+<td><code>public, max-age=31536000, immutable</code></td>
+<td>immediate on crown (immutable)</td>
+<td>Immutable trained LoRA artifact file of a crowned king (only crowned kings are ever published).</td>
 </tr>
 </tbody>
 </table></div>
-<h3>Check, then upload</h3>
-<pre tabindex="0"><code>python v2/miner/affine_miner.py check --mining-json https://affine.io/mining.json --hotkey &lt;ss58&gt; --tokenizer &lt;head directory&gt; --grade batch.json
-export AFFINE_PUT_URL=&quot;$(python -m sn120_v2.links open --hotkey &lt;ss58&gt; --key &lt;seed file&gt; --links-url https://affine.io/ff/links)&quot;
-python v2/miner/affine_miner.py upload --mining-json mining.json --hotkey &lt;ss58&gt; --tokenizer &lt;head directory&gt; --grade batch.json
-</code></pre>
 <ul>
-<li><code>check</code> runs the validator's own file check. <code>upload</code> runs the same check and sends the file to <code>AFFINE_PUT_URL</code>.</li>
-<li>The seed file holds your hotkey's 32-byte Ed25519 seed as 64 hex characters (an unencrypted bittensor hotkey file also
-works).</li>
-<li>Any HTTP tool works too: PUT the file bytes to that URL with <code>Content-Type: application/octet-stream</code>.</li>
-<li><strong>The opened URL is a secret:</strong> anyone who has it can replace your file until it expires.</li>
-<li>You can upload again as often as you like; each upload replaces the previous file. A new file is a new batch: it needs
-its own fee.</li>
-<li>File verdicts (<code>valid</code>, <code>not_valid</code>, <code>not_judged</code>) are in mining.json under <code>queue.files</code>, re-checked about every
-five minutes.</li>
-<li>HTTP 404 on your link file: the hotkey is not registered or not activated yet.</li>
+<li><strong>Caching</strong>: live feeds use <code>public, max-age=5</code> (5–10s coalesced, immediate flush on phase transition or crown); finalized epoch and crowned king artifacts use <code>public, max-age=31536000, immutable</code>.</li>
+<li><strong>Conventions</strong>: every top-level JSON feed carries <code>schema_version</code> (<code>sn120-telemetry-v2.0</code>), every timestamp is UTC ISO-8601 ending in <code>Z</code>, rollout streams are UTF-8 JSONL, and machine IDs are anonymized (<code>&lt;role&gt;-&lt;16-hex&gt;</code>).</li>
 </ul>
-<a class="back" href="#top">Back to top ↑</a></section><section id="fees"><h2>3. Pay 30 gamma</h2><ul>
-<li><strong>Fee: 30 gamma per evaluation</strong> (<code>queue.eval_fee.gamma_per_batch</code> in mining.json). Gamma is Bittensor's on-chain
-USD credit: 1 gamma = 1 USD, minted by burning SN51 alpha or TAO.</li>
-<li><strong>Who pays: the coldkey that owns the batch's hotkey.</strong> Only gamma sent from that coldkey counts. Gamma sent by anyone
-else is not credited to you.</li>
-<li><strong>Where: coldkey <code>5G3ZsTZyuzLdH6idqJrK6ABcMf3S4uPRUrfTbNUQhygzQ7vU</code>, deposit hotkey
-<code>5DvSji33NApDCCufiV891shB1Npzb8bCHDbPTTAaaXg79BFv</code>, netuid 51.</strong> The destination hotkey must be set to exactly that
-hotkey. A transfer with no destination hotkey, a different hotkey, or another netuid is not credited and cannot be returned.</li>
-<li><strong>Prepaid credit per coldkey.</strong> Send any amount; it becomes credit of your coldkey (it shows within about 10 finalized
-blocks). Each batch is covered from that credit, first in, first out, whenever you sent it.</li>
-<li>Credit is not refunded as gamma and is not transferable to another coldkey. Exempt credits (<code>public/fees/exempt.json</code>)
-need no payment.</li>
+<a class="back" href="#top">Back to top ↑</a></section><section id="privacy"><h2>6. Privacy policy</h2><ul>
+<li><strong>Always public (real time)</strong>: full task prompts and tests of <code>global_env_pool</code>, <code>eval_pool</code>, and <code>active_eval_tasks</code>; live and finished rollouts (free text sanitized) and scores of all seats; network hyperparameters, anonymized machine liveness/utilization, aggregate queue/training counts and timing stats, judge circuit-breaker health, and infra-error drop counts; crowned king manifests, batches, and LoRA weights published immediately upon crowning.</li>
+<li><strong>Always private (hard-blocked)</strong>: batches of queued miners, batches of failed/ineligible miners, and LoRA weights of failed or queued miners; credentials, API keys, tokens, mnemonics, private keys, signed URLs, and infrastructure IPs, ports, and hostnames.</li>
 </ul>
-<p><strong>How to pay</strong> (both calls are signed by the batch's coldkey; <code>btcli call</code> submits a raw chain call; amounts are
-in units of 1e-9, so 30 gamma = <code>30000000000</code> and 0.1 gamma = <code>100000000</code>).</p>
-<ol>
-<li>If you have no gamma yet, mint it by burning SN51 alpha stake into a gamma deposit on a hotkey your coldkey
-owns (not owned by any other coldkey; at most 32 deposits per coldkey; leave the daily spend cap empty). The rate varies with the SN51 price (about 13.4 gamma per SN51 alpha on 2026-12-15 at 03:50 UTC, so 30 gamma
-needed about 2.2 alpha). Quote the exact amount
-first with the runtime API <code>gammaRuntimeApi.simMintGammaWithStake(51, &lt;alpha_x_1e9&gt;)</code> and set <code>min_amount_out</code> a
-little below it. Burning is irreversible.</li>
-</ol>
-<pre tabindex="0"><code>   btcli call SubtensorModule.mint_gamma_with_stake -w &lt;batch_wallet&gt; --args '{&quot;origin_hotkey&quot;:&quot;&lt;hotkey_your_SN51_stake_is_on&gt;&quot;,&quot;destination_hotkey&quot;:&quot;&lt;your_deposit_hotkey&gt;&quot;,&quot;netuid&quot;:51,&quot;alpha_amount&quot;:&lt;alpha_x_1e9&gt;,&quot;min_amount_out&quot;:&lt;min_gamma_x_1e9&gt;,&quot;spender&quot;:null,&quot;daily_spend_cap&quot;:null}'
-</code></pre>
-<p>Minting from TAO with <code>SubtensorModule.mint_gamma</code> (<code>hotkey</code>, <code>netuid</code>, <code>amount</code> in TAO, <code>min_amount_out</code>,
-<code>spender</code>, <code>daily_spend_cap</code>) works too.</p>
-<ol start="2">
-<li>Transfer the gamma to our deposit:</li>
-</ol>
-<pre tabindex="0"><code>   btcli call SubtensorModule.transfer_gamma -w &lt;batch_wallet&gt; --args '{&quot;destination_coldkey&quot;:&quot;5G3ZsTZyuzLdH6idqJrK6ABcMf3S4uPRUrfTbNUQhygzQ7vU&quot;,&quot;origin_hotkey&quot;:&quot;&lt;your_deposit_hotkey&gt;&quot;,&quot;destination_hotkey&quot;:&quot;5DvSji33NApDCCufiV891shB1Npzb8bCHDbPTTAaaXg79BFv&quot;,&quot;netuid&quot;:51,&quot;amount&quot;:&lt;gamma_x_1e9&gt;}'
-</code></pre>
-<p>The minimum transfer is 0.1 gamma, and your deposit must be left with either 0 or at least 0.1 gamma. The chain
-records it as <code>SubtensorModule.GammaTransferred</code>; its <code>origin_coldkey</code> is the payer, also when you sign through
-a proxy or a batch call.</p>
-<p><strong>Check your balance:</strong> <code>https://affine.io/public/fees/credits.json</code> (refreshed about every 5 minutes) has one
-row per paying coldkey: <code>credited_gamma</code>, <code>charged_gamma</code>, <code>refunded_gamma</code>, <code>balance_gamma</code>, <code>batches_charged</code>,
-and the transfers (block, extrinsic, origin hotkey, amount) and charges (seat, hotkey, batch sha256) behind
-them. Each queue row in mining.json also shows <code>fee</code> (<code>exempt</code>, <code>paid</code>, <code>charged</code> or <code>unpaid</code>) and the coldkey
-that owns the hotkey. The ledger is computed only from finalized <code>GammaTransferred</code> events, never from our
-deposit balance, which is pooled and spent on compute.</p>
-<a class="back" href="#top">Back to top ↑</a></section><section id="live"><h2>4. Which batches run</h2><p class="epoch-status" data-epoch-status role="status" hidden></p><p><strong>Which batches run in an epoch.</strong> When an epoch starts, every batch that is paid and has not been evaluated yet is run. A batch is paid when 30 gamma of your coldkey's prepaid credit covers it, whenever you sent that gamma; each 30 gamma pays for exactly one evaluation. Batches that are unpaid, or that have already been evaluated, never run. A batch uploaded after an epoch starts waits for the next epoch. To run a new batch, upload it and make sure your coldkey has 30 gamma of credit for it. Registered hotkeys don't need to register again.</p>
-<ul>
-<li>There is no participant cap.</li>
-<li>Queue order is <code>confirm_ts</code>: the later of your upload time and the time of the top-up that covered the fee (ties go to
-the lower UID). It matters only for ties and duplicates (below).</li>
-</ul>
-<a class="back" href="#top">Back to top ↑</a></section><section id="epochs"><h2>5. Epochs and the crown</h2><ul>
-<li><strong>No schedule.</strong> A poll runs every minute. An epoch starts as soon as at least one paid batch is waiting, and it
-<strong>closes by itself the moment every evaluation is finished</strong>, crowning right then.</li>
-<li><strong>Tasks:</strong> every batch in an epoch runs the same 4,000 tasks, drawn at the start. The draw seed is committed at the
-start and revealed at the close (epoch 1's seed is never revealed).</li>
-<li><strong>Score:</strong> your LoRA answers each task once; the score is the draw-weighted pass rate over all 4,000 tasks (hitting
-the output cap or giving no gradable answer counts as a fail). The king's score uses a fixed bank of 8 answers per
-task. There is no early stop.</li>
-<li><strong>Crown:</strong> the highest final score among complete, eligible batches wins, even if it is below the king's. Exact ties
-go to the earliest in the queue. If no batch is complete and eligible, the king stays.</li>
-<li><strong>Not eligible:</strong> a batch byte-identical to an earlier-queued batch apart from the hotkey (only the earliest copy
-competes; one changed byte makes a different batch); a batch that copies published king completions; a batch whose
-prompts are concentrated copies of the epoch's eval tasks; a disqualified hotkey.</li>
-<li><strong>Time limits:</strong> a batch running past <strong>200 minutes</strong>, or with <strong>no progress for 30 minutes</strong>, is cut: it fails, cannot
-win, and the epoch does not wait for it.</li>
-<li><strong>Failures:</strong></li>
-<li><strong>Infrastructure failure, first time</strong>: the batch is carried into the next epoch at no extra charge.</li>
-<li><strong>Infrastructure failure, second time</strong>: it ends without a crown and your credit is released back to you.</li>
-<li><strong>Interrupted</strong> runs (stopped by the operator, not your fault) are carried to the next epoch.</li>
-</ul>
-<a class="back" href="#top">Back to top ↑</a></section><section id="payout"><h2>6. Payout</h2><ul>
-<li>Weights go to the <strong>10 most recent distinct winning UIDs</strong>, <strong>1/N each</strong> for the N of them still registered with the
-hotkey that won (0.1 each when all 10 are). A UID that wins again moves to the front and does not take two places.</li>
-<li>Weights are set hourly (at :05 UTC). The live split is in <code>https://affine.io/public/evals.json</code> under <code>weights</code>.</li>
-</ul>
-<a class="back" href="#top">Back to top ↑</a></section><section id="results"><h2>7. Live status and results</h2><ul>
-<li><code>https://affine.io/public/epoch-status.json</code>: the current epoch in one line (waiting, running with X of Y
-finished, or closing). The same line is at the top of <a href="https://affine.io">https://affine.io</a>.</li>
-<li><code>https://affine.io/public/evals.json</code>: the current epoch (queue order, live progress and scores, seed commitment,
-result), the head and its king bank, the live weights, and every finished evaluation.</li>
-<li><code>https://affine.io/public/evals/live.json</code> (poll every 30 s) and <code>https://affine.io/public/evals/live-series.json</code>
-(chart feed): running scores are progress only; the crown is decided once, at the close.</li>
-<li><code>https://affine.io/public/evals/rollouts/index.json</code>: every rollout, miners' and the king's.</li>
-<li><code>https://affine.io/public/benchmarks.json</code>: the benchmark card of each king.</li>
-<li><code>https://affine.io/public/fees/credits.json</code>: your gamma credit.</li>
-<li><code>https://affine.io/mining.json</code>: the machine-readable contract (<code>round</code> is <code>null</code> under epochs; that is normal).</li>
-</ul>
-<p><strong>Your batch stays private.</strong> Submitted batch files are never published. Every eval result and every rollout is public.</p>
-<a class="back" href="#top">Back to top ↑</a></section><section id="local"><h2>8. Test your batch at home</h2><p><code>python -m sn120_v2.replicate</code> checks, trains and scores your file with the validator's own code on your GPUs. Start with
-<code>python -m sn120_v2.replicate compare --mining-json https://affine.io/mining.json --gpus &lt;N&gt;</code>, then <code>fetch</code> and <code>run</code>.
-All arguments: <a href="https://github.com/AffineFoundation/affine/blob/v2/v2/REPLICATE.md">https://github.com/AffineFoundation/affine/blob/v2/v2/REPLICATE.md</a>.</p>
-<a class="back" href="#top">Back to top ↑</a></section><section id="source"><h2>Source</h2><p>The live epoch code: branch <code>live/code-epoch-20261214</code>, commit
-<a href="https://github.com/AffineFoundation/affine/commit/8b512a35da85163fa48c34693b2aa833adb104a2">8b512a35</a>: scoring
-<a href="https://github.com/AffineFoundation/affine/blob/8b512a35da85163fa48c34693b2aa833adb104a2/v2/ops/epoch/sn120_epoch/score.py"><code>score.py</code></a>, close
-<a href="https://github.com/AffineFoundation/affine/blob/8b512a35da85163fa48c34693b2aa833adb104a2/v2/ops/epoch/sn120_epoch/close_epoch.py"><code>close_epoch.py</code></a>, cohort
-<a href="https://github.com/AffineFoundation/affine/blob/8b512a35da85163fa48c34693b2aa833adb104a2/v2/ops/epoch/sn120_epoch/cohort.py"><code>cohort.py</code></a>, eligibility
-<a href="https://github.com/AffineFoundation/affine/blob/8b512a35da85163fa48c34693b2aa833adb104a2/v2/ops/epoch/av/eligibility.py"><code>eligibility.py</code></a>, payout
-<a href="https://github.com/AffineFoundation/affine/blob/8b512a35da85163fa48c34693b2aa833adb104a2/live-ops/affine-checkout/v2/sn120_v2/payout.py"><code>payout.py</code></a>.</p>
-<a class="back" href="#top">Back to top ↑</a></section><section id="inference"><h2>Use the model (inference API)</h2><p>Affine-I-9B (the current king) is served publicly, free during the beta, OpenAI- and Anthropic-compatible.</p>
-<ul>
-<li>Base URL: <code>https://affine.io/v1</code>. Model id: <code>Affine-I-9B</code>. Auth: <code>Authorization: Bearer &lt;key&gt;</code> (or <code>x-api-key</code>).</li>
-<li>Get a key: open <a href="https://affine.io">https://affine.io</a>, press &quot;Use the model&quot;; the page issues a free key and shows ready-to-copy snippets for Claude Code, Codex, Cursor, curl and Python. The key endpoint only answers requests from the website itself.</li>
-<li>Endpoints: <code>POST /v1/chat/completions</code>, <code>/v1/completions</code>, <code>/v1/responses</code>, <code>/v1/messages</code> (Anthropic), <code>/v1/messages/count_tokens</code>, <code>GET /v1/models</code>.</li>
-<li>Context: up to 1,010,000 tokens (input plus output together; native 262,144 extended with YaRN factor 4). There is no gateway cap on max_tokens: if you omit it the answer may use all remaining context. Request bodies up to 100 MB. Non-streaming requests that run long are kept alive, so a multi-hour generation returns normally; streaming is recommended for long outputs.</li>
-<li>Claude Code: set <code>CLAUDE_CODE_MAX_CONTEXT_TOKENS=960000</code>. Codex: add <code>-c model_context_window=1000000</code>.</li>
-<li>Fair use: 600 requests/min and 16 concurrent requests per key, 64 per network.</li>
+<a class="back" href="#top">Back to top ↑</a></section><section id="local"><h2>7. Reference source</h2><ul>
+<li>Telemetry layout &amp; schemas: <code>tsarena/tsarena/telemetry/layout.py</code>, <code>tsarena/tsarena/telemetry/schema.py</code>, <code>tsarena/TELEMETRY.md</code></li>
+<li>Arena hyperparameter validation: <code>tsarena/tsarena/hparams.py</code></li>
+<li>Miner link activation &amp; batch CLI: <code>v2/sn120_v2/links.py</code>, <code>v2/miner/affine_miner.py</code>, <code>v2/docs/affine-batch-v4.md</code></li>
+<li>Contract params &amp; payout helpers: <code>v2/sn120_v2/params.py</code>, <code>v2/sn120_v2/payout.py</code></li>
 </ul>
 <a class="back" href="#top">Back to top ↑</a></section>
 </div></main>
 <footer class="secondary"><div class="columns">
-<div><h3>Mining</h3><a href="developers.html#start">Quickstart</a><a href="developers.html#local">Local testing</a><a href="developers.html#live">Evaluation rules</a></div>
-<div><h3>Models</h3><a href="affine-i-9b.html">Affine-I-9B release</a><a href="paper.html">Technical report</a><button data-inference>Use the model</button><a href="index.html#comparison">Benchmark results</a><a href="developers.html#training">Training method</a></div>
-<div id="data"><h3>Public data</h3><a href="https://affine.io/public/evals.json">Evaluations ↗</a><a href="https://affine.io/public/evals/rollouts/index.json">Rollouts ↗</a><a href="https://affine.io/head.json">Current model ↗</a></div>
-<div><h3>Resources</h3><a href="https://github.com/AffineFoundation/affine">GitHub ↗</a><a href="https://affine.io/llms.txt?raw=1">llms.txt ↗</a><a href="https://affine.io/mining.json">mining.json ↗</a></div>
+<div><h3>Mining</h3><a href="#start">Quickstart</a><a href="#live">Network &amp; epochs</a><a href="#training">Submit a batch</a><a href="#payout">Payout</a></div>
+<div><h3>Telemetry</h3><a href="https://affine.io/public/telemetry/index.json">Discovery root ↗</a><a href="https://affine.io/public/telemetry/epoch_status.json">Epoch status ↗</a><a href="https://affine.io/public/telemetry/kings/latest.json">Latest king ↗</a><a href="#privacy">Privacy policy</a></div>
+<div><h3>Resources</h3><a href="https://github.com/AffineFoundation/affine">GitHub ↗</a><a href="https://affine.io/llms.txt?raw=1">llms.txt ↗</a><a href="#local">Reference source</a></div>
 </div>
-<div class="bottom"><div><a href="mailto:hello@affine.io">Email Affine ↗</a><a href="https://t.me/share/url?url=https%3A%2F%2Faffine.io%2F">Share on Telegram</a><a href="https://discord.gg/bittensor" title="Bittensor community">Discord</a><a href="https://x.com/affine_io">X (Twitter)</a></div><span>© Affine 2026</span></div>
+<div class="bottom"><div><a href="mailto:hello@affine.io">Email Affine ↗</a><a href="https://discord.gg/bittensor" title="Bittensor community">Discord</a><a href="https://x.com/affine_io">X (Twitter)</a></div><span>© Affine 2026</span></div>
 </footer>
-<dialog id="inference" aria-labelledby="model-title">
-<form method="dialog"><button aria-label="Close">×</button></form>
-<h2 id="model-title">Use Affine-I-9B</h2>
-<p id="guest-state" role="status"></p>
-<p id="guest-note" class="note"></p>
-<div class="credential"><label for="guest-secret">API key</label>
-<div><input id="guest-secret" readonly type="password" autocomplete="off" spellcheck="false"><button id="reveal-key">Show</button><button id="copy-key">Copy</button></div></div>
-<div class="credential"><span>API base URL</span>
-<div><code id="guest-url"></code><button data-copy="guest-url">Copy</button></div></div>
-<div id="clients" class="tabs" role="group" aria-label="Client setup"><button>Claude Code</button><button>Codex</button><button>Cursor</button><button>curl</button><button>Python</button></div>
-<div class="sample"><pre id="guest-code"></pre>
-<button id="copy-client" disabled aria-live="polite" title="Copy code"></button></div>
-</dialog>
-<script src="developers.js"></script><script src="epoch-status.js" defer></script></body></html>
+<script src="developers.js"></script></body></html>
