@@ -75,6 +75,12 @@ def require_utc_iso_z(value: str, *, field_name: str = "timestamp") -> str:
     return value
 
 
+def parse_utc_iso_unix(value: str) -> float:
+    """Parse a UTC ISO-8601 string ending in ``Z`` to a Unix timestamp in seconds."""
+    require_utc_iso_z(value, field_name="timestamp")
+    return _dt.datetime.fromisoformat(value[:-1] + "+00:00").timestamp()
+
+
 def canonical_json_bytes(obj: Any) -> bytes:
     """Serialize a dict or dataclass to canonical UTF-8 JSON bytes."""
     if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
@@ -563,6 +569,7 @@ class EpochStatusFeed(_FeedMixin):
     completed_tasks: int = 0
     total_tasks: int = 0
     infra_error_drops: int = 0
+    rollouts_per_min_1m: float = 0.0
     schema_version: str = SCHEMA_VERSION
 
     def __post_init__(self) -> None:
@@ -570,6 +577,92 @@ class EpochStatusFeed(_FeedMixin):
         require_utc_iso_z(self.updated_at, field_name="updated_at")
         if self.closed_at is not None:
             require_utc_iso_z(self.closed_at, field_name="closed_at")
+        rate = float(self.rollouts_per_min_1m)
+        if rate < 0.0:
+            raise ValueError(f"rollouts_per_min_1m must be non-negative, got {self.rollouts_per_min_1m!r}")
+        object.__setattr__(self, "rollouts_per_min_1m", rate)
+
+
+# ---------------------------------------------------------------------------
+# 9. Live rolling series & cross-epoch evaluation history (72h capped)
+# ---------------------------------------------------------------------------
+LIVE_WINDOW_SECONDS = 72 * 3600
+LIVE_SERIES_BUCKET_SECONDS = 60
+LIVE_SERIES_MAX_POINTS = LIVE_WINDOW_SECONDS // LIVE_SERIES_BUCKET_SECONDS  # 4320
+VALID_LIVE_EVAL_STATUSES = frozenset({"running", "finished", "won", "failed"})
+
+
+@dataclasses.dataclass(frozen=True)
+class LiveSeriesPoint:
+    ts: str
+    rollouts_per_min: float
+    queued_hotkeys: int
+    running_seats: int
+
+    def __post_init__(self) -> None:
+        require_utc_iso_z(self.ts, field_name="ts")
+        rate = float(self.rollouts_per_min)
+        if rate < 0.0:
+            raise ValueError(f"rollouts_per_min must be non-negative, got {self.rollouts_per_min!r}")
+        object.__setattr__(self, "rollouts_per_min", rate)
+
+
+@dataclasses.dataclass(frozen=True)
+class LiveSeriesFeed(_FeedMixin):
+    points: list[LiveSeriesPoint] = dataclasses.field(default_factory=list)
+    bucket_seconds: int = LIVE_SERIES_BUCKET_SECONDS
+    updated_at: str = dataclasses.field(default_factory=utc_now_iso)
+    schema_version: str = SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        require_utc_iso_z(self.updated_at, field_name="updated_at")
+        if self.bucket_seconds <= 0:
+            raise ValueError(f"bucket_seconds must be positive, got {self.bucket_seconds!r}")
+
+
+@dataclasses.dataclass(frozen=True)
+class LiveKingChange:
+    ts: str
+    hotkey: str
+    score: float
+    epoch: str
+
+    def __post_init__(self) -> None:
+        require_utc_iso_z(self.ts, field_name="ts")
+        object.__setattr__(self, "score", float(self.score))
+
+
+@dataclasses.dataclass(frozen=True)
+class LiveEvaluationEntry:
+    epoch: str
+    hotkey: str
+    status: str  # "running" | "finished" | "won" | "failed"
+    started_at: str
+    uid: int | None = None
+    finished_at: str | None = None
+    score: float | None = None
+    families: dict[str, float] | None = None
+    rollouts: int | None = None
+
+    def __post_init__(self) -> None:
+        require_utc_iso_z(self.started_at, field_name="started_at")
+        if self.finished_at is not None:
+            require_utc_iso_z(self.finished_at, field_name="finished_at")
+        if self.status not in VALID_LIVE_EVAL_STATUSES:
+            raise ValueError(
+                f"invalid live evaluation status {self.status!r}; expected one of {sorted(VALID_LIVE_EVAL_STATUSES)}"
+            )
+
+
+@dataclasses.dataclass(frozen=True)
+class LiveHistoryFeed(_FeedMixin):
+    king: list[LiveKingChange] = dataclasses.field(default_factory=list)
+    evaluations: list[LiveEvaluationEntry] = dataclasses.field(default_factory=list)
+    updated_at: str = dataclasses.field(default_factory=utc_now_iso)
+    schema_version: str = SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        require_utc_iso_z(self.updated_at, field_name="updated_at")
 
 
 @dataclasses.dataclass(frozen=True)

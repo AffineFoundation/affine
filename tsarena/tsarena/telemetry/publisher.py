@@ -17,15 +17,17 @@ Design invariants:
 
 from __future__ import annotations
 
+from collections import deque
 import dataclasses
 import hashlib
+import json
 import os
 import re
 import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Mapping, Protocol, Sequence, runtime_checkable
+from typing import Any, Callable, Mapping, Protocol, Sequence, runtime_checkable
 from urllib.parse import urlsplit
 
 from . import layout, schema
@@ -503,6 +505,10 @@ class TelemetryPublisher:
         self._worker.start()
 
     @property
+    def store(self) -> ObjectStoreBackend:
+        return self._store
+
+    @property
     def guard(self) -> PrivacyGuard:
         return self._guard
 
@@ -892,6 +898,19 @@ class NullEmitter:
         return None
 
 
+def _map_live_eval_status(raw_status: str, *, finalized: bool = False) -> str:
+    s = str(raw_status or "").strip().lower()
+    if s in ("crowned", "won"):
+        return "won"
+    if s in ("evaluating", "running"):
+        return "finished" if finalized else "running"
+    if s in ("scored", "finished"):
+        return "finished"
+    if s in ("trimmed", "disqualified", "duplicate", "failed"):
+        return "failed"
+    return "finished" if finalized else "running"
+
+
 class R2TelemetryEmitter:
     """Production TelemetryEmitter backed by ``TelemetryPublisher``."""
 
@@ -900,9 +919,20 @@ class R2TelemetryEmitter:
         publisher: TelemetryPublisher,
         *,
         public_base_url: str | None = None,
+        clock: Callable[[], float] | None = None,
+        live_window_seconds: int = schema.LIVE_WINDOW_SECONDS,
+        live_bucket_seconds: int = schema.LIVE_SERIES_BUCKET_SECONDS,
     ) -> None:
+        if live_window_seconds <= 0:
+            raise ValueError("live_window_seconds must be positive")
+        if live_bucket_seconds <= 0:
+            raise ValueError("live_bucket_seconds must be positive")
         self._pub = publisher
         self._public_base_url = public_base_url or layout.get_public_base_url()
+        self._clock: Callable[[], float] = clock or time.time
+        self._live_window_seconds: int = int(live_window_seconds)
+        self._live_bucket_seconds: int = int(live_bucket_seconds)
+        self._live_max_points: int = max(1, self._live_window_seconds // self._live_bucket_seconds)
         self._lock = threading.RLock()
         # (epoch_id, seat_id) -> list[RolloutRecord]
         self._rollouts: dict[tuple[str, str], list[schema.RolloutRecord]] = {}
@@ -910,10 +940,240 @@ class R2TelemetryEmitter:
         self._seat_refs: dict[tuple[str, str], schema.RolloutSeatRef] = {}
         # chronological list of king summaries for kings/index.json
         self._kings: list[dict[str, Any]] = []
+        # trailing 60s rollout timestamps (unix seconds from self._clock)
+        self._rollout_timestamps: deque[float] = deque()
+        # (epoch_id, miner_hotkey) -> rollout count
+        self._rollout_counts: dict[tuple[str, str], int] = {}
+        # epoch_id -> opened_at UTC ISO string
+        self._epoch_opened_at: dict[str, str] = {}
+        self._last_epoch_status: schema.EpochStatusFeed | None = None
+        self._queued_hotkeys: int = 0
+        self._running_seats: int = 0
+        # bucket_unix -> LiveSeriesPoint
+        self._series_buckets: dict[int, schema.LiveSeriesPoint] = {}
+        # cross-epoch live history state (trimmed to trailing 72h)
+        self._live_king: list[schema.LiveKingChange] = []
+        self._live_evals: dict[tuple[str, str], schema.LiveEvaluationEntry] = {}
+        self._hydrate_live_state_from_store()
+
+    def _hydrate_live_state_from_store(self) -> None:
+        """Rebuild rolling live_series and live_history state from published store objects if present."""
+        store = self._pub.store
+        try:
+            series_key = layout.static_key("live_series")
+            if store.exists(series_key):
+                raw = json.loads(store.get_object(series_key).decode("utf-8"))
+                if isinstance(raw, Mapping) and isinstance(raw.get("points"), list):
+                    for pt in raw["points"]:
+                        if not isinstance(pt, Mapping):
+                            continue
+                        ts = pt.get("ts")
+                        if not isinstance(ts, str) or not schema.is_utc_iso_z(ts):
+                            continue
+                        unix_s = int(schema.parse_utc_iso_unix(ts) // self._live_bucket_seconds) * self._live_bucket_seconds
+                        self._series_buckets[unix_s] = schema.LiveSeriesPoint(
+                            ts=schema.format_utc_iso(unix_s),
+                            rollouts_per_min=max(0.0, float(pt.get("rollouts_per_min", 0.0))),
+                            queued_hotkeys=max(0, int(pt.get("queued_hotkeys", 0))),
+                            running_seats=max(0, int(pt.get("running_seats", 0))),
+                        )
+        except Exception:
+            pass
+
+        try:
+            hist_key = layout.static_key("live_history")
+            if store.exists(hist_key):
+                raw = json.loads(store.get_object(hist_key).decode("utf-8"))
+                if isinstance(raw, Mapping):
+                    if isinstance(raw.get("king"), list):
+                        for item in raw["king"]:
+                            if not isinstance(item, Mapping):
+                                continue
+                            ts = item.get("ts")
+                            if not isinstance(ts, str) or not schema.is_utc_iso_z(ts):
+                                continue
+                            self._live_king.append(
+                                schema.LiveKingChange(
+                                    ts=ts,
+                                    hotkey=str(item.get("hotkey", "")),
+                                    score=float(item.get("score", 0.0)),
+                                    epoch=str(item.get("epoch", "")),
+                                )
+                            )
+                    if isinstance(raw.get("evaluations"), list):
+                        for item in raw["evaluations"]:
+                            if not isinstance(item, Mapping):
+                                continue
+                            started_at = item.get("started_at")
+                            if not isinstance(started_at, str) or not schema.is_utc_iso_z(started_at):
+                                continue
+                            finished_at = item.get("finished_at")
+                            if finished_at is not None and (not isinstance(finished_at, str) or not schema.is_utc_iso_z(finished_at)):
+                                finished_at = None
+                            epoch = str(item.get("epoch", ""))
+                            hotkey = str(item.get("hotkey", ""))
+                            if not epoch or not hotkey:
+                                continue
+                            fams_raw = item.get("families")
+                            families = (
+                                {str(k): float(v) for k, v in fams_raw.items()}
+                                if isinstance(fams_raw, Mapping)
+                                else None
+                            )
+                            entry = schema.LiveEvaluationEntry(
+                                epoch=epoch,
+                                hotkey=hotkey,
+                                uid=int(item["uid"]) if item.get("uid") is not None else None,
+                                status=_map_live_eval_status(str(item.get("status", "finished"))),
+                                started_at=started_at,
+                                finished_at=finished_at,
+                                score=float(item["score"]) if item.get("score") is not None else None,
+                                families=families,
+                                rollouts=int(item["rollouts"]) if item.get("rollouts") is not None else None,
+                            )
+                            self._live_evals[(epoch, hotkey)] = entry
+        except Exception:
+            pass
 
     @property
     def publisher(self) -> TelemetryPublisher:
         return self._pub
+
+    def rollouts_per_min_1m(self, now: float | None = None) -> float:
+        """Number of rollouts completed in the trailing 60s window ``(now - 60, now]``."""
+        t = float(self._clock()) if now is None else float(now)
+        cutoff = t - 60.0
+        with self._lock:
+            if now is None:
+                while self._rollout_timestamps and self._rollout_timestamps[0] <= cutoff:
+                    self._rollout_timestamps.popleft()
+                count = sum(1 for ts in self._rollout_timestamps if cutoff < ts <= t)
+            else:
+                count = sum(1 for ts in self._rollout_timestamps if cutoff < ts <= t)
+        return float(count)
+
+    def _enrich_epoch_status(
+        self,
+        epoch_status: schema.EpochStatusFeed,
+        *,
+        now: float | None = None,
+    ) -> schema.EpochStatusFeed:
+        rate = self.rollouts_per_min_1m(now)
+        if epoch_status.rollouts_per_min_1m > 0.0 and rate == 0.0:
+            rate = float(epoch_status.rollouts_per_min_1m)
+        return dataclasses.replace(epoch_status, rollouts_per_min_1m=rate)
+
+    def _build_live_series_locked(self, now: float) -> schema.LiveSeriesFeed:
+        bucket_s = self._live_bucket_seconds
+        bucket_unix = int(now // bucket_s) * bucket_s
+        rate = self.rollouts_per_min_1m(now)
+        self._series_buckets[bucket_unix] = schema.LiveSeriesPoint(
+            ts=schema.format_utc_iso(bucket_unix),
+            rollouts_per_min=rate,
+            queued_hotkeys=max(0, int(self._queued_hotkeys)),
+            running_seats=max(0, int(self._running_seats)),
+        )
+        cutoff = bucket_unix - self._live_window_seconds
+        for k in [b for b in self._series_buckets if b < cutoff]:
+            del self._series_buckets[k]
+        sorted_keys = sorted(self._series_buckets.keys())
+        if len(sorted_keys) > self._live_max_points:
+            drop_keys = sorted_keys[: len(sorted_keys) - self._live_max_points]
+            for k in drop_keys:
+                del self._series_buckets[k]
+            sorted_keys = sorted_keys[-self._live_max_points :]
+        points = [self._series_buckets[k] for k in sorted_keys]
+        return schema.LiveSeriesFeed(
+            points=points,
+            bucket_seconds=bucket_s,
+            updated_at=schema.format_utc_iso(now),
+        )
+
+    def _build_live_history_locked(self, now: float) -> schema.LiveHistoryFeed:
+        cutoff = now - self._live_window_seconds
+        trimmed_king = [
+            k for k in self._live_king if schema.parse_utc_iso_unix(k.ts) >= cutoff
+        ]
+        trimmed_king.sort(key=lambda k: (k.ts, k.epoch, k.hotkey))
+        self._live_king = trimmed_king
+
+        kept_evals: dict[tuple[str, str], schema.LiveEvaluationEntry] = {}
+        for key, entry in self._live_evals.items():
+            ref_ts = entry.finished_at or entry.started_at
+            if entry.status == "running" or schema.parse_utc_iso_unix(ref_ts) >= cutoff:
+                kept_evals[key] = entry
+        self._live_evals = kept_evals
+        eval_list = sorted(
+            kept_evals.values(),
+            key=lambda e: (e.started_at, e.epoch, e.hotkey),
+        )
+        return schema.LiveHistoryFeed(
+            king=list(trimmed_king),
+            evaluations=eval_list,
+            updated_at=schema.format_utc_iso(now),
+        )
+
+    def _publish_live_series(self, now: float, *, immediate: bool = False) -> None:
+        with self._lock:
+            feed = self._build_live_series_locked(now)
+        self._pub.publish_json(
+            layout.static_key("live_series"),
+            feed,
+            endpoint_name="live_series",
+            artifact_kind=ArtifactKind.GENERIC_FEED,
+            immediate=immediate,
+        )
+
+    def _publish_live_history(self, now: float, *, immediate: bool = False) -> None:
+        with self._lock:
+            feed = self._build_live_history_locked(now)
+        self._pub.publish_json(
+            layout.static_key("live_history"),
+            feed,
+            endpoint_name="live_history",
+            artifact_kind=ArtifactKind.GENERIC_FEED,
+            immediate=immediate,
+        )
+
+    def record_live_sample(self, *, now: float | None = None, immediate: bool = False) -> None:
+        """Record a live_series bucket sample and refresh epoch_status rollout rate."""
+        t = float(self._clock()) if now is None else float(now)
+        self._publish_live_series(t, immediate=immediate)
+        with self._lock:
+            last_ep = self._last_epoch_status
+        if last_ep is not None:
+            refreshed = dataclasses.replace(
+                last_ep,
+                rollouts_per_min_1m=self.rollouts_per_min_1m(t),
+                updated_at=schema.format_utc_iso(t),
+            )
+            self._pub.publish_json(
+                layout.static_key("epoch_status"),
+                refreshed,
+                endpoint_name="epoch_status",
+                artifact_kind=ArtifactKind.GENERIC_FEED,
+                immediate=immediate,
+            )
+
+    def on_epoch_status(self, epoch_status: schema.EpochStatusFeed, *, immediate: bool = False) -> None:
+        now = float(self._clock())
+        enriched = self._enrich_epoch_status(epoch_status, now=now)
+        with self._lock:
+            self._last_epoch_status = enriched
+            self._epoch_opened_at[enriched.epoch_id] = enriched.opened_at
+            self._running_seats = (
+                max(0, int(enriched.active_seats))
+                if enriched.phase not in ("idle", "closed")
+                else 0
+            )
+        self._pub.publish_json(
+            layout.static_key("epoch_status"),
+            enriched,
+            endpoint_name="epoch_status",
+            artifact_kind=ArtifactKind.GENERIC_FEED,
+            immediate=immediate,
+        )
+        self._publish_live_series(now, immediate=immediate)
 
     def publish_index(self) -> None:
         idx = schema.build_explorer_index(public_base_url=self._public_base_url)
@@ -964,9 +1224,19 @@ class R2TelemetryEmitter:
         active_tasks: schema.ActiveEvalTasksFeed,
         network_status: schema.NetworkStatusFeed | None = None,
     ) -> None:
+        now = float(self._clock())
+        enriched = self._enrich_epoch_status(epoch_status, now=now)
+        with self._lock:
+            self._epoch_opened_at[enriched.epoch_id] = enriched.opened_at
+            self._last_epoch_status = enriched
+            self._running_seats = (
+                max(0, int(enriched.active_seats))
+                if enriched.phase not in ("idle", "closed")
+                else 0
+            )
         self._pub.publish_json(
             layout.static_key("epoch_status"),
-            epoch_status,
+            enriched,
             endpoint_name="epoch_status",
             artifact_kind=ArtifactKind.GENERIC_FEED,
             immediate=True,
@@ -980,6 +1250,8 @@ class R2TelemetryEmitter:
         )
         if network_status is not None:
             self.on_network_status(network_status, immediate=True)
+        self._publish_live_series(now, immediate=True)
+        self._publish_live_history(now, immediate=True)
         self.publish_index()
 
     def on_active_tasks(self, active_tasks: schema.ActiveEvalTasksFeed) -> None:
@@ -992,11 +1264,32 @@ class R2TelemetryEmitter:
         )
 
     def on_rollout(self, rollout: schema.RolloutRecord) -> None:
+        now = float(self._clock())
         key = layout.epoch_rollouts_seat_key(rollout.epoch_id, rollout.seat_id)
         with self._lock:
             buf = self._rollouts.setdefault((rollout.epoch_id, rollout.seat_id), [])
             buf.append(rollout)
             records = list(buf)
+            self._rollout_timestamps.append(now)
+            cutoff = now - 60.0
+            while self._rollout_timestamps and self._rollout_timestamps[0] <= cutoff:
+                self._rollout_timestamps.popleft()
+            rc_key = (rollout.epoch_id, rollout.miner_hotkey)
+            rc = self._rollout_counts.get(rc_key, 0) + 1
+            self._rollout_counts[rc_key] = rc
+            existing = self._live_evals.get(rc_key)
+            if existing is not None:
+                self._live_evals[rc_key] = dataclasses.replace(existing, rollouts=rc)
+            else:
+                started_at = self._epoch_opened_at.get(rollout.epoch_id, rollout.created_at)
+                self._live_evals[rc_key] = schema.LiveEvaluationEntry(
+                    epoch=rollout.epoch_id,
+                    hotkey=rollout.miner_hotkey,
+                    status="running",
+                    started_at=started_at,
+                    rollouts=rc,
+                )
+            last_ep = self._last_epoch_status
         _, digest = self._pub.publish_jsonl(
             key,
             records,
@@ -1012,13 +1305,14 @@ class R2TelemetryEmitter:
                 key=key,
                 line_count=len(records),
                 sha256=digest,
-                updated_at=schema.utc_now_iso(),
+                updated_at=schema.format_utc_iso(now),
             )
             seats = [ref for (eid, _), ref in sorted(self._seat_refs.items()) if eid == rollout.epoch_id]
         manifest = schema.RolloutsManifestFeed(
             epoch_id=rollout.epoch_id,
             seats=seats,
             finalized=False,
+            updated_at=schema.format_utc_iso(now),
         )
         self._pub.publish_json(
             layout.epoch_rollouts_manifest_key(rollout.epoch_id),
@@ -1028,8 +1322,24 @@ class R2TelemetryEmitter:
             finalized=False,
             immediate=False,
         )
+        if last_ep is not None:
+            refreshed = dataclasses.replace(
+                last_ep,
+                rollouts_per_min_1m=self.rollouts_per_min_1m(now),
+                updated_at=schema.format_utc_iso(now),
+            )
+            self._pub.publish_json(
+                layout.static_key("epoch_status"),
+                refreshed,
+                endpoint_name="epoch_status",
+                artifact_kind=ArtifactKind.GENERIC_FEED,
+                immediate=False,
+            )
+        self._publish_live_series(now, immediate=False)
+        self._publish_live_history(now, immediate=False)
 
     def on_score(self, scores: schema.ScoresFeed, *, finalized: bool = False) -> None:
+        now = float(self._clock())
         self._pub.publish_json(
             layout.epoch_scores_key(scores.epoch_id),
             scores,
@@ -1046,6 +1356,54 @@ class R2TelemetryEmitter:
             finalized=False,
             immediate=finalized,
         )
+        with self._lock:
+            eval_running = 0
+            for seat in scores.seats:
+                ev_key = (scores.epoch_id, seat.miner_hotkey)
+                existing = self._live_evals.get(ev_key)
+                mapped_status = _map_live_eval_status(seat.status, finalized=finalized)
+                if mapped_status == "running":
+                    eval_running += 1
+                started_at = (
+                    existing.started_at
+                    if existing is not None
+                    else self._epoch_opened_at.get(scores.epoch_id, scores.updated_at)
+                )
+                finished_at = (
+                    scores.updated_at
+                    if (finalized or mapped_status != "running")
+                    else None
+                )
+                rc = self._rollout_counts.get(ev_key)
+                rollouts = (
+                    rc
+                    if rc is not None
+                    else (
+                        existing.rollouts
+                        if (existing is not None and existing.rollouts is not None)
+                        else (seat.completed_tasks if seat.completed_tasks > 0 else None)
+                    )
+                )
+                families = (
+                    {str(k): float(v) for k, v in seat.per_family_normalized.items()}
+                    if seat.per_family_normalized
+                    else None
+                )
+                self._live_evals[ev_key] = schema.LiveEvaluationEntry(
+                    epoch=scores.epoch_id,
+                    hotkey=seat.miner_hotkey,
+                    uid=int(seat.miner_uid),
+                    status=mapped_status,
+                    started_at=started_at,
+                    finished_at=finished_at,
+                    score=float(seat.composite_score),
+                    families=families,
+                    rollouts=rollouts,
+                )
+            if not finalized and eval_running > 0:
+                self._running_seats = eval_running
+        self._publish_live_history(now, immediate=finalized)
+        self._publish_live_series(now, immediate=False)
 
     def on_heartbeat(self, machines: schema.MachinesFeed) -> None:
         self._pub.publish_json(
@@ -1057,6 +1415,7 @@ class R2TelemetryEmitter:
         )
 
     def on_queue(self, queue_and_training: schema.QueueAndTrainingFeed) -> None:
+        now = float(self._clock())
         self._pub.publish_json(
             layout.static_key("queue_and_training"),
             queue_and_training,
@@ -1064,6 +1423,9 @@ class R2TelemetryEmitter:
             artifact_kind=ArtifactKind.QUEUE_AND_TRAINING,
             immediate=False,
         )
+        with self._lock:
+            self._queued_hotkeys = max(0, int(queue_and_training.queued_hotkeys_count))
+        self._publish_live_series(now, immediate=False)
 
     def on_network_status(self, network_status: schema.NetworkStatusFeed, *, immediate: bool = False) -> None:
         self._pub.publish_json(
@@ -1168,6 +1530,33 @@ class R2TelemetryEmitter:
             immediate=True,
         )
 
+        now = float(self._clock())
+        with self._lock:
+            self._live_king = [
+                k
+                for k in self._live_king
+                if not (k.epoch == king_manifest.epoch_id and k.hotkey == king_manifest.miner_hotkey)
+            ]
+            self._live_king.append(
+                schema.LiveKingChange(
+                    ts=king_manifest.crowned_at,
+                    hotkey=king_manifest.miner_hotkey,
+                    score=float(king_manifest.composite_score),
+                    epoch=king_manifest.epoch_id,
+                )
+            )
+            ev_key = (king_manifest.epoch_id, king_manifest.miner_hotkey)
+            existing = self._live_evals.get(ev_key)
+            if existing is not None:
+                self._live_evals[ev_key] = dataclasses.replace(
+                    existing,
+                    uid=int(king_manifest.miner_uid),
+                    status="won",
+                    score=float(king_manifest.composite_score),
+                    finished_at=existing.finished_at or king_manifest.crowned_at,
+                )
+        self._publish_live_history(now, immediate=True)
+
         if network_status is not None:
             self.on_network_status(network_status, immediate=True)
 
@@ -1177,6 +1566,7 @@ class R2TelemetryEmitter:
         final_scores: schema.ScoresFeed,
         network_status: schema.NetworkStatusFeed | None = None,
     ) -> None:
+        now = float(self._clock())
         epoch_id = epoch_status.epoch_id
 
         # Finalize rollout JSONL streams and manifest with immutable Cache-Control
@@ -1205,13 +1595,18 @@ class R2TelemetryEmitter:
                     key=key,
                     line_count=len(records),
                     sha256=digest,
-                    updated_at=schema.utc_now_iso(),
+                    updated_at=schema.format_utc_iso(now),
                 )
             )
         if final_refs:
             self._pub.publish_json(
                 layout.epoch_rollouts_manifest_key(epoch_id),
-                schema.RolloutsManifestFeed(epoch_id=epoch_id, seats=final_refs, finalized=True),
+                schema.RolloutsManifestFeed(
+                    epoch_id=epoch_id,
+                    seats=final_refs,
+                    finalized=True,
+                    updated_at=schema.format_utc_iso(now),
+                ),
                 endpoint_name="epoch_rollouts_manifest",
                 artifact_kind=ArtifactKind.GENERIC_FEED,
                 finalized=True,
@@ -1221,14 +1616,21 @@ class R2TelemetryEmitter:
         # Finalize scores (immutable) + update scores/latest.json (live)
         self.on_score(final_scores, finalized=True)
 
-        # Update epoch_status and network_status immediately
+        enriched = self._enrich_epoch_status(epoch_status, now=now)
+        with self._lock:
+            self._last_epoch_status = enriched
+            self._running_seats = 0
+
+        # Update epoch_status, live_series, live_history, and network_status immediately
         self._pub.publish_json(
             layout.static_key("epoch_status"),
-            epoch_status,
+            enriched,
             endpoint_name="epoch_status",
             artifact_kind=ArtifactKind.GENERIC_FEED,
             immediate=True,
         )
+        self._publish_live_series(now, immediate=True)
+        self._publish_live_history(now, immediate=True)
         if network_status is not None:
             self.on_network_status(network_status, immediate=True)
 

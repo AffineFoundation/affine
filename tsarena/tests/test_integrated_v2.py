@@ -357,7 +357,7 @@ def _assert_all_19_feeds_and_invariants(
         hits = sorted(k for k in keys if rx.fullmatch(k))
         assert hits, f"Missing published object(s) for endpoint {spec.name!r} ({spec.key_template})"
         matched_endpoints[spec.name] = hits
-    assert len(matched_endpoints) == 19
+    assert len(matched_endpoints) == len(telemetry_layout.TELEMETRY_ENDPOINTS)
 
     # 2. Verify public/llms.txt exists and references every feed key template
     llms_text = objects["public/llms.txt"].decode("utf-8")
@@ -585,7 +585,7 @@ def test_integrated_v2_heavy_chaos_soak_fast_and_determinism(tmp_path: Path) -> 
 
     mem_objects = {k: mem_store.get_object(k) or b"" for k in mem_store.list_keys()}
     stats = _assert_all_19_feeds_and_invariants(mem_objects, report_mem, seed=17, epochs=5)
-    assert stats["endpoints_verified"] == 19
+    assert stats["endpoints_verified"] == len(telemetry_layout.TELEMETRY_ENDPOINTS)
     assert stats["kings_published"] == 5
 
     # C. Second repeat run of the same seed -> byte-identical report.json
@@ -733,5 +733,5 @@ def test_integrated_v2_heavy_chaos_soak_long(tmp_path: Path) -> None:
 
     objects = {k: inner_store.get_object(k) or b"" for k in inner_store.list_keys()}
     stats = _assert_all_19_feeds_and_invariants(objects, report, seed=42, epochs=8)
-    assert stats["endpoints_verified"] == 19
+    assert stats["endpoints_verified"] == len(telemetry_layout.TELEMETRY_ENDPOINTS)
     assert stats["kings_published"] == 8
