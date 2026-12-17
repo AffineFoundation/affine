@@ -484,18 +484,21 @@ def render_dockerfile(
             },
             sort_keys=True,
         )
-        # Pre-bake env datasets/resources by invoking init once at build time
+        # Pre-bake env datasets/resources (and NLTK words corpus if nltk is installed)
+        prebake_script = (
+            "import asyncio, importlib.util, json, sys; "
+            "sys.path.insert(0, '/opt/tsarena'); "
+            "import verifiers_worker as vw; "
+            "(importlib.util.find_spec('nltk') and __import__('nltk').download('words', download_dir='/opt/tsarena/nltk_data', quiet=True)); "
+            f"p = json.loads({init_payload!r}); "
+            "w = vw.VerifiersWorker(vw._StdioRPCChannel()); "
+            "asyncio.run(w.handle_init(p))"
+        )
         lines.append(
             "RUN python3 -c "
-            + json.dumps(
-                "import asyncio, json, sys; "
-                "sys.path.insert(0, '/opt/tsarena'); "
-                "import verifiers_worker as vw; "
-                f"p = json.loads({init_payload!r}); "
-                "w = vw.VerifiersWorker(vw._StdioRPCChannel()); "
-                "asyncio.run(w.handle_init(p))"
-            )
+            + json.dumps(prebake_script)
             + " && chown -R 1000:1000 /opt/tsarena/hf_cache /opt/tsarena/nltk_data"
+            + " && chmod -R a+rX /opt/tsarena/hf_cache /opt/tsarena/nltk_data"
         )
         lines.append("")
 

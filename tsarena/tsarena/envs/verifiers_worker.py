@@ -40,6 +40,45 @@ if __name__ == "__main__":
     _this_dir = os.path.dirname(os.path.abspath(__file__))
     sys.path[:] = [p for p in sys.path if os.path.abspath(p or ".") != _this_dir]
 
+
+def _ensure_writable_hf_cache() -> None:
+    """Under ``docker run --read-only``, HuggingFace ``datasets`` still creates ``.lock``
+    files inside ``HF_HOME`` even when ``HF_DATASETS_OFFLINE=1``. Mirror the pre-baked
+    read-only cache directory into writable ``/tmp/tsarena_hf_cache`` using symlinks
+    for leaf files (zero extra RAM in tmpfs, <5ms startup).
+    """
+    hf_home = os.environ.get("HF_HOME", "")
+    if not hf_home or not os.path.isdir(hf_home):
+        return
+    # Test if HF_HOME is writable
+    test_file = os.path.join(hf_home, f".write_test_{os.getpid()}")
+    try:
+        with open(test_file, "wb"):
+            pass
+        os.unlink(test_file)
+        return
+    except OSError:
+        pass
+
+    tmp_cache = f"/tmp/tsarena_hf_cache_{os.getpid()}"
+    try:
+        for root, dirs, files in os.walk(hf_home):
+            rel = os.path.relpath(root, hf_home)
+            dst_dir = tmp_cache if rel == "." else os.path.join(tmp_cache, rel)
+            os.makedirs(dst_dir, exist_ok=True)
+            for fname in files:
+                if fname.endswith(".lock"):
+                    continue
+                src_path = os.path.join(root, fname)
+                dst_path = os.path.join(dst_dir, fname)
+                if not os.path.exists(dst_path):
+                    os.symlink(src_path, dst_path)
+        os.environ["HF_HOME"] = tmp_cache
+        os.environ["HF_DATASETS_CACHE"] = os.path.join(tmp_cache, "datasets")
+        os.environ["HF_HUB_CACHE"] = os.path.join(tmp_cache, "hub")
+    except Exception as exc:
+        sys.stderr.write(f"[verifiers_worker] hf_cache overlay failed: {exc}\n")
+
 PROTOCOL_VERSION = "1.0"
 MAX_LINE_BYTES = 16 * 1024 * 1024  # 16 MiB safety cap
 
@@ -587,7 +626,25 @@ class VerifiersWorker:
     async def _load_v1_from_module(self, mod: Any, env_args: Mapping[str, Any]) -> Any:
         if hasattr(mod, "load_taskset"):
             return mod.load_taskset(**env_args)
-        # Discover a verifiers.v1.Taskset subclass in the module
+
+        # Try official verifiers.v1 entry-point / taskset_class loader first
+        try:
+            from verifiers.v1.utils import loaders as v1_loaders  # type: ignore[import-not-found]
+
+            for candidate_id in (self.env_id, self.env_id.split("/")[-1], mod.__name__, mod.__name__.replace("_", "-")):
+                if not candidate_id:
+                    continue
+                try:
+                    ts_cls = v1_loaders.taskset_class(candidate_id)
+                    cfg_cls = v1_loaders.taskset_config_type(candidate_id)
+                    cfg = cfg_cls(id=candidate_id, **env_args)
+                    return ts_cls(cfg)
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
+        # Discover a verifiers.v1.Taskset subclass in the module or its submodules
         v1_taskset_base: Any = None
         try:
             from verifiers.v1.taskset import Taskset as V1Taskset  # type: ignore[import-not-found]
@@ -596,22 +653,34 @@ class VerifiersWorker:
         except Exception:
             v1_taskset_base = None
 
-        for _, obj in inspect.getmembers(mod, inspect.isclass):
-            if obj.__module__ != mod.__name__:
-                continue
-            if v1_taskset_base is not None and issubclass(obj, v1_taskset_base) and obj is not v1_taskset_base:
-                cfg_cls = getattr(obj, "config_type", None)
-                if callable(cfg_cls):
-                    cfg_cls = cfg_cls()
-                if cfg_cls is not None:
-                    try:
-                        cfg = cfg_cls(id=mod.__name__, **env_args)
-                    except Exception:
-                        cfg = cfg_cls(**env_args)
-                    return obj(cfg)
-                return obj(**env_args)
-            if obj.__name__.endswith("Taskset"):
-                return obj(**env_args)
+        modules_to_scan = [mod]
+        if hasattr(mod, "__path__"):
+            import pkgutil
+
+            for info in pkgutil.walk_packages(mod.__path__, prefix=f"{mod.__name__}."):
+                try:
+                    modules_to_scan.append(importlib.import_module(info.name))
+                except Exception:
+                    continue
+
+        for scan_mod in modules_to_scan:
+            for _, obj in inspect.getmembers(scan_mod, inspect.isclass):
+                obj_mod = getattr(obj, "__module__", "") or ""
+                if obj_mod.startswith("verifiers."):
+                    continue
+                if v1_taskset_base is not None and issubclass(obj, v1_taskset_base) and obj is not v1_taskset_base:
+                    cfg_cls = getattr(obj, "config_type", None)
+                    if callable(cfg_cls):
+                        cfg_cls = cfg_cls()
+                    if cfg_cls is not None:
+                        try:
+                            cfg = cfg_cls(id=mod.__name__, **env_args)
+                        except Exception:
+                            cfg = cfg_cls(**env_args)
+                        return obj(cfg)
+                    return obj(**env_args)
+                if obj.__name__.endswith("Taskset") and obj_mod.startswith(mod.__name__):
+                    return obj(**env_args)
 
         if hasattr(mod, "load_environment"):
             return mod.load_environment(**env_args)
@@ -1254,6 +1323,7 @@ async def _serve() -> int:
 
 
 def main() -> int:
+    _ensure_writable_hf_cache()
     # Ensure no stdout buffering issues
     try:
         return asyncio.run(_serve())
