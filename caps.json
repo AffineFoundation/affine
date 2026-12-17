@@ -1,8 +1,0 @@
-{
- "schema": "sn120-caps-v2",
- "about": "SN120 TRAINING caps. Gate/probe/prior remain independently pinned at 65536 output and 69632 context. Edit training max_output_tokens here; tools/caps validates training and the independent gate expectations.",
- "max_output_tokens": 32768,
- "prompt_headroom_tokens": 4096,
- "overlong_ramp_tokens": 5845,
- "overlong_penalty": 0.5
-}
