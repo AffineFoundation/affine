@@ -323,7 +323,10 @@ class KingLedger:
         hotkey: str,
         score: float,
     ) -> CrownRecord:
-        """Crown the top eligible seat with NO crown bar."""
+        """Crown the top eligible seat with NO crown bar (idempotent per epoch_id)."""
+        for existing in self.history:
+            if existing.epoch_id == epoch_id:
+                return existing
         rec = CrownRecord(
             epoch_id=epoch_id,
             bundle_id=bundle_id,

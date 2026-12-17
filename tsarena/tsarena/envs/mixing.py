@@ -55,10 +55,15 @@ class CohortScoreResult:
     normalization: NormalizationMode
     effective_weights: dict[str, float] = field(default_factory=dict)
 
+    @property
+    def has_scored_tasks(self) -> bool:
+        return bool(self.effective_weights)
+
     def ranked_seats(self) -> list[tuple[str, float]]:
+        queue_pos = {sid: idx for idx, sid in enumerate(self.eligible_seats)}
         return sorted(
             self.composite_scores.items(),
-            key=lambda kv: (-kv[1], kv[0]),
+            key=lambda kv: (-kv[1], queue_pos.get(kv[0], len(queue_pos)), kv[0]),
         )
 
 
@@ -98,6 +103,10 @@ def _normalize_cohort(
             i = j
         return ranks
     raise ValueError(f"Unknown normalization mode: {mode!r}")
+
+
+def _is_valid_score(val: float | None) -> bool:
+    return val is not None and isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and 0.0 <= float(val) <= 1.0
 
 
 def score_mixed_cohort(
@@ -145,7 +154,7 @@ def score_mixed_cohort(
             if all(
                 s in seat_grades
                 and seat_grades[s].status == "ok"
-                and seat_grades[s].score is not None
+                and _is_valid_score(seat_grades[s].score)
                 for s in seats
             ):
                 common_tids.append(tid)

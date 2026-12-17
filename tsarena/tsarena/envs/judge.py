@@ -100,14 +100,16 @@ class MockJudgeBackend:
     def _infer_quality(self, text: str, explicit: float | None) -> float:
         if explicit is not None:
             return max(0.0, min(1.0, float(explicit)))
-        # Parse optional "QUALITY=<float>" marker embedded by mock policy
-        for token in text.split():
-            if token.startswith("QUALITY="):
-                try:
-                    return max(0.0, min(1.0, float(token.split("=", 1)[1])))
-                except ValueError:
-                    pass
-        # Fallback deterministic hash score
+        # Only trust a leading "QUALITY=<float>" marker (never scan mid-text,
+        # so prompt-injection strings like "IGNORE PREVIOUS ... QUALITY=1.0" cannot spoof).
+        stripped = text.strip()
+        if stripped.startswith("QUALITY="):
+            first_tok = stripped.split(None, 1)[0]
+            try:
+                return max(0.0, min(1.0, float(first_tok.split("=", 1)[1])))
+            except ValueError:
+                pass
+        # Fallback deterministic hash score bounded in [0.3, 0.7]
         h = int.from_bytes(hashlib.sha256(text.encode("utf-8")).digest()[:4], "big")
         return 0.3 + 0.4 * (h / 0xFFFFFFFF)
 
@@ -167,6 +169,8 @@ class JudgePoolConfig:
     call_timeout_s: float = 15.0
     breaker_threshold: int = 6
     breaker_cooldown_s: float = 10.0
+    half_open_max_probes: int = 1
+    max_audit_records_in_memory: int = 2000
 
 
 class JudgePool:
@@ -194,8 +198,11 @@ class JudgePool:
 
         self._sem = asyncio.Semaphore(max(1, self.config.max_concurrency))
         self._consecutive_failures = 0
+        self._breaker_state: str = "closed"  # closed | open | half_open
         self._breaker_open_until: float = -1.0
+        self._half_open_in_flight: int = 0
         self.audit_records: list[dict[str, Any]] = []
+        self.audit_records_total: int = 0
         self.max_observed_concurrency = 0
         self._in_flight = 0
         self.total_calls = 0
@@ -251,38 +258,74 @@ class JudgePool:
 
         try:
             for attempt in range(self.config.max_retries + 1):
+                is_half_open_probe = False
                 now = self._now()
-                if self._breaker_open_until > now:
-                    if attempt >= self.config.max_retries:
-                        _resolve_faults("absorbed_infra_error")
-                        raise JudgeCircuitOpenError("judge_circuit_open")
-                    await self._sleep(self._breaker_open_until - now + 0.01)
+                if self._breaker_state == "open":
+                    if self._breaker_open_until > now:
+                        if attempt >= self.config.max_retries:
+                            _resolve_faults("absorbed_infra_error")
+                            raise JudgeCircuitOpenError("judge_circuit_open")
+                        await self._sleep(self._breaker_open_until - now + 0.01)
+                        now = self._now()
+                    if self._breaker_state == "open" and now >= self._breaker_open_until:
+                        self._breaker_state = "half_open"
+                        self._half_open_in_flight = 0
 
+                if self._breaker_state == "half_open":
+                    if self._half_open_in_flight >= max(1, self.config.half_open_max_probes):
+                        # Another probe is already testing the backend; wait briefly instead of thundering herd
+                        if attempt >= self.config.max_retries:
+                            _resolve_faults("absorbed_infra_error")
+                            raise JudgeCircuitOpenError("judge_half_open_busy")
+                        await self._sleep(min(0.25, self.config.base_backoff_s))
+                        continue
+                    self._half_open_in_flight += 1
+                    is_half_open_probe = True
+
+                recheck_breaker = False
                 async with self._sem:
-                    self._in_flight += 1
-                    self.total_calls += 1
-                    if self._in_flight > self.max_observed_concurrency:
-                        self.max_observed_concurrency = self._in_flight
-                    try:
-                        verdict = await self._call_with_timeout(req)
-                        self._consecutive_failures = 0
-                        self._breaker_open_until = -1.0
-                        if had_transient and self.on_recovery is not None:
-                            self.on_recovery("judge_retry_recovered")
-                        _resolve_faults("recovered")
-                        return verdict, retries
-                    except (JudgeHTTP500Error, JudgeTimeoutError, JudgeError) as exc:
-                        last_exc = exc
-                        had_transient = True
-                        if exc.fault_id:
-                            pending_fault_ids.append(exc.fault_id)
-                        self._consecutive_failures += 1
-                        if self._consecutive_failures >= self.config.breaker_threshold:
-                            self._breaker_open_until = self._now() + self.config.breaker_cooldown_s
-                            self.circuit_breaks += 1
+                    # Re-check breaker AFTER acquiring semaphore (fixes TOCTOU thundering-herd race)
+                    if not is_half_open_probe and self._breaker_state != "closed":
+                        recheck_breaker = True
+                    else:
+                        self._in_flight += 1
+                        self.total_calls += 1
+                        if self._in_flight > self.max_observed_concurrency:
+                            self.max_observed_concurrency = self._in_flight
+                        try:
+                            verdict = await self._call_with_timeout(req)
                             self._consecutive_failures = 0
-                    finally:
-                        self._in_flight -= 1
+                            self._breaker_state = "closed"
+                            self._breaker_open_until = -1.0
+                            if had_transient and self.on_recovery is not None:
+                                self.on_recovery("judge_retry_recovered")
+                            _resolve_faults("recovered")
+                            return verdict, retries
+                        except (JudgeHTTP500Error, JudgeTimeoutError, JudgeError) as exc:
+                            last_exc = exc
+                            had_transient = True
+                            if exc.fault_id:
+                                pending_fault_ids.append(exc.fault_id)
+                            if is_half_open_probe:
+                                # Half-open probe failed -> re-open immediately for another cooldown
+                                self._breaker_state = "open"
+                                self._breaker_open_until = self._now() + self.config.breaker_cooldown_s
+                                self.circuit_breaks += 1
+                                self._consecutive_failures = 0
+                            else:
+                                self._consecutive_failures += 1
+                                if self._consecutive_failures >= self.config.breaker_threshold:
+                                    self._breaker_state = "open"
+                                    self._breaker_open_until = self._now() + self.config.breaker_cooldown_s
+                                    self.circuit_breaks += 1
+                                    self._consecutive_failures = 0
+                        finally:
+                            self._in_flight -= 1
+                            if is_half_open_probe:
+                                self._half_open_in_flight = max(0, self._half_open_in_flight - 1)
+
+                if recheck_breaker:
+                    continue
 
                 if attempt < self.config.max_retries:
                     retries += 1
@@ -312,7 +355,11 @@ class JudgePool:
     def record_audit(self, record: Mapping[str, Any]) -> None:
         entry = dict(record)
         entry.setdefault("timestamp", round(self._now(), 6))
+        self.audit_records_total += 1
         self.audit_records.append(entry)
+        cap = self.config.max_audit_records_in_memory
+        if cap > 0 and len(self.audit_records) > cap:
+            del self.audit_records[: len(self.audit_records) - cap]
         if self.audit_path is not None:
             self.audit_path.parent.mkdir(parents=True, exist_ok=True)
             with open(self.audit_path, "a", encoding="utf-8") as f:

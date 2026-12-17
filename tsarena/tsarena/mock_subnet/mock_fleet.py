@@ -124,6 +124,7 @@ class MockSandboxFleet:
         self.pod_kills: int = 0
         self.pre_created_total: int = 0
         self.manifests_applied: int = 0
+        self.acquire_wait_polls: int = 0
 
     def _refresh_pod_recoveries(self) -> None:
         now = self.clock.now
@@ -233,6 +234,8 @@ class MockSandboxFleet:
         resources: Mapping[str, Any] | None = None,
     ) -> SandboxHandle:
         deadline = self.clock.now + max(0.01, timeout)
+        backoff = 0.5
+        max_backoff = 8.0
         while True:
             pod, cache_hit, warm_hit = self._select_pod(image, priority)
             if pod is None and priority in ("eval", "high"):
@@ -289,7 +292,11 @@ class MockSandboxFleet:
                 raise AcquireTimeoutError(
                     f"timed out acquiring {image} for task={task_id} priority={priority}"
                 )
-            await self.clock.sleep(0.5)
+            self.acquire_wait_polls += 1
+            remaining = max(0.01, deadline - self.clock.now)
+            sleep_s = min(backoff, remaining)
+            await self.clock.sleep(sleep_s)
+            backoff = min(max_backoff, backoff * 2.0)
 
     async def exec(
         self,
@@ -389,13 +396,27 @@ class MockSandboxFleet:
                     _, rest = cmd_str.split(":expected=", 1)
                     expected_tok, output_tok = rest.split(":output=", 1)
                 passed = bool(expected_tok) and expected_tok in output_tok
-                return ExecResult(
-                    stdout="GRADE_PASS" if passed else "GRADE_FAIL",
-                    stderr="",
-                    exit_code=0 if passed else 1,
-                    duration_s=dur,
-                )
-            return ExecResult(stdout=f"OK:{cmd_str[:80]}", stderr="", exit_code=0, duration_s=dur)
+                raw_out = "GRADE_PASS" if passed else "GRADE_FAIL"
+                exit_code = 0 if passed else 1
+            elif cmd_str.startswith("echo "):
+                raw_out = cmd_str[5:]
+                exit_code = 0
+            else:
+                raw_out = f"OK:{cmd_str}"
+                exit_code = 0
+
+            cap = max(1, int(max_output_bytes))
+            encoded = raw_out.encode("utf-8")
+            truncated = len(encoded) > cap
+            if truncated:
+                raw_out = encoded[:cap].decode("utf-8", errors="ignore")
+            return ExecResult(
+                stdout=raw_out,
+                stderr="",
+                exit_code=exit_code,
+                duration_s=dur,
+                truncated=truncated,
+            )
         finally:
             pod.active_execs = max(0, pod.active_execs - 1)
 

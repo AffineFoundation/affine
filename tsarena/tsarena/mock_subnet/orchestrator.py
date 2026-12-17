@@ -132,9 +132,10 @@ class EpochResult:
 
 
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
-    """Atomic versioned JSON checkpoint write via temp file + ``os.replace``."""
+    """Atomic versioned JSON checkpoint write via temp file + fsync + ``os.replace`` with ``.prev`` backup."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_suffix(path.suffix + ".tmp")
+    prev_path = path.with_suffix(".prev.json")
     grades_len = len(payload.get("grades", ()))
     if grades_len > 500:
         data = json.dumps(payload, separators=(",", ":"), sort_keys=True)
@@ -144,7 +145,30 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
         f.write(data)
         f.flush()
         os.fsync(f.fileno())
+    if path.exists():
+        try:
+            os.replace(path, prev_path)
+        except OSError:
+            pass
     os.replace(tmp_path, path)
+
+
+def _try_load_checkpoint(path: Path) -> dict[str, Any] | None:
+    """Load and validate a versioned checkpoint JSON; return None if missing/corrupt."""
+    if not path.exists():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return None
+        if int(raw.get("schema_version", 0)) != CHECKPOINT_SCHEMA_VERSION:
+            return None
+        for req_key in ("epoch_id", "phase", "opened_at", "tasks", "seat_progress", "rollouts", "grades"):
+            if req_key not in raw:
+                return None
+        return raw
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return None
 
 
 class EpochController:
@@ -282,13 +306,36 @@ class EpochController:
         checkpoint_path: Path,
         *,
         bundles: Sequence[SyntheticLoRABundle],
+        fallback_epoch_id: int | None = None,
     ) -> EpochResult:
-        """Resume an interrupted epoch from an atomic checkpoint with idempotent re-dispatch."""
-        raw = json.loads(checkpoint_path.read_text(encoding="utf-8"))
-        if int(raw.get("schema_version", 0)) != CHECKPOINT_SCHEMA_VERSION:
-            raise ValueError(f"Unsupported checkpoint schema_version: {raw.get('schema_version')}")
+        """Resume an interrupted epoch from an atomic checkpoint with idempotent re-dispatch.
+
+        Cleans up any stale ``.tmp`` file. If the primary checkpoint is corrupt/truncated/
+        wrong-version, falls back to ``.prev.json`` or deterministically restarts the epoch
+        when ``fallback_epoch_id`` is provided. If the checkpoint is already ``CLOSED``,
+        returns the recorded result idempotently without re-crowning.
+        """
+        stale_tmp = checkpoint_path.with_suffix(checkpoint_path.suffix + ".tmp")
+        if stale_tmp.exists():
+            try:
+                stale_tmp.unlink()
+            except OSError:
+                pass
+
+        raw = _try_load_checkpoint(checkpoint_path)
+        if raw is None:
+            raw = _try_load_checkpoint(checkpoint_path.with_suffix(".prev.json"))
+        if raw is None:
+            if fallback_epoch_id is not None:
+                return await self.run_epoch(
+                    fallback_epoch_id,
+                    bundles=bundles,
+                    allow_crash_injection=False,
+                )
+            raise ValueError(f"Corrupt or unreadable checkpoint at {checkpoint_path}")
 
         epoch_id = int(raw["epoch_id"])
+        phase = str(raw["phase"])
         opened_at = float(raw["opened_at"])
         epoch_tasks = [TaskSpec.from_dict(d) for d in raw["tasks"]]
         seat_progress = {
@@ -299,6 +346,44 @@ class EpochController:
 
         bundle_by_id = {b.bundle_id: b for b in bundles}
         seat_bundles = [bundle_by_id[sid] for sid in seat_progress.keys() if sid in bundle_by_id]
+
+        # Idempotent fast-path if epoch was already CLOSED!
+        if phase == "CLOSED":
+            eligible_seats = [sid for sid, sp in seat_progress.items() if sp.status == "finished"]
+            trimmed_seats = {
+                sid: (sp.reason or sp.status)
+                for sid, sp in seat_progress.items()
+                if sp.status != "finished"
+            }
+            all_grades = list(grades_map.values())
+            cohort_score = score_mixed_cohort(all_grades, eligible_seats, self.config.family_mix)
+            crown_rec: CrownRecord | None = None
+            raw_crown = raw.get("crown")
+            if isinstance(raw_crown, Mapping):
+                crown_rec = self.ledger.crown(
+                    epoch_id=int(raw_crown["epoch_id"]),
+                    bundle_id=str(raw_crown["bundle_id"]),
+                    hotkey=str(raw_crown["hotkey"]),
+                    score=float(raw_crown["score"]),
+                )
+            self.resumes_completed += 1
+            return EpochResult(
+                epoch_id=epoch_id,
+                phase="CLOSED",
+                opened_at=opened_at,
+                closed_at=float(raw.get("saved_at", self.clock.now)),
+                seat_ids=[b.bundle_id for b in seat_bundles],
+                eligible_seats=eligible_seats,
+                trimmed_seats=trimmed_seats,
+                tasks=epoch_tasks,
+                rollouts=list(rollouts_map.values()),
+                grades=all_grades,
+                cohort_score=cohort_score,
+                speculative_top2=list(raw.get("speculative_top2") or ()),
+                crown=crown_rec,
+                resumed_from_checkpoint=True,
+                handoff_duration_s=0.0,
+            )
 
         # Reset last_progress_at to current clock so crash downtime doesn't falsely stall seats
         for sp in seat_progress.values():
@@ -633,7 +718,7 @@ class EpochController:
         )
 
         # Speculative top-2 crown handoff: prepare top 2, commit winner via sleep_reload
-        ranked = cohort_score.ranked_seats()
+        ranked = cohort_score.ranked_seats() if cohort_score.has_scored_tasks else []
         speculative_top2 = [sid for sid, _ in ranked[:2]]
         crown_record: CrownRecord | None = None
         handoff_duration_s = 0.0
@@ -642,6 +727,16 @@ class EpochController:
             winner_id, winner_score = ranked[0]
             # Speculatively stage/prepare top-2 candidates (simulated parallel prep)
             await self.clock.sleep(1.5)
+            self._save_checkpoint(
+                epoch_id=epoch_id,
+                phase="HANDOFF",
+                opened_at=opened_at,
+                tasks=epoch_tasks,
+                seat_progress=seat_progress,
+                rollouts_map=rollouts_map,
+                grades_map=grades_map,
+                speculative_top2=speculative_top2,
+            )
             # Commit winner via sleep_reload (~21.8 s)
             handoff_duration_s = await self.cluster.sleep_reload_king(winner_id)
             winner_bundle = bundle_by_id[winner_id]
