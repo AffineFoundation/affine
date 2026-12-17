@@ -85,4 +85,10 @@ Dataset: `/home/bb/data/tsarena-g1b/` (2048 tasks x 9 players; 1982 clean paired
 - **Cost Model**: under measured `sigma_true = 0.7–0.9 pp` and `sigma_e = 41.55 pp`, hitting `E[gap] <= 0.50 pp` at `T = 30m` requires **~8 nodes (`N=16`)**, **~19–21 nodes (`N=32`)**, **~47–51 nodes (`N=64`)** (or `3.7h / 9–10h / 22–24h` on 1 node).
 - Standing by for `/home/bb/data/tsarena-gt64` (N=64 real ground truth).
 
+## 2026-12-17 — Closed Live Request #2 (`tsarena-v3`), Refit `R_mtp_64k`, & Jacob's 1–2 Box Budget Table
+- **Live check #2 answered by `gt-n16` (`/home/bb/data/tsarena-v3/`)**: uncapped `65536` + `C=320` + `inflight 1.1x` + `mtp:2` + `priority=task` (9 players/GPU, 3.2h) measured **peak KV `0.859 / 0.869`** (sim predicted `0.876`), **0 preemptions**, **`11.40k` tok/s/GPU** (0–30m) / **`10.81k`** (3.2h), and `5,208 / 11,732 / 22,848 / 37,960` completed gens per 8xB300 box at `T = 30 / 60 / 120 / 200` min (`t0 = 81.2s`). Added `ThroughputCurve.mtp_k2_64k_measured()` (`n=258 -> 9,738`, `n=320 -> 11,027`).
+- **Real `K = 1,020`-task crown (`673`) sanity check**: under Empirical Bayes posterior with measured `noise_sd = 1.301 pp`, `673` itself still has `E[gap] = 0.776 pp` (`sigma_true=0.7`) / `0.886 pp` (`sigma_true=0.9`), and `1.310 pp` under Bayesian bootstrap (`0.000 pp` trivially if `sigma_true=0.0`). Confirms `K_req ~ 1,920` for `E[gap] <= 0.50 pp` is consistent with the real data.
+- **Jacob's 1–2 eval-box budget (`T = 30, 60, 120, 200` min, `N = 16, 32, 64`)**: with 2 boxes (`N/2` LoRAs + `base` per box, optimal `K*(N)` keeping `<=9` players/GPU), **`N=16` hits `E[gap] <= 0.50 pp` at `T=120m` (`0.435–0.456 pp`)** (and on 1 box at `T=200m`, `0.475–0.482 pp`); **`N=32` on 2 boxes reaches `0.556–0.566 pp` at `T=200m`** (`0.455 pp` if `sigma_true=1.5 pp`); **`N=64` on 2 boxes reaches `0.856–0.892 pp` at `T=200m`**.
+- Standing by for `/home/bb/data/tsarena-gt64`.
+
 

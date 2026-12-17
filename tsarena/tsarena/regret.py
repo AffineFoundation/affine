@@ -662,6 +662,18 @@ class ThroughputCurve:
             new_knots.append((x, y))
         return ThroughputCurve(new_knots)
 
+    @classmethod
+    def mtp_k2_64k_measured(cls) -> "ThroughputCurve":
+        """Direct measured MTP k=2 curve at max_tokens=65536 (9 players/GPU, C=320).
+
+        Calibrated to tsarena-v3 (gt-n16, 2 GPUs, 3.2h, 0 preempts, peak KV 0.869):
+        - n=16  (spec_bench.md tail): 4,030 tok/s/GPU
+        - n=258 (gt_n16_eval_util):   9,738 tok/s/GPU
+        - n=320 (gt_n16_eval_util):  11,027 tok/s/GPU median (11.40k 0-30m, 10.81k 3.2h)
+        - n=384 (extrapolated cap):  11,400 tok/s/GPU
+        """
+        return cls([(0.0, 0.0), (16.0, 4030.0), (258.0, 9737.7), (320.0, 11027.4), (384.0, 11400.0)])
+
     def with_lora_count(self, n_loras: int) -> "ThroughputCurve":
         """Scale throughput for distinct active LoRA/player count loaded per GPU.
 

@@ -50,26 +50,59 @@
 | `uniform:M=48k:layout=shared` *(BT baseline)* | 1.502 | 1.373 | **1.257** | 0.744 | 0.681 |
 | `uniform:M=32k:shards=2:score=surv1` | 1.449 | 1.519 | **1.427** | 1.308 | 1.289 |
 
-### Refit `lora_throughput_factor`, `K*(N)` Rule, and Multi-Node Compute Cost (`E[gap] <= 0.50 pp`)
+### Refit `R_mtp_64k` (`tsarena-v3`), `K*(N)` Rule, Real-Data `K=1,020` Sanity Check & Jacob's 1–2 Box Budget Table
 
-- **Refit `lora_throughput_factor(n_loras)`** (measured MTP k=2, `C=320`): `<=9` players/GPU = `1.00x` (`10.7–13.4k` tok/s/GPU; `v2` 2-GPU live check = `11.77k`, `gt-n16` = `10.7k`, 8-GPU sharded = `10.8–13.4k`), `49` players/GPU shared = `0.45x` (`5.5k` tok/s/GPU), linear in `log(n_loras)` between 9 and 49.
-- **Optimal sharding rule `K*(N)` on 8 GPUs**: smallest `K ∈ {1, 2, 4, 8}` with `ceil((N+1)/K) <= 9` -> **`K*(8)=1`, `K*(16)=2`, `K*(32)=4`, `K*(64)=8`** (keeps every GPU at `1.00x` speed while minimizing rounding imbalance — empirically validated on real N=16 where `shards=2` beat `shards=4` and `shards=8`).
-- **Compute Cost to Hit `E[gap] <= 0.50 pp`** (MODEL-BASED paired-Gaussian with measured `sigma_e = 41.55 pp` and measured `4,480` gens / 30 min / 8xB300 node under MTP k=2 + `K*(N)` + `surv1`; note if `sigma_true = 0.0 pp` literally, true gap is `0.0 pp` trivially):
+- **MEASURED `R_mtp_64k` (`tsarena-v3` / `gt_n16_eval_util`, uncapped 64k, `C=320`, `mtp:2`, 9 players/GPU, 3.2h)**:
+  - Peak KV **`0.859 / 0.869`**, **0 preemptions** (sim predicted `0.876`, `0` preempts).
+  - Throughput: **`11.40k` tok/s/GPU** (0–30m), **`10.81k`** (3.2h), median knots `n=258 -> 9,738`, `n=320 -> 11,027` (`ThroughputCurve.mtp_k2_64k_measured()`).
+  - Live completed gens scaled to 1x 8xB300 box (`t0 = 81.2s`): **`5,208` @ 30m**, **`11,732` @ 60m**, **`22,848` @ 120m**, **`37,960` @ 200m**.
+- **Optimal sharding rule `K*(N)`**: smallest `K ∈ {1, 2, 4, 8}` per box with `ceil((N/M_boxes + 1)/K) <= 9` (keeps every GPU at `1.00x` speed with minimum rounding imbalance).
+  - **1 box (8 GPUs)**: `K*(16)=2`, `K*(32)=4`, `K*(64)=8`.
+  - **2 boxes (16 GPUs, each box holds `N/2` LoRAs + `base` on the same task stream; only winning LoRA synced)**: `K*(16)=1`/box, `K*(32)=2`/box, `K*(64)=4`/box.
+- **Sanity Check of `K_req ~ 1,920` Against the Real 1,020-Task Crown (`673`, 65.69%)**:
+  - **MEASURED real 1,020-task Bayesian bootstrap (4,000 worlds)**: `E[gap] = 1.310 pp`, `P(≤0.5pp) = 0.348`, `P(best=673) = 0.238`.
+  - **MODEL-BASED Empirical Bayes posterior** (shrinking the 16 real 1,020-task accuracies with measured `noise_sd = 1.301 pp`):
+    - `sigma_true = 0.0 pp`: `E[gap] = 0.000 pp`, `P(≤0.5pp) = 1.000` (trivially).
+    - `sigma_true = 0.7 pp` (`B = 0.22`): **`E[gap] = 0.776 pp`**, `P(≤0.5pp) = 0.383`, `P(best=673) = 0.161`.
+    - `sigma_true = 0.9 pp` (`B = 0.32`): **`E[gap] = 0.886 pp`**, `P(≤0.5pp) = 0.366`, `P(best=673) = 0.177`.
+  - **MODEL-BASED unconditional prior at `K = 1,020`**: `E[gap] = 0.657 pp` (`sigma_true=0.7`) / `0.689 pp` (`0.9`).
+  - **Verdict**: Even the full 1,020-task crown still carries `0.66–0.89 pp` expected gap under the measured `sigma_true = 0.7–0.9 pp` posterior, confirming `K_req ~ 1,920` (~2x as many tasks) is completely consistent with the real data.
 
-| Prior `sigma_true` | N | 1-Node @ 30m (`K_eff`) | 1-Node @ 30m `E[gap]` | 1-Node @ 30m `P(≤0.5pp)` | `K_req` for `≤0.50 pp` | **Nodes @ T=30m** | **Wall Time (1 Node)** |
-|---:|---:|---:|---:|---:|---:|---:|---:|
-| **0.7 pp** *(measured low)* | 16 | 244 | 0.920 pp | 0.319 | 1,915 | **7.85 nodes** | 221 min (3.7 h) |
-| **0.7 pp** *(measured low)* | 32 | 126 | 1.174 pp | 0.201 | 2,613 | **20.79 nodes** | 582 min (9.7 h) |
-| **0.7 pp** *(measured low)* | 64 | 64 | 1.426 pp | 0.113 | 3,263 | **51.13 nodes** | 1,430 min (23.8 h) |
-| **0.9 pp** *(measured MoM)* | 16 | 244 | 1.066 pp | 0.313 | 1,931 | **7.91 nodes** | 223 min (3.7 h) |
-| **0.9 pp** *(measured MoM)* | 32 | 126 | 1.421 pp | 0.184 | 2,430 | **19.33 nodes** | 542 min (9.0 h) |
-| **0.9 pp** *(measured MoM)* | 64 | 64 | 1.750 pp | 0.099 | 2,972 | **46.57 nodes** | 1,302 min (21.7 h) |
-| 1.5 pp *(moderate)* | 16 | 244 | 1.356 pp | 0.340 | 1,472 | **6.03 nodes** | 171 min (2.8 h) |
-| 1.5 pp *(moderate)* | 32 | 126 | 1.926 pp | 0.198 | 1,830 | **14.56 nodes** | 409 min (6.8 h) |
-| 1.5 pp *(moderate)* | 64 | 64 | 2.538 pp | 0.103 | 2,157 | **33.80 nodes** | 946 min (15.8 h) |
-| 2.0 pp *(upper 95% CI)* | 16 | 244 | 1.396 pp | 0.395 | 1,207 | **4.95 nodes** | 140 min (2.3 h) |
-| 2.0 pp *(upper 95% CI)* | 32 | 126 | 2.172 pp | 0.237 | 1,492 | **11.87 nodes** | 333 min (5.6 h) |
-| 2.0 pp *(upper 95% CI)* | 64 | 64 | 2.999 pp | 0.120 | 1,706 | **26.73 nodes** | 748 min (12.5 h) |
+#### Jacob's Real Budget Table: 1 vs 2 Eval Boxes (8xB300 each, best sharded policy `C=320:64k:mtp=2:prio=task:K*(N):score=surv1`)
+*(MODEL-BASED paired-Gaussian with MEASURED `sigma_e = 41.55 pp` and MEASURED `gt-n16` 64k throughput `5,208 / 11,732 / 22,848 / 37,960` gens/box; `sigma_true = 0.9 pp` measured MoM, with `0.7 pp` and `1.5 pp` sensitivity below.)*
+
+**Measured MoM prior (`sigma_true = 0.9 pp`)**:
+
+| Boxes | N | **T = 30m** (`gap / w05 / best`) | **T = 60m** (`gap / w05 / best`) | **T = 120m** (`gap / w05 / best`) | **T = 200m** (`gap / w05 / best`) |
+|---:|---:|---:|---:|---:|---:|
+| **1 box** | 16 | `1.039pp / 0.322 / 0.164` *(K=284)* | `0.828pp / 0.418 / 0.224` *(K=639)* | `0.627pp / 0.521 / 0.299` *(K=1244)* | **`0.475pp / 0.612 / 0.369`** *(K=2068)* |
+| **1 box** | 32 | `1.399pp / 0.188 / 0.082` *(K=146)* | `1.171pp / 0.263 / 0.119` *(K=329)* | `0.972pp / 0.335 / 0.169` *(K=641)* | `0.781pp / 0.426 / 0.225` *(K=1065)* |
+| **1 box** | 64 | `1.727pp / 0.108 / 0.038` *(K=74)* | `1.542pp / 0.145 / 0.056` *(K=167)* | `1.352pp / 0.188 / 0.077` *(K=325)* | `1.165pp / 0.249 / 0.109` *(K=541)* |
+| **2 boxes** | 16 | `0.878pp / 0.390 / 0.206` *(K=536)* | `0.639pp / 0.512 / 0.291` *(K=1207)* | **`0.435pp / 0.641 / 0.393`** *(K=2351)* | **`0.309pp / 0.735 / 0.470`** *(K=3905)* |
+| **2 boxes** | 32 | `1.237pp / 0.236 / 0.110` *(K=284)* | `0.967pp / 0.340 / 0.163` *(K=639)* | `0.733pp / 0.450 / 0.235` *(K=1244)* | `0.556pp / 0.550 / 0.304` *(K=2068)* |
+| **2 boxes** | 64 | `1.581pp / 0.135 / 0.051` *(K=146)* | `1.340pp / 0.198 / 0.082` *(K=329)* | `1.088pp / 0.277 / 0.125` *(K=641)* | `0.892pp / 0.356 / 0.169` *(K=1065)* |
+
+**Measured low prior (`sigma_true = 0.7 pp`)**:
+
+| Boxes | N | **T = 30m** (`gap / w05 / best`) | **T = 60m** (`gap / w05 / best`) | **T = 120m** (`gap / w05 / best`) | **T = 200m** (`gap / w05 / best`) |
+|---:|---:|---:|---:|---:|---:|
+| **1 box** | 16 | `0.898pp / 0.330 / 0.140` | `0.751pp / 0.406 / 0.184` | `0.610pp / 0.505 / 0.237` | **`0.482pp / 0.588 / 0.304`** |
+| **1 box** | 32 | `1.155pp / 0.210 / 0.071` | `1.026pp / 0.258 / 0.093` | `0.888pp / 0.320 / 0.129` | `0.747pp / 0.401 / 0.171` |
+| **1 box** | 64 | `1.405pp / 0.117 / 0.032` | `1.296pp / 0.147 / 0.044` | `1.165pp / 0.194 / 0.063` | `1.043pp / 0.239 / 0.082` |
+| **2 boxes** | 16 | `0.783pp / 0.391 / 0.174` | `0.613pp / 0.497 / 0.241` | **`0.456pp / 0.608 / 0.320`** | **`0.343pp / 0.705 / 0.388`** |
+| **2 boxes** | 32 | `1.061pp / 0.244 / 0.087` | `0.883pp / 0.325 / 0.125` | `0.713pp / 0.420 / 0.176` | `0.566pp / 0.519 / 0.236` |
+| **2 boxes** | 64 | `1.315pp / 0.141 / 0.039` | `1.164pp / 0.194 / 0.061` | `1.001pp / 0.258 / 0.090` | `0.856pp / 0.327 / 0.120` |
+
+**Moderate-spread sensitivity (`sigma_true = 1.5 pp`)**:
+
+| Boxes | N | **T = 30m** (`gap / w05 / best`) | **T = 60m** (`gap / w05 / best`) | **T = 120m** (`gap / w05 / best`) | **T = 200m** (`gap / w05 / best`) |
+|---:|---:|---:|---:|---:|---:|
+| **1 box** | 16 | `1.284pp / 0.361 / 0.245` | `0.862pp / 0.487 / 0.348` | `0.563pp / 0.611 / 0.452` | **`0.388pp / 0.705 / 0.529`** |
+| **1 box** | 32 | `1.873pp / 0.210 / 0.128` | `1.400pp / 0.306 / 0.197` | `1.007pp / 0.420 / 0.284` | `0.742pp / 0.519 / 0.361` |
+| **1 box** | 64 | `2.477pp / 0.110 / 0.061` | `2.035pp / 0.169 / 0.098` | `1.584pp / 0.251 / 0.155` | `1.249pp / 0.336 / 0.213` |
+| **2 boxes** | 16 | `0.962pp / 0.452 / 0.318` | `0.576pp / 0.608 / 0.445` | **`0.349pp / 0.731 / 0.551`** | **`0.224pp / 0.815 / 0.633`** |
+| **2 boxes** | 32 | `1.508pp / 0.281 / 0.179` | `1.032pp / 0.410 / 0.274` | `0.673pp / 0.548 / 0.381` | **`0.455pp / 0.658 / 0.469`** |
+| **2 boxes** | 64 | `2.083pp / 0.163 / 0.094` | `1.601pp / 0.249 / 0.150` | `1.143pp / 0.361 / 0.229` | `0.838pp / 0.467 / 0.310` |
 
 ---
 
