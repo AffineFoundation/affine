@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import random
@@ -186,7 +187,7 @@ class MockEvalCluster:
         pass_prob = max(0.02, min(0.98, sampled_q + 0.15 * (0.5 - difficulty)))
         succeeds = rng.random() < pass_prob
 
-        if family in ("swe", "terminal", "primerl"):
+        if family in ("swe", "terminal", "primerl", "web_browse"):
             max_turns = int(metadata.get("max_turns", 3))
             expected = str(metadata.get("expected") or "PASS")
             if turn + 1 < max_turns:
@@ -194,6 +195,21 @@ class MockEvalCluster:
             if succeeds:
                 return f"CMD:apply_fix {expected} DONE", sampled_q
             return f"CMD:apply_fix FAIL_WRONG DONE", sampled_q
+
+        if family == "long_context_qa":
+            expected = str(metadata.get("expected") or "NEEDLE_42")
+            if succeeds:
+                return f"Based on the context, the answer is: {expected}", sampled_q
+            return "Based on the context, the answer is: UNKNOWN_SPAN", sampled_q
+
+        if family in ("llm_judge", "translation", "safety"):
+            return f"QUALITY={sampled_q:.4f} {family} response for {metadata.get('task_id', '')}", sampled_q
+
+        if family == "sql_data":
+            expected = metadata.get("expected")
+            if succeeds:
+                return json.dumps(expected, sort_keys=True), sampled_q
+            return json.dumps({"rows": [], "query": "SELECT 0"}, sort_keys=True), sampled_q
 
         if family == "math":
             expected = str(metadata.get("expected") or "1")
@@ -251,7 +267,8 @@ class MockEvalCluster:
                 return json.dumps(expected_tool, sort_keys=True), sampled_q
             return json.dumps({"tool": "wrong_tool", "args": {}}, sort_keys=True), sampled_q
 
-        return f"output_{'ok' if succeeds else 'bad'}", sampled_q
+        expected = str(metadata.get("expected") or "OK")
+        return expected if succeeds else "WRONG_ANSWER", sampled_q
 
     async def generate(
         self,
@@ -277,15 +294,23 @@ class MockEvalCluster:
                 await self.clock.sleep(120.0 * 60.0)
 
         # Check engine restart fault injection & wait for restart on the SAME engine
-        injected_restart = False
-        if self.fault_injector is not None and self.fault_injector.should_inject("vllm_engine_restart"):
-            self.trigger_engine_restart(eng.engine_id)
-            injected_restart = True
+        restart_fid: str | None = None
+        if self.fault_injector is not None:
+            restart_fid = self.fault_injector.maybe_inject("vllm_engine_restart")
+            if restart_fid is not None:
+                self.trigger_engine_restart(eng.engine_id)
 
         if eng.restarting_until > self.clock.now:
-            await self.clock.sleep(eng.restarting_until - self.clock.now)
-            if injected_restart and self.fault_injector is not None:
-                self.fault_injector.record_recovered("vllm_engine_restart")
+            try:
+                await self.clock.sleep(eng.restarting_until - self.clock.now)
+            except asyncio.CancelledError:
+                if restart_fid is not None and self.fault_injector is not None:
+                    self.fault_injector.resolve(restart_fid, "trimmed")
+                raise
+            if restart_fid is not None and self.fault_injector is not None:
+                self.fault_injector.resolve(restart_fid, "recovered")
+        elif restart_fid is not None and self.fault_injector is not None:
+            self.fault_injector.resolve(restart_fid, "recovered")
 
         tokens = min(max_tokens, 128 if family in ("math", "ifeval", "structured_output", "tool_use") else 256)
         lat_mult = bundle.profile.latency_multiplier if bundle is not None else 1.0

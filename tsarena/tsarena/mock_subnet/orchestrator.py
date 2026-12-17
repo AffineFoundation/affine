@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import json
 import os
 import random
@@ -25,6 +26,10 @@ CHECKPOINT_SCHEMA_VERSION = 1
 
 class OrchestratorCrashError(RuntimeError):
     """Simulated abrupt controller crash used to exercise checkpoint resume."""
+
+    def __init__(self, message: str = "", *, fault_id: str | None = None) -> None:
+        super().__init__(message)
+        self.fault_id = fault_id
 
 
 @dataclass(frozen=True)
@@ -130,7 +135,11 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
     """Atomic versioned JSON checkpoint write via temp file + ``os.replace``."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_suffix(path.suffix + ".tmp")
-    data = json.dumps(payload, indent=2, sort_keys=True)
+    grades_len = len(payload.get("grades", ()))
+    if grades_len > 500:
+        data = json.dumps(payload, separators=(",", ":"), sort_keys=True)
+    else:
+        data = json.dumps(payload, indent=2, sort_keys=True)
     with open(tmp_path, "w", encoding="utf-8") as f:
         f.write(data)
         f.flush()
@@ -334,6 +343,9 @@ class EpochController:
             max_replay_retries=self.config.max_replay_retries,
             max_restart_retries=self.config.max_restart_retries,
             max_grade_retries=self.config.max_grade_retries,
+            on_fault_resolved=(
+                self.fault_injector.resolve if self.fault_injector is not None else None
+            ),
         )
 
         # Reuse checkpointed rollout if present; otherwise run rollout
@@ -367,14 +379,24 @@ class EpochController:
         if sp.status != "running":
             return
 
-        sem = asyncio.Semaphore(max(1, self.config.max_concurrent_tasks_per_seat))
         seat_deadline = sp.started_at + self.config.seat_minutes * 60.0
         stall_limit_s = self.config.stall_minutes * 60.0
+        work_queue: deque[TaskSpec] = deque(
+            t for t in tasks if f"{bundle.bundle_id}::{t.task_id}" not in grades_map
+        )
 
-        async def _guarded(t: TaskSpec) -> None:
-            async with sem:
+        if not work_queue:
+            sp.status = "finished"
+            sp.finished_at = self.clock.now
+            return
+
+        num_workers = min(max(1, self.config.max_concurrent_tasks_per_seat), len(work_queue))
+
+        async def _worker() -> None:
+            while work_queue:
                 if crash_trigger_event is not None and crash_trigger_event.is_set():
                     return
+                t = work_queue.popleft()
                 await self._run_one_task(epoch_id, bundle.bundle_id, t, rollouts_map, grades_map, sp)
                 if (
                     crash_trigger_event is not None
@@ -382,17 +404,9 @@ class EpochController:
                     and len(grades_map) >= crash_after_count
                 ):
                     crash_trigger_event.set()
+                    return
 
-        pending_tasks = [
-            asyncio.create_task(_guarded(t))
-            for t in tasks
-            if f"{bundle.bundle_id}::{t.task_id}" not in grades_map
-        ]
-
-        if not pending_tasks:
-            sp.status = "finished"
-            sp.finished_at = self.clock.now
-            return
+        pending_tasks = [asyncio.create_task(_worker()) for _ in range(num_workers)]
 
         worker_gather = asyncio.gather(*pending_tasks, return_exceptions=True)
         crash_waiter = (
@@ -487,15 +501,16 @@ class EpochController:
         self.cluster.load_epoch_seats(seat_bundles)
 
         # Decide whether to inject a mid-epoch orchestrator crash
-        will_crash = (
+        crash_fid: str | None = None
+        if (
             allow_crash_injection
             and self.checkpoint_dir is not None
             and self.fault_injector is not None
             and len(seat_bundles) > 0
             and len(epoch_tasks) > 0
-            and self.fault_injector.should_inject("orchestrator_crash")
-        )
-        crash_event = asyncio.Event() if will_crash else None
+        ):
+            crash_fid = self.fault_injector.maybe_inject("orchestrator_crash")
+        crash_event = asyncio.Event() if crash_fid is not None else None
         total_pairs = len(seat_bundles) * len(epoch_tasks)
         crash_after = max(1, total_pairs // 3)
 
@@ -526,7 +541,13 @@ class EpochController:
                 rollouts_map=rollouts_map,
                 grades_map=grades_map,
             )
-            raise OrchestratorCrashError(f"simulated_orchestrator_crash_epoch_{epoch_id}")
+            raise OrchestratorCrashError(
+                f"simulated_orchestrator_crash_epoch_{epoch_id}",
+                fault_id=crash_fid,
+            )
+        if crash_fid is not None and self.fault_injector is not None:
+            # Crash was rolled but all seats finished before reaching crash_after
+            self.fault_injector.resolve(crash_fid, "recovered")
 
         self._save_checkpoint(
             epoch_id=epoch_id,

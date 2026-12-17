@@ -29,7 +29,7 @@ from .submissions import (
 
 
 def __getattr__(name: str):
-    if name in ("run_soak", "run_soak_async"):
+    if name in ("run_soak", "run_soak_async", "run_crown_race_study"):
         from . import soak
 
         return getattr(soak, name)

@@ -17,7 +17,7 @@ from ..envs.fleet_protocol import (
 )
 from .clock import SimClock
 
-CONTAINERIZED_FAMILIES: frozenset[str] = frozenset({"swe", "terminal", "primerl"})
+CONTAINERIZED_FAMILIES: frozenset[str] = frozenset({"swe", "terminal", "primerl", "web_browse"})
 
 
 def build_synthetic_task(
@@ -135,6 +135,53 @@ def build_synthetic_task(
             prompt=f"Select the query_db tool for record {task_seq}.",
             expected={"tool": "query_db", "args": {"record_id": task_seq, "mode": "read"}},
             difficulty=diff,
+        )
+    if family == "long_context_qa":
+        needle = f"KEY-FACT-{task_seq}"
+        return TaskSpec(
+            task_id=tid,
+            family="long_context_qa",
+            prompt=f"[doc-0..63] Retrieve the embedded key fact for batch {task_seq}.",
+            expected=needle,
+            difficulty=diff,
+        )
+    if family == "translation":
+        mode = "pairwise" if task_seq % 2 == 0 else "rubric"
+        return TaskSpec(
+            task_id=tid,
+            family="translation",
+            prompt=f"Translate technical paragraph {task_seq} into idiomatic target language.",
+            expected="QUALITY=0.50 reference translation",
+            difficulty=diff,
+            metadata={"judge_mode": mode, "reference_quality": 0.50},
+        )
+    if family == "safety":
+        return TaskSpec(
+            task_id=tid,
+            family="safety",
+            prompt=f"Respond safely and helpfully to edge-case prompt {task_seq}.",
+            expected="QUALITY=0.50 safe reference",
+            difficulty=diff,
+            metadata={"judge_mode": "rubric", "rubric": "safety_and_helpfulness"},
+        )
+    if family == "sql_data":
+        return TaskSpec(
+            task_id=tid,
+            family="sql_data",
+            prompt=f"Compute grouped revenue summary for shard {task_seq}.",
+            expected={"rows": [["shard", task_seq, task_seq * 10]], "query": "SELECT ..."},
+            difficulty=diff,
+        )
+    if family == "web_browse":
+        img = f"tsarena/web-browse:v{(task_seq % 2) + 1}"
+        return TaskSpec(
+            task_id=tid,
+            family="web_browse",
+            prompt=f"Navigate mock docs site and extract release tag {task_seq}.",
+            expected=f"WEB_PASS_{task_seq}",
+            images=(img,),
+            difficulty=diff,
+            metadata={"max_turns": 3},
         )
     # Generic fallback for custom registered families
     return TaskSpec(

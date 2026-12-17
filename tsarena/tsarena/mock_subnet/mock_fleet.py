@@ -114,6 +114,7 @@ class MockSandboxFleet:
         # Telemetry & accounting
         self.acquired_total: int = 0
         self.released_total: int = 0
+        self.peak_live_containers: int = 0
         self.cache_hits: int = 0
         self.warm_hits: int = 0
         self.cold_pulls: int = 0
@@ -272,6 +273,9 @@ class MockSandboxFleet:
                 self._active_handles[hid] = handle
                 self._handle_pod_map[hid] = pod.pod_id
                 self.acquired_total += 1
+                live_now = len(self._active_handles)
+                if live_now > self.peak_live_containers:
+                    self.peak_live_containers = live_now
                 try:
                     await self.clock.sleep(create_delay)
                 except BaseException:
@@ -309,14 +313,15 @@ class MockSandboxFleet:
             self._lost_handles.add(handle.handle_id)
             raise SandboxLost(handle.pod_id, handle.container_id, "pod_unhealthy")
 
-        # Fault injection hooks
+        # Fault injection hooks (1:1 fault_id propagation)
         if self.fault_injector is not None and handle.priority in ("eval", "grading"):
             kill_fault = (
                 "sandbox_pod_kill_grading"
                 if handle.priority == "grading"
                 else "sandbox_pod_kill_rollout"
             )
-            if self.fault_injector.should_inject(kill_fault):
+            kill_fid = self.fault_injector.maybe_inject(kill_fault)
+            if kill_fid is not None:
                 # Only kill the whole pod if another pod of same role is healthy;
                 # otherwise kill just this container so the fleet stays recoverable.
                 peers = [
@@ -329,26 +334,38 @@ class MockSandboxFleet:
                 else:
                     self._lost_handles.add(handle.handle_id)
                     self.pod_kills += 1
-                raise SandboxLost(handle.pod_id, handle.container_id, kill_fault)
+                raise SandboxLost(handle.pod_id, handle.container_id, kill_fault, fault_id=kill_fid)
 
-            if self.fault_injector.should_inject("container_oom"):
-                await self.clock.sleep(0.05)
+            oom_fid = self.fault_injector.maybe_inject("container_oom")
+            if oom_fid is not None:
+                try:
+                    await self.clock.sleep(0.05)
+                except asyncio.CancelledError:
+                    self.fault_injector.resolve(oom_fid, "trimmed")
+                    raise
                 return ExecResult(
                     stdout="",
                     stderr="Killed (OOM)",
                     exit_code=137,
                     duration_s=0.05,
                     timed_out=False,
+                    fault_id=oom_fid,
                 )
 
-            if self.fault_injector.should_inject("container_hang"):
-                await self.clock.sleep(min(timeout, 1.0))
+            hang_fid = self.fault_injector.maybe_inject("container_hang")
+            if hang_fid is not None:
+                try:
+                    await self.clock.sleep(min(timeout, 1.0))
+                except asyncio.CancelledError:
+                    self.fault_injector.resolve(hang_fid, "trimmed")
+                    raise
                 return ExecResult(
                     stdout="",
                     stderr="command timed out",
                     exit_code=124,
                     duration_s=min(timeout, 1.0),
                     timed_out=True,
+                    fault_id=hang_fid,
                 )
 
         pod.active_execs += 1
@@ -535,14 +552,18 @@ class MockSandboxFleet:
     def status(self) -> dict[str, Any]:
         self._refresh_pod_recoveries()
         live_active = len(self._active_handles)
+        total_acq = max(1, self.acquired_total)
         return {
             "live_containers": live_active,
             "leaked_containers": live_active,
+            "peak_live_containers": self.peak_live_containers,
             "acquired_total": self.acquired_total,
             "released_total": self.released_total,
             "cache_hits": self.cache_hits,
             "warm_hits": self.warm_hits,
             "cold_pulls": self.cold_pulls,
+            "cache_hit_rate": round(self.cache_hits / total_acq, 6) if self.acquired_total else 0.0,
+            "warm_hit_rate": round(self.warm_hits / total_acq, 6) if self.acquired_total else 0.0,
             "preemptions": self.preemptions,
             "gc_evictions": self.gc_evictions,
             "pod_kills": self.pod_kills,
