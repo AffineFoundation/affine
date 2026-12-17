@@ -65,6 +65,24 @@ from .judge import (
 )
 from .mixing import CohortScoreResult, FamilyMixConfig, score_mixed_cohort
 from .verifiers import CodeVerifierEnv, IFEvalEnv, MathEnv, math_equivalent
+from .judge_redirect import (
+    JudgePoolRedirectHandler,
+    JudgeRedirectConfig,
+    SECRET_ENV_KEYS,
+    assert_clean_worker_env,
+    sanitize_worker_env,
+)
+from .verifiers_bridge import (
+    ContainerHardeningConfig,
+    ContainerTransport,
+    SubprocessTransport,
+    VerifiersBridgeAdapter,
+    VerifiersBridgeError,
+    VerifiersEnvSpec,
+    WorkerCrashedError,
+    WorkerProtocolError,
+    WorkerTimeoutError,
+)
 
 __all__ = [
     "AcquireTimeoutError",
@@ -72,6 +90,8 @@ __all__ = [
     "ChatToPromptPolicyAdapter",
     "CodeVerifierEnv",
     "CohortScoreResult",
+    "ContainerHardeningConfig",
+    "ContainerTransport",
     "ENV_REGISTRY",
     "EnvAdapter",
     "EnvRegistry",
@@ -88,6 +108,8 @@ __all__ = [
     "JudgeHTTP500Error",
     "JudgePool",
     "JudgePoolConfig",
+    "JudgePoolRedirectHandler",
+    "JudgeRedirectConfig",
     "JudgeRequest",
     "JudgeTimeoutError",
     "JudgeVerdict",
@@ -104,6 +126,7 @@ __all__ = [
     "PrimeRLEnv",
     "PromptToChatPolicyAdapter",
     "Rollout",
+    "SECRET_ENV_KEYS",
     "SQLDataVerifierEnv",
     "SWEEnv",
     "SafetyJudgeEnv",
@@ -112,13 +135,21 @@ __all__ = [
     "SandboxHandle",
     "SandboxLost",
     "StructuredOutputEnv",
+    "SubprocessTransport",
     "TaskSpec",
     "TerminalEnv",
     "ToolCall",
     "ToolUseEnv",
     "TranslationJudgeEnv",
     "VLLMPolicyClient",
+    "VerifiersBridgeAdapter",
+    "VerifiersBridgeError",
+    "VerifiersEnvSpec",
     "WebBrowseEnv",
+    "WorkerCrashedError",
+    "WorkerProtocolError",
+    "WorkerTimeoutError",
+    "assert_clean_worker_env",
     "classify_container_lost_error",
     "ensure_chat_policy",
     "flatten_messages_to_prompt",
@@ -126,5 +157,6 @@ __all__ = [
     "parse_tool_calls_from_text",
     "register_env",
     "register_synthetic_families",
+    "sanitize_worker_env",
     "score_mixed_cohort",
 ]
