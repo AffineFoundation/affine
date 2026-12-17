@@ -127,6 +127,7 @@ class DaemonConfig:
     default_exec_timeout_s: float = 60.0
     max_output_bytes: int = 1_048_576
     disk_path: str = "/"
+    image_gc_disk_threshold_gb: float = 30.0
     warm_pool_per_image: dict[str, int] = field(default_factory=dict)
     security: ContainerSecurityConfig = field(default_factory=ContainerSecurityConfig)
 
@@ -222,6 +223,8 @@ class DockerAdapter(Protocol):
     async def remove_container(self, container_id: str, *, force: bool = True) -> None: ...
 
     async def pull_image(self, image: str, *, timeout: float = 600.0) -> None: ...
+
+    async def remove_image(self, image: str) -> None: ...
 
     async def list_images(self) -> list[str]: ...
 
@@ -419,6 +422,11 @@ class DockerCLI:
         if res.timed_out or res.exit_code != 0:
             raise DaemonError(f"docker pull {image} failed: {res.stderr.strip()}")
 
+    async def remove_image(self, image: str) -> None:
+        res = await self._run_argv([self.docker_bin, "rmi", image], timeout=60.0)
+        if res.timed_out or res.exit_code != 0:
+            raise DaemonError(f"docker rmi {image} failed: {res.stderr.strip()}")
+
     async def list_images(self) -> list[str]:
         res = await self._run_argv(
             [self.docker_bin, "images", "--format", "{{.Repository}}:{{.Tag}}"],
@@ -458,6 +466,7 @@ class ContainerRecord:
     pids_limit: int
     active_execs: int = 0
     is_warm: bool = False
+    warm_deadline: float | None = None
 
 
 class ContainerManager:
@@ -487,6 +496,8 @@ class ContainerManager:
         self._containers: dict[str, ContainerRecord] = {}
         self._warm_pool: dict[str, list[ContainerRecord]] = {}
         self._cached_images: set[str] = set()
+        self._required_now: set[str] = set()
+        self._required_next: set[str] = set()
         self._inflight_pulls: dict[str, asyncio.Task[dict[str, Any]]] = {}
 
         self._draining: bool = False
@@ -562,12 +573,37 @@ class ContainerManager:
                 },
             )
 
+    def _image_in_use(self, image: str) -> bool:
+        if any(c.image == image for c in self._containers.values()):
+            return True
+        if self._warm_pool.get(image):
+            return True
+        return False
+
+    def image_inventory(self) -> dict[str, list[str]]:
+        """Classify cached/tracked images into required_now, required_next, evictable."""
+        evictable = sorted(
+            img
+            for img in self._cached_images
+            if img not in self._required_now
+            and img not in self._required_next
+            and not self._image_in_use(img)
+        )
+        return {
+            "required_now": sorted(self._required_now),
+            "required_next": sorted(self._required_next),
+            "evictable": evictable,
+        }
+
     def health(self) -> dict[str, Any]:
         metrics = self.probe.sample(self.config.disk_path)
         live = len(self._containers)
         busy = sum(1 for c in self._containers.values() if c.active_execs > 0)
         idle = max(0, live - busy)
-        warm = sum(len(v) for v in self._warm_pool.values())
+        warm_by_image = {
+            img: len(pool) for img, pool in sorted(self._warm_pool.items()) if pool
+        }
+        warm = sum(warm_by_image.values())
         return {
             "version": DAEMON_VERSION,
             "free_ram_gb": round(metrics.free_ram_gb, 3),
@@ -578,11 +614,13 @@ class ContainerManager:
             "live_containers": live,
             "idle_containers": idle,
             "warm_containers": warm,
+            "warm_containers_by_image": warm_by_image,
             "active_execs": self._active_execs,
             "active_exec_cap": self._exec_cap,
             "exec_queue_depth": self._exec_queue_depth,
             "max_containers": self.config.max_containers,
             "cached_images": sorted(self._cached_images),
+            "image_classes": self.image_inventory(),
             "draining": self._draining,
         }
 
@@ -647,9 +685,89 @@ class ContainerManager:
                 results[img] = res
         return results
 
-    async def ensure_warm_pool(self, image: str, count: int) -> int:
-        """Pre-create up to ``count`` idle warm containers for ``image``."""
+    async def gc_evictable_images(self, *, force: bool = False) -> list[str]:
+        """Remove evictable images (not in required_now/required_next and not in use)."""
+        metrics = self.probe.sample(self.config.disk_path)
+        if not force and metrics.disk_free_gb >= self.config.image_gc_disk_threshold_gb:
+            return []
+        evictable = self.image_inventory()["evictable"]
+        removed: list[str] = []
+        for img in evictable:
+            if self._image_in_use(img):
+                continue
+            try:
+                await self.docker.remove_image(img)
+                self._cached_images.discard(img)
+                removed.append(img)
+            except Exception as exc:
+                log.warning("failed to GC image %s: %s", img, exc)
+        return removed
+
+    async def set_image_manifest(
+        self,
+        required_now: Sequence[str],
+        required_next: Sequence[str],
+        *,
+        pre_pull_next: bool = True,
+        gc_if_low_disk: bool = True,
+    ) -> dict[str, Any]:
+        """Update pod's required_now/required_next sets, delta pre-pull next, and GC if low disk."""
+        self._required_now = set(required_now)
+        self._required_next = set(required_next)
+
+        evicted: list[str] = []
+        if gc_if_low_disk:
+            evicted = await self.gc_evictable_images(force=False)
+
+        delta = [img for img in sorted(self._required_next) if img not in self._cached_images]
+        pull_results: dict[str, dict[str, Any]] = {}
+        if pre_pull_next and delta:
+            pull_results = await self.pull_images(delta)
+
+        return {
+            "image_classes": self.image_inventory(),
+            "delta_pulled": delta,
+            "pull_results": pull_results,
+            "evicted_images": evicted,
+        }
+
+    async def commit_image_manifest(self, *, gc: bool = True) -> dict[str, Any]:
+        """Promote required_next -> required_now and optionally GC retired evictable images."""
+        self._required_now = set(self._required_next)
+        self._required_next = set()
+        evicted = await self.gc_evictable_images(force=True) if gc else []
+        return {
+            "image_classes": self.image_inventory(),
+            "evicted_images": evicted,
+        }
+
+    async def ensure_warm_pool(
+        self, image: str, count: int, *, deadline: float | None = None
+    ) -> int:
+        """Pre-create up to ``count`` idle single-use warm containers for ``image``."""
         pool = self._warm_pool.setdefault(image, [])
+        warm_deadline: float | None = None
+        if deadline is not None:
+            if deadline > 1_000_000_000.0:
+                warm_deadline = self._clock() + max(0.0, deadline - time.time())
+            else:
+                warm_deadline = self._clock() + max(0.0, float(deadline))
+
+        # Trim surplus warm containers immediately if demand shrank
+        while len(pool) > max(0, count):
+            rec = pool.pop()
+            try:
+                await self.docker.remove_container(rec.container_id, force=True)
+            except Exception:
+                pass
+        if not pool and count <= 0:
+            self._warm_pool.pop(image, None)
+
+        # Update deadline on existing warm containers for this image
+        if warm_deadline is not None:
+            for rec in pool:
+                rec.warm_deadline = warm_deadline
+
         created = 0
         while len(pool) < count:
             try:
@@ -688,10 +806,26 @@ class ContainerManager:
                     cpus=cpus,
                     pids_limit=pids,
                     is_warm=True,
+                    warm_deadline=warm_deadline,
                 )
             )
             created += 1
         return created
+
+    async def schedule_warm(
+        self, demand: Mapping[str, int], *, deadline: float | None = None
+    ) -> dict[str, Any]:
+        """Schedule-aware lookahead warm pre-creation for ``{image: count}`` with deadline."""
+        created_by_image: dict[str, int] = {}
+        ready_by_image: dict[str, int] = {}
+        for image, count in demand.items():
+            created = await self.ensure_warm_pool(image, int(count), deadline=deadline)
+            created_by_image[image] = created
+            ready_by_image[image] = len(self._warm_pool.get(image, ()))
+        return {
+            "created": created_by_image,
+            "warm_ready": ready_by_image,
+        }
 
     async def create_container(
         self,
@@ -914,6 +1048,23 @@ class ContainerManager:
                 log.warning("failed to reap expired container %s", cid)
         if not self._containers:
             self._drain_event.set()
+        # Also clean up expired surplus warm containers whose deadline passed
+        for img in list(self._warm_pool.keys()):
+            pool = self._warm_pool[img]
+            kept: list[ContainerRecord] = []
+            for rec in pool:
+                if rec.warm_deadline is not None and t_now >= rec.warm_deadline:
+                    try:
+                        await self.docker.remove_container(rec.container_id, force=True)
+                        reaped.append(rec.container_id)
+                    except Exception:
+                        log.warning("failed to reap expired warm container %s", rec.container_id)
+                else:
+                    kept.append(rec)
+            if kept:
+                self._warm_pool[img] = kept
+            else:
+                self._warm_pool.pop(img, None)
         return reaped
 
     async def _reaper_loop(self) -> None:
@@ -982,6 +1133,43 @@ class DaemonHTTPDispatcher:
                     images, concurrency=int(conc) if conc is not None else None
                 )
                 return 200, {"results": res}
+
+            if method_u == "POST" and clean_path == "/images/manifest":
+                req_now = payload.get("required_now", [])
+                req_next = payload.get("required_next", [])
+                if not isinstance(req_now, list) or not isinstance(req_next, list):
+                    return 400, {"error": "required_now_and_required_next_lists_required"}
+                res = await self.manager.set_image_manifest(
+                    req_now,
+                    req_next,
+                    pre_pull_next=bool(payload.get("pre_pull_next", True)),
+                    gc_if_low_disk=bool(payload.get("gc_if_low_disk", True)),
+                )
+                return 200, res
+
+            if method_u == "POST" and clean_path == "/images/commit":
+                res = await self.manager.commit_image_manifest(
+                    gc=bool(payload.get("gc", True))
+                )
+                return 200, res
+
+            if method_u == "POST" and clean_path == "/warm":
+                deadline = payload.get("deadline")
+                if isinstance(payload.get("demand"), dict):
+                    demand = {str(k): int(v) for k, v in payload["demand"].items()}
+                else:
+                    demand = {
+                        str(k): int(v)
+                        for k, v in payload.items()
+                        if k != "deadline" and isinstance(v, (int, float))
+                    }
+                if not demand:
+                    return 400, {"error": "warm_demand_required"}
+                res = await self.manager.schedule_warm(
+                    demand,
+                    deadline=float(deadline) if deadline is not None else None,
+                )
+                return 200, res
 
             if method_u == "POST" and clean_path == "/containers/create":
                 image = payload.get("image")

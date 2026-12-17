@@ -43,6 +43,30 @@ class PodTransport(Protocol):
         self, pod_id: str, endpoint: str, images: Sequence[str], *, concurrency: int = 4
     ) -> dict[str, Any]: ...
 
+    async def set_image_manifest(
+        self,
+        pod_id: str,
+        endpoint: str,
+        required_now: Sequence[str],
+        required_next: Sequence[str],
+        *,
+        pre_pull_next: bool = True,
+        gc_if_low_disk: bool = True,
+    ) -> dict[str, Any]: ...
+
+    async def commit_image_manifest(
+        self, pod_id: str, endpoint: str, *, gc: bool = True
+    ) -> dict[str, Any]: ...
+
+    async def schedule_warm(
+        self,
+        pod_id: str,
+        endpoint: str,
+        demand: Mapping[str, int],
+        *,
+        deadline: float | None = None,
+    ) -> dict[str, Any]: ...
+
     async def create_container(
         self,
         pod_id: str,
@@ -139,6 +163,46 @@ class AiohttpTransport:
         return await self._request(
             "POST", endpoint, "/images/pull", {"images": list(images), "concurrency": concurrency}
         )
+
+    async def set_image_manifest(
+        self,
+        pod_id: str,
+        endpoint: str,
+        required_now: Sequence[str],
+        required_next: Sequence[str],
+        *,
+        pre_pull_next: bool = True,
+        gc_if_low_disk: bool = True,
+    ) -> dict[str, Any]:
+        return await self._request(
+            "POST",
+            endpoint,
+            "/images/manifest",
+            {
+                "required_now": list(required_now),
+                "required_next": list(required_next),
+                "pre_pull_next": pre_pull_next,
+                "gc_if_low_disk": gc_if_low_disk,
+            },
+        )
+
+    async def commit_image_manifest(
+        self, pod_id: str, endpoint: str, *, gc: bool = True
+    ) -> dict[str, Any]:
+        return await self._request("POST", endpoint, "/images/commit", {"gc": gc})
+
+    async def schedule_warm(
+        self,
+        pod_id: str,
+        endpoint: str,
+        demand: Mapping[str, int],
+        *,
+        deadline: float | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"demand": {str(k): int(v) for k, v in demand.items()}}
+        if deadline is not None:
+            body["deadline"] = float(deadline)
+        return await self._request("POST", endpoint, "/warm", body)
 
     async def create_container(
         self,
@@ -263,6 +327,46 @@ class StdlibHTTPTransport:
             "POST", endpoint, "/images/pull", {"images": list(images), "concurrency": concurrency}
         )
 
+    async def set_image_manifest(
+        self,
+        pod_id: str,
+        endpoint: str,
+        required_now: Sequence[str],
+        required_next: Sequence[str],
+        *,
+        pre_pull_next: bool = True,
+        gc_if_low_disk: bool = True,
+    ) -> dict[str, Any]:
+        return await self._request(
+            "POST",
+            endpoint,
+            "/images/manifest",
+            {
+                "required_now": list(required_now),
+                "required_next": list(required_next),
+                "pre_pull_next": pre_pull_next,
+                "gc_if_low_disk": gc_if_low_disk,
+            },
+        )
+
+    async def commit_image_manifest(
+        self, pod_id: str, endpoint: str, *, gc: bool = True
+    ) -> dict[str, Any]:
+        return await self._request("POST", endpoint, "/images/commit", {"gc": gc})
+
+    async def schedule_warm(
+        self,
+        pod_id: str,
+        endpoint: str,
+        demand: Mapping[str, int],
+        *,
+        deadline: float | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"demand": {str(k): int(v) for k, v in demand.items()}}
+        if deadline is not None:
+            body["deadline"] = float(deadline)
+        return await self._request("POST", endpoint, "/warm", body)
+
     async def create_container(
         self,
         pod_id: str,
@@ -358,6 +462,38 @@ class InMemoryDaemonTransport:
     ) -> dict[str, Any]:
         res = await self._get(pod_id).pull_images(images, concurrency=concurrency)
         return {"results": res}
+
+    async def set_image_manifest(
+        self,
+        pod_id: str,
+        endpoint: str,
+        required_now: Sequence[str],
+        required_next: Sequence[str],
+        *,
+        pre_pull_next: bool = True,
+        gc_if_low_disk: bool = True,
+    ) -> dict[str, Any]:
+        return await self._get(pod_id).set_image_manifest(
+            required_now,
+            required_next,
+            pre_pull_next=pre_pull_next,
+            gc_if_low_disk=gc_if_low_disk,
+        )
+
+    async def commit_image_manifest(
+        self, pod_id: str, endpoint: str, *, gc: bool = True
+    ) -> dict[str, Any]:
+        return await self._get(pod_id).commit_image_manifest(gc=gc)
+
+    async def schedule_warm(
+        self,
+        pod_id: str,
+        endpoint: str,
+        demand: Mapping[str, int],
+        *,
+        deadline: float | None = None,
+    ) -> dict[str, Any]:
+        return await self._get(pod_id).schedule_warm(demand, deadline=deadline)
 
     async def create_container(
         self,

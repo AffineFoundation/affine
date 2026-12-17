@@ -6,6 +6,14 @@ import asyncio
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Callable, Mapping, Sequence
 
+from .manifest import (
+    EpochManifest,
+    ManifestApplyResult,
+    apply_manifest as _apply_manifest,
+    commit_manifest as _commit_manifest,
+    schedule_lookahead_warm as _schedule_lookahead_warm,
+)
+from .planner import PlannerConfig
 from .provisioner import FleetProvisioner, PodRecord
 from .router import (
     ExecResult,
@@ -176,3 +184,31 @@ class SandboxFleetClient:
         if self.provisioner is not None:
             st["hourly_usd"] = round(self.provisioner.current_hourly_usd(), 4)
         return st
+
+    async def apply_manifest(
+        self,
+        current_images: Sequence[str],
+        next_images: Sequence[str],
+        player_counts: Mapping[str, int] | None = None,
+        *,
+        planner_cfg: PlannerConfig | None = None,
+        pre_pull_next: bool = True,
+        gc_if_low_disk: bool = True,
+    ) -> ManifestApplyResult:
+        return await _apply_manifest(
+            self.router,
+            current_images,
+            next_images,
+            player_counts,
+            planner_cfg=planner_cfg,
+            pre_pull_next=pre_pull_next,
+            gc_if_low_disk=gc_if_low_disk,
+        )
+
+    async def commit_manifest(self, *, gc: bool = True) -> dict[str, dict[str, Any]]:
+        return await _commit_manifest(self.router, gc=gc)
+
+    async def schedule_warm(
+        self, demand: Mapping[str, int], *, deadline: float | None = 120.0
+    ) -> dict[str, dict[str, Any]]:
+        return await _schedule_lookahead_warm(self.router, demand, deadline=deadline)
