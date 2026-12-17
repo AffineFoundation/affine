@@ -51,13 +51,26 @@
 | `uniform:C=384:M=32k:mtp=2:prio=task` | Live v1 config (true task-major) | **0.8647 ± 0.0088** (2.648 / 0.187) | 0.8150 | 0.7410 | **0.6900 ± 0.0146** | 0.6380 | 0.6130 | 1.055 | 0.4600 | 0.4470 | 643 | 86.9% (0) | `896e1243` |
 | `uniform:C=384:M=32k` | Calibrated baseline (no MTP, 32k cap) | **0.8673 ± 0.0088** (2.679 / 0.187) | 0.8260 | 0.7860 | **0.7220 ± 0.0142** | 0.6620 | 0.6430 | 1.160 | 0.4230 | 0.4990 | 489 | 59.1% (0) | `896e1243` |
 
-## Synthetic-Only Scaling (`N = 16, 32` LoRAs, `58..68%`, `T = 30m`, clearly labelled synthetic)
+## Synthetic-Only Scaling (`N = 16, 32, 64` LoRAs, `58..68%`, `T = 30m`, with LoRA-Count Throughput Model `9=1.0, 49=0.45`)
 
-| N | Config | Regret ± SE | Acc Gap (pts) | P(≤0.5pt) | Paired-Complete | Peak KV% |
-|---:|---|---:|---:|---:|---:|---:|
-| 16 | `uniform:C=320:M=48k:mtp=2:prio=task:score=surv1` | **0.7120 ± 0.0203** | **1.565** | **0.3640** | 190 | 79.7% |
-| 16 | `elim:z=1.65:min=64:C=320:M=48k:mtp=2:prio=task` | 0.7320 ± 0.0198 | 1.634 | 0.3440 | 224 | 74.6% |
-| 16 | `uniform:C=320:M=48k:mtp=2:prio=task` | 0.7480 ± 0.0194 | 1.652 | 0.3260 | 190 | 79.7% |
-| 32 | `uniform:C=320:M=48k:mtp=2:prio=task:score=surv1` | **0.8140 ± 0.0174** | **1.828** | **0.2700** | 93 | 79.9% |
-| 32 | `uniform:C=320:M=48k:mtp=2:prio=task` | 0.8480 ± 0.0161 | 2.244 | 0.2240 | 93 | 79.9% |
-| 32 | `elim:z=1.65:min=64:C=320:M=48k:mtp=2:prio=task` | 0.8500 ± 0.0160 | 2.209 | 0.2240 | 99 | 79.9% |
+> **Clearly labelled SYNTHETIC ONLY** (ready to re-score on real `N=16/32/64` data when it arrives in `/home/bb/data/`).
+> Incorporates live-measured LoRA-count throughput scaling (`<=9` players/GPU = `1.00x`, `49` players/GPU = `0.45x`, linear in `log N`) and sharded GPU serve layouts (`shards=K`, `layout=shard` -> `K=8`).
+> **Optimal sharding rule `K*(N)`**: smallest `K ∈ {1, 2, 4, 8}` with `ceil((N+1)/K) <= 9` (`K=1` for `N≤8`, `K=2` for `N≤17`, `K=4` for `N≤35`, `K=8` for `N≤71`), paired with `score=surv1`.
+
+| N | Config | Regret ± SE | Acc Gap (pts) | P(≤0.5pt) | Gens | Paired-Complete | Peak KV% |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 16 | `uniform:C=320:M=48k:mtp=2:prio=task:shards=4:score=surv1` | **0.6820 ± 0.0208** | **1.427** | **0.4000** | 4479 | 176 | 79.8% |
+| 16 | `uniform:C=320:M=48k:mtp=2:prio=task:layout=shard:score=surv1` | 0.6900 ± 0.0207 | 1.480 | 0.3860 | 4481 | 162 | 79.9% |
+| 16 | `uniform:C=320:M=48k:mtp=2:prio=task:shards=2:score=surv1` | 0.7020 ± 0.0205 | 1.490 | 0.3760 | 4479 | 185 | 79.7% |
+| 16 | `uniform:C=320:M=48k:mtp=2:prio=task:layout=shard` | 0.7500 ± 0.0194 | 1.805 | 0.3280 | 4481 | 162 | 79.9% |
+| 16 | `uniform:C=320:M=48k:mtp=2:prio=task:layout=shared:score=surv1` | 0.7540 ± 0.0193 | 1.801 | 0.3180 | 3168 | 72 | 76.4% |
+| 16 | `uniform:C=320:M=48k:mtp=2:prio=task:layout=shared` | 0.8520 ± 0.0159 | 2.417 | 0.2000 | 3168 | 72 | 76.4% |
+| 32 | `uniform:C=320:M=48k:mtp=2:prio=task:shards=4:score=surv1` | **0.8020 ± 0.0178** | 1.811 | 0.2800 | 4488 | 89 | 79.9% |
+| 32 | `uniform:C=320:M=48k:mtp=2:prio=task:layout=shard:score=surv1` | 0.8060 ± 0.0177 | **1.742** | **0.2840** | 4489 | 86 | 79.9% |
+| 32 | `uniform:C=320:M=48k:mtp=2:prio=task:layout=shard` | 0.8560 ± 0.0157 | 2.199 | 0.2300 | 4489 | 86 | 79.9% |
+| 32 | `uniform:C=320:M=48k:mtp=2:prio=task:layout=shared:score=surv1` | 0.8580 ± 0.0156 | 2.295 | 0.2080 | 2184 | 12 | 67.7% |
+| 32 | `uniform:C=320:M=48k:mtp=2:prio=task:layout=shared` | 0.9560 ± 0.0092 | 3.813 | 0.0720 | 2184 | 12 | 67.7% |
+| 64 | `uniform:C=320:M=48k:mtp=2:prio=task:layout=shard:score=surv1` | **0.9100 ± 0.0128** | **2.457** | **0.1460** | 4530 | 44 | 79.9% |
+| 64 | `uniform:C=320:M=48k:mtp=2:prio=task:shards=4:score=surv1` | 0.9320 ± 0.0113 | 2.855 | 0.1240 | 3273 | 12 | 77.5% |
+| 64 | `uniform:C=320:M=48k:mtp=2:prio=task:layout=shard` | 0.9360 ± 0.0109 | 2.911 | 0.1120 | 4530 | 44 | 79.9% |
+| 64 | `uniform:C=320:M=48k:mtp=2:prio=task:layout=shared` | 0.9660 ± 0.0081 | 4.770 | 0.0540 | 1188 | 1 | 54.5% |

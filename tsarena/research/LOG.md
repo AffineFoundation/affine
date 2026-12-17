@@ -60,4 +60,13 @@ Dataset: `/home/bb/data/tsarena-g1b/` (2048 tasks x 9 players; 1982 clean paired
   - All within `< 0.5 SE` of `bt` (`0.8393`) on 5-split CV Holdout (`mean` `0.8407`, `pbest` `0.8413`, `info_w` `0.8480`, `hard_w` `0.8527`).
 - **Plateau Rule Triggered**: 3 consecutive rounds of new levers each improved T=30 regret by `< 1 SE` (`< 0.01`). Final summary written to `tsarena/research/LEADERBOARD.md`.
 
+## 2026-12-17 — N>=16 Preparation: LoRA-Count Throughput Model & Sharded GPU Layout (`583049d0`)
+- Added `lora_throughput_factor(n_loras)` and `ThroughputCurve.with_lora_count(n_loras)` calibrated to live 8xB300 MTP k=2 (`C=320`) measurements: `<=9` LoRAs/GPU = `1.00x` (10.8–13.4k tok/s/GPU), `49` LoRAs/GPU = `0.45x` (5.5k tok/s/GPU), linear in `log(n_loras)` between 9 and 49 (floored at `0.25x`).
+- Added sharded GPU serve layout (`shards=K` / `layout=shard` -> `K=8`, `layout=shared` -> `K=1`) to `AlgoConfig` and `simulate_trajectory` with per-shard backlogs and elimination purging. Added unit tests in `tsarena/tests/test_regret.py`.
+- Re-scored **Synthetic ONLY** `N = 16, 32, 64` (`58..68%`, `T=30m`):
+  - **N=16**: `layout=shared` (`0.8520`, gap `2.417`, `72` pc) -> **`shards=4:score=surv1` (`0.6820`, gap `1.427`, `176` pc)** (**-0.1700 regret, -0.99 pts gap**).
+  - **N=32**: `layout=shared` (`0.9560`, gap `3.813`, `12` pc) -> **`shards=4:score=surv1` (`0.8020`, gap `1.811`, `89` pc)** / `layout=shard:score=surv1` (`0.8060`, gap `1.742`) (**-0.1540 regret, -2.07 pts gap**).
+  - **N=64**: `layout=shared` (`0.9660`, gap `4.770`, `1` pc) -> **`layout=shard:score=surv1` (`0.9100`, gap `2.457`, `44` pc, `3.8x` gens)** (**-0.0560 regret, -2.31 pts gap**).
+- Ready to refit `lora_throughput_factor` and re-run on real `N=16` (~02:00Z) and `N=32/64` (~05:15Z) data once it lands in `/home/bb/data/`.
+
 
