@@ -24,7 +24,19 @@ When serving `Qwen/Qwen3.6-35B-A3B` (`Qwen3_5MoeForConditionalGeneration`) on Bl
 2. **Minimal kernel-side guard (in `trtllm_lora_moe.py:246`, verified boots on B300)**:
    When `self._lora_context is None` (which happens during profile/dummy runs before any LoRA request is scheduled), invoke `self.invoke_routed_moe(..., gemm1_lora_delta=None, ..., output=output)` and `return` — the exact same base-path fast-path already used when `_batch_has_no_lora` — rather than raising `AssertionError`.
 
-## Optional Experimental Patch (Verified Boots on B300; Throughput vs Triton Pending)
-`tsarena/tsarena/pod/vllm_patches.py` includes `apply_experimental_trtllm_dummy_lora_patch()` behind the explicit opt-in CLI flag `--experimental-trtllm-dummy-lora`.
-- **Status:** Verified on a live B300 with `vllm==0.32.0` (engine passed the startup profile run, selected `TrtLlmBf16LoRAExperts`, and reached `Application startup complete`).
-- **Disabled by default; throughput vs Triton pending.** Once benchmarked on a live B300, the FlashInfer TRT-LLM BF16 LoRA kernel is the primary upside lever on the measured 0.56x MoE vs 9B multi-LoRA decode throughput ratio.
+## Optional Experimental Patch & Live B300 Benchmark (Triton vs TRT-LLM)
+`tsarena/tsarena/pod/vllm_patches.py` includes `apply_experimental_trtllm_dummy_lora_patch()` behind the explicit opt-in CLI flag `--experimental-trtllm-dummy-lora` (base-path fix in commit `ba6dbba1`).
+
+### Measured on Live 1x B300 SXM6
+**Test setup (measured):** 1x B300 SXM6 AC power-limited to 1001/1100 W, `vllm==0.32.0`, `Qwen/Qwen3.6-35B-A3B`, 8 hot-loaded `r=16` `attn+experts` LoRAs (1.8 GB each), 320 concurrent real SN120 math tasks, `max_tokens=32768`, MTP `k=2`, `fp8` KV cache, 387 s steady-state window after 90 s warmup.
+
+| Backend | Steady tok/s (measured) | KV used mean / max (measured) | Preemptions (measured) | MTP accept (measured) | Startup (measured) | KV capacity tokens (measured) | Hot-load / adapter (measured) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Triton** (`FORCE_TRITON_MOE_LORA=1`, `TritonExperts`) | **11,059.5** | 62.2% / 73.7% | 0 | 0.847 | 242 s (warm caches) | 8,752,742 | 8.8–11.0 s |
+| **TRT-LLM** (`TrtLlmBf16LoRAExperts`, `ba6dbba1`, `--experimental-trtllm-dummy-lora`) | **11,293.0** | 63.0% / 75.0% | 0 | 0.846 | 302 s (warm JIT; first boot ~16 min) | 8,688,844 | 8.9–11.3 s |
+
+### Interpretation & Recommendation
+- **Measured difference:** `+2.1%` throughput for TRT-LLM over Triton across a single run each, with **no variance estimate** (unmeasured run-to-run noise) — treat as a **tie**.
+- **Correctness / parity (not yet measured):** All 72 TRT-LLM completions finished with `stop` and 0 errors, but output correctness against Triton was **not** compared and **logprob parity (TRT-LLM vs Triton) is NOT done**.
+- **Recommendation:** Keep **Triton (`FORCE_TRITON_MOE_LORA=1`) as the default**; keep the TRT-LLM patch opt-in/experimental (`--experimental-trtllm-dummy-lora`).
+- **Larger optimization lever (estimated / unbenchmarked):** Neither backend currently has a tuned MoE kernel config for `E=256, N=512` on B300 (vLLM logs `Using default MoE config` at startup). Tuning that MoE config for B300 is the larger expected throughput lever than switching between default-config Triton and TRT-LLM.
