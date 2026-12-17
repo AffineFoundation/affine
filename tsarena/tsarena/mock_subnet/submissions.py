@@ -213,9 +213,11 @@ class MockChainQueue:
         *,
         min_arrivals_per_hour: float = 2.0,
         max_arrivals_per_hour: float = 6.0,
+        max_records_history: int = 500,
     ) -> None:
         self.min_arrivals_per_hour = min_arrivals_per_hour
         self.max_arrivals_per_hour = max_arrivals_per_hour
+        self.max_records_history = max(0, int(max_records_history))
         self._queue_seq: int = 0
         self._seen_reg_keys: set[tuple[str, str]] = set()
         self._seen_blob_sha: dict[str, str] = {}  # blob sha256 -> earliest bundle_id
@@ -224,6 +226,12 @@ class MockChainQueue:
         self.rejected_corrupted: int = 0
         self.rejected_duplicates: int = 0
         self.rejected_rate_limit: int = 0
+
+    def _append_record(self, rec: SubmissionRecord) -> SubmissionRecord:
+        self.records.append(rec)
+        if self.max_records_history > 0 and len(self.records) > self.max_records_history:
+            del self.records[: len(self.records) - self.max_records_history]
+        return rec
 
     def next_arrival_interval_s(self, rng: random.Random) -> float:
         rate_per_hr = rng.uniform(self.min_arrivals_per_hour, self.max_arrivals_per_hour)
@@ -237,43 +245,43 @@ class MockChainQueue:
         ok, err = bundle.validate()
         if not ok:
             self.rejected_corrupted += 1
-            rec = SubmissionRecord(bundle=bundle, queue_position=pos, accepted=False, reason=err or "corrupted")
-            self.records.append(rec)
-            return rec
+            return self._append_record(
+                SubmissionRecord(bundle=bundle, queue_position=pos, accepted=False, reason=err or "corrupted")
+            )
 
         # 2. Enforce 1 batch per registration per hotkey
         reg_key = (bundle.hotkey, bundle.registration_id)
         if reg_key in self._seen_reg_keys:
             self.rejected_rate_limit += 1
-            rec = SubmissionRecord(
-                bundle=bundle,
-                queue_position=pos,
-                accepted=False,
-                reason="duplicate_registration_for_hotkey",
+            return self._append_record(
+                SubmissionRecord(
+                    bundle=bundle,
+                    queue_position=pos,
+                    accepted=False,
+                    reason="duplicate_registration_for_hotkey",
+                )
             )
-            self.records.append(rec)
-            return rec
         self._seen_reg_keys.add(reg_key)
 
         # 3. Byte-identical duplicate exclusion (earliest queued wins, ignoring hotkey)
         blob_sha = bundle.computed_sha256()
         if blob_sha in self._seen_blob_sha:
             self.rejected_duplicates += 1
-            rec = SubmissionRecord(
-                bundle=bundle,
-                queue_position=pos,
-                accepted=False,
-                reason="byte_identical_duplicate",
-                duplicate_of=self._seen_blob_sha[blob_sha],
+            return self._append_record(
+                SubmissionRecord(
+                    bundle=bundle,
+                    queue_position=pos,
+                    accepted=False,
+                    reason="byte_identical_duplicate",
+                    duplicate_of=self._seen_blob_sha[blob_sha],
+                )
             )
-            self.records.append(rec)
-            return rec
 
         self._seen_blob_sha[blob_sha] = bundle.bundle_id
         self._pending.append(bundle)
-        rec = SubmissionRecord(bundle=bundle, queue_position=pos, accepted=True, reason="accepted")
-        self.records.append(rec)
-        return rec
+        return self._append_record(
+            SubmissionRecord(bundle=bundle, queue_position=pos, accepted=True, reason="accepted")
+        )
 
     def pending_count(self) -> int:
         return len(self._pending)

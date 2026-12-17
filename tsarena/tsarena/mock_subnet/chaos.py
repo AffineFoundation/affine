@@ -99,7 +99,19 @@ class FaultInjector:
         self.config = config or ChaosConfig.off()
         self.rng = random.Random(seed)
         self._seq: int = 0
-        self._records: dict[str, FaultRecord] = {}
+        self._records: dict[str, FaultRecord] = {}  # only in-flight (unresolved) faults!
+        self._resolved_by_type: dict[str, dict[str, int]] = {
+            ft: {
+                "injected": 0,
+                "recovered": 0,
+                "absorbed_infra_error": 0,
+                "rejected_at_validation": 0,
+                "trimmed": 0,
+            }
+            for ft in FAULT_TYPES
+        }
+        self._trimmed_by_seat: dict[str, int] = {}
+        self._total_injected_ever: int = 0
         self._rate_map: dict[str, float] = {
             "sandbox_pod_kill_rollout": self.config.sandbox_pod_kill_rollout_rate,
             "sandbox_pod_kill_grading": self.config.sandbox_pod_kill_grading_rate,
@@ -116,6 +128,7 @@ class FaultInjector:
     def inject(self, fault_type: str, *, seat_id: str | None = None) -> str:
         """Unconditionally record an injected fault and return its unique ``fault_id``."""
         self._seq += 1
+        self._total_injected_ever += 1
         fid = f"flt-{self._seq:06d}"
         self._records[fid] = FaultRecord(fault_id=fid, fault_type=fault_type, outcome=None, seat_id=seat_id)
         return fid
@@ -134,33 +147,45 @@ class FaultInjector:
         return self.maybe_inject(fault_type) is not None
 
     def resolve(self, fault_id: str | None, outcome: str, *, seat_id: str | None = None) -> None:
-        """Assign exactly one terminal outcome to ``fault_id``."""
+        """Assign exactly one terminal outcome to ``fault_id`` and fold into bounded counters."""
         if fault_id is None:
             return
         if outcome not in FAULT_OUTCOMES:
             raise ValueError(f"Unknown fault outcome {outcome!r}; expected one of {FAULT_OUTCOMES}")
-        rec = self._records.get(fault_id)
+        rec = self._records.pop(fault_id, None)
         if rec is None:
-            raise KeyError(f"Unknown fault_id {fault_id!r}")
-        if seat_id is not None and rec.seat_id is None:
-            rec.seat_id = seat_id
-        if rec.outcome is None:
-            rec.outcome = outcome
-
-    def accounting(self) -> dict[str, Any]:
-        """Return strict 1:1 per-type, total, and per-seat trimmed fault accounting."""
-        by_type: dict[str, dict[str, int]] = {
-            ft: {
+            # Already resolved (idempotent)
+            return
+        final_seat = rec.seat_id if rec.seat_id is not None else seat_id
+        bucket = self._resolved_by_type.setdefault(
+            rec.fault_type,
+            {
                 "injected": 0,
                 "recovered": 0,
                 "absorbed_infra_error": 0,
                 "rejected_at_validation": 0,
                 "trimmed": 0,
+            },
+        )
+        bucket["injected"] += 1
+        bucket[outcome] += 1
+        if outcome == "trimmed":
+            sid = final_seat or "unknown"
+            self._trimmed_by_seat[sid] = self._trimmed_by_seat.get(sid, 0) + 1
+
+    def accounting(self) -> dict[str, Any]:
+        """Return strict 1:1 per-type, total, and per-seat trimmed fault accounting."""
+        by_type: dict[str, dict[str, int]] = {}
+        for ft in sorted(set(FAULT_TYPES) | set(self._resolved_by_type.keys())):
+            rb = self._resolved_by_type.get(ft, {})
+            by_type[ft] = {
+                "injected": rb.get("injected", 0),
+                "recovered": rb.get("recovered", 0),
+                "absorbed_infra_error": rb.get("absorbed_infra_error", 0),
+                "rejected_at_validation": rb.get("rejected_at_validation", 0),
+                "trimmed": rb.get("trimmed", 0),
                 "unaccounted": 0,
             }
-            for ft in FAULT_TYPES
-        }
-        trimmed_by_seat: dict[str, int] = {}
         for rec in self._records.values():
             bucket = by_type.setdefault(
                 rec.fault_type,
@@ -174,13 +199,7 @@ class FaultInjector:
                 },
             )
             bucket["injected"] += 1
-            if rec.outcome is None:
-                bucket["unaccounted"] += 1
-            else:
-                bucket[rec.outcome] += 1
-                if rec.outcome == "trimmed":
-                    sid = rec.seat_id or "unknown"
-                    trimmed_by_seat[sid] = trimmed_by_seat.get(sid, 0) + 1
+            bucket["unaccounted"] += 1
 
         totals = {
             k: sum(b[k] for b in by_type.values())
@@ -189,14 +208,14 @@ class FaultInjector:
         return {
             "by_type": by_type,
             "totals": totals,
-            "trimmed_by_seat": dict(sorted(trimmed_by_seat.items())),
+            "trimmed_by_seat": dict(sorted(self._trimmed_by_seat.items())),
         }
 
     def total_injected(self) -> int:
-        return len(self._records)
+        return self._total_injected_ever
 
     def total_unaccounted(self) -> int:
-        return sum(1 for r in self._records.values() if r.outcome is None)
+        return len(self._records)
 
     def summary(self) -> dict[str, Any]:
         return self.accounting()

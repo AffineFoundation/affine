@@ -205,6 +205,7 @@ class TaskGeneratorService:
         seed: int = 0,
         target_pool_per_family: int = 12,
         tick_interval_s: float = 10.0,
+        max_retired_history: int = 500,
     ) -> None:
         self.families = list(families) if families is not None else ENV_REGISTRY.families()
         self.fleet = fleet
@@ -212,6 +213,7 @@ class TaskGeneratorService:
         self.rng = random.Random(seed)
         self.target_pool_per_family = max(2, target_pool_per_family)
         self.tick_interval_s = tick_interval_s
+        self.max_retired_history = max(0, int(max_retired_history))
 
         self._seq: int = 0
         self._pool: dict[str, list[TaskSpec]] = {f: [] for f in self.families}
@@ -333,6 +335,8 @@ class TaskGeneratorService:
                 self._retired.append(t.task_id)
                 self.retired_total += 1
                 required_now.update(t.images)
+            if self.max_retired_history > 0 and len(self._retired) > self.max_retired_history:
+                del self._retired[: len(self._retired) - self.max_retired_history]
             # Peek next epoch's images from remaining pool
             for nxt in self._pool[fam][:n]:
                 required_next.update(nxt.images)

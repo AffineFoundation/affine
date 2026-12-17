@@ -114,11 +114,12 @@ async def run_soak_async(
     custom_mix: FamilyMixConfig | None = None,
 ) -> dict[str, Any]:
     """Run ``epochs`` consecutive mock SN120 epochs and return a deterministic metrics report."""
-    if profile not in ("default", "scale"):
-        raise ValueError(f"profile must be 'default' or 'scale', got {profile!r}")
+    if profile not in ("default", "scale", "endurance"):
+        raise ValueError(f"profile must be 'default', 'scale', or 'endurance', got {profile!r}")
 
     chaos_cfg = _chaos_config_for(chaos)
     is_scale = profile == "scale"
+    is_endurance = profile == "endurance"
     mix = custom_mix or (_scale_soak_mix(scale_tasks_per_epoch) if is_scale else _default_soak_mix())
 
     clock = SimClock(start_s=0.0)
@@ -153,7 +154,11 @@ async def run_soak_async(
             return ("timeout", fid_to)
         return None
 
-    audit_path = (out_dir / "judge_audit.jsonl") if (out_dir is not None and not is_scale) else None
+    audit_path = (
+        (out_dir / "judge_audit.jsonl")
+        if (out_dir is not None and not is_scale and not is_endurance)
+        else None
+    )
     if audit_path is not None and audit_path.exists():
         audit_path.unlink()
 
@@ -236,10 +241,42 @@ async def run_soak_async(
 
     # Persistent hotkeys that re-enter across epochs with fresh registration_ids
     persistent_hotkeys = [f"hk-miner-{i:02d}" for i in range(1, max(6, scale_seats) + 1)]
+    state_snapshots: dict[str, dict[str, int]] = {}
+    prev_sim_time = -1.0
 
     generator.start()
     try:
         for epoch_id in range(1, epochs + 1):
+            # Endurance profile: rotate family weights & add/remove families + rolling pod replacement
+            if is_endurance and custom_mix is None:
+                all_fams = list(ALL_BUILTIN_FAMILIES)
+                # Drop 2 rotating families each epoch (so families are added & removed across epochs)
+                drop_idx_a = (epoch_id - 1) % len(all_fams)
+                drop_idx_b = (epoch_id + 4) % len(all_fams)
+                active_fams = [f for i, f in enumerate(all_fams) if i not in (drop_idx_a, drop_idx_b)]
+                # Rotate weights deterministically
+                raw_w = {f: 1.0 + 0.5 * (((i + epoch_id) % 3) == 0) for i, f in enumerate(active_fams)}
+                w_sum = sum(raw_w.values())
+                ep_weights = {f: raw_w[f] / w_sum for f in active_fams}
+                ep_tasks = {f: 2 for f in active_fams}
+                epoch_mix = FamilyMixConfig(weights=ep_weights, tasks_per_family=ep_tasks, normalization="zscore")
+                controller.config = EpochConfig(
+                    seat_minutes=epoch_cfg.seat_minutes,
+                    stall_minutes=epoch_cfg.stall_minutes,
+                    max_seats=epoch_cfg.max_seats,
+                    max_concurrent_tasks_per_seat=epoch_cfg.max_concurrent_tasks_per_seat,
+                    max_replay_retries=epoch_cfg.max_replay_retries,
+                    max_restart_retries=epoch_cfg.max_restart_retries,
+                    max_grade_retries=epoch_cfg.max_grade_retries,
+                    family_mix=epoch_mix,
+                )
+                # Rolling pod replacement every 5 epochs
+                if epoch_id % 5 == 0:
+                    pod_ids = sorted(fleet.pods.keys())
+                    victim_pid = pod_ids[(epoch_id // 5) % len(pod_ids)]
+                    fleet.kill_pod(victim_pid, reason="rolling_pod_replacement")
+            else:
+                epoch_mix = mix
             specialist_fams = ["math", "swe", "code", "terminal", "ifeval", "sql_data", "long_context_qa"]
             spec_fam = specialist_fams[(epoch_id - 1) % len(specialist_fams)]
 
@@ -365,7 +402,7 @@ async def run_soak_async(
             non_stalling = [b for b in snapped if b.profile.kind != "stalling"]
             gt_best = max(
                 non_stalling,
-                key=lambda b: (b.profile.expected_weighted_quality(mix.weights), b.bundle_id),
+                key=lambda b: (b.profile.expected_weighted_quality(epoch_mix.weights), b.bundle_id),
             )
 
             try:
@@ -383,7 +420,7 @@ async def run_soak_async(
                     generator=generator,
                     ledger=ledger,
                     clock=clock,
-                    config=epoch_cfg,
+                    config=controller.config,
                     checkpoint_dir=checkpoint_dir,
                     fault_injector=faults,
                     seed=seed * 71 + 5 + epoch_id,
@@ -395,6 +432,29 @@ async def run_soak_async(
             except Exception:
                 unhandled_exceptions += 1
                 raise
+
+            # Prune old closed checkpoint files in endurance mode to keep disk & inode usage bounded
+            if is_endurance and checkpoint_dir is not None and epoch_id > 5:
+                for suffix in (".checkpoint.json", ".checkpoint.prev.json"):
+                    old_ckpt = checkpoint_dir / f"epoch_{epoch_id - 5:04d}{suffix}"
+                    if old_ckpt.exists():
+                        try:
+                            old_ckpt.unlink()
+                        except OSError:
+                            pass
+
+            assert clock.now >= prev_sim_time, "virtual clock moved backwards!"
+            prev_sim_time = clock.now
+
+            if epoch_id in (10, epochs):
+                state_snapshots[f"epoch_{epoch_id}"] = {
+                    "queue_records": len(queue.records),
+                    "generator_retired": len(generator._retired),
+                    "faults_in_flight": len(faults._records),
+                    "judge_audit_in_memory": len(judge_pool.audit_records),
+                    "fleet_active_handles": len(fleet._active_handles),
+                    "cluster_sticky_routes": len(cluster._sticky_route),
+                }
 
             for r in result.rollouts:
                 fam_stat = per_family.setdefault(
@@ -515,6 +575,7 @@ async def run_soak_async(
             "manifests_pushed": generator.manifests_pushed,
         },
         "cluster_stats": cluster.status(),
+        "state_snapshots": state_snapshots,
         "ledger_state": ledger.to_dict(),
         "epoch_summaries": epoch_summaries,
     }
@@ -724,7 +785,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--epochs", type=int, default=5, help="Number of consecutive epochs.")
     parser.add_argument("--seed", type=int, default=1, help="Deterministic RNG seed.")
     parser.add_argument("--chaos", choices=("off", "heavy", "extreme"), default="off", help="Chaos mode.")
-    parser.add_argument("--profile", choices=("default", "scale"), default="default", help="Workload scale profile.")
+    parser.add_argument("--profile", choices=("default", "scale", "endurance"), default="default", help="Workload scale profile.")
     parser.add_argument("--scale-seats", type=int, default=32, help="Seats per epoch in scale profile.")
     parser.add_argument("--scale-tasks", type=int, default=1050, help="Tasks per epoch in scale profile.")
     parser.add_argument("--out", type=Path, required=True, help="Output directory for report & checkpoints.")

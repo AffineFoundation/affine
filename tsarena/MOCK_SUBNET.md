@@ -116,7 +116,7 @@ Import the module in `tsarena/tsarena/envs/__init__.py` (or before epoch start) 
 | Seam | Protocol / Interface | Mock Implementation | Real Production Drop-In |
 |---|---|---|---|
 | Sandbox execution & leasing | `tsarena.envs.fleet_protocol.SandboxFleetProtocol` | `MockSandboxFleet` | AFF-221 `tsarena.sandbox_fleet.client.SandboxFleetClient` (`acquire`, `exec`, `release`, `sandbox`, `ensure_capacity`, `status`) |
-| Manifest pre-pull & warm grading | `FleetManifestProtocol` (optional, checked via `hasattr`) | `MockSandboxFleet.push_manifest` / `pre_create` | Thin adapter mapping `push_manifest` -> `SandboxFleetClient.apply_manifest` and `pre_create` -> `schedule_warm` |
+| Manifest pre-pull & warm grading | `FleetManifestProtocol` (optional, checked via `hasattr`) | `MockSandboxFleet.push_manifest` / `pre_create` | Concrete adapter `tsarena.envs.fleet_shim.SandboxFleetManifestShim` wrapping AFF-221 `SandboxFleetClient` (`push_manifest` -> `commit_manifest` + `apply_manifest`; `pre_create` -> `schedule_warm`) |
 | Multi-LoRA inference & king swap | `PolicyClientProtocol` (`generate`) + `load_epoch_seats` / `sleep_reload_king` | `MockEvalCluster` | Real 2×8×B300 vLLM multi-LoRA boxes (`eval_dispatch.py` + `tsarena.pipeline.handoff.swap_king(..., method="sleep_reload")`) |
 | LLM-as-a-judge backend | `JudgeBackendProtocol` (`evaluate`) | `MockJudgeBackend` | Async HTTP client calling judge model endpoint inside `JudgePool` |
 | Chain intake & king ledger | `MockChainQueue` / `KingLedger` | In-memory synthetic queue & 5-epoch hold ledger | Bittensor SN120 chain commitment reader + R2 write-once `crown.json` publisher (`tsarena.multibox`) |
@@ -209,3 +209,17 @@ python -m tsarena.mock_subnet.soak --profile <default|scale> --epochs <N> --seed
 | `3,000` | `0.0098` | 0.90 | **1.00** | **1.00** | **1.00** | **`0.02`** |
 
 Margin standard deviation scales cleanly as $1/\sqrt{N}$ (`0.048 -> 0.017 -> 0.010`). Separating miners within a **2–3 percentage point** true quality gap reliably requires **1,000–3,000 tasks/epoch**.
+
+### 5. Endurance Profile (50 Consecutive Epochs, Heavy Chaos + Churn, Measured in Mock Soak)
+
+Run via `python -m tsarena.mock_subnet.soak --profile endurance --epochs 50 --seed 13 --chaos heavy --out <DIR>`:
+- Rotates family weights every epoch, adds/removes 2 families each epoch, triggers rolling pod replacements every 5 epochs, runs 5-epoch king hold expiry, and injects periodic orchestrator crashes.
+- **Results (seed 13)**: `50/50` epochs completed, `crown_acc = 1.000`, `25` checkpoint resumes, `1,782` faults injected (`1,674` recovered, `4` absorbed_infra_error, `100` rejected_at_validation, `4` trimmed — all stalling seats, `0` unaccounted), `0` false DQs, `0` leaked containers, byte-identical `report.json` across 2 runs.
+- **Memory & Bounded State Plateau (Epoch 10 vs Epoch 50)**:
+  - `tracemalloc` peak: `1,605.9 KiB` (10 epochs) -> `2,763.9 KiB` (50 epochs, < 2.8 MiB)
+  - `faults_in_flight`: `0` -> `0` (folded into counters on resolve)
+  - `fleet_active_handles`: `0` -> `0`
+  - `generator_retired`: `240` -> `500` (capped at 500)
+  - `queue_records`: `65` -> `325` (capped at 500)
+  - `judge_audit_in_memory`: `208` -> `1,032` (capped at 2,000)
+  - `cluster_sticky_routes`: `96` -> `63` (reset each epoch)
