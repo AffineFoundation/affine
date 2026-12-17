@@ -210,16 +210,26 @@ python -m tsarena.mock_subnet.soak --profile <default|scale> --epochs <N> --seed
 
 Margin standard deviation scales cleanly as $1/\sqrt{N}$ (`0.048 -> 0.017 -> 0.010`). Separating miners within a **2–3 percentage point** true quality gap reliably requires **1,000–3,000 tasks/epoch**.
 
-### 5. Endurance Profile (50 Consecutive Epochs, Heavy Chaos + Churn, Measured in Mock Soak)
+### 5. Endurance & Steady-State Plateau (50-Epoch `endurance` & 150-Epoch `endurance-long`, Heavy Chaos + Churn, Measured in Mock Soak)
 
-Run via `python -m tsarena.mock_subnet.soak --profile endurance --epochs 50 --seed 13 --chaos heavy --out <DIR>`:
+Run via `python -m tsarena.mock_subnet.soak --profile endurance-long --epochs 150 --seed 29 --chaos heavy --out <DIR>`:
 - Rotates family weights every epoch, adds/removes 2 families each epoch, triggers rolling pod replacements every 5 epochs, runs 5-epoch king hold expiry, and injects periodic orchestrator crashes.
-- **Results (seed 13)**: `50/50` epochs completed, `crown_acc = 1.000`, `25` checkpoint resumes, `1,782` faults injected (`1,674` recovered, `4` absorbed_infra_error, `100` rejected_at_validation, `4` trimmed — all stalling seats, `0` unaccounted), `0` false DQs, `0` leaked containers, byte-identical `report.json` across 2 runs.
-- **Memory & Bounded State Plateau (Epoch 10 vs Epoch 50)**:
-  - `tracemalloc` peak: `1,605.9 KiB` (10 epochs) -> `2,763.9 KiB` (50 epochs, < 2.8 MiB)
-  - `faults_in_flight`: `0` -> `0` (folded into counters on resolve)
-  - `fleet_active_handles`: `0` -> `0`
-  - `generator_retired`: `240` -> `500` (capped at 500)
-  - `queue_records`: `65` -> `325` (capped at 500)
-  - `judge_audit_in_memory`: `208` -> `1,032` (capped at 2,000)
-  - `cluster_sticky_routes`: `96` -> `63` (reset each epoch)
+- **150-Epoch Results (seed 29)**: `150/150` epochs completed, `crown_acc = 1.000`, `83` checkpoint resumes, `4,886` faults (`4,560` recovered, `15` absorbed_infra_error, `300` rejected_at_validation, `11` trimmed — stalling seats only, `0` unaccounted), `0` false DQs, `0` leaked containers.
+- **Steady-State Memory & Container Plateau (Epoch 50 / 100 / 150, after all caps hit)**:
+
+| Metric / Container | Epoch 50 | Epoch 100 | Epoch 150 | Bound / Policy |
+|---|---:|---:|---:|---|
+| `tracemalloc` current (KiB) | `1,196.1` | `1,365.8` | `1,287.4` | Flat steady state |
+| `tracemalloc` peak (KiB) | `2,292.1` | `2,362.4` | `2,410.3` | Flat (~2.4 MiB) |
+| `queue_records` | `200` | `200` | `200` | Ring cap `200` (`500` default) |
+| `queue_seen_reg` / `queue_seen_sha` | `200` / `200` | `200` / `200` | `200` / `200` | FIFO `OrderedDict` cap `200` |
+| `generator_retired` / `generator_pool_total` | `200` / `140` | `200` / `140` | `200` / `140` | Cap `200` / fixed pool |
+| `judge_audit_in_memory` | `300` | `300` | `300` | Ring cap `300` (`2,000` default) |
+| `faults_in_flight` / `fleet_active_handles` | `0` / `0` | `0` / `0` | `0` / `0` | Folded on resolve / zero leaks |
+| `fleet_catalog_images` / `checkpoint_files` | `8` / `10` | `6` / `10` | `6` / `10` | Pruned to last 5 epochs (`<= 10`) |
+| `cluster_sticky_routes` | `96` | `64` | `64` | Cleared each epoch |
+| `ledger_history` | `50` | `100` | `150` | `O(epochs)` by design (~100 B/epoch) |
+
+### Exact Timing Boundary Contract
+- **Stall limit (`stall_minutes`, default `30.0m`)**: Inclusive `>= 30.0m` effective idle trims (`29.9m` survives; `30.0m` and `30.1m` trim). Effective idle excludes accumulated infra-recovery pauses (`effective_idle = (now - last_progress_at) - infra_pause_s`), so `25m` idle + `10m` engine restart (`effective_idle = 25m`) survives while `25m` + `10m` restart + `6m` idle (`effective_idle = 31m`) trims.
+- **Seat cap (`seat_minutes`, default `200.0m`)**: Inclusive `>= 200.0m` times out (`199.9m` finishes; `200.0m` and `200.1m` time out).
