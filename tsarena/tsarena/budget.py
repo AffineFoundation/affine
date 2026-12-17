@@ -70,6 +70,12 @@ class ModelSpec:
     p_linear_attn_eq: int
     p_lm_head: int
     param_source: str  # "safetensors" | "config"
+    is_moe: bool = False
+    num_experts: int = 0
+    num_experts_per_tok: int = 0
+    moe_intermediate_size: int = 0
+    shared_expert_intermediate_size: int = 0
+    p_router: int = 0
 
     @property
     def p_decoder(self) -> int:
@@ -79,6 +85,11 @@ class ModelSpec:
     def active_params(self) -> int:
         """Active text parameters P (excluding embeddings, including lm_head + linear-attn P-eq)."""
         return self.p_decoder + self.p_lm_head
+
+    @property
+    def active_weight_params(self) -> int:
+        """Active non-embedding weight parameters (excluding linear-attn kernel P-eq)."""
+        return self.p_decoder_weights + self.p_lm_head
 
     @property
     def full_attn_quad_coeff(self) -> int:
@@ -186,7 +197,13 @@ def load_model_spec(base_dir: Path | str) -> ModelSpec:
         return default
 
     h = int(_get("hidden_size"))
-    inter = int(_get("intermediate_size"))
+    num_experts = int(_get("num_experts") or _get("num_local_experts") or 0)
+    num_experts_per_tok = int(_get("num_experts_per_tok") or 0)
+    moe_inter = int(_get("moe_intermediate_size") or 0)
+    shared_inter = int(_get("shared_expert_intermediate_size") or moe_inter or 0)
+    model_type = str(_get("model_type") or cfg.get("model_type") or "").lower()
+    is_moe = num_experts > 1 or ("moe" in model_type and num_experts > 0)
+    inter = int(_get("intermediate_size") or moe_inter or shared_inter)
     n_layers = int(_get("num_hidden_layers"))
     n_heads = int(_get("num_attention_heads"))
     n_kv_heads = int(_get("num_key_value_heads", n_heads))
@@ -221,29 +238,58 @@ def load_model_spec(base_dir: Path | str) -> ModelSpec:
     lin_fwd_per_tok = _linear_attn_fwd_flops_per_token(n_linear, k_heads, k_dim, v_heads, v_dim, conv_k)
     p_linear_eq = int(round(lin_fwd_per_tok / 2.0))
 
-    st_counts = _count_params_from_safetensors(base, h, vocab, tie_emb)
-    if st_counts is not None:
-        p_dec_weights, p_lm = st_counts
-        source = "safetensors"
-    else:
+    p_router = 0
+    if is_moe:
+        # MoE safetensors store all E experts; derive exact active P_active from config.
         d_q = n_heads * head_dim
         d_kv = n_kv_heads * head_dim
         q_mult = 2 if _get("attn_output_gate", False) else 1
-        full_layer_params = h * (q_mult * d_q + 2 * d_kv) + d_q * h + 3 * h * inter
+        full_attn_params = h * (q_mult * d_q + 2 * d_kv) + d_q * h
 
         d_k = k_heads * k_dim
         d_v = v_heads * v_dim
-        lin_layer_params = (
+        lin_attn_params = (
             h * (2 * d_k + d_v)  # in_proj_qkv
             + h * d_v            # in_proj_z
             + h * (2 * v_heads)  # in_proj_a + in_proj_b
             + d_v * h            # out_proj
             + (2 * d_k + d_v) * conv_k  # causal conv1d
-            + 3 * h * inter      # SwiGLU MLP
         )
-        p_dec_weights = n_full * full_layer_params + n_linear * lin_layer_params
+        router_per_layer = h * num_experts
+        shared_per_layer = 3 * h * shared_inter
+        routed_active_per_layer = num_experts_per_tok * 3 * h * moe_inter
+        mlp_active_per_layer = router_per_layer + shared_per_layer + routed_active_per_layer
+        p_router = n_layers * router_per_layer
+        p_dec_weights = (
+            n_full * (full_attn_params + mlp_active_per_layer)
+            + n_linear * (lin_attn_params + mlp_active_per_layer)
+        )
         p_lm = h * vocab
-        source = "config"
+        source = "config_moe"
+    else:
+        st_counts = _count_params_from_safetensors(base, h, vocab, tie_emb)
+        if st_counts is not None:
+            p_dec_weights, p_lm = st_counts
+            source = "safetensors"
+        else:
+            d_q = n_heads * head_dim
+            d_kv = n_kv_heads * head_dim
+            q_mult = 2 if _get("attn_output_gate", False) else 1
+            full_layer_params = h * (q_mult * d_q + 2 * d_kv) + d_q * h + 3 * h * inter
+
+            d_k = k_heads * k_dim
+            d_v = v_heads * v_dim
+            lin_layer_params = (
+                h * (2 * d_k + d_v)  # in_proj_qkv
+                + h * d_v            # in_proj_z
+                + h * (2 * v_heads)  # in_proj_a + in_proj_b
+                + d_v * h            # out_proj
+                + (2 * d_k + d_v) * conv_k  # causal conv1d
+                + 3 * h * inter      # SwiGLU MLP
+            )
+            p_dec_weights = n_full * full_layer_params + n_linear * lin_layer_params
+            p_lm = h * vocab
+            source = "config"
 
     return ModelSpec(
         hidden_size=h,
@@ -264,6 +310,12 @@ def load_model_spec(base_dir: Path | str) -> ModelSpec:
         p_linear_attn_eq=int(p_linear_eq),
         p_lm_head=int(p_lm),
         param_source=source,
+        is_moe=is_moe,
+        num_experts=num_experts,
+        num_experts_per_tok=num_experts_per_tok,
+        moe_intermediate_size=moe_inter,
+        shared_expert_intermediate_size=shared_inter,
+        p_router=int(p_router),
     )
 
 
@@ -292,10 +344,11 @@ def estimate_lora_params(spec: ModelSpec, recipe: Any) -> int:
         "in_proj_z": (h, d_v),
         "out_proj": (d_v, h),
     }
+    mlp_inter = spec.shared_expert_intermediate_size if spec.is_moe else inter
     mlp_shapes = {
-        "gate_proj": (h, inter),
-        "up_proj": (h, inter),
-        "down_proj": (inter, h),
+        "gate_proj": (h, mlp_inter),
+        "up_proj": (h, mlp_inter),
+        "down_proj": (mlp_inter, h),
     }
 
     total = 0
@@ -309,6 +362,17 @@ def estimate_lora_params(spec: ModelSpec, recipe: Any) -> int:
         elif name in mlp_shapes:
             inf, outf = mlp_shapes[name]
             total += spec.num_hidden_layers * rank * (inf + outf)
+
+    # For MoE models, add active (top-k) routed expert LoRA params per token unless
+    # target_parameters is explicitly empty (attention-only mode).
+    if spec.is_moe and spec.num_experts_per_tok > 0 and spec.moe_intermediate_size > 0:
+        target_params = getattr(recipe, "target_parameters", None)
+        moe_mode = getattr(recipe, "moe_lora_targets", "attn+experts")
+        include_experts = (target_params is None and moe_mode != "attn") or bool(target_params)
+        if include_experts:
+            mi = spec.moe_intermediate_size
+            per_expert_lora = rank * ((h + 2 * mi) + (mi + h))
+            total += spec.num_hidden_layers * spec.num_experts_per_tok * per_expert_lora
     return int(total)
 
 
@@ -347,6 +411,47 @@ def pass_flops(
     total_out = sum(T for _, T in row_pairs)
     sq_sum = sum(L * L for L, _ in row_pairs)
     a_quad = spec.full_attn_quad_coeff
+
+    if spec.is_moe:
+        # MoE analytical budget:
+        #   score_old: 2 * P_active * tokens + attention (full-attn layers only) + router + active expert LoRA
+        #   train:     4 * P_active * tokens + attention (full-attn layers only) + router + active expert LoRA
+        # Note: spec.p_decoder includes spec.p_router; split out router_f explicitly so
+        # total_flops = decoder_f + router_f + lm_f + lora_f + attn_f without double counting.
+        p_non_router_dec = max(0, spec.p_decoder - spec.p_router)
+        if mode == "score_old":
+            decoder_f = 2.0 * p_non_router_dec * total_L
+            router_f = 2.0 * spec.p_router * total_L
+            lm_f = 2.0 * spec.p_lm_head * total_out
+            lora_f = 2.0 * p_lora * total_L
+            attn_f = 2.0 * a_quad * sq_sum
+            triton_f = 2.0 * spec.p_linear_attn_eq * total_L
+            remat_f = 0.0
+        elif mode == "train":
+            decoder_f = 4.0 * p_non_router_dec * total_L
+            router_f = 4.0 * spec.p_router * total_L
+            lm_f = 4.0 * spec.p_lm_head * total_out
+            lora_f = 6.0 * p_lora * total_L
+            attn_f = 7.0 * a_quad * sq_sum
+            triton_f = 4.0 * spec.p_linear_attn_eq * total_L
+            remat_f = 0.0
+        else:
+            raise ValueError(f"unknown mode: {mode}")
+        total = decoder_f + router_f + lm_f + lora_f + attn_f
+        return {
+            "total_flops": total,
+            "decoder_flops": decoder_f + router_f,
+            "router_flops": router_f,
+            "dense_matmul_flops": (decoder_f + router_f) - triton_f,
+            "lm_head_flops": lm_f,
+            "lora_flops": lora_f,
+            "full_attn_flops": attn_f,
+            "triton_linear_attn_flops": triton_f,
+            "remat_extra_flops": remat_f,
+            "tokens": total_L,
+            "output_tokens": total_out,
+            "seq_len_sq_sum": sq_sum,
+        }
 
     if mode == "score_old":
         decoder_f = 2.0 * spec.p_decoder * total_L
