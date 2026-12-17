@@ -321,6 +321,47 @@ class TestPrivacyGuardAdversarialLeaks(unittest.TestCase):
         text = "Result: x = 42, accuracy = 0.9125, timestamp 2026-04-16T12:34:56Z, version 3.6.1"
         self.assertEqual(sanitize_free_text(text), text)
 
+    def test_g14_redacts_bare_ports_and_ssh_scp_forms_without_false_positives(self) -> None:
+        cases = [
+            ("ssh root@192.0.2.10 -p 2222", ["192.0.2.10", "2222"]),
+            ("ssh -p 22022 root@198.51.100.42", ["198.51.100.42", "22022"]),
+            ("scp -P 2222 ./data.tar root@203.0.113.7:/tmp/data.tar", ["203.0.113.7", "2222"]),
+            ("daemon --host 192.0.2.10 --port 8780", ["192.0.2.10", "8780"]),
+            ("daemon --port=9090 --workers 4", ["9090"]),
+            ("connected with port=8780 ssh_port=2222", ["8780", "2222"]),
+            ("docker run -p 8080:80 ubuntu:24.04", ["8080:80", "8080"]),
+            ("connect failed to worker-01.pod:8780", ["worker-01.pod", "8780"]),
+            ("connect failed to 192.0.2.55:8000", ["192.0.2.55", "8000"]),
+        ]
+        for raw, forbidden_tokens in cases:
+            cleaned = sanitize_free_text(raw)
+            for tok in forbidden_tokens:
+                self.assertNotIn(tok, cleaned, f"leaked {tok!r} in {cleaned!r} (from {raw!r})")
+            self.assertIn(REDACTED, cleaned)
+            # Structured field detection must also hard-block these
+            with self.assertRaises(PrivacyViolationError, msg=f"should block structured field: {raw!r}"):
+                self.guard.validate_and_sanitize(
+                    "public/telemetry/machines.json",
+                    {"command": raw},
+                    artifact_kind=ArtifactKind.MACHINES,
+                )
+
+        # No false positives on normal metrics, floats, counts, or words ending in "port"
+        safe_strings = [
+            "score=0.95 p=0.03 epochs 200 pass@1",
+            "top-p sampling -p 0.5 temperature 0.7",
+            "support=10 report=250 export=1",
+            "mean=0.8125 std=0.0412 n=128",
+        ]
+        for s in safe_strings:
+            self.assertEqual(sanitize_free_text(s), s, f"false positive redaction on {s!r}")
+            clean = self.guard.validate_and_sanitize(
+                "public/telemetry/scores.json",
+                {"summary": s},
+                artifact_kind=ArtifactKind.SCORES,
+            )
+            self.assertEqual(clean["summary"], s)
+
 
 if __name__ == "__main__":
     unittest.main()
