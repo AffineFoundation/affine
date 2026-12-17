@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Mapping
 
 from .base import (
@@ -13,6 +14,49 @@ from .base import (
     TaskSpec,
     register_env,
 )
+
+_JSON_FENCE_RE = re.compile(r"```(?:json)?[ \t]*\r?\n?(.*?)```", re.DOTALL | re.IGNORECASE)
+
+
+def extract_json_text(text: str) -> str:
+    """Extract JSON text from raw JSON, ```json ... ``` fences, inline backticks, or trivial prose."""
+    stripped = text.strip()
+    if not stripped:
+        return stripped
+    # 1. Raw JSON preserved directly
+    try:
+        json.loads(stripped)
+        return stripped
+    except Exception:
+        pass
+    # 2. Markdown code fences (```json ... ``` or ``` ... ```)
+    for m in _JSON_FENCE_RE.finditer(stripped):
+        candidate = m.group(1).strip()
+        if not candidate:
+            continue
+        try:
+            json.loads(candidate)
+            return candidate
+        except Exception:
+            pass
+    # 3. Single inline backticks wrapping JSON
+    if len(stripped) >= 2 and stripped.startswith("`") and stripped.endswith("`"):
+        inner = stripped[1:-1].strip()
+        try:
+            json.loads(inner)
+            return inner
+        except Exception:
+            pass
+    # 4. Trivial surrounding prose: locate first balanced JSON object/array via raw_decode
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(stripped):
+        if ch in "{[":
+            try:
+                _, end = decoder.raw_decode(stripped, idx)
+                return stripped[idx:end]
+            except Exception:
+                continue
+    return stripped
 
 _TYPE_MAP: dict[str, type | tuple[type, ...]] = {
     "str": str,
@@ -95,7 +139,7 @@ class StructuredOutputEnv:
                 details={"reason": f"rollout_status_{rollout.status}"},
             )
         try:
-            obj = json.loads(rollout.output.strip())
+            obj = json.loads(extract_json_text(rollout.output))
         except Exception as exc:
             return Grade(
                 task_id=task.task_id,
@@ -217,7 +261,7 @@ class ToolUseEnv:
                 details={"reason": f"rollout_status_{rollout.status}"},
             )
         try:
-            call = json.loads(rollout.output.strip())
+            call = json.loads(extract_json_text(rollout.output))
         except Exception as exc:
             return Grade(
                 task_id=task.task_id,

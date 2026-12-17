@@ -119,14 +119,38 @@ async def apply_manifest(
 
 
 async def commit_manifest(
-    router: FleetRouter, *, gc: bool = True
+    router: FleetRouter, *, gc: bool = True, force: bool = False
 ) -> dict[str, dict[str, Any]]:
-    """Promote required_next -> required_now on every healthy pod and optionally GC retired images."""
+    """Promote required_next -> required_now on every healthy pod and optionally GC retired images.
+
+    Safety guard (G19): if no healthy pod has any ``required_next`` images and
+    ``force=False``, committing is skipped so an empty next set does not evict
+    every unused image across the fleet.
+    """
     healthy = router.healthy_pods()
+    any_next = any(bool(slot.required_next) for slot in healthy)
+    if not any_next and not force:
+        return {
+            slot.pod_id: {
+                "image_classes": {
+                    "required_now": sorted(slot.required_now),
+                    "required_next": sorted(slot.required_next),
+                    "evictable": sorted(slot.evictable_images),
+                },
+                "evicted_images": [],
+                "skipped_empty_next": True,
+            }
+            for slot in healthy
+        }
+
     results: dict[str, dict[str, Any]] = {}
 
     async def _commit(slot: PodSlot) -> None:
-        res = await router.transport.commit_image_manifest(slot.pod_id, slot.endpoint, gc=gc)
+        # Once the fleet-wide next manifest is confirmed non-empty (or force=True),
+        # pods whose next shard is empty are legitimately retiring old images.
+        res = await router.transport.commit_image_manifest(
+            slot.pod_id, slot.endpoint, gc=gc, force=True
+        )
         results[slot.pod_id] = res
         await router.poll_pod_health(slot.pod_id)
 
@@ -224,8 +248,8 @@ class ManifestController:
         self.next_manifest = next_manifest
         return res
 
-    async def commit(self, *, gc: bool = True) -> dict[str, dict[str, Any]]:
-        res = await commit_manifest(self.router, gc=gc)
+    async def commit(self, *, gc: bool = True, force: bool = False) -> dict[str, dict[str, Any]]:
+        res = await commit_manifest(self.router, gc=gc, force=force)
         if self.next_manifest is not None:
             self.current_manifest = self.next_manifest
             self.next_manifest = None

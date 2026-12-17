@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import json
 import urllib.error
 import urllib.request
@@ -13,6 +14,7 @@ from .daemon import (
     ContainerManager,
     ContainerNotFoundError,
     DaemonError,
+    ImageNotFoundError,
     ResourceOverrideError,
 )
 
@@ -55,7 +57,7 @@ class PodTransport(Protocol):
     ) -> dict[str, Any]: ...
 
     async def commit_image_manifest(
-        self, pod_id: str, endpoint: str, *, gc: bool = True
+        self, pod_id: str, endpoint: str, *, gc: bool = True, force: bool = False
     ) -> dict[str, Any]: ...
 
     async def schedule_warm(
@@ -118,7 +120,8 @@ class AiohttpTransport:
             import aiohttp  # type: ignore[import-not-found]
 
             timeout = aiohttp.ClientTimeout(total=self._timeout_s)
-            self._session = aiohttp.ClientSession(timeout=timeout)
+            connector = aiohttp.TCPConnector(limit=256, limit_per_host=64)
+            self._session = aiohttp.ClientSession(timeout=timeout, connector=connector)
         return self._session
 
     async def close(self) -> None:
@@ -187,9 +190,9 @@ class AiohttpTransport:
         )
 
     async def commit_image_manifest(
-        self, pod_id: str, endpoint: str, *, gc: bool = True
+        self, pod_id: str, endpoint: str, *, gc: bool = True, force: bool = False
     ) -> dict[str, Any]:
-        return await self._request("POST", endpoint, "/images/commit", {"gc": gc})
+        return await self._request("POST", endpoint, "/images/commit", {"gc": gc, "force": force})
 
     async def schedule_warm(
         self,
@@ -270,11 +273,28 @@ class AiohttpTransport:
 
 
 class StdlibHTTPTransport:
-    """Zero-dependency HTTP transport using ``urllib.request`` in worker threads."""
+    """Zero-dependency HTTP transport using ``urllib.request`` in a dedicated worker pool."""
 
-    def __init__(self, token: str, *, timeout_s: float = 120.0) -> None:
+    def __init__(
+        self,
+        token: str,
+        *,
+        timeout_s: float = 120.0,
+        max_workers: int = 64,
+        max_retries: int = 2,
+        base_backoff_s: float = 0.05,
+    ) -> None:
         self._token = token
         self._timeout_s = timeout_s
+        self._max_retries = max(0, int(max_retries))
+        self._base_backoff_s = max(0.0, float(base_backoff_s))
+        self._executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=max(4, int(max_workers)),
+            thread_name_prefix="sbx-http",
+        )
+
+    async def close(self) -> None:
+        self._executor.shutdown(wait=False)
 
     def _sync_request(
         self,
@@ -315,7 +335,25 @@ class StdlibHTTPTransport:
         path: str,
         payload: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(self._sync_request, method, endpoint, path, payload)
+        loop = asyncio.get_running_loop()
+        last_exc: TransportError | None = None
+        for attempt in range(self._max_retries + 1):
+            try:
+                return await loop.run_in_executor(
+                    self._executor,
+                    self._sync_request,
+                    method,
+                    endpoint,
+                    path,
+                    payload,
+                )
+            except TransportError as exc:
+                last_exc = exc
+                if not exc.connection_error or attempt >= self._max_retries:
+                    raise
+                await asyncio.sleep(self._base_backoff_s * (2 ** attempt))
+        assert last_exc is not None
+        raise last_exc
 
     async def health(self, pod_id: str, endpoint: str) -> dict[str, Any]:
         return await self._request("GET", endpoint, "/health")
@@ -350,9 +388,9 @@ class StdlibHTTPTransport:
         )
 
     async def commit_image_manifest(
-        self, pod_id: str, endpoint: str, *, gc: bool = True
+        self, pod_id: str, endpoint: str, *, gc: bool = True, force: bool = False
     ) -> dict[str, Any]:
-        return await self._request("POST", endpoint, "/images/commit", {"gc": gc})
+        return await self._request("POST", endpoint, "/images/commit", {"gc": gc, "force": force})
 
     async def schedule_warm(
         self,
@@ -481,9 +519,9 @@ class InMemoryDaemonTransport:
         )
 
     async def commit_image_manifest(
-        self, pod_id: str, endpoint: str, *, gc: bool = True
+        self, pod_id: str, endpoint: str, *, gc: bool = True, force: bool = False
     ) -> dict[str, Any]:
-        return await self._get(pod_id).commit_image_manifest(gc=gc)
+        return await self._get(pod_id).commit_image_manifest(gc=gc, force=force)
 
     async def schedule_warm(
         self,
@@ -511,6 +549,8 @@ class InMemoryDaemonTransport:
             )
         except AdmissionDeniedError as exc:
             raise TransportError(str(exc), status=429, reason=exc.reason) from exc
+        except ImageNotFoundError as exc:
+            raise TransportError(str(exc), status=404, reason="image_not_found") from exc
         except ResourceOverrideError as exc:
             raise TransportError(str(exc), status=400, reason=str(exc)) from exc
         except DaemonError as exc:
@@ -539,6 +579,8 @@ class InMemoryDaemonTransport:
                 stdin=stdin,
                 max_output_bytes=max_output_bytes,
             )
+        except AdmissionDeniedError as exc:
+            raise TransportError(str(exc), status=429, reason=exc.reason) from exc
         except ContainerNotFoundError as exc:
             raise TransportError(str(exc), status=404, reason="container_not_found") from exc
         except DaemonError as exc:

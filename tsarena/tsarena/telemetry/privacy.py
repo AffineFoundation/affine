@@ -257,6 +257,16 @@ _HOST_PORT_RE = re.compile(
     r":(\d{2,5})"
     r"(?![A-Za-z0-9._:-])"
 )
+# CLI port flags (-p <port>, -P <port>, --port <port>, --port=<port>, docker -p <host>:<container>)
+_CLI_PORT_FLAG_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])(--port(?:\s+|=)|-[pP]\s+)(\d{1,5}(?::\d{1,5})?)(?![\d.])"
+)
+# Named port assignments (port=8080, ssh_port=2222, daemon-port: 8780) — avoids "support=10" / "report=20"
+_NAMED_PORT_RE = re.compile(
+    r"(?i)\b((?:[A-Za-z0-9_-]*[_-])?port[\"']?\s*[:=]\s*[\"']?)(\d{1,5})(?![\d.])"
+)
+# Bare port left dangling right after a redacted host token (e.g. "[REDACTED]:8780")
+_REDACTED_HOST_PORT_RE = re.compile(r"\[REDACTED\]:(\d{1,5})(?![\d.])")
 # Internal hostnames
 _INTERNAL_HOST_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9._-])"
@@ -366,6 +376,20 @@ def _is_valid_ipv6(candidate: str) -> bool:
         return False
 
 
+def _is_valid_port_spec(spec: str) -> bool:
+    parts = spec.split(":")
+    if not parts or len(parts) > 2:
+        return False
+    for p in parts:
+        try:
+            num = int(p)
+        except ValueError:
+            return False
+        if not (1 <= num <= 65535):
+            return False
+    return True
+
+
 def _is_host_port(match: re.Match[str]) -> bool:
     host, port_s = match.group(1), match.group(2)
     if host.lower() in _NON_HOST_PREFIXES:
@@ -464,6 +488,14 @@ def detect_sensitive_text(
         if _is_host_port(m):
             return "host_port"
 
+    for m in _CLI_PORT_FLAG_RE.finditer(norm):
+        if _is_valid_port_spec(m.group(2)):
+            return "port_reference"
+
+    for m in _NAMED_PORT_RE.finditer(norm):
+        if _is_valid_port_spec(m.group(2)):
+            return "port_reference"
+
     if _looks_like_mnemonic(norm):
         return "mnemonic_phrase"
 
@@ -501,6 +533,18 @@ def sanitize_free_text(
     out = _BRACKET_IPV6_RE.sub(lambda m: REDACTED if _is_valid_ipv6(m.group(1)) else m.group(0), out)
     out = _IPV6_RE.sub(lambda m: REDACTED if _is_valid_ipv6(m.group(0)) else m.group(0), out)
     out = _HOST_PORT_RE.sub(lambda m: REDACTED if _is_host_port(m) else m.group(0), out)
+    out = _CLI_PORT_FLAG_RE.sub(
+        lambda m: f"{m.group(1)}{REDACTED}" if _is_valid_port_spec(m.group(2)) else m.group(0),
+        out,
+    )
+    out = _NAMED_PORT_RE.sub(
+        lambda m: f"{m.group(1)}{REDACTED}" if _is_valid_port_spec(m.group(2)) else m.group(0),
+        out,
+    )
+    out = _REDACTED_HOST_PORT_RE.sub(
+        lambda m: REDACTED if _is_valid_port_spec(m.group(1)) else m.group(0),
+        out,
+    )
 
     def _redact_mnemonic(match: re.Match[str]) -> str:
         words = match.group(0).split()

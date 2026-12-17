@@ -7,6 +7,7 @@ import json
 import math
 import operator
 import re
+import secrets
 from fractions import Fraction
 from typing import Any, Mapping
 
@@ -323,22 +324,235 @@ def _safe_eval_expr(expr_src: str, env: Mapping[str, Any], *, max_nodes: int = 2
     return _ev(tree.body)
 
 
+_VERDICT_PREFIX = "TSARENA_VERDICT:"
+
+
+def _strip_code_delimiters(text: str) -> str:
+    """Strip surrounding triple/single backtick code delimiters while preserving raw code."""
+    s = text.strip()
+    if s.startswith("```") and s.endswith("```") and len(s) >= 6:
+        inner = s[3:-3]
+        inner = re.sub(r"^(?:python3?|py)\b[ \t]*\r?\n?", "", inner, count=1, flags=re.IGNORECASE)
+        return inner.strip()
+    if len(s) >= 2 and s.startswith("`") and s.endswith("`") and "`" not in s[1:-1]:
+        return s[1:-1].strip()
+    return s
+
+
+def _extract_code_block(output: str) -> str:
+    """Extract candidate Python code from fenced blocks or inline backticks, preserving raw code."""
+    fenced = re.search(r"```(?:python3?|py)?[ \t]*\r?\n?(.*?)```", output, flags=re.DOTALL | re.IGNORECASE)
+    if fenced:
+        return fenced.group(1).strip()
+    return _strip_code_delimiters(output)
+
+
 def _extract_code_expr(output: str) -> str:
-    """Extract ``return <expr>`` or ``EXPR: <expr>`` or fenced code body."""
+    """Extract ``return <expr>`` or ``EXPR: <expr>`` or fenced/backticked code body."""
     m = re.search(r"EXPR:\s*(.+)", output)
     if m:
-        return m.group(1).strip()
-    m = re.search(r"return\s+([^\n]+)", output)
-    if m:
-        return m.group(1).strip()
-    fenced = re.search(r"```(?:python)?\s*\n(.*?)```", output, flags=re.DOTALL)
+        return _strip_code_delimiters(m.group(1))
+    fenced = re.search(r"```(?:python3?|py)?[ \t]*\r?\n?(.*?)```", output, flags=re.DOTALL | re.IGNORECASE)
     if fenced:
         body = fenced.group(1).strip()
         m2 = re.search(r"return\s+([^\n]+)", body)
         if m2:
-            return m2.group(1).strip()
-        return body
-    return output.strip()
+            return _strip_code_delimiters(m2.group(1))
+        return _strip_code_delimiters(body)
+    m = re.search(r"return\s+([^\n]+)", output)
+    if m:
+        return _strip_code_delimiters(m.group(1))
+    stripped = output.strip()
+    # Strip inline single/triple backticks around the whole expression
+    unwrapped = _strip_code_delimiters(stripped)
+    if unwrapped != stripped:
+        return unwrapped
+    # If there is a single inline backticked expression inside short prose, extract it
+    inline = re.findall(r"`([^`\n]+)`", stripped)
+    if len(inline) == 1 and "\n" not in stripped:
+        return inline[0].strip()
+    return stripped
+
+
+def _parse_nonce_verdict(stdout: str, nonce: str) -> dict[str, Any] | None:
+    """Extract and validate a nonce-authenticated verdict JSON line from harness stdout."""
+    prefix = f"{_VERDICT_PREFIX}{nonce}:"
+    found: dict[str, Any] | None = None
+    for line in stdout.splitlines():
+        if line.startswith(prefix):
+            raw = line[len(prefix):].strip()
+            try:
+                parsed = json.loads(raw)
+            except Exception:
+                return None
+            if isinstance(parsed, dict):
+                found = parsed
+    return found
+
+
+_CODE_SANDBOX_HARNESS = r"""
+import ast
+import json
+import os
+import subprocess
+import sys
+import tempfile
+
+def _emit(nonce, payload):
+    sys.stdout.write("TSARENA_VERDICT:" + nonce + ":" + json.dumps(payload, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+def main():
+    raw = sys.stdin.read()
+    spec = json.loads(raw)
+    nonce = str(spec["nonce"])
+    candidate_output = str(spec.get("candidate_output") or "")
+    candidate_code = str(spec.get("candidate_code") or "")
+    candidate_expr = str(spec.get("candidate_expr") or "")
+    tests = spec.get("tests") or []
+    test_code = spec.get("test_code")
+    entrypoint = spec.get("entrypoint")
+    expected = spec.get("expected")
+    timeout_s = float(spec.get("timeout_s") or 10.0)
+    clean_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "PYTHONDONTWRITEBYTECODE": "1"}
+
+    with tempfile.TemporaryDirectory(prefix="tsarena_code_") as td:
+        cand_path = os.path.join(td, "candidate.py")
+        with open(cand_path, "w", encoding="utf-8") as f:
+            f.write(candidate_code + "\n")
+
+        if test_code:
+            test_path = os.path.join(td, "run_tests.py")
+            with open(test_path, "w", encoding="utf-8") as f:
+                f.write(str(test_code) + "\n")
+            try:
+                proc = subprocess.run(
+                    [sys.executable, test_path],
+                    cwd=td,
+                    env=clean_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=timeout_s,
+                )
+                ok = proc.returncode == 0
+                _emit(nonce, {
+                    "ok": ok,
+                    "score": 1.0 if ok else 0.0,
+                    "passed": 1 if ok else 0,
+                    "total": 1,
+                    "returncode": proc.returncode,
+                })
+                return
+            except subprocess.TimeoutExpired:
+                _emit(nonce, {"ok": False, "score": 0.0, "passed": 0, "total": 1, "timed_out": True})
+                return
+
+        if tests:
+            # Child process receives ONLY candidate code and test inputs (never expected values or nonce).
+            inputs_list = [tc.get("inputs", {}) for tc in tests]
+            inputs_path = os.path.join(td, "inputs.json")
+            out_path = os.path.join(td, "outputs.json")
+            with open(inputs_path, "w", encoding="utf-8") as f:
+                json.dump(inputs_list, f)
+
+            # Determine if candidate_code defines a function or is an expression
+            is_func = False
+            detected_fn = entrypoint
+            try:
+                tree = ast.parse(candidate_code)
+                func_names = [n.name for n in tree.body if isinstance(n, ast.FunctionDef)]
+                if detected_fn and detected_fn in func_names:
+                    is_func = True
+                elif not detected_fn and len(func_names) == 1:
+                    detected_fn = func_names[0]
+                    is_func = True
+            except SyntaxError:
+                pass
+
+            runner_src = (
+                "import importlib.util, json, sys\n"
+                "inputs_list = json.load(open(sys.argv[1], 'r', encoding='utf-8'))\n"
+                "out_path = sys.argv[2]\n"
+                "mode = sys.argv[3]\n"
+                "fn_or_expr = sys.argv[4]\n"
+                "cand_path = sys.argv[5]\n"
+                "results = []\n"
+                "if mode == 'func':\n"
+                "    spec = importlib.util.spec_from_file_location('candidate', cand_path)\n"
+                "    mod = importlib.util.module_from_spec(spec)\n"
+                "    spec.loader.exec_module(mod)\n"
+                "    fn = getattr(mod, fn_or_expr)\n"
+                "    for inp in inputs_list:\n"
+                "        try:\n"
+                "            val = fn(**inp) if isinstance(inp, dict) else fn(*inp)\n"
+                "            results.append({'ok': True, 'value': val})\n"
+                "        except Exception as exc:\n"
+                "            results.append({'ok': False, 'error': type(exc).__name__})\n"
+                "else:\n"
+                "    code_obj = compile(fn_or_expr, '<candidate>', 'eval')\n"
+                "    for inp in inputs_list:\n"
+                "        try:\n"
+                "            val = eval(code_obj, {'__builtins__': __builtins__}, dict(inp))\n"
+                "            results.append({'ok': True, 'value': val})\n"
+                "        except Exception as exc:\n"
+                "            results.append({'ok': False, 'error': type(exc).__name__})\n"
+                "with open(out_path, 'w', encoding='utf-8') as f:\n"
+                "    json.dump(results, f)\n"
+            )
+            runner_path = os.path.join(td, "runner.py")
+            with open(runner_path, "w", encoding="utf-8") as f:
+                f.write(runner_src)
+
+            mode = "func" if is_func else "expr"
+            fn_or_expr = str(detected_fn) if is_func else candidate_expr
+            try:
+                proc = subprocess.run(
+                    [sys.executable, runner_path, inputs_path, out_path, mode, fn_or_expr, cand_path],
+                    cwd=td,
+                    env=clean_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=timeout_s,
+                )
+            except subprocess.TimeoutExpired:
+                _emit(nonce, {"ok": False, "score": 0.0, "passed": 0, "total": len(tests), "timed_out": True})
+                return
+
+            if proc.returncode != 0 or not os.path.exists(out_path):
+                _emit(nonce, {
+                    "ok": False,
+                    "score": 0.0,
+                    "passed": 0,
+                    "total": len(tests),
+                    "error": "candidate_execution_failed",
+                    "returncode": proc.returncode,
+                })
+                return
+
+            try:
+                results = json.load(open(out_path, "r", encoding="utf-8"))
+            except Exception:
+                _emit(nonce, {"ok": False, "score": 0.0, "passed": 0, "total": len(tests), "error": "bad_output"})
+                return
+
+            passed = 0
+            for tc, res in zip(tests, results):
+                if isinstance(res, dict) and res.get("ok") and res.get("value") == tc.get("expected"):
+                    passed += 1
+            score = passed / len(tests)
+            _emit(nonce, {"ok": passed == len(tests), "score": score, "passed": passed, "total": len(tests)})
+            return
+
+        # Exact-match fallback when neither test_code nor tests is provided (no shell eval, no substring match)
+        exp_str = str(expected or "").strip()
+        ok = bool(exp_str) and candidate_output.strip() == exp_str
+        _emit(nonce, {"ok": ok, "score": 1.0 if ok else 0.0, "passed": 1 if ok else 0, "total": 1})
+
+if __name__ == "__main__":
+    main()
+"""
 
 
 @register_env("code")
@@ -466,8 +680,21 @@ class CodeVerifierEnv:
     ) -> Grade:
         assert ctx.fleet is not None
         image = self.image_requirements(task)[0] if self.image_requirements(task) else self.default_image
-        expected = str(task.expected or "PASS")
-        cmd = f"grade:code:{task.task_id}:expected={expected}:output={rollout.output.strip()[:200]}"
+        nonce = secrets.token_hex(16)
+        payload = {
+            "nonce": nonce,
+            "task_id": task.task_id,
+            "candidate_output": rollout.output,
+            "candidate_code": _extract_code_block(rollout.output),
+            "candidate_expr": _extract_code_expr(rollout.output),
+            "tests": task.metadata.get("tests") or [],
+            "test_code": task.metadata.get("test_code"),
+            "entrypoint": task.metadata.get("entrypoint"),
+            "expected": task.expected,
+            "timeout_s": max(1.0, float(ctx.exec_timeout_s) * 0.8),
+        }
+        stdin_payload = json.dumps(payload, separators=(",", ":"))
+        cmd = ["python3", "-c", _CODE_SANDBOX_HARNESS]
         last_err: str | None = None
         for _ in range(ctx.max_grade_retries + 1):
             handle: SandboxHandle | None = None
@@ -478,7 +705,13 @@ class CodeVerifierEnv:
                     priority=ctx.grading_priority,
                     timeout=ctx.exec_timeout_s,
                 )
-                res = await ctx.fleet.exec(handle, cmd, timeout=ctx.exec_timeout_s)
+                res = await ctx.fleet.exec(
+                    handle,
+                    cmd,
+                    timeout=ctx.exec_timeout_s,
+                    env={"TSARENA_GRADE": "1", "TSARENA_FAMILY": self.family},
+                    stdin=stdin_payload,
+                )
                 if res.timed_out:
                     return Grade(
                         task_id=task.task_id,
@@ -488,14 +721,38 @@ class CodeVerifierEnv:
                         status="ok",
                         details={"mode": "sandbox", "timed_out": True},
                     )
-                ok = "GRADE_PASS" in res.stdout or (res.exit_code == 0 and expected in rollout.output)
+                verdict = _parse_nonce_verdict(res.stdout, nonce) if res.exit_code == 0 else None
+                if verdict is None:
+                    return Grade(
+                        task_id=task.task_id,
+                        family=self.family,
+                        seat_id=rollout.seat_id,
+                        score=0.0,
+                        status="ok",
+                        details={
+                            "mode": "sandbox",
+                            "exit_code": res.exit_code,
+                            "verdict_valid": False,
+                        },
+                    )
+                raw_score = verdict.get("score")
+                if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool):
+                    score = max(0.0, min(1.0, float(raw_score)))
+                else:
+                    score = 1.0 if verdict.get("ok") is True else 0.0
                 return Grade(
                     task_id=task.task_id,
                     family=self.family,
                     seat_id=rollout.seat_id,
-                    score=1.0 if ok else 0.0,
+                    score=score,
                     status="ok",
-                    details={"mode": "sandbox", "exit_code": res.exit_code},
+                    details={
+                        "mode": "sandbox",
+                        "exit_code": res.exit_code,
+                        "passed": verdict.get("passed"),
+                        "total": verdict.get("total"),
+                        "timed_out": bool(verdict.get("timed_out", False)),
+                    },
                 )
             except (SandboxLost, PreemptedError, AcquireTimeoutError, SandboxFleetError) as exc:
                 last_err = f"{type(exc).__name__}:{exc}"

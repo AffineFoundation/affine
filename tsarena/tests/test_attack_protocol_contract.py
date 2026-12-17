@@ -75,6 +75,7 @@ AFF221_SANDBOX_HANDLE_FIELDS: list[tuple[str, bool, Any]] = [
     ("preempted", True, False),
     ("released", True, False),
     ("on_preempt", True, None),
+    ("warm_hit", True, False),
 ]
 
 AFF221_EXEC_RESULT_CORE_FIELDS: list[tuple[str, bool, Any]] = [

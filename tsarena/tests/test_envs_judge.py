@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import random
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -21,6 +23,7 @@ from tsarena.envs import (
     Rollout,
     TaskSpec,
 )
+from tsarena.envs.judge import JudgeCircuitOpenError, RealClock
 
 
 class _DummyPolicy:
@@ -164,5 +167,100 @@ def test_judge_pool_timeout_circuit_breaker_returns_infra_error() -> None:
         assert pool.circuit_breaks >= 1
         assert len(pool.audit_records) == 1
         assert pool.audit_records[0]["status"] == "infra_error"
+
+    asyncio.run(_run())
+
+
+def test_g2_default_clock_real_backoff_and_breaker_recovery() -> None:
+    """Default JudgePool (clock=None) uses RealClock: backs off in real time, trips open, and auto-recovers."""
+
+    async def _run() -> None:
+        fail_backend = True
+
+        def _hook(req: JudgeRequest) -> str | None:
+            return "http_500" if fail_backend else None
+
+        backend = MockJudgeBackend(noise_std=0.0, base_latency_s=0.0, fault_hook=_hook)
+        pool = JudgePool(
+            backend,
+            config=JudgePoolConfig(
+                max_concurrency=2,
+                max_retries=2,
+                base_backoff_s=0.03,
+                max_backoff_s=0.1,
+                breaker_threshold=2,
+                breaker_cooldown_s=0.08,
+            ),
+            rng=random.Random(11),
+        )
+        assert isinstance(pool.clock, RealClock)
+        req = JudgeRequest(task_id="g2-1", seat_id="s1", mode="rubric", prompt="p", candidate_a="QUALITY=0.8")
+
+        # 1. Fails and actually sleeps during backoff (elapsed >= 0.03s) and trips breaker open
+        t0 = time.monotonic()
+        with pytest.raises((Exception,)):
+            await pool.call_once(req)
+        elapsed = time.monotonic() - t0
+        assert elapsed >= 0.025, f"expected real backoff sleep, got {elapsed:.4f}s"
+        assert pool.circuit_breaks >= 1
+        assert pool._breaker_state == "open"
+
+        # 2. Backend recovers; wait past cooldown (0.08s) and verify breaker auto-recovers (half_open -> closed)
+        fail_backend = False
+        await asyncio.sleep(0.11)
+        verdict, _ = await pool.call_once(req)
+        assert pytest.approx(verdict.score, abs=1e-6) == 0.8
+        assert pool._breaker_state == "closed"
+
+    asyncio.run(_run())
+
+
+def test_g15_audit_timestamps_utc_iso_independent_of_monotonic_clock(tmp_path: Path) -> None:
+    """judge_audit.jsonl records real UTC ISO-8601 '...Z' + unix epoch float independent of fake monotonic clock."""
+
+    class _ZeroClock:
+        now = 0.0
+
+        async def sleep(self, delay_s: float) -> None:
+            await asyncio.sleep(0)
+
+        async def wait_for(self, coro: Any, timeout: float) -> Any:
+            return await coro
+
+    async def _run() -> None:
+        audit_file = tmp_path / "judge_audit.jsonl"
+        backend = MockJudgeBackend(noise_std=0.0, base_latency_s=0.0)
+        fixed_epoch = 1770000000.25  # deterministic UTC wall clock
+        pool = JudgePool(
+            backend,
+            clock=_ZeroClock(),
+            wall_clock=lambda: fixed_epoch,
+            audit_path=audit_file,
+        )
+        env = LLMJudgeEnv()
+        task = TaskSpec(task_id="g15-1", family="llm_judge", prompt="p", metadata={"judge_mode": "rubric"})
+        rollout = Rollout(task_id="g15-1", family="llm_judge", seat_id="s1", output="QUALITY=0.7")
+        ctx = EvalContext(seat_id="s1", epoch_id=1, judge_pool=pool)
+        grade = await env.grade(task, rollout, ctx)
+        assert grade.status == "ok"
+
+        lines = [json.loads(ln) for ln in audit_file.read_text(encoding="utf-8").splitlines()]
+        assert len(lines) == 1
+        rec = lines[0]
+        assert rec["timestamp"].endswith("Z")
+        assert rec["timestamp_utc"] == rec["timestamp"]
+        parsed = datetime.fromisoformat(rec["timestamp"].replace("Z", "+00:00"))
+        assert parsed.tzinfo == timezone.utc
+        assert abs(parsed.timestamp() - fixed_epoch) < 1e-3
+        assert pytest.approx(rec["timestamp_unix"], abs=1e-6) == fixed_epoch
+        assert rec["monotonic_s"] == 0.0
+
+        # Also verify default wall_clock produces current real UTC timestamp
+        pool_real = JudgePool(backend, audit_path=tmp_path / "judge_audit_real.jsonl")
+        pool_real.record_audit({"task_id": "g15-real"})
+        rec_real = pool_real.audit_records[0]
+        assert rec_real["timestamp"].endswith("Z")
+        parsed_real = datetime.fromisoformat(rec_real["timestamp"].replace("Z", "+00:00"))
+        assert abs(parsed_real.timestamp() - time.time()) < 5.0
 
     asyncio.run(_run())

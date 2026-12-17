@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import heapq
+import json
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Callable, Mapping, Sequence
@@ -494,8 +495,20 @@ class MockSandboxFleet:
                 raise SandboxLost(handle.pod_id, handle.container_id, "pod_lost_during_exec")
 
             cmd_str = cmd if isinstance(cmd, str) else " ".join(cmd)
-            if cmd_str.startswith("grade:"):
-                # Parse expected=...:output=...
+            if env and env.get("TSARENA_GRADE") == "1" and stdin:
+                try:
+                    spec = json.loads(stdin)
+                except Exception:
+                    spec = {}
+                nonce = str(spec.get("nonce") or "")
+                expected_tok = str(spec.get("expected") or "")
+                output_tok = str(spec.get("output") or spec.get("candidate_output") or "")
+                passed = bool(expected_tok) and expected_tok in output_tok
+                verdict = {"status": "ok", "ok": passed, "score": 1.0 if passed else 0.0}
+                raw_out = f"TSARENA_VERDICT:{nonce}:{json.dumps(verdict, separators=(',', ':'))}"
+                exit_code = 0
+            elif cmd_str.startswith("grade:"):
+                # Legacy direct exec path for low-level mock fleet tests
                 expected_tok = ""
                 output_tok = ""
                 if ":expected=" in cmd_str and ":output=" in cmd_str:

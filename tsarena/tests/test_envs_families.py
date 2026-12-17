@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Callable, Mapping, Sequence
 
@@ -121,6 +122,21 @@ class _ScriptedFleet:
         if self.exec_call_count in self.fail_exec_on_calls:
             raise self.fail_exec_on_calls[self.exec_call_count]
         if handle.priority == "grading":
+            if stdin:
+                try:
+                    spec = json.loads(stdin)
+                    nonce = spec.get("nonce")
+                    if nonce:
+                        passed = self.grade_stdout == "GRADE_PASS"
+                        verdict = {"status": "ok", "ok": passed, "score": 1.0 if passed else 0.0}
+                        return ExecResult(
+                            stdout=f"TSARENA_VERDICT:{nonce}:{json.dumps(verdict)}",
+                            stderr="",
+                            exit_code=0,
+                            duration_s=0.05,
+                        )
+                except Exception:
+                    pass
             return ExecResult(stdout=self.grade_stdout, stderr="", exit_code=0, duration_s=0.05)
         return ExecResult(stdout="ok", stderr="", exit_code=0, duration_s=0.05)
 

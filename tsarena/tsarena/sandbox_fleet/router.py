@@ -113,6 +113,7 @@ class SandboxHandle:
     preempted: bool = False
     released: bool = False
     on_preempt: Callable[[SandboxHandle], Any] | None = None
+    warm_hit: bool = False
 
 
 @dataclass
@@ -645,6 +646,7 @@ class FleetRouter:
             return None
 
         tried = 0
+        image_not_found_count = 0
         for slot in candidates:
             if not self._can_admit(slot):
                 continue
@@ -666,6 +668,8 @@ class FleetRouter:
                     # Pod is saturated; update local estimate if needed
                     if exc.reason == "max_containers_reached":
                         slot.live_containers = slot.max_containers
+                elif exc.reason == "image_not_found":
+                    image_not_found_count += 1
                 if tried < len(candidates):
                     self.failover_events += 1
                 continue
@@ -680,7 +684,8 @@ class FleetRouter:
             slot.pending_creates = max(0, slot.pending_creates - 1)
             slot.live_containers += 1
             slot.cached_images.add(image)
-            if res.get("warm_hit"):
+            warm_hit = bool(res.get("warm_hit", False))
+            if warm_hit:
                 cur_warm = slot.warm_containers_by_image.get(image, 0)
                 if cur_warm > 1:
                     slot.warm_containers_by_image[image] = cur_warm - 1
@@ -698,11 +703,14 @@ class FleetRouter:
                 priority=priority,
                 lease_id=str(res.get("lease_id") or ""),
                 created_at=self._clock(),
+                warm_hit=warm_hit,
                 on_preempt=on_preempt,
             )
             self._handles[handle.handle_id] = handle
             return handle
 
+        if tried > 0 and image_not_found_count == tried:
+            raise SandboxFleetError(f"image_not_found on all candidate pods: {image}")
         return None
 
     async def acquire(
@@ -799,31 +807,38 @@ class FleetRouter:
             raise SandboxLost(handle.pod_id, handle.container_id, "pod_evicted")
 
         slot.active_execs += 1
+        max_busy_retries = 3
         try:
-            res = await self.transport.exec_container(
-                slot.pod_id,
-                slot.endpoint,
-                handle.container_id,
-                cmd,
-                timeout=timeout,
-                env=env,
-                workdir=workdir,
-                stdin=stdin,
-                max_output_bytes=max_output_bytes,
-            )
-        except TransportError as exc:
-            lost_reason = classify_container_lost_error(
-                f"{exc.reason or ''} {exc}"
-            )
-            if exc.connection_error or exc.status == 404 or lost_reason is not None:
-                if exc.connection_error:
-                    self._record_pod_failure(slot)
-                raise SandboxLost(
-                    handle.pod_id,
-                    handle.container_id,
-                    reason=lost_reason or exc.reason or "pod_unreachable",
-                ) from exc
-            raise SandboxFleetError(str(exc)) from exc
+            for attempt in range(max_busy_retries + 1):
+                try:
+                    res = await self.transport.exec_container(
+                        slot.pod_id,
+                        slot.endpoint,
+                        handle.container_id,
+                        cmd,
+                        timeout=timeout,
+                        env=env,
+                        workdir=workdir,
+                        stdin=stdin,
+                        max_output_bytes=max_output_bytes,
+                    )
+                    break
+                except TransportError as exc:
+                    if exc.status == 429 and attempt < max_busy_retries:
+                        await asyncio.sleep(0.05 * (2 ** attempt))
+                        continue
+                    lost_reason = classify_container_lost_error(
+                        f"{exc.reason or ''} {exc}"
+                    )
+                    if exc.connection_error or exc.status == 404 or lost_reason is not None:
+                        if exc.connection_error:
+                            self._record_pod_failure(slot)
+                        raise SandboxLost(
+                            handle.pod_id,
+                            handle.container_id,
+                            reason=lost_reason or exc.reason or "pod_unreachable",
+                        ) from exc
+                    raise SandboxFleetError(str(exc)) from exc
         finally:
             slot.active_execs = max(0, slot.active_execs - 1)
 

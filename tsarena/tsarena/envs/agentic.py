@@ -12,6 +12,8 @@ Implements SWEEnv, TerminalEnv, and PrimeRLEnv over ``SandboxFleetProtocol``:
 from __future__ import annotations
 
 import asyncio
+import json
+import secrets
 from typing import Any
 
 from .base import (
@@ -30,6 +32,127 @@ from .fleet_protocol import (
     SandboxHandle,
     SandboxLost,
 )
+from .verifiers import _parse_nonce_verdict
+
+
+_AGENTIC_SANDBOX_HARNESS = r"""
+import json
+import os
+import subprocess
+import sys
+
+def _emit(nonce, payload):
+    sys.stdout.write("TSARENA_VERDICT:" + nonce + ":" + json.dumps(payload, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+def _run_step(cmd, cwd, env, timeout_s):
+    if isinstance(cmd, list):
+        argv = [str(x) for x in cmd]
+    else:
+        argv = ["/bin/sh", "-c", str(cmd)]
+    return subprocess.run(
+        argv,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=timeout_s,
+    )
+
+def main():
+    spec = json.loads(sys.stdin.read())
+    nonce = str(spec["nonce"])
+    workdir = spec.get("workdir") or os.getcwd()
+    if workdir:
+        os.makedirs(workdir, exist_ok=True)
+    timeout_s = float(spec.get("timeout_s") or 30.0)
+    clean_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "PYTHONDONTWRITEBYTECODE": "1"}
+
+    # 1. Optional setup commands
+    for cmd in spec.get("setup_commands") or []:
+        try:
+            _run_step(cmd, workdir, clean_env, timeout_s)
+        except subprocess.TimeoutExpired:
+            _emit(nonce, {"status": "ok", "ok": False, "score": 0.0, "timed_out": True, "stage": "setup"})
+            return
+
+    # 2. Replay rollout command_log to reconstruct workspace state in fresh grading container
+    for cmd in spec.get("command_log") or []:
+        try:
+            _run_step(cmd, workdir, clean_env, timeout_s)
+        except subprocess.TimeoutExpired:
+            _emit(nonce, {"status": "ok", "ok": False, "score": 0.0, "timed_out": True, "stage": "replay"})
+            return
+
+    # 3. Apply hidden test files & optional test patch AFTER replay (candidate cannot tamper)
+    hidden_files = spec.get("hidden_files") or {}
+    for rel_path, content in hidden_files.items():
+        full = rel_path if os.path.isabs(rel_path) else os.path.join(workdir, rel_path)
+        parent = os.path.dirname(full)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(full, "w", encoding="utf-8") as f:
+            f.write(str(content))
+
+    test_patch = spec.get("test_patch")
+    if test_patch:
+        proc = subprocess.run(
+            ["git", "apply", "--whitespace=nowarn", "-"],
+            cwd=workdir,
+            env=clean_env,
+            input=str(test_patch).encode("utf-8"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout_s,
+        )
+        if proc.returncode != 0:
+            _emit(nonce, {"status": "ok", "ok": False, "score": 0.0, "stage": "test_patch", "returncode": proc.returncode})
+            return
+
+    # 4. Run real verification (test_command and/or expected_files)
+    test_command = spec.get("test_command")
+    expected_files = spec.get("expected_files") or {}
+    if not test_command and not expected_files:
+        _emit(nonce, {
+            "status": "no_grader",
+            "ok": False,
+            "score": None,
+            "reason": "unconfigured_agentic_grader",
+        })
+        return
+
+    if test_command:
+        try:
+            proc = _run_step(test_command, workdir, clean_env, timeout_s)
+        except subprocess.TimeoutExpired:
+            _emit(nonce, {"status": "ok", "ok": False, "score": 0.0, "timed_out": True, "stage": "test"})
+            return
+        if proc.returncode != 0:
+            _emit(nonce, {"status": "ok", "ok": False, "score": 0.0, "stage": "test", "returncode": proc.returncode})
+            return
+
+    if expected_files:
+        for rel_path, expected_val in expected_files.items():
+            full = rel_path if os.path.isabs(rel_path) else os.path.join(workdir, rel_path)
+            if not os.path.exists(full):
+                _emit(nonce, {"status": "ok", "ok": False, "score": 0.0, "stage": "expected_files", "missing": rel_path})
+                return
+            with open(full, "r", encoding="utf-8", errors="replace") as f:
+                actual = f.read()
+            if isinstance(expected_val, dict) and "contains" in expected_val:
+                if str(expected_val["contains"]) not in actual:
+                    _emit(nonce, {"status": "ok", "ok": False, "score": 0.0, "stage": "expected_files", "mismatch": rel_path})
+                    return
+            elif actual.strip() != str(expected_val).strip():
+                _emit(nonce, {"status": "ok", "ok": False, "score": 0.0, "stage": "expected_files", "mismatch": rel_path})
+                return
+
+    _emit(nonce, {"status": "ok", "ok": True, "score": 1.0})
+
+if __name__ == "__main__":
+    main()
+"""
 
 
 class _BaseContainerAgenticEnv:
@@ -62,10 +185,36 @@ class _BaseContainerAgenticEnv:
                 return stripped[4:].strip()
         return f"step_{turn}:{policy_text.strip()[:120]}"
 
-    def _grading_command(self, task: TaskSpec, rollout: Rollout) -> str:
-        """Build the verification command executed inside the fresh grading container."""
-        expected = str(task.expected or "PASS")
-        return f"grade:{self.family}:{task.task_id}:expected={expected}:output={rollout.output.strip()[:200]}"
+    def _build_grade_spec(
+        self,
+        task: TaskSpec,
+        rollout: Rollout,
+        nonce: str,
+        ctx: EvalContext,
+    ) -> tuple[list[str], str, dict[str, str]]:
+        """Build argv, stdin JSON payload, and env for the fresh grading container.
+
+        Never interpolates untrusted model output into a shell command string.
+        Subclasses may override this hook to customize per-family grading.
+        """
+        payload = {
+            "nonce": nonce,
+            "family": self.family,
+            "task_id": task.task_id,
+            "command_log": list(rollout.command_log),
+            "output": rollout.output,
+            "setup_commands": list(task.metadata.get("setup_commands") or []),
+            "hidden_files": dict(task.metadata.get("hidden_files") or {}),
+            "test_patch": task.metadata.get("test_patch"),
+            "test_command": task.metadata.get("test_command"),
+            "expected_files": dict(task.metadata.get("expected_files") or {}),
+            "expected": task.expected,
+            "workdir": task.metadata.get("workdir"),
+            "timeout_s": max(1.0, float(ctx.exec_timeout_s) * 0.8),
+        }
+        cmd = ["python3", "-c", _AGENTIC_SANDBOX_HARNESS]
+        env = {"TSARENA_GRADE": "1", "TSARENA_FAMILY": self.family}
+        return cmd, json.dumps(payload, separators=(",", ":")), env
 
     async def _safe_release(self, fleet: Any, handle: SandboxHandle | None) -> None:
         if handle is not None and not handle.released:
@@ -349,7 +498,8 @@ class _BaseContainerAgenticEnv:
             )
 
         image = self.image_requirements(task)[0]
-        grade_cmd = self._grading_command(task, rollout)
+        nonce = secrets.token_hex(16)
+        grade_cmd, grade_stdin, grade_env = self._build_grade_spec(task, rollout, nonce, ctx)
         last_error: str | None = None
         retries = 0
         pending_fault_ids: list[str] = []
@@ -376,7 +526,8 @@ class _BaseContainerAgenticEnv:
                         handle,
                         grade_cmd,
                         timeout=ctx.exec_timeout_s,
-                        env={"TSARENA_GRADE": "1", "TSARENA_FAMILY": self.family},
+                        env=grade_env,
+                        stdin=grade_stdin,
                     )
                     if res.timed_out or res.exit_code == 137:
                         raise SandboxLost(
@@ -385,7 +536,23 @@ class _BaseContainerAgenticEnv:
                             "grade_timeout" if res.timed_out else "grade_oom",
                             fault_id=res.fault_id,
                         )
-                    passed = self._interpret_grade_result(task, rollout, res.exit_code, res.stdout)
+                    verdict = _parse_nonce_verdict(res.stdout, nonce) if res.exit_code == 0 else None
+                    if verdict is not None and verdict.get("status") == "no_grader":
+                        _resolve_faults("absorbed_infra_error")
+                        return Grade(
+                            task_id=task.task_id,
+                            family=self.family,
+                            seat_id=rollout.seat_id,
+                            score=None,
+                            status="infra_error",
+                            details={
+                                "reason": str(verdict.get("reason") or "unconfigured_agentic_grader"),
+                                "grading_pod": handle.pod_id,
+                                "grading_container": handle.container_id,
+                                "retries": retries,
+                            },
+                        )
+                    passed = self._interpret_grade_result(task, rollout, res.exit_code, res.stdout, nonce=nonce)
                     _resolve_faults("recovered")
                     return Grade(
                         task_id=task.task_id,
@@ -397,6 +564,7 @@ class _BaseContainerAgenticEnv:
                             "grading_pod": handle.pod_id,
                             "grading_container": handle.container_id,
                             "exit_code": res.exit_code,
+                            "verdict_valid": verdict is not None,
                             "retries": retries,
                         },
                     )
@@ -430,13 +598,15 @@ class _BaseContainerAgenticEnv:
         rollout: Rollout,
         exit_code: int,
         stdout: str,
+        *,
+        nonce: str | None = None,
     ) -> bool:
-        expected = str(task.expected or "PASS")
-        if "GRADE_PASS" in stdout:
-            return True
-        if "GRADE_FAIL" in stdout:
+        if exit_code != 0 or not nonce:
             return False
-        return exit_code == 0 and expected in rollout.output
+        verdict = _parse_nonce_verdict(stdout, nonce)
+        if verdict is None:
+            return False
+        return verdict.get("ok") is True
 
 
 @register_env("swe")
