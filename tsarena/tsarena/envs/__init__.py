@@ -83,9 +83,21 @@ from .verifiers_bridge import (
     WorkerProtocolError,
     WorkerTimeoutError,
 )
+from .verifiers_image_builder import (
+    ArchiveValidationError,
+    BuildManifest,
+    ValidatedMember,
+    build_manifest,
+    extract_validated_archive,
+    prepare_build_context,
+    render_dockerfile,
+    validate_package_archive,
+)
 
 __all__ = [
     "AcquireTimeoutError",
+    "ArchiveValidationError",
+    "BuildManifest",
     "ChatPolicyClientProtocol",
     "ChatToPromptPolicyAdapter",
     "CodeVerifierEnv",
@@ -142,6 +154,7 @@ __all__ = [
     "ToolUseEnv",
     "TranslationJudgeEnv",
     "VLLMPolicyClient",
+    "ValidatedMember",
     "VerifiersBridgeAdapter",
     "VerifiersBridgeError",
     "VerifiersEnvSpec",
@@ -150,13 +163,18 @@ __all__ = [
     "WorkerProtocolError",
     "WorkerTimeoutError",
     "assert_clean_worker_env",
+    "build_manifest",
     "classify_container_lost_error",
     "ensure_chat_policy",
+    "extract_validated_archive",
     "flatten_messages_to_prompt",
     "math_equivalent",
     "parse_tool_calls_from_text",
+    "prepare_build_context",
     "register_env",
     "register_synthetic_families",
+    "render_dockerfile",
     "sanitize_worker_env",
     "score_mixed_cohort",
+    "validate_package_archive",
 ]
