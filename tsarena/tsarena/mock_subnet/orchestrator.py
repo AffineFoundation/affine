@@ -1,0 +1,625 @@
+"""Fault-tolerant EpochController with stall trimming, common-task scoring, top-2 handoff, and atomic checkpointing."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import random
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+from ..envs.base import ENV_REGISTRY, EvalContext, Grade, Rollout, TaskSpec
+from ..envs.fleet_protocol import SandboxFleetProtocol
+from ..envs.judge import JudgePool
+from ..envs.mixing import CohortScoreResult, FamilyMixConfig, score_mixed_cohort
+from .chaos import FaultInjector
+from .clock import SimClock
+from .cluster import MockEvalCluster
+from .generator import TaskGeneratorService
+from .submissions import CrownRecord, KingLedger, MockChainQueue, SyntheticLoRABundle
+
+CHECKPOINT_SCHEMA_VERSION = 1
+
+
+class OrchestratorCrashError(RuntimeError):
+    """Simulated abrupt controller crash used to exercise checkpoint resume."""
+
+
+@dataclass(frozen=True)
+class EpochConfig:
+    """Configuration for a single mock subnet epoch."""
+
+    seat_minutes: float = 200.0
+    stall_minutes: float = 30.0
+    max_seats: int = 16
+    max_concurrent_tasks_per_seat: int = 4
+    max_replay_retries: int = 2
+    max_restart_retries: int = 2
+    max_grade_retries: int = 3
+    family_mix: FamilyMixConfig = field(
+        default_factory=lambda: FamilyMixConfig(
+            weights={
+                "swe": 0.16,
+                "terminal": 0.12,
+                "primerl": 0.12,
+                "math": 0.14,
+                "code": 0.12,
+                "ifeval": 0.10,
+                "llm_judge": 0.12,
+                "structured_output": 0.06,
+                "tool_use": 0.06,
+            },
+            tasks_per_family={
+                "swe": 3,
+                "terminal": 3,
+                "primerl": 3,
+                "math": 4,
+                "code": 3,
+                "ifeval": 3,
+                "llm_judge": 3,
+                "structured_output": 2,
+                "tool_use": 2,
+            },
+            normalization="zscore",
+        )
+    )
+
+
+@dataclass
+class SeatProgress:
+    bundle_id: str
+    hotkey: str
+    status: str = "running"  # running | finished | stalled | timed_out
+    started_at: float = 0.0
+    last_progress_at: float = 0.0
+    finished_at: float | None = None
+    completed_tasks: int = 0
+    infra_error_tasks: int = 0
+    reason: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "bundle_id": self.bundle_id,
+            "hotkey": self.hotkey,
+            "status": self.status,
+            "started_at": self.started_at,
+            "last_progress_at": self.last_progress_at,
+            "finished_at": self.finished_at,
+            "completed_tasks": self.completed_tasks,
+            "infra_error_tasks": self.infra_error_tasks,
+            "reason": self.reason,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "SeatProgress":
+        return cls(
+            bundle_id=str(data["bundle_id"]),
+            hotkey=str(data["hotkey"]),
+            status=str(data.get("status", "running")),
+            started_at=float(data.get("started_at", 0.0)),
+            last_progress_at=float(data.get("last_progress_at", 0.0)),
+            finished_at=None if data.get("finished_at") is None else float(data["finished_at"]),
+            completed_tasks=int(data.get("completed_tasks", 0)),
+            infra_error_tasks=int(data.get("infra_error_tasks", 0)),
+            reason=data.get("reason"),
+        )
+
+
+@dataclass
+class EpochResult:
+    epoch_id: int
+    phase: str
+    opened_at: float
+    closed_at: float
+    seat_ids: list[str]
+    eligible_seats: list[str]
+    trimmed_seats: dict[str, str]
+    tasks: list[TaskSpec]
+    rollouts: list[Rollout]
+    grades: list[Grade]
+    cohort_score: CohortScoreResult
+    speculative_top2: list[str]
+    crown: CrownRecord | None
+    resumed_from_checkpoint: bool = False
+    handoff_duration_s: float = 0.0
+
+
+def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    """Atomic versioned JSON checkpoint write via temp file + ``os.replace``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    data = json.dumps(payload, indent=2, sort_keys=True)
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp_path, path)
+
+
+class EpochController:
+    """Fault-tolerant epoch orchestrator with checkpoint/resume and idempotent re-dispatch."""
+
+    def __init__(
+        self,
+        *,
+        cluster: MockEvalCluster,
+        fleet: SandboxFleetProtocol,
+        judge_pool: JudgePool,
+        generator: TaskGeneratorService,
+        ledger: KingLedger,
+        clock: SimClock,
+        config: EpochConfig | None = None,
+        checkpoint_dir: Path | None = None,
+        fault_injector: FaultInjector | None = None,
+        seed: int = 0,
+    ) -> None:
+        self.cluster = cluster
+        self.fleet = fleet
+        self.judge_pool = judge_pool
+        self.generator = generator
+        self.ledger = ledger
+        self.clock = clock
+        self.config = config or EpochConfig()
+        self.checkpoint_dir = checkpoint_dir
+        self.fault_injector = fault_injector
+        self.rng = random.Random(seed)
+
+        self.checkpoints_written: int = 0
+        self.resumes_completed: int = 0
+        self.false_disqualifications: int = 0
+
+    def _checkpoint_path(self, epoch_id: int) -> Path | None:
+        if self.checkpoint_dir is None:
+            return None
+        return self.checkpoint_dir / f"epoch_{epoch_id:04d}.checkpoint.json"
+
+    def _save_checkpoint(
+        self,
+        *,
+        epoch_id: int,
+        phase: str,
+        opened_at: float,
+        tasks: Sequence[TaskSpec],
+        seat_progress: Mapping[str, SeatProgress],
+        rollouts_map: Mapping[str, Rollout],
+        grades_map: Mapping[str, Grade],
+        speculative_top2: Sequence[str] = (),
+        crown_dict: Mapping[str, Any] | None = None,
+    ) -> None:
+        path = self._checkpoint_path(epoch_id)
+        if path is None:
+            return
+        payload: dict[str, Any] = {
+            "schema_version": CHECKPOINT_SCHEMA_VERSION,
+            "epoch_id": epoch_id,
+            "phase": phase,
+            "opened_at": opened_at,
+            "saved_at": self.clock.now,
+            "tasks": [t.to_dict() for t in tasks],
+            "seat_progress": {sid: sp.to_dict() for sid, sp in sorted(seat_progress.items())},
+            "rollouts": {k: v.to_dict() for k, v in sorted(rollouts_map.items())},
+            "grades": {k: v.to_dict() for k, v in sorted(grades_map.items())},
+            "speculative_top2": list(speculative_top2),
+            "crown": dict(crown_dict) if crown_dict is not None else None,
+        }
+        _atomic_write_json(path, payload)
+        self.checkpoints_written += 1
+
+    async def run_epoch(
+        self,
+        epoch_id: int,
+        *,
+        queue: MockChainQueue | None = None,
+        bundles: Sequence[SyntheticLoRABundle] | None = None,
+        tasks: Sequence[TaskSpec] | None = None,
+        allow_crash_injection: bool = True,
+    ) -> EpochResult:
+        """Open and run an epoch from scratch (or snapshot from ``queue``)."""
+        if bundles is None:
+            if queue is None:
+                raise ValueError("Either queue or bundles must be supplied")
+            seat_bundles = queue.snapshot_for_epoch(self.config.max_seats)
+        else:
+            seat_bundles = list(bundles[: self.config.max_seats])
+
+        opened_at = self.clock.now
+        if tasks is None:
+            epoch_tasks = await self.generator.draw_epoch_tasks(
+                epoch_id,
+                self.config.family_mix.tasks_per_family,
+            )
+        else:
+            epoch_tasks = list(tasks)
+
+        seat_progress = {
+            b.bundle_id: SeatProgress(
+                bundle_id=b.bundle_id,
+                hotkey=b.hotkey,
+                status="running",
+                started_at=opened_at,
+                last_progress_at=opened_at,
+            )
+            for b in seat_bundles
+        }
+        rollouts_map: dict[str, Rollout] = {}
+        grades_map: dict[str, Grade] = {}
+
+        self._save_checkpoint(
+            epoch_id=epoch_id,
+            phase="OPENED",
+            opened_at=opened_at,
+            tasks=epoch_tasks,
+            seat_progress=seat_progress,
+            rollouts_map=rollouts_map,
+            grades_map=grades_map,
+        )
+
+        return await self._execute_epoch(
+            epoch_id=epoch_id,
+            opened_at=opened_at,
+            seat_bundles=seat_bundles,
+            epoch_tasks=epoch_tasks,
+            seat_progress=seat_progress,
+            rollouts_map=rollouts_map,
+            grades_map=grades_map,
+            resumed=False,
+            allow_crash_injection=allow_crash_injection,
+        )
+
+    async def resume_from_checkpoint(
+        self,
+        checkpoint_path: Path,
+        *,
+        bundles: Sequence[SyntheticLoRABundle],
+    ) -> EpochResult:
+        """Resume an interrupted epoch from an atomic checkpoint with idempotent re-dispatch."""
+        raw = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+        if int(raw.get("schema_version", 0)) != CHECKPOINT_SCHEMA_VERSION:
+            raise ValueError(f"Unsupported checkpoint schema_version: {raw.get('schema_version')}")
+
+        epoch_id = int(raw["epoch_id"])
+        opened_at = float(raw["opened_at"])
+        epoch_tasks = [TaskSpec.from_dict(d) for d in raw["tasks"]]
+        seat_progress = {
+            sid: SeatProgress.from_dict(d) for sid, d in raw["seat_progress"].items()
+        }
+        rollouts_map = {k: Rollout.from_dict(v) for k, v in raw["rollouts"].items()}
+        grades_map = {k: Grade.from_dict(v) for k, v in raw["grades"].items()}
+
+        bundle_by_id = {b.bundle_id: b for b in bundles}
+        seat_bundles = [bundle_by_id[sid] for sid in seat_progress.keys() if sid in bundle_by_id]
+
+        # Reset last_progress_at to current clock so crash downtime doesn't falsely stall seats
+        for sp in seat_progress.values():
+            if sp.status == "running":
+                sp.last_progress_at = self.clock.now
+
+        self.resumes_completed += 1
+        return await self._execute_epoch(
+            epoch_id=epoch_id,
+            opened_at=opened_at,
+            seat_bundles=seat_bundles,
+            epoch_tasks=epoch_tasks,
+            seat_progress=seat_progress,
+            rollouts_map=rollouts_map,
+            grades_map=grades_map,
+            resumed=True,
+            allow_crash_injection=False,
+        )
+
+    async def _run_one_task(
+        self,
+        epoch_id: int,
+        seat_id: str,
+        task: TaskSpec,
+        rollouts_map: dict[str, Rollout],
+        grades_map: dict[str, Grade],
+        sp: SeatProgress,
+    ) -> None:
+        key = f"{seat_id}::{task.task_id}"
+        # Idempotent skip if already graded in checkpoint
+        if key in grades_map:
+            return
+
+        adapter = ENV_REGISTRY.create(task.family)
+        ctx = EvalContext(
+            seat_id=seat_id,
+            epoch_id=epoch_id,
+            fleet=self.fleet,
+            judge_pool=self.judge_pool,
+            rng=random.Random(self.rng.getrandbits(64)),
+            clock=self.clock,
+            max_replay_retries=self.config.max_replay_retries,
+            max_restart_retries=self.config.max_restart_retries,
+            max_grade_retries=self.config.max_grade_retries,
+        )
+
+        # Reuse checkpointed rollout if present; otherwise run rollout
+        if key in rollouts_map:
+            rollout = rollouts_map[key]
+        else:
+            rollout = await adapter.rollout(task, self.cluster, ctx)
+            rollouts_map[key] = rollout
+
+        grade = await adapter.grade(task, rollout, ctx)
+        grades_map[key] = grade
+
+        sp.last_progress_at = self.clock.now
+        if grade.status == "infra_error":
+            sp.infra_error_tasks += 1
+        else:
+            sp.completed_tasks += 1
+
+    async def _run_seat(
+        self,
+        epoch_id: int,
+        bundle: SyntheticLoRABundle,
+        tasks: Sequence[TaskSpec],
+        rollouts_map: dict[str, Rollout],
+        grades_map: dict[str, Grade],
+        sp: SeatProgress,
+        *,
+        crash_trigger_event: asyncio.Event | None = None,
+        crash_after_count: int = 0,
+    ) -> None:
+        if sp.status != "running":
+            return
+
+        sem = asyncio.Semaphore(max(1, self.config.max_concurrent_tasks_per_seat))
+        seat_deadline = sp.started_at + self.config.seat_minutes * 60.0
+        stall_limit_s = self.config.stall_minutes * 60.0
+
+        async def _guarded(t: TaskSpec) -> None:
+            async with sem:
+                if crash_trigger_event is not None and crash_trigger_event.is_set():
+                    return
+                await self._run_one_task(epoch_id, bundle.bundle_id, t, rollouts_map, grades_map, sp)
+                if (
+                    crash_trigger_event is not None
+                    and not crash_trigger_event.is_set()
+                    and len(grades_map) >= crash_after_count
+                ):
+                    crash_trigger_event.set()
+
+        pending_tasks = [
+            asyncio.create_task(_guarded(t))
+            for t in tasks
+            if f"{bundle.bundle_id}::{t.task_id}" not in grades_map
+        ]
+
+        if not pending_tasks:
+            sp.status = "finished"
+            sp.finished_at = self.clock.now
+            return
+
+        worker_gather = asyncio.gather(*pending_tasks, return_exceptions=True)
+        crash_waiter = (
+            asyncio.create_task(crash_trigger_event.wait())
+            if crash_trigger_event is not None
+            else None
+        )
+        try:
+            while not worker_gather.done():
+                # Check if simulated crash fired
+                if crash_trigger_event is not None and crash_trigger_event.is_set():
+                    for pt in pending_tasks:
+                        if not pt.done():
+                            pt.cancel()
+                    await worker_gather
+                    return
+
+                now = self.clock.now
+                if now >= seat_deadline:
+                    sp.status = "timed_out"
+                    sp.finished_at = now
+                    sp.reason = f"exceeded_{self.config.seat_minutes}m_seat_timeout"
+                    for pt in pending_tasks:
+                        if not pt.done():
+                            pt.cancel()
+                    await worker_gather
+                    return
+
+                if (now - sp.last_progress_at) >= stall_limit_s:
+                    sp.status = "stalled"
+                    sp.finished_at = now
+                    sp.reason = f"no_progress_for_{self.config.stall_minutes}m"
+                    for pt in pending_tasks:
+                        if not pt.done():
+                            pt.cancel()
+                    await worker_gather
+                    return
+
+                # Wait for worker_gather, crash_waiter, or next timeout step
+                step = min(60.0, max(1.0, seat_deadline - now), max(1.0, stall_limit_s - (now - sp.last_progress_at)))
+                timer = asyncio.create_task(self.clock.sleep(step))
+                wait_set: set[asyncio.Future[Any]] = {worker_gather, timer}
+                if crash_waiter is not None and not crash_waiter.done():
+                    wait_set.add(crash_waiter)
+                try:
+                    await asyncio.wait(wait_set, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    if not timer.done():
+                        timer.cancel()
+                        try:
+                            await timer
+                        except asyncio.CancelledError:
+                            pass
+
+            if crash_trigger_event is not None and crash_trigger_event.is_set():
+                await worker_gather
+                return
+            results = await worker_gather
+            for res in results:
+                if isinstance(res, BaseException) and not isinstance(res, asyncio.CancelledError):
+                    raise res
+            sp.status = "finished"
+            sp.finished_at = self.clock.now
+        except asyncio.CancelledError:
+            for pt in pending_tasks:
+                if not pt.done():
+                    pt.cancel()
+            await worker_gather
+            raise
+        finally:
+            if crash_waiter is not None and not crash_waiter.done():
+                crash_waiter.cancel()
+                try:
+                    await crash_waiter
+                except asyncio.CancelledError:
+                    pass
+
+    async def _execute_epoch(
+        self,
+        *,
+        epoch_id: int,
+        opened_at: float,
+        seat_bundles: Sequence[SyntheticLoRABundle],
+        epoch_tasks: Sequence[TaskSpec],
+        seat_progress: dict[str, SeatProgress],
+        rollouts_map: dict[str, Rollout],
+        grades_map: dict[str, Grade],
+        resumed: bool,
+        allow_crash_injection: bool,
+    ) -> EpochResult:
+        # Load seats onto 2x 8xB300 cluster (1/M LoRA sharding)
+        self.cluster.load_epoch_seats(seat_bundles)
+
+        # Decide whether to inject a mid-epoch orchestrator crash
+        will_crash = (
+            allow_crash_injection
+            and self.checkpoint_dir is not None
+            and self.fault_injector is not None
+            and len(seat_bundles) > 0
+            and len(epoch_tasks) > 0
+            and self.fault_injector.should_inject("orchestrator_crash")
+        )
+        crash_event = asyncio.Event() if will_crash else None
+        total_pairs = len(seat_bundles) * len(epoch_tasks)
+        crash_after = max(1, total_pairs // 3)
+
+        seat_coros = [
+            self._run_seat(
+                epoch_id,
+                b,
+                epoch_tasks,
+                rollouts_map,
+                grades_map,
+                seat_progress[b.bundle_id],
+                crash_trigger_event=crash_event,
+                crash_after_count=crash_after,
+            )
+            for b in seat_bundles
+        ]
+        if seat_coros:
+            await asyncio.gather(*seat_coros)
+
+        if crash_event is not None and crash_event.is_set():
+            # Save durable mid-epoch checkpoint before simulating crash!
+            self._save_checkpoint(
+                epoch_id=epoch_id,
+                phase="EVAL_PROGRESS",
+                opened_at=opened_at,
+                tasks=epoch_tasks,
+                seat_progress=seat_progress,
+                rollouts_map=rollouts_map,
+                grades_map=grades_map,
+            )
+            raise OrchestratorCrashError(f"simulated_orchestrator_crash_epoch_{epoch_id}")
+
+        self._save_checkpoint(
+            epoch_id=epoch_id,
+            phase="GRADED",
+            opened_at=opened_at,
+            tasks=epoch_tasks,
+            seat_progress=seat_progress,
+            rollouts_map=rollouts_map,
+            grades_map=grades_map,
+        )
+
+        # Determine eligible vs trimmed seats
+        eligible_seats: list[str] = []
+        trimmed_seats: dict[str, str] = {}
+        bundle_by_id = {b.bundle_id: b for b in seat_bundles}
+        for b in seat_bundles:
+            sp = seat_progress[b.bundle_id]
+            if sp.status == "finished":
+                eligible_seats.append(b.bundle_id)
+            else:
+                trimmed_seats[b.bundle_id] = sp.reason or sp.status
+                # Track false disqualification if a non-stalling seat was trimmed
+                if b.profile.kind != "stalling":
+                    self.false_disqualifications += 1
+
+        all_grades = list(grades_map.values())
+        cohort_score = score_mixed_cohort(all_grades, eligible_seats, self.config.family_mix)
+
+        self._save_checkpoint(
+            epoch_id=epoch_id,
+            phase="SCORED",
+            opened_at=opened_at,
+            tasks=epoch_tasks,
+            seat_progress=seat_progress,
+            rollouts_map=rollouts_map,
+            grades_map=grades_map,
+        )
+
+        # Speculative top-2 crown handoff: prepare top 2, commit winner via sleep_reload
+        ranked = cohort_score.ranked_seats()
+        speculative_top2 = [sid for sid, _ in ranked[:2]]
+        crown_record: CrownRecord | None = None
+        handoff_duration_s = 0.0
+
+        if ranked:
+            winner_id, winner_score = ranked[0]
+            # Speculatively stage/prepare top-2 candidates (simulated parallel prep)
+            await self.clock.sleep(1.5)
+            # Commit winner via sleep_reload (~21.8 s)
+            handoff_duration_s = await self.cluster.sleep_reload_king(winner_id)
+            winner_bundle = bundle_by_id[winner_id]
+            crown_record = self.ledger.crown(
+                epoch_id=epoch_id,
+                bundle_id=winner_id,
+                hotkey=winner_bundle.hotkey,
+                score=winner_score,
+            )
+
+        self._save_checkpoint(
+            epoch_id=epoch_id,
+            phase="CLOSED",
+            opened_at=opened_at,
+            tasks=epoch_tasks,
+            seat_progress=seat_progress,
+            rollouts_map=rollouts_map,
+            grades_map=grades_map,
+            speculative_top2=speculative_top2,
+            crown_dict=(
+                {
+                    "epoch_id": crown_record.epoch_id,
+                    "bundle_id": crown_record.bundle_id,
+                    "hotkey": crown_record.hotkey,
+                    "score": crown_record.score,
+                }
+                if crown_record is not None
+                else None
+            ),
+        )
+
+        return EpochResult(
+            epoch_id=epoch_id,
+            phase="CLOSED",
+            opened_at=opened_at,
+            closed_at=self.clock.now,
+            seat_ids=[b.bundle_id for b in seat_bundles],
+            eligible_seats=eligible_seats,
+            trimmed_seats=trimmed_seats,
+            tasks=list(epoch_tasks),
+            rollouts=list(rollouts_map.values()),
+            grades=all_grades,
+            cohort_score=cohort_score,
+            speculative_top2=speculative_top2,
+            crown=crown_record,
+            resumed_from_checkpoint=resumed,
+            handoff_duration_s=handoff_duration_s,
+        )
