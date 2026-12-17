@@ -379,6 +379,36 @@ class RegretTests(unittest.TestCase):
         eres = regret.simulate_fixed_time(pool, ecfg, time_limit_s=180.0, seed=1)
         self.assertIn(eres["crowned"], pool.batch_players)
 
+    def test_lora_throughput_factor_and_sharded_layout(self):
+        # Anchors: <=9 LoRAs -> 1.0, 49 LoRAs -> 0.45, monotone decreasing in log N.
+        self.assertAlmostEqual(regret.lora_throughput_factor(1), 1.0, places=6)
+        self.assertAlmostEqual(regret.lora_throughput_factor(9), 1.0, places=6)
+        self.assertAlmostEqual(regret.lora_throughput_factor(49), 0.45, places=6)
+        f16 = regret.lora_throughput_factor(16)
+        f32 = regret.lora_throughput_factor(32)
+        f64 = regret.lora_throughput_factor(64)
+        self.assertTrue(1.0 > f16 > f32 > 0.45 > f64 >= 0.25)
+
+        # At N=48 (+base=49), sharded layout (shards=8 -> ~6 players/GPU -> 1.0x)
+        # must complete far more generations than shared layout (49 players/GPU -> 0.45x).
+        accs = [0.60] + [0.55 + 0.15 * (i / 47.0) for i in range(48)]
+        rows = regret.make_synthetic_outcomes(accs, n_tasks=64, samples_per_task=1, mean_tokens=4096.0, seed=5)
+        pool = regret.OutcomePool.from_rows(rows)
+        curve = regret.ThroughputCurve([(0.0, 0.0), (32.0, 4000.0)])
+        cfg_shared = regret.AlgoConfig.parse("uniform:C=32:layout=shared")
+        cfg_shard = regret.AlgoConfig.parse("uniform:C=32:layout=shard")
+        self.assertEqual(cfg_shared.shards, 1)
+        self.assertEqual(cfg_shard.shards, 8)
+        res_shared = regret.simulate_fixed_time(pool, cfg_shared, time_limit_s=300.0, curve=curve, seed=1)
+        res_shard = regret.simulate_fixed_time(pool, cfg_shard, time_limit_s=300.0, curve=curve, seed=1)
+        self.assertGreater(res_shard["gens_used"], int(res_shared["gens_used"] * 1.6))
+        self.assertIn(res_shard["crowned"], pool.batch_players)
+
+        # Also verify ElimPolicy works cleanly under sharded layout.
+        cfg_elim_shard = regret.AlgoConfig.parse("elim:z=1.5:min=8:C=32:shards=4:score=surv1")
+        res_es = regret.simulate_fixed_time(pool, cfg_elim_shard, time_limit_s=300.0, curve=curve, seed=1)
+        self.assertIn(res_es["crowned"], pool.batch_players)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -662,6 +662,27 @@ class ThroughputCurve:
             new_knots.append((x, y))
         return ThroughputCurve(new_knots)
 
+    def with_lora_count(self, n_loras: int) -> "ThroughputCurve":
+        """Scale throughput for distinct active LoRA/player count loaded per GPU.
+
+        Calibrated to live 8xB300 MTP k=2 measurements (C=320):
+        - <= 9 players/GPU (8 LoRAs + base): 1.00x (10.8-13.4k tok/s/GPU)
+        - 49 players/GPU (max-loras 49):     0.45x (5.5k tok/s/GPU)
+        Interpolated linearly in log(n_loras) between 9 and 49, floored at 0.25x.
+        """
+        factor = lora_throughput_factor(n_loras)
+        if factor == 1.0:
+            return self
+        return ThroughputCurve([(x, y * factor) for x, y in self.knots])
+
+
+def lora_throughput_factor(n_loras: int) -> float:
+    """Throughput multiplier as a function of distinct LoRAs/players served per GPU."""
+    if n_loras <= 9:
+        return 1.0
+    slope = (0.45 - 1.0) / math.log(49.0 / 9.0)
+    return max(0.25, 1.0 + slope * math.log(float(n_loras) / 9.0))
+
 
 @dataclass(frozen=True)
 class KVCapacity:
@@ -2305,6 +2326,7 @@ class AlgoConfig:
     score: str = "bt"
     z_elim: float = 1.65
     skip_base: bool = False
+    shards: int = 1
 
     @property
     def time_dependent(self) -> bool:
@@ -2312,7 +2334,7 @@ class AlgoConfig:
 
     @classmethod
     def parse(cls, spec: str) -> "AlgoConfig":
-        """Parse specs like 'uniform:C=384:M=48k:mtp=2:score=surv1', 'elim:z=1.5:C=320:M=48k:mtp=2'."""
+        """Parse specs like 'uniform:C=320:M=48k:mtp=2:layout=shard', 'elim:z=1.8:shards=4'."""
         raw_parts = [x.strip() for x in spec.split(":") if x.strip()]
         if not raw_parts:
             raise ValueError("empty algo spec")
@@ -2334,6 +2356,7 @@ class AlgoConfig:
         score = "bt"
         z_elim = 1.65
         skip_base = False
+        shards = 1
 
         # Support both key=val (e.g. drain=5, prio=long) and colon pairs (drain:5, prio:long).
         idx = 1
@@ -2388,6 +2411,18 @@ class AlgoConfig:
                 z_elim = float(v)
             elif k == "NOBASE":
                 skip_base = v.lower() in ("1", "true", "yes")
+            elif k == "SHARDS":
+                shards = int(v)
+                if shards < 1:
+                    raise ValueError(f"shards must be >= 1, got {v}")
+            elif k == "LAYOUT":
+                lv = v.lower()
+                if lv in ("shared", "all", "multi"):
+                    shards = 1
+                elif lv in ("shard", "sharded", "split"):
+                    shards = 8
+                else:
+                    raise ValueError(f"unknown layout mode: {v} (expected 'shared' or 'shard')")
             else:
                 raise ValueError(f"unknown algo parameter: {k}={v}")
         return cls(
@@ -2408,6 +2443,7 @@ class AlgoConfig:
             score=score,
             z_elim=z_elim,
             skip_base=skip_base,
+            shards=shards,
         )
 
     def make_policy(
@@ -2541,11 +2577,40 @@ def simulate_trajectory(
         seed=seed + 31,
     )
     policy.score_mode = cfg.score
-    if kv.enabled:
-        servers = [_KVGPUServer(g, cfg.concurrency, curve, kv, prio=cfg.prio) for g in range(n_gpus)]
-    else:
-        server_cls = _FCFSServer if cfg.prio == "long" else _GPUServer
-        servers = [server_cls(g, cfg.concurrency, curve) for g in range(n_gpus)]
+
+    # Serve layout & LoRA-count throughput scaling:
+    # Partition active players across K = min(cfg.shards, n_gpus) GPU shards.
+    # Each GPU scales R(n) by lora_throughput_factor(n_players_on_shard).
+    n_shards = max(1, min(cfg.shards, n_gpus))
+    active_init = list(pool.batch_players)
+    if not cfg.skip_base and pool.base_player in pool.players:
+        active_init.append(pool.base_player)
+    player_shard: dict[str, int] = {}
+    shard_player_counts = [0] * n_shards
+    for i, p in enumerate(active_init):
+        s_idx = i % n_shards
+        player_shard[p] = s_idx
+        shard_player_counts[s_idx] += 1
+    # Ensure any player in pool.players (even if skip_base) has a valid shard key.
+    for p in pool.players:
+        if p not in player_shard:
+            player_shard[p] = 0
+
+    shard_curves = [curve.with_lora_count(cnt) for cnt in shard_player_counts]
+    shard_servers: list[list] = [[] for _ in range(n_shards)]
+    servers = []
+    for g in range(n_gpus):
+        s_idx = g % n_shards
+        g_curve = shard_curves[s_idx]
+        if kv.enabled:
+            srv = _KVGPUServer(g, cfg.concurrency, g_curve, kv, prio=cfg.prio)
+        else:
+            server_cls = _FCFSServer if cfg.prio == "long" else _GPUServer
+            srv = server_cls(g, cfg.concurrency, g_curve)
+        servers.append(srv)
+        shard_servers[s_idx].append(srv)
+
+    shard_backlog: list[deque[tuple[int, int, str]]] = [deque() for _ in range(n_shards)]
     drain_start_s = (
         max(0.0, max_t - cfg.drain_min * 60.0) if cfg.drain_min > 0.0 else float("inf")
     )
@@ -2617,6 +2682,33 @@ def simulate_trajectory(
             }
         )
 
+    def _admit_to_shard(s_idx: int, task_idx: int, sample_idx: int, player: str, cap_ov, use_ov: bool) -> bool:
+        nonlocal req_id, total_busy
+        srvs = shard_servers[s_idx]
+        g = srvs[0]
+        best_n = _srv_load(g)
+        for s in srvs[1:]:
+            sn = _srv_load(s)
+            if sn < best_n:
+                best_n = sn
+                g = s
+        if best_n >= g.capacity:
+            return False
+        corr, work = episode.lookup(
+            task_idx,
+            sample_idx,
+            player,
+            max_tokens_override=cap_ov,
+            use_override=use_ov,
+        )
+        req_id += 1
+        g.add(
+            _RunningReq(0.0, req_id, task_idx, sample_idx, player, corr, work, kv.default_prompt_tokens),
+            t_now,
+        )
+        total_busy += 1
+        return True
+
     def refill(hint_server=None) -> None:
         nonlocal req_id, total_busy
         if policy.done() or t_now >= drain_start_s:
@@ -2625,47 +2717,59 @@ def simulate_trajectory(
         if free_slots <= 0:
             return
         use_ov, cap_ov = policy.current_max_tokens()
-        reqs = policy.pull(free_slots)
         prompt_tok = kv.default_prompt_tokens
-        if free_slots == 1 and hint_server is not None and len(reqs) == 1 and _srv_load(hint_server) < hint_server.capacity:
-            task_idx, sample_idx, player = reqs[0]
-            corr, work = episode.lookup(
-                task_idx,
-                sample_idx,
-                player,
-                max_tokens_override=cap_ov,
-                use_override=use_ov,
-            )
-            req_id += 1
-            hint_server.add(
-                _RunningReq(0.0, req_id, task_idx, sample_idx, player, corr, work, prompt_tok),
-                t_now,
-            )
-            total_busy += 1
+        if n_shards == 1:
+            reqs = policy.pull(free_slots)
+            if free_slots == 1 and hint_server is not None and len(reqs) == 1 and _srv_load(hint_server) < hint_server.capacity:
+                task_idx, sample_idx, player = reqs[0]
+                corr, work = episode.lookup(
+                    task_idx,
+                    sample_idx,
+                    player,
+                    max_tokens_override=cap_ov,
+                    use_override=use_ov,
+                )
+                req_id += 1
+                hint_server.add(
+                    _RunningReq(0.0, req_id, task_idx, sample_idx, player, corr, work, prompt_tok),
+                    t_now,
+                )
+                total_busy += 1
+                return
+            for task_idx, sample_idx, player in reqs:
+                if not _admit_to_shard(0, task_idx, sample_idx, player, cap_ov, use_ov):
+                    break
             return
-        for task_idx, sample_idx, player in reqs:
-            g = servers[0]
-            best_n = _srv_load(g)
-            for s in servers[1:]:
-                sn = _srv_load(s)
-                if sn < best_n:
-                    best_n = sn
-                    g = s
-            if best_n >= g.capacity:
+
+        # Sharded layout (n_shards > 1): drain per-shard backlogs first, then pull
+        # until all shards with active players are saturated or backlog cap is reached.
+        for s_idx in range(n_shards):
+            bl = shard_backlog[s_idx]
+            while bl:
+                t_i, s_i, p_name = bl[0]
+                if _admit_to_shard(s_idx, t_i, s_i, p_name, cap_ov, use_ov):
+                    bl.popleft()
+                else:
+                    break
+
+        max_backlog = max(256, 2 * total_slots)
+        total_bl = sum(len(b) for b in shard_backlog)
+        while total_busy < total_slots and total_bl < max_backlog:
+            # Pull a batch sized to remaining free slots (min 16 so all shards get fed).
+            want = max(16, total_slots - total_busy)
+            reqs = policy.pull(want)
+            if not reqs:
                 break
-            corr, work = episode.lookup(
-                task_idx,
-                sample_idx,
-                player,
-                max_tokens_override=cap_ov,
-                use_override=use_ov,
-            )
-            req_id += 1
-            g.add(
-                _RunningReq(0.0, req_id, task_idx, sample_idx, player, corr, work, prompt_tok),
-                t_now,
-            )
-            total_busy += 1
+            admitted_any = False
+            for task_idx, sample_idx, player in reqs:
+                s_idx = player_shard.get(player, 0)
+                if not shard_backlog[s_idx] and _admit_to_shard(s_idx, task_idx, sample_idx, player, cap_ov, use_ov):
+                    admitted_any = True
+                else:
+                    shard_backlog[s_idx].append((task_idx, sample_idx, player))
+                    total_bl += 1
+            if not admitted_any and total_bl >= max_backlog:
+                break
 
     refill()
     while mark_i < len(marks) and not policy.done():
@@ -2700,6 +2804,13 @@ def simulate_trajectory(
         # Time-triggered transition (e.g. TwoStagePolicy switching to Stage 2).
         time_elim = policy.on_time(t_now)
         if time_elim:
+            elim_set = set(time_elim)
+            if n_shards > 1:
+                for s_idx in range(n_shards):
+                    if shard_backlog[s_idx]:
+                        shard_backlog[s_idx] = deque(
+                            item for item in shard_backlog[s_idx] if item[2] not in elim_set
+                        )
             for ep in time_elim:
                 for s in servers:
                     freed = s.cancel_player(ep, t_now)
@@ -2716,6 +2827,13 @@ def simulate_trajectory(
             policy.record_tokens(req.task_idx, req.sample_idx, req.player, req.correct, req.work)
         eliminated = policy.record(req.task_idx, req.sample_idx, req.player, req.correct)
         if eliminated:
+            elim_set = set(eliminated)
+            if n_shards > 1:
+                for s_idx in range(n_shards):
+                    if shard_backlog[s_idx]:
+                        shard_backlog[s_idx] = deque(
+                            item for item in shard_backlog[s_idx] if item[2] not in elim_set
+                        )
             for ep in eliminated:
                 for s in servers:
                     freed = s.cancel_player(ep, t_now)
