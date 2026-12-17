@@ -205,8 +205,10 @@ class SandboxFleetClient:
             gc_if_low_disk=gc_if_low_disk,
         )
 
-    async def commit_manifest(self, *, gc: bool = True) -> dict[str, dict[str, Any]]:
-        return await _commit_manifest(self.router, gc=gc)
+    async def commit_manifest(
+        self, *, gc: bool = True, force: bool = False
+    ) -> dict[str, dict[str, Any]]:
+        return await _commit_manifest(self.router, gc=gc, force=force)
 
     async def schedule_warm(
         self, demand: Mapping[str, int], *, deadline: float | None = 120.0

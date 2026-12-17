@@ -89,6 +89,7 @@ class SandboxHandle:
     preempted: bool = False
     released: bool = False
     on_preempt: Callable[[SandboxHandle], Any] | None = None
+    warm_hit: bool = False
 
 
 @runtime_checkable

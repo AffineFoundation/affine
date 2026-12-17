@@ -62,6 +62,10 @@ class ResourceOverrideError(DaemonError):
     """Raised when requested resource overrides exceed allowed bounds (HTTP 400)."""
 
 
+class ImageNotFoundError(DaemonError):
+    """Raised when a requested image is not cached and cannot be pulled (HTTP 404)."""
+
+
 # --------------------------------------------------------------------------- config
 @dataclass(frozen=True)
 class ContainerSecurityConfig:
@@ -121,6 +125,8 @@ class DaemonConfig:
     disk_floor_gb: float = 10.0
     active_exec_vcpu_ratio: float = 0.90
     active_exec_cap: int | None = None
+    max_exec_queue_depth: int | None = None
+    auto_pull_on_create: bool = False
     lease_ttl_s: float = 300.0
     reap_interval_s: float = 15.0
     pull_concurrency: int = 4
@@ -274,8 +280,10 @@ def build_docker_run_argv(
         argv.append(flag)
     for k, v in sorted(labels.items()):
         argv.extend(["--label", f"{k}={v}"])
+    # Override any image ENTRYPOINT (e.g. duckdb) so idle containers stay alive (G6)
+    argv.extend(["--entrypoint", "sleep"])
     argv.append(image)
-    argv.extend(["sleep", "infinity"])
+    argv.append("infinity")
     return argv
 
 
@@ -490,11 +498,17 @@ class ContainerManager:
             if self.config.active_exec_cap is not None
             else max(1, int(metrics.vcpu_count * self.config.active_exec_vcpu_ratio))
         )
+        self._max_exec_queue_depth = (
+            int(self.config.max_exec_queue_depth)
+            if self.config.max_exec_queue_depth is not None
+            else max(64, self._exec_cap * 8)
+        )
         self._exec_sem = asyncio.Semaphore(self._exec_cap)
         self._pull_sem = asyncio.Semaphore(max(1, self.config.pull_concurrency))
 
         self._containers: dict[str, ContainerRecord] = {}
         self._warm_pool: dict[str, list[ContainerRecord]] = {}
+        self._warm_locks: dict[str, asyncio.Lock] = {}
         self._cached_images: set[str] = set()
         self._required_now: set[str] = set()
         self._required_next: set[str] = set()
@@ -708,10 +722,11 @@ class ContainerManager:
         required_now: Sequence[str],
         required_next: Sequence[str],
         *,
+        pre_pull_now: bool = True,
         pre_pull_next: bool = True,
         gc_if_low_disk: bool = True,
     ) -> dict[str, Any]:
-        """Update pod's required_now/required_next sets, delta pre-pull next, and GC if low disk."""
+        """Update pod's required_now/required_next sets, pull missing required_now & required_next, and GC if low disk."""
         self._required_now = set(required_now)
         self._required_next = set(required_next)
 
@@ -719,9 +734,20 @@ class ContainerManager:
         if gc_if_low_disk:
             evicted = await self.gc_evictable_images(force=False)
 
-        delta = [img for img in sorted(self._required_next) if img not in self._cached_images]
+        missing_now = [img for img in sorted(self._required_now) if img not in self._cached_images]
+        missing_next = [
+            img
+            for img in sorted(self._required_next)
+            if img not in self._cached_images and img not in self._required_now
+        ]
+        delta: list[str] = []
+        if pre_pull_now:
+            delta.extend(missing_now)
+        if pre_pull_next:
+            delta.extend(missing_next)
+
         pull_results: dict[str, dict[str, Any]] = {}
-        if pre_pull_next and delta:
+        if delta:
             pull_results = await self.pull_images(delta)
 
         return {
@@ -731,8 +757,21 @@ class ContainerManager:
             "evicted_images": evicted,
         }
 
-    async def commit_image_manifest(self, *, gc: bool = True) -> dict[str, Any]:
-        """Promote required_next -> required_now and optionally GC retired evictable images."""
+    async def commit_image_manifest(
+        self, *, gc: bool = True, force: bool = False
+    ) -> dict[str, Any]:
+        """Promote required_next -> required_now and optionally GC retired evictable images.
+
+        Safety guard (G19): committing an empty ``required_next`` set is a no-op
+        unless ``force=True`` is explicitly passed, preventing accidental eviction
+        of all unused images on a pod.
+        """
+        if not self._required_next and not force:
+            return {
+                "image_classes": self.image_inventory(),
+                "evicted_images": [],
+                "skipped_empty_next": True,
+            }
         self._required_now = set(self._required_next)
         self._required_next = set()
         evicted = await self.gc_evictable_images(force=True) if gc else []
@@ -745,72 +784,83 @@ class ContainerManager:
         self, image: str, count: int, *, deadline: float | None = None
     ) -> int:
         """Pre-create up to ``count`` idle single-use warm containers for ``image``."""
-        pool = self._warm_pool.setdefault(image, [])
-        warm_deadline: float | None = None
-        if deadline is not None:
-            if deadline > 1_000_000_000.0:
-                warm_deadline = self._clock() + max(0.0, deadline - time.time())
-            else:
-                warm_deadline = self._clock() + max(0.0, float(deadline))
+        target = max(0, int(count))
+        lock = self._warm_locks.setdefault(image, asyncio.Lock())
+        async with lock:
+            pool = self._warm_pool.setdefault(image, [])
+            warm_deadline: float | None = None
+            if deadline is not None:
+                if deadline > 1_000_000_000.0:
+                    warm_deadline = self._clock() + max(0.0, deadline - time.time())
+                else:
+                    warm_deadline = self._clock() + max(0.0, float(deadline))
 
-        # Trim surplus warm containers immediately if demand shrank
-        while len(pool) > max(0, count):
-            rec = pool.pop()
-            try:
-                await self.docker.remove_container(rec.container_id, force=True)
-            except Exception:
-                pass
-        if not pool and count <= 0:
-            self._warm_pool.pop(image, None)
+            # Trim surplus warm containers immediately if demand shrank
+            while len(pool) > target:
+                rec = pool.pop()
+                try:
+                    await self.docker.remove_container(rec.container_id, force=True)
+                except Exception:
+                    pass
+            if not pool and target <= 0:
+                self._warm_pool.pop(image, None)
+                return 0
 
-        # Update deadline on existing warm containers for this image
-        if warm_deadline is not None:
-            for rec in pool:
-                rec.warm_deadline = warm_deadline
+            # Update deadline on existing warm containers for this image
+            if warm_deadline is not None:
+                for rec in pool:
+                    rec.warm_deadline = warm_deadline
 
-        created = 0
-        while len(pool) < count:
-            try:
-                self._check_admission(allow_warm_handoff=False)
-            except AdmissionDeniedError:
-                break
-            now = self._clock()
-            lease_id = f"warm-{uuid.uuid4().hex[:12]}"
-            name = f"sbx-{lease_id}"
-            labels = {
-                MANAGED_LABEL_KEY: MANAGED_LABEL_VALUE,
-                LEASE_LABEL_KEY: lease_id,
-                WARM_LABEL_KEY: "1",
-            }
-            mem, cpus, pids = self.config.security.resolve_resources(None)
-            cid = await self.docker.create_and_start(
-                image,
-                name=name,
-                labels=labels,
-                security=self.config.security,
-                memory_mb=mem,
-                cpus=cpus,
-                pids_limit=pids,
-            )
-            self._cached_images.add(image)
-            pool.append(
-                ContainerRecord(
-                    container_id=cid,
-                    image=image,
-                    task_id="",
-                    lease_id=lease_id,
+            to_create = max(0, target - len(pool))
+            created = 0
+            for _ in range(to_create):
+                try:
+                    self._check_admission(allow_warm_handoff=False)
+                except AdmissionDeniedError:
+                    break
+                now = self._clock()
+                lease_id = f"warm-{uuid.uuid4().hex[:12]}"
+                name = f"sbx-{lease_id}"
+                labels = {
+                    MANAGED_LABEL_KEY: MANAGED_LABEL_VALUE,
+                    LEASE_LABEL_KEY: lease_id,
+                    WARM_LABEL_KEY: "1",
+                }
+                mem, cpus, pids = self.config.security.resolve_resources(None)
+                cid = await self.docker.create_and_start(
+                    image,
+                    name=name,
                     labels=labels,
-                    created_at=now,
-                    last_heartbeat=now,
+                    security=self.config.security,
                     memory_mb=mem,
                     cpus=cpus,
                     pids_limit=pids,
-                    is_warm=True,
-                    warm_deadline=warm_deadline,
                 )
-            )
-            created += 1
-        return created
+                self._cached_images.add(image)
+                if deadline is not None:
+                    if deadline > 1_000_000_000.0:
+                        warm_deadline = self._clock() + max(0.0, deadline - time.time())
+                    else:
+                        warm_deadline = self._clock() + max(0.0, float(deadline))
+                # Always re-fetch live list from _warm_pool so we never append to a detached list
+                self._warm_pool.setdefault(image, []).append(
+                    ContainerRecord(
+                        container_id=cid,
+                        image=image,
+                        task_id="",
+                        lease_id=lease_id,
+                        labels=labels,
+                        created_at=now,
+                        last_heartbeat=now,
+                        memory_mb=mem,
+                        cpus=cpus,
+                        pids_limit=pids,
+                        is_warm=True,
+                        warm_deadline=warm_deadline,
+                    )
+                )
+                created += 1
+            return created
 
     async def schedule_warm(
         self, demand: Mapping[str, int], *, deadline: float | None = None
@@ -872,15 +922,27 @@ class ContainerManager:
         if task_id:
             merged_labels[TASK_LABEL_KEY] = task_id
 
-        cid = await self.docker.create_and_start(
-            image,
-            name=name,
-            labels=merged_labels,
-            security=self.config.security,
-            memory_mb=mem,
-            cpus=cpus,
-            pids_limit=pids,
-        )
+        if image not in self._cached_images and self.config.auto_pull_on_create:
+            pull_res = await self.pull_images([image])
+            info = pull_res.get(image) or {}
+            if not info.get("ok"):
+                raise ImageNotFoundError(f"failed to pull missing image {image}: {info.get('error')}")
+
+        try:
+            cid = await self.docker.create_and_start(
+                image,
+                name=name,
+                labels=merged_labels,
+                security=self.config.security,
+                memory_mb=mem,
+                cpus=cpus,
+                pids_limit=pids,
+            )
+        except DaemonError as exc:
+            msg = str(exc).lower()
+            if "no such image" in msg or "unable to find image" in msg or "not found" in msg:
+                raise ImageNotFoundError(str(exc)) from exc
+            raise
         now = self._clock()
         self._cached_images.add(image)
         self._containers[cid] = ContainerRecord(
@@ -929,10 +991,21 @@ class ContainerManager:
             else self.config.max_output_bytes
         )
 
+        if self._exec_queue_depth >= self._max_exec_queue_depth:
+            raise AdmissionDeniedError(
+                "exec_queue_full",
+                {
+                    "exec_queue_depth": self._exec_queue_depth,
+                    "max_exec_queue_depth": self._max_exec_queue_depth,
+                },
+            )
+
         self._exec_queue_depth += 1
+        dequeued = False
         try:
             async with self._exec_sem:
-                self._exec_queue_depth -= 1
+                self._exec_queue_depth = max(0, self._exec_queue_depth - 1)
+                dequeued = True
                 if container_id not in self._containers:
                     raise ContainerNotFoundError(f"container removed while queued: {container_id}")
                 rec.last_heartbeat = self._clock()
@@ -952,11 +1025,9 @@ class ContainerManager:
                     rec.active_execs = max(0, rec.active_execs - 1)
                     self._active_execs = max(0, self._active_execs - 1)
                     rec.last_heartbeat = self._clock()
-        except BaseException:
-            # If cancelled before acquiring semaphore, undo queue depth increment
-            if self._exec_queue_depth > 0 and rec.active_execs == 0:
+        finally:
+            if not dequeued:
                 self._exec_queue_depth = max(0, self._exec_queue_depth - 1)
-            raise
 
         return {
             "stdout": out.stdout,
@@ -1142,6 +1213,7 @@ class DaemonHTTPDispatcher:
                 res = await self.manager.set_image_manifest(
                     req_now,
                     req_next,
+                    pre_pull_now=bool(payload.get("pre_pull_now", True)),
                     pre_pull_next=bool(payload.get("pre_pull_next", True)),
                     gc_if_low_disk=bool(payload.get("gc_if_low_disk", True)),
                 )
@@ -1149,7 +1221,8 @@ class DaemonHTTPDispatcher:
 
             if method_u == "POST" and clean_path == "/images/commit":
                 res = await self.manager.commit_image_manifest(
-                    gc=bool(payload.get("gc", True))
+                    gc=bool(payload.get("gc", True)),
+                    force=bool(payload.get("force", False)),
                 )
                 return 200, res
 
@@ -1219,6 +1292,8 @@ class DaemonHTTPDispatcher:
 
         except AdmissionDeniedError as exc:
             return 429, {"error": "admission_denied", "reason": exc.reason, "details": exc.details}
+        except ImageNotFoundError as exc:
+            return 404, {"error": "image_not_found", "reason": "image_not_found", "detail": str(exc)}
         except ContainerNotFoundError as exc:
             return 404, {"error": "container_not_found", "detail": str(exc)}
         except ResourceOverrideError as exc:
@@ -1256,7 +1331,13 @@ class StdlibAsyncHTTPServer:
         self._server: asyncio.AbstractServer | None = None
 
     async def start(self) -> int:
-        self._server = await asyncio.start_server(self._handle_client, self.host, self.port)
+        self._server = await asyncio.start_server(
+            self._handle_client,
+            self.host,
+            self.port,
+            backlog=512,
+            limit=4 * 1024 * 1024,
+        )
         sock = self._server.sockets[0]
         return int(sock.getsockname()[1])
 
@@ -1306,8 +1387,19 @@ class StdlibAsyncHTTPServer:
             ).encode("latin-1") + raw
             writer.write(resp)
             await writer.drain()
-        except Exception:
-            pass
+        except Exception as exc:
+            try:
+                raw = json.dumps({"error": "internal_server_error", "detail": type(exc).__name__}).encode("utf-8")
+                resp = (
+                    f"HTTP/1.1 500 Internal Server Error\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Content-Length: {len(raw)}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode("latin-1") + raw
+                writer.write(resp)
+                await writer.drain()
+            except Exception:
+                pass
         finally:
             try:
                 writer.close()
