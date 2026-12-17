@@ -6,7 +6,9 @@ import asyncio
 import hashlib
 import json
 import random
+import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence, runtime_checkable
 
@@ -160,6 +162,23 @@ class MockJudgeBackend:
         return JudgeVerdict(score=score, raw_label=f"{score:.4f}", latency_s=self.base_latency_s)
 
 
+class RealClock:
+    """Default monotonic wall-clock adapter for JudgePool."""
+
+    @property
+    def now(self) -> float:
+        return time.monotonic()
+
+    async def sleep(self, delay_s: float) -> None:
+        if delay_s <= 0:
+            await asyncio.sleep(0)
+        else:
+            await asyncio.sleep(delay_s)
+
+    async def wait_for(self, coro: Any, timeout: float) -> Any:
+        return await asyncio.wait_for(coro, timeout=timeout)
+
+
 @dataclass
 class JudgePoolConfig:
     max_concurrency: int = 8
@@ -183,6 +202,7 @@ class JudgePool:
         config: JudgePoolConfig | None = None,
         rng: random.Random | None = None,
         clock: Any = None,
+        wall_clock: Callable[[], float] | None = None,
         audit_path: Path | None = None,
         on_recovery: Callable[[str], None] | None = None,
         on_fault_resolved: Callable[[str, str], None] | None = None,
@@ -191,7 +211,8 @@ class JudgePool:
         self.backend = backend
         self.config = config or JudgePoolConfig()
         self.rng = rng or random.Random(0)
-        self.clock = clock
+        self.clock = clock if clock is not None else RealClock()
+        self._wall_clock: Callable[[], float] = wall_clock if wall_clock is not None else time.time
         self.audit_path = audit_path
         self.on_recovery = on_recovery
         self.on_fault_resolved = on_fault_resolved
@@ -361,7 +382,12 @@ class JudgePool:
 
     def record_audit(self, record: Mapping[str, Any]) -> None:
         entry = dict(record)
-        entry.setdefault("timestamp", round(self._now(), 6))
+        wall_ts = float(self._wall_clock())
+        iso_utc = datetime.fromtimestamp(wall_ts, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        entry.setdefault("timestamp", iso_utc)
+        entry.setdefault("timestamp_utc", iso_utc)
+        entry.setdefault("timestamp_unix", round(wall_ts, 6))
+        entry.setdefault("monotonic_s", round(self._now(), 6))
         self.audit_records_total += 1
         self.audit_records.append(entry)
         cap = self.config.max_audit_records_in_memory
