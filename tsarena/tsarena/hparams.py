@@ -7,6 +7,8 @@ from sn120_v2.canonical import canonical_json
 from sn120_v2.errors import V2Error
 from sn120_v2.params import TARGET_MODULE_CHOICES, Params
 
+from .models import DEFAULT_KING_MODEL, MOE_EXPERT_MAX_RANK, KingModelSpec, get_king_model
+
 LIMITS = {
     "rank": {8, 16, 32, 64},
     "alpha": (0, 128),
@@ -32,13 +34,31 @@ def contract(path):
     return Params.from_public_dict(doc.get("params", doc))
 
 
-def validate(batch, params=None, *, size=None):
+def validate(
+    batch,
+    params=None,
+    *,
+    size=None,
+    king_model: str | KingModelSpec | None = None,
+    moe_lora_targets: str = "attn+experts",
+):
     params = params or Params()
+    spec = king_model if isinstance(king_model, KingModelSpec) else get_king_model(king_model or DEFAULT_KING_MODEL)
+    expert_rank_cap = (
+        (spec.max_expert_lora_rank or MOE_EXPERT_MAX_RANK)
+        if (spec.is_moe and moe_lora_targets == "attn+experts")
+        else None
+    )
     reasons = []
     default_recipe = params.recipe
     miner_bounds = {b.key: b for b in getattr(default_recipe, "miner_bounds", ())}
 
     def check(recipe, overrides, where):
+        if expert_rank_cap is not None and getattr(recipe, "rank", 0) > expert_rank_cap:
+            reasons.append(
+                f"{where}.rank ({recipe.rank}) exceeds MoE expert LoRA rank cap ({expert_rank_cap}); "
+                "use rank <= 16 or attention-only targets"
+            )
         for key, bound in LIMITS.items():
             # Pre-options v2 recipes cannot set these keys through for_miner.
             if not hasattr(recipe, key):

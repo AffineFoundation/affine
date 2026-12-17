@@ -555,6 +555,11 @@ class Arena:
         self.train_estimates = {}
         self.force_pack = bool(getattr(a, "force_pack", False))
         self.persistent_trainers = bool(getattr(a, "persistent_trainers", False))
+        from tsarena.models import detect_king_model, get_king_model
+
+        king_arg = getattr(a, "king_model", None)
+        self.king_spec = get_king_model(king_arg) if king_arg else detect_king_model(getattr(a, "base", None))
+        self.moe_lora_targets = getattr(a, "moe_lora_targets", "attn+experts")
         from tsarena.pod.fast import FastConfig
 
         self.fast_config = FastConfig.from_args(a)
@@ -767,6 +772,12 @@ class Arena:
                     )
                     if getattr(self, "fast_config", None) is not None and self.fast_config.is_enabled():
                         env.update(self.fast_config.to_env())
+                    king_spec = getattr(self, "king_spec", None)
+                    if king_spec is not None and king_spec.is_moe:
+                        env["TSARENA_MOE_LORA_TARGETS"] = getattr(self, "moe_lora_targets", "attn+experts")
+                        if king_spec.experts_implementation:
+                            env["TSARENA_EXPERTS_IMPL"] = king_spec.experts_implementation
+                        env["TSARENA_MOE_LORA_DTYPE"] = king_spec.default_lora_dtype
                     eval_set = set(getattr(self, "eval_gpus", GPUS))
                     shares_with_eval = bool(set(gpu_list) & eval_set)
                     if self.a.train_frac is not None:
@@ -2881,6 +2892,13 @@ def _build_arena_parser():
         help="Comma-separated subset of seat names to evaluate (from --lora-dirs or --batches).",
     )
     parser.add_argument("--code", type=Path, default=Path("/root/ts/code"))
+    parser.add_argument("--king-model", help="Registered king model key (e.g. qwen3.5-9b, qwen3.6-35b-a3b); auto-detected from --base if omitted.")
+    parser.add_argument(
+        "--moe-lora-targets",
+        choices=["attn", "attn+experts"],
+        default="attn+experts",
+        help="MoE LoRA target set: attn (attention + linear-attn only) or attn+experts (+ shared_expert + 3D routed experts, rank <= 16).",
+    )
     parser.add_argument("--overlap", choices=["none", "full"], default="none")
     parser.add_argument("--serve-layout", choices=["multi", "single"], default="multi")
     parser.add_argument("--single-mode", choices=["merged", "lora"], default="merged")
