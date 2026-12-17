@@ -1,0 +1,33 @@
+# SN120 v2 public telemetry sync: mirrors allowlisted public/telemetry/ objects from the store
+# into the website directory on a short loop so https://affine.io/public/telemetry/* stays live.
+#
+# Each word in capitals that starts with SN120_ is a blank for the operator. Fill all of them before the install:
+#   SN120_USER      the Linux user that owns the website directory
+#   SN120_ENV_FILE  a file on the host, mode 600, with a read-only store token. It holds SN120_R2_ENDPOINT,
+#                   SN120_R2_BUCKET, SN120_R2_ACCESS_KEY_ID, SN120_R2_SECRET_ACCESS_KEY, or the same four with
+#                   no "SN120_" (R2_ENDPOINT can be a URL or a host name; without it, R2_ACCOUNT_ID is used).
+#                   Use the same read-only credentials file as sn120-v2-site-pull.service: no copy and no second file.
+#   SN120_PYTHON    the python of the virtual environment where sn120_v2 is installed, as a full path
+#   SN120_V2_DIR    the directory v2/ of the checkout on this host, as a full path
+#   SN120_SITE_DIR  the directory that the web server serves; it must exist
+#
+# The token stays on the host. This file holds no secret.
+
+[Unit]
+Description=SN120 v2 public telemetry sync
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=SN120_USER
+EnvironmentFile=SN120_ENV_FILE
+ExecStart=SN120_PYTHON SN120_V2_DIR/site/telemetry_pull.py --site-dir SN120_SITE_DIR --loop --interval-s 5
+Restart=always
+RestartSec=5
+# The web server reads these files as another user: they must be readable by all.
+UMask=0022
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

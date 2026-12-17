@@ -466,3 +466,24 @@ def test_a_store_setting_comes_from_its_plain_name_only_when_the_v2_name_is_not_
         store_env({**plain, "R2_ENDPOINT": "", "R2_ACCOUNT_ID": "evil.example/x"})
     assert links.TOKEN_NAMES == {name: PLAIN_NAMES[name] for name in ("SN120_R2_ACCESS_KEY_ID", "SN120_R2_SECRET_ACCESS_KEY")}
     assert "store_env" not in (PULL.parents[1] / "sn120_v2" / "r2.py").read_text()  # R2Store.from_env reads only SN120_R2_*
+
+
+def test_pull_leaves_public_telemetry_untouched(env, store, tmp_path):
+    """pull.py must exit 0 and leave <site>/public/telemetry/ files intact when telemetry sync coexists."""
+    site = tmp_path / "site"
+    telemetry_files = {
+        "public/telemetry/index.json": b'{"schema_version":"v2","feeds":[]}\n',
+        "public/telemetry/live_history.json": b'{"points":[]}\n',
+        "public/telemetry/.sync_index.json": b'{"schema":"sn120-v2-telemetry-sync-index-1","files":{}}\n',
+    }
+    for rel, data in telemetry_files.items():
+        path = site / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+    done = pull(env, site)
+    assert done.returncode == 0, done.stderr
+    assert "site built" in done.stdout
+    for rel, data in telemetry_files.items():
+        assert (site / rel).read_bytes() == data
+

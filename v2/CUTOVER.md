@@ -2020,6 +2020,31 @@ Disk: the pull keeps the newest 200 rounds (`--keep-rounds`) and removes its own
 
 Stop: `sudo systemctl disable --now sn120-v2-site-pull.timer`. The files stay as they are.
 
+### Telemetry sync
+
+`site/telemetry_pull.py` mirrors allowlisted `public/telemetry/**` objects from R2 into `<site>/public/telemetry/` on a 5-second loop using the same read-only credentials file as `sn120-v2-site-pull.service` (`/home/const/sn120-v2/secrets/r2-public-pull.env`). It writes atomically, tracks ownership in `public/telemetry/.sync_index.json`, removes vanished keys it wrote, skips objects above `--max-file-mb` (default 128 MiB, e.g. large king LoRA weights), and refuses JSON/JSONL objects matching secret-like patterns. It never touches files outside `<site>/public/telemetry/` and does not interfere with `site/pull.py`.
+
+Install and enable on AffineValidator (using the same `$RUNUSER`, `$PENV`, `$PY`, `$REPO`, `$SITE` variables as `sn120-v2-site-pull.service`):
+
+```
+sed -e "s|SN120_USER|$RUNUSER|g" -e "s|SN120_ENV_FILE|$PENV|g" -e "s|SN120_PYTHON|$PY|g" \
+    -e "s|SN120_V2_DIR|$REPO/v2|g" -e "s|SN120_SITE_DIR|$SITE|g" \
+    "$REPO/v2/systemd/sn120-v2-telemetry-pull.service" | sudo tee /etc/systemd/system/sn120-v2-telemetry-pull.service > /dev/null
+systemd-analyze verify /etc/systemd/system/sn120-v2-telemetry-pull.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now sn120-v2-telemetry-pull.service
+```
+
+Check:
+
+```
+curl -sI https://affine.io/public/telemetry/index.json
+```
+
+Stop: `sudo systemctl disable --now sn120-v2-telemetry-pull.service`. The mirrored files stay as they are.
+
+Serve headers note: `affine.io` serves the site directory through Caddy (not modified here). Same-origin fetches from `https://affine.io` work for plain site files, but third-party browser explorers require `Access-Control-Allow-Origin: *` configured at the web server for `/public/telemetry/*` because plain static site files do not carry CORS headers. (`mining.json` returns `Access-Control-Allow-Origin` today, though how that header is set is not present in this repository and is unknown from the repo.)
+
 ## v1 units
 
 The names come from documents in this repository. The repository does not show which of them run now. The host is the truth: `systemctl --user list-units 'affine-*' 'sn120-*' '*watchdog*'` and `systemctl --user list-timers --all`.
