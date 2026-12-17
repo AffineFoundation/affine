@@ -1,2 +1,0 @@
-math-verify>=0.8.0
-sympy
