@@ -50,8 +50,11 @@ from tsarena.pod.eval_dispatch import (
 )
 from tsarena.pod.run_pod import build_server_argv, build_server_env
 from tsarena.pod.vllm_patches import (
+    TRTLLM_DUMMY_ANCHOR,
+    TRTLLM_LORA_MOE_REL,
     UNQUANTIZED_ANCHOR,
     UNQUANTIZED_REL,
+    apply_experimental_trtllm_dummy_lora_patch,
     apply_vllm_moe_lora_patch,
     moe_vllm_env,
 )
@@ -503,6 +506,43 @@ def test_vllm_patcher_idempotent_anchor_and_auto_env(tmp_path: Path):
     env_9b = build_server_env(0, tmp_path / "w2", tmp_path / "c2", king_spec=QWEN3_5_9B, enable_lora=True)
     assert "FORCE_TRITON_MOE_LORA" not in env_9b
     assert env_9b.get("VLLM_ALLOW_RUNTIME_LORA_UPDATING") == "1"
+
+
+def test_experimental_trtllm_dummy_lora_patch(tmp_path: Path):
+    target = tmp_path / TRTLLM_LORA_MOE_REL
+    target.parent.mkdir(parents=True)
+    target.write_text(
+        "class TrtLlmBf16LoRAExperts:\n"
+        "    def apply(self, output, hidden_states, w1, w2, topk_weights, topk_ids, global_num_experts, a1q_scale):\n"
+        + TRTLLM_DUMMY_ANCHOR
+        + "        pass\n",
+        encoding="utf-8",
+    )
+
+    # Wrong version fails loudly
+    with pytest.raises(RuntimeError, match="expected vllm==0.32.0"):
+        apply_experimental_trtllm_dummy_lora_patch(site_packages=tmp_path, vllm_version="0.31.0")
+
+    # First call patches cleanly with invoke_routed_moe and NO 'return None'
+    r1 = apply_experimental_trtllm_dummy_lora_patch(site_packages=tmp_path, vllm_version="0.32.0")
+    assert r1["status"] == "patched"
+    patched_src = target.read_text(encoding="utf-8")
+    assert "self.invoke_routed_moe(" in patched_src
+    assert "gemm1_lora_delta=None" in patched_src
+    assert "output=output" in patched_src
+    assert "return None" not in patched_src
+
+    # Idempotent second call
+    r2 = apply_experimental_trtllm_dummy_lora_patch(site_packages=tmp_path, vllm_version="0.32.0")
+    assert r2["status"] == "already_patched"
+
+    # Missing anchor raises loudly
+    bad_root = tmp_path / "bad_trtllm"
+    bad_target = bad_root / TRTLLM_LORA_MOE_REL
+    bad_target.parent.mkdir(parents=True)
+    bad_target.write_text("class TrtLlmBf16LoRAExperts:\n    pass\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="exact anchor match failed"):
+        apply_experimental_trtllm_dummy_lora_patch(site_packages=bad_root, vllm_version="0.32.0")
 
 
 # ----------------------------------------------------------------------------- 9. Simulated 2-box E2E with tiny MoE merge

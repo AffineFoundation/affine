@@ -21,8 +21,10 @@ When serving `Qwen/Qwen3.6-35B-A3B` (`Qwen3_5MoeForConditionalGeneration`) on Bl
 
 1. **Preferred (in `ModelRunner.profile_run` / `dummy_run`)**:
    When `self.lora_config is not None`, activate a dummy LoRA context (zero-delta / dummy adapter mapping) around the startup profile/dummy forward pass. This both satisfies `TrtLlmBf16LoRAExperts`'s invariant and makes peak activation profiling reflect the true LoRA-enabled MoE kernel memory footprint rather than the base-only kernel.
-2. **Minimal kernel-side guard (in `trtllm_lora_moe.py:246`)**:
-   When `lora_ctx is None` (which happens only during profile/dummy runs or all-base batches with no active LoRA), skip the LoRA delta path and fall back to the base unquantized FlashInfer TRT-LLM BF16 MoE kernel (zero LoRA delta) rather than raising `AssertionError`.
+2. **Minimal kernel-side guard (in `trtllm_lora_moe.py:246`, verified boots on B300)**:
+   When `self._lora_context is None` (which happens during profile/dummy runs before any LoRA request is scheduled), invoke `self.invoke_routed_moe(..., gemm1_lora_delta=None, ..., output=output)` and `return` — the exact same base-path fast-path already used when `_batch_has_no_lora` — rather than raising `AssertionError`.
 
-## Optional Experimental Patch (Unbenchmarked)
-`tsarena/tsarena/pod/vllm_patches.py` includes `apply_experimental_trtllm_dummy_lora_patch()` behind the explicit opt-in CLI flag `--experimental-trtllm-dummy-lora`. It is **disabled by default and unbenchmarked**; once benchmarked on a live B300, the FlashInfer TRT-LLM BF16 LoRA kernel is the primary upside lever on the measured 0.56x MoE vs 9B multi-LoRA decode throughput ratio.
+## Optional Experimental Patch (Verified Boots on B300; Throughput vs Triton Pending)
+`tsarena/tsarena/pod/vllm_patches.py` includes `apply_experimental_trtllm_dummy_lora_patch()` behind the explicit opt-in CLI flag `--experimental-trtllm-dummy-lora`.
+- **Status:** Verified on a live B300 with `vllm==0.32.0` (engine passed the startup profile run, selected `TrtLlmBf16LoRAExperts`, and reached `Application startup complete`).
+- **Disabled by default; throughput vs Triton pending.** Once benchmarked on a live B300, the FlashInfer TRT-LLM BF16 LoRA kernel is the primary upside lever on the measured 0.56x MoE vs 9B multi-LoRA decode throughput ratio.

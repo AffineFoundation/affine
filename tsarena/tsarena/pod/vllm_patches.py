@@ -16,10 +16,14 @@ Calling ``apply_vllm_moe_lora_patch()`` (invoked from ``boot.sh`` and
      automatically ONLY when the king is MoE and ``--enable-lora`` is active,
      and is a complete no-op for the 9B dense king.
 
-Also provides an optional, unbenchmarked experimental patch
+Also provides an optional experimental patch
 (``apply_experimental_trtllm_dummy_lora_patch``, behind
 ``--experimental-trtllm-dummy-lora``) for the root cause in
-``trtllm_lora_moe.py`` — see ``tsarena/VLLM_MOE_LORA_UPSTREAM_NOTE.md``.
+``trtllm_lora_moe.py``: when ``self._lora_context is None`` (startup
+profile/dummy run), routes to ``self.invoke_routed_moe(..., gemm1_lora_delta=None,
+..., output=output)`` (the same base fast-path used when ``_batch_has_no_lora``).
+Verified to boot on a live B300 with ``vllm==0.32.0``; throughput vs Triton
+benchmarking is pending — see ``tsarena/VLLM_MOE_LORA_UPSTREAM_NOTE.md``.
 """
 
 from __future__ import annotations
@@ -46,7 +50,26 @@ UNQUANTIZED_REPLACEMENT = (
 
 TRTLLM_LORA_MOE_REL = Path("vllm/model_executor/layers/fused_moe/experts/trtllm_lora_moe.py")
 TRTLLM_DUMMY_MARKER = "# TSARENA_EXPERIMENTAL_TRTLLM_DUMMY_LORA_PATCH"
-TRTLLM_DUMMY_ANCHOR = 'assert lora_ctx is not None, "LoRA context must be set"'
+TRTLLM_DUMMY_ANCHOR = (
+    "        lora_context = self._lora_context\n"
+    '        assert lora_context is not None, "LoRA context must be set"\n'
+)
+TRTLLM_DUMMY_REPLACEMENT = (
+    "        lora_context = self._lora_context\n"
+    f"        {TRTLLM_DUMMY_MARKER}\n"
+    "        if lora_context is None:\n"
+    "            self.invoke_routed_moe(\n"
+    "                hidden_states=hidden_states,\n"
+    "                w1=w1,\n"
+    "                w2=w2,\n"
+    "                topk_ids_and_weights=(topk_ids, topk_weights),\n"
+    "                gemm1_lora_delta=None,\n"
+    "                global_num_experts=global_num_experts,\n"
+    "                a1q_scale=a1q_scale,\n"
+    "                output=output,\n"
+    "            )\n"
+    "            return\n"
+)
 
 
 def _find_vllm_site_packages() -> Path | None:
@@ -115,12 +138,14 @@ def apply_experimental_trtllm_dummy_lora_patch(
     site_packages: Path | None = None,
     vllm_version: str | None = None,
 ) -> dict[str, Any]:
-    """OPTIONAL, UNBENCHMARKED patch for ``TrtLlmBf16LoRAExperts`` dummy/profile run.
+    """OPTIONAL experimental patch for ``TrtLlmBf16LoRAExperts`` dummy/profile run.
 
     Behind an explicit opt-in flag (``--experimental-trtllm-dummy-lora``).
-    Guards the ``LoRA context must be set`` assertion when ``lora_ctx is None``
-    during engine startup profile/dummy run so the kernel falls back cleanly
-    to base unquantized weights when no LoRA is active.
+    When ``self._lora_context is None`` during startup profile/dummy run, invokes
+    ``self.invoke_routed_moe(..., gemm1_lora_delta=None, ..., output=output)``
+    (the same base-path fast-path used when ``_batch_has_no_lora``) so ``output``
+    is properly populated instead of raising ``AssertionError``.
+    Verified boots on live B300 with ``vllm==0.32.0``; throughput vs Triton pending.
     """
     ver = vllm_version if vllm_version is not None else _installed_vllm_version()
     root = Path(site_packages) if site_packages is not None else _find_vllm_site_packages()
@@ -132,15 +157,13 @@ def apply_experimental_trtllm_dummy_lora_patch(
     src = target.read_text(encoding="utf-8")
     if TRTLLM_DUMMY_MARKER in src:
         return {"status": "already_patched", "path": str(target), "vllm_version": ver}
-    if TRTLLM_DUMMY_ANCHOR not in src:
-        raise RuntimeError(f"anchor {TRTLLM_DUMMY_ANCHOR!r} not found in {target}")
-    replacement = (
-        f"{TRTLLM_DUMMY_MARKER}\n"
-        "        if lora_ctx is None:\n"
-        "            return None  # profile/dummy run before any LoRA is active; caller falls back to base\n"
-        f"        {TRTLLM_DUMMY_ANCHOR}"
-    )
-    patched = src.replace(TRTLLM_DUMMY_ANCHOR, replacement, 1)
+    count = src.count(TRTLLM_DUMMY_ANCHOR)
+    if count != 1:
+        raise RuntimeError(
+            f"exact anchor match failed in {target}: expected 1 occurrence of 2-line "
+            f"lora_context anchor, found {count}"
+        )
+    patched = src.replace(TRTLLM_DUMMY_ANCHOR, TRTLLM_DUMMY_REPLACEMENT, 1)
     target.write_text(patched, encoding="utf-8")
     return {"status": "patched", "path": str(target), "vllm_version": ver}
 
