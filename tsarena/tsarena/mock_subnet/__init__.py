@@ -12,6 +12,7 @@ from .orchestrator import (
     EpochConfig,
     EpochController,
     EpochResult,
+    MockSubnetOrchestrator,
     OrchestratorCrashError,
     SeatProgress,
 )
@@ -51,6 +52,7 @@ __all__ = [
     "MockEvalCluster",
     "MockSandboxFleet",
     "MockSandboxPod",
+    "MockSubnetOrchestrator",
     "OrchestratorCrashError",
     "QualityProfile",
     "SchedulerPerturber",

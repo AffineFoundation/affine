@@ -13,6 +13,14 @@ from typing import Any, Sequence
 
 from ..envs.judge import JudgePool, JudgePoolConfig, JudgeRequest, MockJudgeBackend
 from ..envs.mixing import FamilyMixConfig
+from ..telemetry.publisher import (
+    InMemoryObjectStore,
+    LocalDirObjectStore,
+    NullEmitter,
+    R2TelemetryEmitter,
+    TelemetryEmitter,
+    TelemetryPublisher,
+)
 from .chaos import ChaosConfig, FaultInjector
 from .clock import SimClock
 from .cluster import MockEvalCluster
@@ -113,6 +121,7 @@ async def run_soak_async(
     scale_tasks_per_epoch: int = 1050,
     custom_mix: FamilyMixConfig | None = None,
     on_epoch_snapshot: Any = None,
+    telemetry_emitter: TelemetryEmitter | None = None,
 ) -> dict[str, Any]:
     """Run ``epochs`` consecutive mock SN120 epochs and return a deterministic metrics report."""
     if profile not in ("default", "scale", "endurance", "endurance-long"):
@@ -224,6 +233,9 @@ async def run_soak_async(
         family_mix=mix,
     )
 
+    emitter: TelemetryEmitter = (
+        telemetry_emitter if telemetry_emitter is not None else NullEmitter()
+    )
     controller = EpochController(
         cluster=cluster,
         fleet=fleet,
@@ -235,6 +247,8 @@ async def run_soak_async(
         checkpoint_dir=checkpoint_dir,
         fault_injector=faults,
         seed=seed * 71 + 5,
+        telemetry_emitter=emitter,
+        telemetry_queue=queue,
     )
 
     per_family: dict[str, dict[str, int]] = {
@@ -439,8 +453,18 @@ async def run_soak_async(
                     checkpoint_dir=checkpoint_dir,
                     fault_injector=faults,
                     seed=seed * 71 + 5 + epoch_id,
+                    telemetry_emitter=emitter,
+                    telemetry_queue=queue,
                 )
+                resumed_ctrl._telemetry_initialized = controller._telemetry_initialized
+                resumed_ctrl._telemetry_batches_trained = controller._telemetry_batches_trained
+                resumed_ctrl._telemetry_train_times_s = list(controller._telemetry_train_times_s)
+                resumed_ctrl._telemetry_infra_drops = dict(controller._telemetry_infra_drops)
                 result = await resumed_ctrl.resume_from_checkpoint(ckpt, bundles=snapped)
+                controller._telemetry_initialized = resumed_ctrl._telemetry_initialized
+                controller._telemetry_batches_trained = resumed_ctrl._telemetry_batches_trained
+                controller._telemetry_train_times_s = list(resumed_ctrl._telemetry_train_times_s)
+                controller._telemetry_infra_drops = dict(resumed_ctrl._telemetry_infra_drops)
                 checkpoint_resumes += 1
                 total_false_dqs += resumed_ctrl.false_disqualifications
                 faults.resolve(crash_exc.fault_id, "recovered")
@@ -550,6 +574,11 @@ async def run_soak_async(
     finally:
         await generator.stop()
         clock.close()
+        if not isinstance(emitter, NullEmitter):
+            try:
+                emitter.flush(timeout_s=10.0)
+            except Exception:
+                pass
 
     total_false_dqs += controller.false_disqualifications
     fleet_status = fleet.status()
@@ -642,6 +671,7 @@ def run_soak(
     scale_tasks_per_epoch: int = 1050,
     custom_mix: FamilyMixConfig | None = None,
     on_epoch_snapshot: Any = None,
+    telemetry_emitter: TelemetryEmitter | None = None,
 ) -> dict[str, Any]:
     return asyncio.run(
         run_soak_async(
@@ -655,6 +685,7 @@ def run_soak(
             scale_tasks_per_epoch=scale_tasks_per_epoch,
             custom_mix=custom_mix,
             on_epoch_snapshot=on_epoch_snapshot,
+            telemetry_emitter=telemetry_emitter,
         )
     )
 
@@ -836,18 +867,47 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--scale-seats", type=int, default=32, help="Seats per epoch in scale profile.")
     parser.add_argument("--scale-tasks", type=int, default=1050, help="Tasks per epoch in scale profile.")
     parser.add_argument("--out", type=Path, required=True, help="Output directory for report & checkpoints.")
+    parser.add_argument(
+        "--telemetry-dir",
+        type=Path,
+        default=None,
+        help="Publish SN120 v2 telemetry feeds to a local directory via LocalDirObjectStore.",
+    )
+    parser.add_argument(
+        "--telemetry-memory",
+        action="store_true",
+        help="Publish SN120 v2 telemetry feeds to an in-memory InMemoryObjectStore.",
+    )
     args = parser.parse_args(argv)
 
+    emitter: TelemetryEmitter | None = None
+    if args.telemetry_dir is not None:
+        store = LocalDirObjectStore(args.telemetry_dir)
+        pub = TelemetryPublisher(store, flush_interval_s=0.05)
+        emitter = R2TelemetryEmitter(pub)
+    elif args.telemetry_memory:
+        store = InMemoryObjectStore()
+        pub = TelemetryPublisher(store, flush_interval_s=0.05)
+        emitter = R2TelemetryEmitter(pub)
+
     t0 = time.perf_counter()
-    report = run_soak(
-        epochs=args.epochs,
-        seed=args.seed,
-        chaos=args.chaos,
-        profile=args.profile,
-        out_dir=args.out,
-        scale_seats=args.scale_seats,
-        scale_tasks_per_epoch=args.scale_tasks,
-    )
+    try:
+        report = run_soak(
+            epochs=args.epochs,
+            seed=args.seed,
+            chaos=args.chaos,
+            profile=args.profile,
+            out_dir=args.out,
+            scale_seats=args.scale_seats,
+            scale_tasks_per_epoch=args.scale_tasks,
+            telemetry_emitter=emitter,
+        )
+    finally:
+        if emitter is not None:
+            try:
+                emitter.close(timeout_s=10.0)
+            except Exception:
+                pass
     wall_s = round(time.perf_counter() - t0, 3)
     (args.out / "timing.json").write_text(
         json.dumps({"wall_time_s": wall_s, "sim_time_s": report["sim_time_s"]}, indent=2) + "\n",

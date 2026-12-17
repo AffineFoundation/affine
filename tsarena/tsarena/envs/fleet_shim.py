@@ -110,9 +110,16 @@ class SandboxFleetManifestShim:
         required_now: Sequence[str],
         required_next: Sequence[str],
     ) -> dict[str, Any]:
+        evicted_commit = 0
         if self._last_epoch_id is not None and self._last_epoch_id != epoch_id:
             if hasattr(self._client, "commit_manifest"):
-                await self._client.commit_manifest(gc=True)
+                commit_res = await self._client.commit_manifest(gc=True)
+                if isinstance(commit_res, Mapping):
+                    evicted_commit = sum(
+                        len(info.get("evicted_images") or ())
+                        for info in commit_res.values()
+                        if isinstance(info, Mapping)
+                    )
         res = await self._client.apply_manifest(
             required_now,
             required_next,
@@ -123,7 +130,7 @@ class SandboxFleetManifestShim:
         return {
             "epoch_id": epoch_id,
             "pulled": int(getattr(res, "total_delta_pulled", 0)),
-            "evicted": int(getattr(res, "total_evicted", 0)),
+            "evicted": int(getattr(res, "total_evicted", 0)) + evicted_commit,
             "required_now": len(required_now),
             "required_next": len(required_next),
         }
@@ -139,11 +146,24 @@ class SandboxFleetManifestShim:
             return 0
         res = await self._client.schedule_warm({image: int(n)}, deadline=self._warm_deadline_s)
         if isinstance(res, Mapping):
-            scheduled = sum(
-                int(info.get("scheduled", 0))
-                for info in res.values()
-                if isinstance(info, Mapping)
-            )
-            if scheduled > 0:
-                return scheduled
+            if not res:
+                return 0
+            created_total = 0
+            has_created_dict = False
+            scheduled_total = 0
+            has_scheduled = False
+            for info in res.values():
+                if not isinstance(info, Mapping):
+                    continue
+                created_map = info.get("created")
+                if isinstance(created_map, Mapping):
+                    has_created_dict = True
+                    created_total += int(created_map.get(image, 0))
+                elif "scheduled" in info:
+                    has_scheduled = True
+                    scheduled_total += int(info.get("scheduled", 0))
+            if has_created_dict:
+                return created_total
+            if has_scheduled:
+                return scheduled_total
         return int(n)
