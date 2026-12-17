@@ -1,0 +1,68 @@
+# Affine (Bittensor SN120 v2) — Real-Time Public Telemetry
+
+> Public base URL: `https://affine.io` (configured via `SN120_PUBLIC_URL`)
+> Schema version: `sn120-telemetry-v2.0` | Network version: `sn120-v2`
+
+## Network Overview
+
+- **Base model**: `Qwen/Qwen3.6-35B-A3B` (`qwen3.6-35b-a3b`, MoE)
+- **LoRA configuration**: mode `attn+experts`, expert max rank `16`, dtype `bfloat16`, merge kernel `fixed-order-v1`
+- **Eval infrastructure**: `2x 8xB300` (`1/M` LoRA sharding, max `8` LoRAs/GPU)
+- **Epoch rules**: synchronous epochs; `200`-minute per-batch training cap; `30`-minute stall trim
+- **Crowning**: always crowns the highest eligible composite score (`highest_eligible_score`); only byte-identical duplicate batches are excluded (`byte_identical_only`)
+- **Emission**: crowned king retains emission for `5` epochs
+- **Judge health**: infrastructure errors drop the affected task without penalizing miners; judge circuit-breaker health is published live
+
+## Public Telemetry Endpoints
+
+All paths below are relative to the public base URL (`<base_url>/<path>`).
+
+| Feed | R2 Key Path | Format | Cache-Control | Update Cadence | Description |
+| --- | --- | --- | --- | --- | --- |
+| `llms_txt` | `public/llms.txt` | `text` | `public, max-age=5` | immediate on config or schema update | Concise machine-readable SN120 v2 network overview, endpoints, schemas, and privacy policy. |
+| `index` | `public/telemetry/index.json` | `json` | `public, max-age=5` | immediate on phase transition | Explorer root index linking every public SN120 v2 telemetry feed. |
+| `network_status` | `public/telemetry/network_status.json` | `json` | `public, max-age=5` | 5-10s coalesced; immediate on phase transition or crown | Live network status: current king, crown history, judge circuit-breaker health, infra-error drop counts. |
+| `epoch_status` | `public/telemetry/epoch_status.json` | `json` | `public, max-age=5` | 5-10s coalesced; immediate on epoch open/close/crown | Live epoch phase, UTC timestamps, active seats, task progress, and infra-error drops. |
+| `hparams` | `public/telemetry/hparams.json` | `json` | `public, max-age=5` | immediate on update | Network-wide hyperparameters: base model, LoRA config, epoch rules, env weights, judge and eval-box config. |
+| `global_env_pool` | `public/telemetry/global_env_pool.json` | `json` | `public, max-age=5` | immediate on pool update | All tasks in the global environment pool with full prompts, tests, family, metadata, and content hashes. |
+| `eval_pool` | `public/telemetry/eval_pool.json` | `json` | `public, max-age=5` | immediate on pool update | All tasks in the active environment eval pool with full prompts, tests, family, metadata, and content hashes. |
+| `active_eval_tasks` | `public/telemetry/active_eval_tasks.json` | `json` | `public, max-age=5` | 5-10s coalesced; immediate on epoch open/close | Tasks currently being evaluated in the live epoch with full prompts, tests, and live completion progress. |
+| `machines` | `public/telemetry/machines.json` | `json` | `public, max-age=5` | 5-10s coalesced | Counts and liveness of eval, generator, and env-runner machines with anonymized salted IDs and utilization. |
+| `queue_and_training` | `public/telemetry/queue_and_training.json` | `json` | `public, max-age=5` | 5-10s coalesced | Queued hotkey count, total batches trained, and per-batch training time statistics (no batch contents or URLs). |
+| `scores_latest` | `public/telemetry/scores/latest.json` | `json` | `public, max-age=5` | 5-10s coalesced; immediate on epoch close | Live pointer to the latest epoch per-task, per-family normalized, and composite scores. |
+| `epoch_scores` | `public/telemetry/epochs/{epoch_id}/scores.json` | `json` | `public, max-age=31536000, immutable` | 5-10s coalesced while live (max-age=5); immutable on epoch close | Per-epoch per-task results, per-family normalized scores, composite scores, margins, and trim/DQ reasons. |
+| `epoch_rollouts_manifest` | `public/telemetry/epochs/{epoch_id}/rollouts/manifest.json` | `json` | `public, max-age=31536000, immutable` | 5-10s coalesced while live (max-age=5); immutable on epoch close | Manifest of all miner rollout JSONL streams for an epoch. |
+| `epoch_rollouts_seat` | `public/telemetry/epochs/{epoch_id}/rollouts/seat_{seat_id}.jsonl` | `jsonl` | `public, max-age=31536000, immutable` | 5-10s coalesced while live (max-age=5); immutable on epoch close | Live and finalized JSONL rollouts for a single miner seat in an epoch (free text redacted). |
+| `kings_index` | `public/telemetry/kings/index.json` | `json` | `public, max-age=5` | immediate on crown | Index of all crowned kings in chronological order. |
+| `kings_latest` | `public/telemetry/kings/latest.json` | `json` | `public, max-age=5` | immediate on crown | Manifest pointer to the most recently crowned king. |
+| `king_manifest` | `public/telemetry/kings/{king_id}/manifest.json` | `json` | `public, max-age=31536000, immutable` | immediate on crown (immutable) | Immutable manifest for a crowned king including hashes and links to its batch and LoRA files. |
+| `king_batch` | `public/telemetry/kings/{king_id}/batch.json` | `json` | `public, max-age=31536000, immutable` | immediate on crown (immutable) | Immutable training batch of a crowned king (only crowned kings are ever published). |
+| `king_lora_file` | `public/telemetry/kings/{king_id}/lora/{filename}` | `binary` | `public, max-age=31536000, immutable` | immediate on crown (immutable) | Immutable trained LoRA artifact file of a crowned king (only crowned kings are ever published). |
+
+## Update Cadence & Caching
+
+- **Live feeds** (`public, max-age=5`): coalesced on a 5–10 second cadence during active evaluation.
+- **Phase transitions**: epoch open, epoch close, crowning, king batch/LoRA publication, pool updates, and hyperparameter updates flush immediately.
+- **Finalized immutable artifacts** (`public, max-age=31536000, immutable`): crowned king manifests, batches, LoRA files, and finalized epoch scores/rollouts are write-once and cached permanently.
+
+## Schema Conventions
+
+- Every top-level JSON feed carries `schema_version` (`sn120-telemetry-v2.0`).
+- Every public timestamp is UTC ISO-8601 ending in `Z` (for example `2026-04-16T12:00:00Z`).
+- Rollout streams use UTF-8 JSON Lines (`.jsonl`), one record per line, indexed by `epoch_rollouts_manifest`.
+- Machine telemetry uses stable salted-hash IDs (`<role>-<16-hex>`) for `eval`, `generator`, and `env-runner` nodes.
+- Explorer clients should start at `public/telemetry/index.json` to discover every feed URL.
+
+## Public vs. Private Policy (Fail-Closed)
+
+### Always Public
+- Global environment pool (`global_env_pool`), eval pool (`eval_pool`), and active epoch tasks (`active_eval_tasks`) with full prompts, tests, metadata, and content hashes.
+- Live and finalized miner rollouts (with free-text stdout/stderr sanitized) and per-task / per-family / composite scores.
+- Network hyperparameters, anonymized machine liveness/utilization, aggregate queue/training counts and timing stats, judge circuit-breaker health, and infra-error drop counts.
+- Crowned king manifests, training batches, and trained LoRA artifacts, published immediately upon crowning and never retracted upon later demotion.
+
+### Never Public (Hard-Blocked)
+- Batches (payloads, URLs, or storage keys) of queued miners.
+- Batches of failed, disqualified, duplicate, or unknown-status (non-king) miners.
+- Trained LoRA weights or artifacts of failed, queued, or unknown-status (non-king) miners.
+- Credentials, API keys, tokens, mnemonics, private keys, signed URL query strings, raw IPv4/IPv6 addresses, `host:port` strings, SSH URLs, or internal hostnames.
