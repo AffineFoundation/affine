@@ -1,6 +1,74 @@
-# TS-Arena Regret Research Leaderboard (Measured N=16 & N=8, Live-Calibrated)
+# TS-Arena Regret Research Leaderboard (Measured N=64, N=32, N=16 & N=8)
 
-## N = 16 MEASURED REAL DATA Summary (Plateau Reached After 3 Consecutive <0.01 Regret / <0.1pp Gap Rounds)
+## N = 64 & N = 32 MEASURED REAL DATA Summary (`tsarena-gt64`, Plateau Reached)
+
+- **Dataset (MEASURED)**: `/home/bb/data/tsarena-gt64/` (48 new batches in 6 single-GPU shards `g2..g7`, 55,296 rows, 0 censored, 60 `correct=None` dropped per task) merged with `tsarena-gt16` (8 new + base) and `tsarena-g1b` (orig 8) on their exact 1,024 shared `affine_math` tasks:
+  - **N=16**: `1,021` clean paired tasks; **N=32** (`+g2,g3`): `1,019` clean tasks; **N=64** (`+g2..g7`): `1,019` clean tasks. Full-data best in all three cohorts: `673-5FKPUK3M-f2e2bb80` (`65.65%`, `+3.43 pp` vs own-run base).
+- **Refit `R_mtp_64k` (MEASURED across 8 independent GPUs = `gt-n16` 2 GPUs + `gt-n64` 6 shards)**:
+  - Pooled across 58,794 saturated telemetry samples in `gt-n64` (`run >= 300`, 9 players/GPU, `C=320`, 64k, MTP k=2): median **`10,862 tok/s/GPU`** (mean `10,914`; `0–30m` median `11.15–11.21k` on 5/6 shards; peak KV `0.901–0.968`). Updated `ThroughputCurve.mtp_k2_64k_measured()` (`n=320 -> 10,890`).
+  - Measured 8-GPU box-equivalent completed gens (`t0 ≈ 100s`): **`4,752` @ 30m**, **`10,472` @ 60m**, **`23,352` @ 120m** (`23,100` 8-GPU pooled), **`37,579` @ 200m** (`37,770` 8-GPU pooled).
+- **Refit Prior `sigma_true` (MEASURED two-way paired ANOVA, 1,019–1,021 tasks) — What Changed vs N=16**:
+  - **N=16**: `obs_sd = 1.574 pp`, `noise_sd = 1.299 pp` (`sigma_e = 41.52 pp`), `F = 1.468 (p = 0.108)` -> `sigma_true = 0.889 pp`, 95% CI `[0.000, 2.066] pp`.
+  - **N=32**: `obs_sd = 1.611 pp`, `noise_sd = 1.297 pp` (`sigma_e = 41.40 pp`), `F = 1.542 (p = 0.028)` -> **`sigma_true = 0.955 pp`, 95% CI `[0.000, 1.706] pp`** (`gain_n64.json` vs-base: `0.587 pp`).
+  - **N=64**: `obs_sd = 1.348 pp`, `noise_sd = 1.295 pp` (`sigma_e = 41.33 pp`), `F = 1.085 (p = 0.303)` -> **`sigma_true = 0.377 pp`, 95% CI `[0.000, 0.998] pp`** (`gain_n64.json` vs-base: `0.000 pp`).
+  - **Key change**: With 4x as many batches (`N=64`), the MoM point estimate dropped from **`0.89 pp` to `0.38 pp`** and the upper 95% CI collapsed by >2x from **`2.07 pp` to `1.00 pp`**, while `sigma_e` stayed constant at `41.33–41.52 pp`. Zero shard drift across `g2..g7` (8-batch shard means `62.59–63.78%`).
+
+### MEASURED Real N=32 & N=64 Policy Search Plateau at T = 30 min (1 box = 8 GPUs, 600 replays, 95% CIs)
+
+| N | Policy (`C=320:mtp=2:prio=task` unless noted) | **EMP Gap (pp ± 95%CI)** | **EMP P(≤0.5pp ± 95%CI)** | EMP P(=best) | WS Gap (pp) | WS Regret | Gens | PC | Peak KV% |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **32** | `elim:z=2.0:min=32:M=48k:layout=shard:score=surv1` | **1.165 ± 0.091** | **0.425 ± 0.040** | 0.148 | 1.986 | 0.847 | 4807 | 120 | 85.8% |
+| **32** | **`elim:z=2.0:min=32:M=48k:shards=4:score=surv1`** | **1.187 ± 0.092** | **0.420 ± 0.039** | 0.140 | **1.976** | **0.835** | 4786 | 131 | 84.3% |
+| **32** | `uniform:M=48k:shards=4:score=surv1` | 1.223 ± 0.095 | 0.412 ± 0.039 | 0.135 | 2.039 | 0.852 | 4993 | 119 | 86.7% |
+| **32** | `uniform:shards=4:score=surv1` *(uncapped 64k)* | 1.339 ± 0.115 | 0.393 ± 0.039 | 0.097 | 2.142 | 0.847 | 4487 | 80 | 89.6% |
+| **32** | `uniform:layout=shared:score=surv1` | 1.647 ± 0.116 | 0.283 ± 0.036 | 0.090 | 2.575 | 0.885 | 2477 | 41 | 74.1% |
+| **32** | `uniform:layout=shared` *(unsharded BT baseline)* | 1.826 ± 0.117 | 0.255 ± 0.035 | 0.055 | 2.960 | 0.915 | 2477 | 41 | 74.1% |
+| **64** | **`uniform:M=48k:layout=shard:score=surv1`** (`shards=8`) | **1.755 ± 0.096** | **0.203 ± 0.032** | 0.060 | 2.751 | 0.923 | 5005 | 58 | 85.6% |
+| **64** | `elim:z=2.0:min=24:M=48k:layout=shard:score=surv1` | 1.755 ± 0.095 | 0.203 ± 0.032 | 0.062 | 2.745 | 0.925 | 4991 | 59 | 85.6% |
+| **64** | `uniform:layout=shard:score=surv1` *(uncapped 64k)* | 1.900 ± 0.104 | 0.183 ± 0.031 | 0.040 | 2.845 | 0.925 | 4500 | 37 | 88.4% |
+| **64** | `uniform:shards=4:score=surv1` *(uncapped 64k)* | 1.990 ± 0.111 | 0.175 ± 0.030 | 0.063 | 3.065 | 0.940 | 3569 | 29 | 84.3% |
+| **64** | `uniform:layout=shard` *(BT paired-complete)* | 2.125 ± 0.101 | 0.110 ± 0.025 | 0.023 | 3.306 | 0.970 | 4500 | 37 | 88.4% |
+| **64** | `uniform:layout=shared` *(unsharded BT baseline)* | 2.214 ± 0.101 | 0.118 ± 0.026 | 0.023 | 3.646 | 0.965 | 1512 | 11 | 55.8% |
+
+### Best Policy per N at `T = 120` & `T = 200` min: 1 Box vs 2 Boxes of 8xB300
+
+- **Recommended unbiased policy**: `uniform:C=320:mtp=2:prio=task:shards=K*(N):score=surv1` (uncapped 64k, `K*(16)=2`, `K*(32)=4`, `K*(64)=8` -> `<=9` players/GPU everywhere). At `T=30m` on `N>=32`, `M=48k` trades slight verbosity bias for +11% gens (`-0.12 to -0.15 pp` on this cohort where `673` is shorter than `908/984`); at `T=120/200m` both uncapped `64k` and `M=48k` are reported below.
+
+#### (A) MEASURED Empirical Replay vs Full 1,024-Task Crown (`673`, 400 replays, 95% CIs)
+
+| Boxes | N | Policy (`C=320:mtp=2:prio=task:score=surv1`) | **T = 120m** (`gap ± 95%CI / w05 / P(=best)`) | **T = 200m** (`gap ± 95%CI / w05 / P(=best)`) |
+|---:|---:|---|---:|---:|
+| **1 box** | 16 | `shards=2` *(uncapped 64k, unbiased)* | `0.542 ± 0.070pp / 0.682 / 0.217` *(pc=1118)* | **`0.468 ± 0.060pp / 0.693 / 0.242`** *(pc=1933)* |
+| **1 box** | 16 | `shards=2:M=48k` | `0.500 ± 0.071pp / 0.738 / 0.320` *(pc=1222)* | `0.455 ± 0.068pp / 0.777 / 0.360` *(pc=2103)* |
+| **2 box** | 16 | `shards=2` *(uncapped 64k, unbiased)* | **`0.466 ± 0.063pp / 0.708 / 0.270`** *(pc=2236)* | **`0.466 ± 0.060pp / 0.700 / 0.225`** *(pc=3868)* |
+| **2 box** | 16 | `shards=2:M=48k` | `0.431 ± 0.068pp / 0.807 / 0.395` *(pc=2444)* | `0.453 ± 0.068pp / 0.785 / 0.367` *(pc=4207)* |
+| **1 box** | 32 | `shards=4` *(uncapped 64k, unbiased)* | `0.744 ± 0.080pp / 0.530 / 0.150` *(pc=563)* | `0.705 ± 0.077pp / 0.542 / 0.158` *(pc=974)* |
+| **1 box** | 32 | `shards=4:M=48k` | `0.605 ± 0.084pp / 0.695 / 0.297` *(pc=614)* | `0.529 ± 0.074pp / 0.695 / 0.328` *(pc=1058)* |
+| **2 box** | 32 | `shards=4` *(uncapped 64k, unbiased)* | `0.675 ± 0.071pp / 0.547 / 0.150` *(pc=1124)* | `0.615 ± 0.066pp / 0.568 / 0.180` *(pc=1948)* |
+| **2 box** | 32 | `shards=4:M=48k` | `0.549 ± 0.076pp / 0.690 / 0.338` *(pc=1229)* | `0.385 ± 0.059pp / 0.777 / 0.380` *(pc=2115)* |
+| **1 box** | 64 | `shards=8` *(uncapped 64k, unbiased)* | `1.284 ± 0.100pp / 0.292 / 0.083` *(pc=277)* | `1.000 ± 0.091pp / 0.400 / 0.095` *(pc=482)* |
+| **1 box** | 64 | `shards=8:M=48k` | `1.138 ± 0.101pp / 0.405 / 0.177` *(pc=304)* | `0.897 ± 0.088pp / 0.495 / 0.217` *(pc=525)* |
+| **2 box** | 64 | `shards=8` *(uncapped 64k, unbiased)* | `0.966 ± 0.089pp / 0.420 / 0.122` *(pc=556)* | `0.877 ± 0.080pp / 0.422 / 0.133` *(pc=962)* |
+| **2 box** | 64 | `shards=8:M=48k` | `0.935 ± 0.091pp / 0.477 / 0.215` *(pc=609)* | `0.770 ± 0.079pp / 0.522 / 0.253` *(pc=1049)* |
+
+#### (B) MODEL-BASED Budget Table Updated with Refit `N=64` Prior (`sigma_e = 41.33 pp`, MEASURED 8-GPU 64k MTP Throughput)
+
+| Prior `sigma_true` | Boxes | N | **T = 120m** (`gap / w05 / P(best)`) | **T = 200m** (`gap / w05 / P(best)`) |
+|---|---:|---:|---:|---:|
+| **0.38 pp** *(N=64 MoM)* | **1 box** | 16 | **`0.464pp / 0.569 / 0.152`** *(K=1258)* | **`0.414pp / 0.624 / 0.179`** *(K=2057)* |
+| **0.38 pp** *(N=64 MoM)* | **1 box** | 32 | `0.609pp / 0.412 / 0.076` *(K=648)* | `0.562pp / 0.458 / 0.091` *(K=1060)* |
+| **0.38 pp** *(N=64 MoM)* | **1 box** | 64 | `0.749pp / 0.278 / 0.036` *(K=329)* | `0.705pp / 0.317 / 0.045` *(K=538)* |
+| **0.38 pp** *(N=64 MoM)* | **2 box** | 16 | **`0.396pp / 0.645 / 0.191`** *(K=2376)* | **`0.341pp / 0.707 / 0.233`** *(K=3886)* |
+| **0.38 pp** *(N=64 MoM)* | **2 box** | 32 | `0.540pp / 0.481 / 0.101` *(K=1258)* | **`0.485pp / 0.544 / 0.125`** *(K=2057)* |
+| **0.38 pp** *(N=64 MoM)* | **2 box** | 64 | `0.690pp / 0.332 / 0.048` *(K=648)* | `0.637pp / 0.381 / 0.060` *(K=1060)* |
+| 0.60 pp *(N=32 vs-base)* | **1 box** | 16 / 32 / 64 | `0.576 / 0.808 / 1.055 pp` | **`0.478`** `/ 0.716 / 0.957 pp` |
+| 0.60 pp *(N=32 vs-base)* | **2 box** | 16 / 32 / 64 | **`0.447`** `/ 0.671 / 0.915 pp` | **`0.344`** `/ 0.561 / 0.806 pp` |
+| 0.95 pp *(N=32 MoM / N=64 upper CI)* | **1 box** | 16 / 32 / 64 | `0.611 / 0.977 / 1.374 pp` | **`0.465`** `/ 0.782 / 1.184 pp` |
+| 0.95 pp *(N=32 MoM / N=64 upper CI)* | **2 box** | 16 / 32 / 64 | **`0.423`** `/ 0.722 / 1.105 pp` | **`0.305`** `/ 0.553 / 0.889 pp` |
+
+---
+
+## N = 16 MEASURED REAL DATA Summary (Previous Phase, `tsarena-gt16`)
 
 - **Dataset (MEASURED)**: 1,020 clean 100%-paired tasks x 16 real batches (+ `base`), merging `/home/bb/data/tsarena-gt16/gt_n16_outcomes_slim.jsonl.gz` (8 new batches + `base`) with `/home/bb/data/tsarena-g1b/g1b_outcomes_slim.jsonl.gz` (8 original G1b batches) on their exact 1,024-task intersection. Full-data best: `673-5FKPUK3M-f2e2bb80` (`65.69%`); top 6 within `0.8 pp` (`673` 65.69%, `337` 65.59%, `908` 65.29%, `769` 65.20%, `984` 65.00%, `157` 64.90%).
 - **Measured Prior Refit (Replacing Synthetic `58..68%`)**:

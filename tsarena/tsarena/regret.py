@@ -666,13 +666,16 @@ class ThroughputCurve:
     def mtp_k2_64k_measured(cls) -> "ThroughputCurve":
         """Direct measured MTP k=2 curve at max_tokens=65536 (9 players/GPU, C=320).
 
-        Calibrated to tsarena-v3 (gt-n16, 2 GPUs, 3.2h, 0 preempts, peak KV 0.869):
+        Calibrated to 8 independent GPUs of measured 64k MTP k=2 telemetry:
+        - tsarena-v3 (gt-n16, 2 GPUs, 3.2h): 11,027 tok/s median, peak KV 0.859-0.869
+        - tsarena-gt64 (6 shards g2..g7, 6.4-7.0h, 58.8k samples): 10,862 tok/s median,
+          10,914 mean, peak KV 0.901-0.968 (5/6 shards 11.15-11.21k over 0-30m)
         - n=16  (spec_bench.md tail): 4,030 tok/s/GPU
         - n=258 (gt_n16_eval_util):   9,738 tok/s/GPU
-        - n=320 (gt_n16_eval_util):  11,027 tok/s/GPU median (11.40k 0-30m, 10.81k 3.2h)
-        - n=384 (extrapolated cap):  11,400 tok/s/GPU
+        - n=320 (8-GPU pooled med):  10,890 tok/s/GPU
+        - n=384 (extrapolated cap):  11,300 tok/s/GPU
         """
-        return cls([(0.0, 0.0), (16.0, 4030.0), (258.0, 9737.7), (320.0, 11027.4), (384.0, 11400.0)])
+        return cls([(0.0, 0.0), (16.0, 4030.0), (258.0, 9737.7), (320.0, 10890.0), (384.0, 11300.0)])
 
     def with_lora_count(self, n_loras: int) -> "ThroughputCurve":
         """Scale throughput for distinct active LoRA/player count loaded per GPU.

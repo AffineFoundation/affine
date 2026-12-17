@@ -409,6 +409,22 @@ class RegretTests(unittest.TestCase):
         res_es = regret.simulate_fixed_time(pool, cfg_elim_shard, time_limit_s=300.0, curve=curve, seed=1)
         self.assertIn(res_es["crowned"], pool.batch_players)
 
+    def test_mtp_k2_64k_measured_and_two_box_sharding(self):
+        c64 = regret.ThroughputCurve.mtp_k2_64k_measured()
+        # 8-GPU pooled measured median at C=320 is ~10.89k tok/s/GPU.
+        self.assertAlmostEqual(c64.total_rate(320), 10890.0, delta=10.0)
+        self.assertGreater(c64.total_rate(320), c64.total_rate(258))
+
+        # 2 boxes (n_gpus=16) with shards=4 completes ~2x gens vs 1 box (n_gpus=8).
+        accs = [0.62] + [0.60 + 0.06 * (i / 31.0) for i in range(32)]
+        rows = regret.make_synthetic_outcomes(accs, n_tasks=64, samples_per_task=1, mean_tokens=4096.0, seed=9)
+        pool = regret.OutcomePool.from_rows(rows)
+        cfg = regret.AlgoConfig.parse("uniform:C=32:shards=4:score=surv1b")
+        res_1box = regret.simulate_fixed_time(pool, cfg, time_limit_s=180.0, curve=c64, n_gpus=8, seed=1)
+        res_2box = regret.simulate_fixed_time(pool, cfg, time_limit_s=180.0, curve=c64, n_gpus=16, seed=1)
+        self.assertGreater(res_2box["gens_used"], int(res_1box["gens_used"] * 1.7))
+        self.assertIn(res_2box["crowned"], pool.batch_players)
+
 
 if __name__ == "__main__":
     unittest.main()

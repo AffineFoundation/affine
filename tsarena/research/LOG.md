@@ -91,4 +91,18 @@ Dataset: `/home/bb/data/tsarena-g1b/` (2048 tasks x 9 players; 1982 clean paired
 - **Jacob's 1–2 eval-box budget (`T = 30, 60, 120, 200` min, `N = 16, 32, 64`)**: with 2 boxes (`N/2` LoRAs + `base` per box, optimal `K*(N)` keeping `<=9` players/GPU), **`N=16` hits `E[gap] <= 0.50 pp` at `T=120m` (`0.435–0.456 pp`)** (and on 1 box at `T=200m`, `0.475–0.482 pp`); **`N=32` on 2 boxes reaches `0.556–0.566 pp` at `T=200m`** (`0.455 pp` if `sigma_true=1.5 pp`); **`N=64` on 2 boxes reaches `0.856–0.892 pp` at `T=200m`**.
 - Standing by for `/home/bb/data/tsarena-gt64`.
 
+## 2026-12-17 — Real `N=64` & `N=32` Ground Truth (`tsarena-gt64`): Prior Refit, Policy Search to Plateau & 1–2 Box Tables (`eval_gt64.py`)
+- **Telemetry re-check (`gt_n64_eval_util_slim.jsonl.gz`, 6 single-GPU shards `g2..g7`, 58.8k saturated samples)**: median `10,862 tok/s/GPU` (mean `10,914`, peak KV `0.901–0.968`, 0–30m `11.15–11.21k` on 5/6 shards). Pooled with `gt-n16` (`11,027`), updated `ThroughputCurve.mtp_k2_64k_measured()` (`n=320 -> 10,890`). 8-GPU box-equivalent completed gens: `23,100` @ 120m, `37,770` @ 200m.
+- **Prior refit (MEASURED paired ANOVA on 1,019–1,021 clean shared tasks)**:
+  - `N=16`: `sigma_true = 0.889 pp`, 95% CI `[0.000, 2.066] pp` (`sigma_e = 41.52 pp`).
+  - `N=32`: `sigma_true = 0.955 pp`, 95% CI `[0.000, 1.706] pp` (`p=0.028`, `sigma_e = 41.40 pp`).
+  - `N=64`: `sigma_true = 0.377 pp`, 95% CI `[0.000, 0.998] pp` (`p=0.303`, `sigma_e = 41.33 pp`).
+  - With 4x more batches, the upper 95% CI halved (`2.07 -> 1.00 pp`) and MoM dropped (`0.89 -> 0.38 pp`); zero shard drift across `g2..g7`.
+- **Policy search to plateau on REAL `N=32` (4 rounds) and REAL `N=64` (4 rounds)**:
+  - **N=32** (`T=30m`, 1 box): sharding (`shards=4`) + `score=surv1` + `M=48k` cut EMP gap from `1.826` (`layout=shared` BT) to `1.223 pp` (`elim:z=2.0` reached `1.187 pp`, `shards=8` `1.165 pp`, plateaued `<0.04 pp` across Rounds 2–4).
+  - **N=64** (`T=30m`, 1 box): sharding (`layout=shard`, `shards=8`) + `score=surv1` + `M=48k` cut EMP gap from `2.214` (`layout=shared` BT) to **`1.755 ± 0.096 pp`** (`w05 0.118 -> 0.203`, `3.3x` gens, `5.3x` pc; plateaued `<0.04 pp` across Rounds 2–4).
+- **1-Box & 2-Box `T=120m / 200m` evaluation** (both MEASURED empirical replay and MODEL-BASED with new `sigma_true = 0.38 pp` prior):
+  - Under `sigma_true = 0.38 pp`: 1-box `N=16` hits `0.464 pp` @ 120m; 2-box `N=32` hits `0.485 pp` @ 200m; 2-box `N=64` reaches `0.637 pp` @ 200m.
+  - On MEASURED empirical replay (unbiased uncapped 64k): 2-box `N=16` hits `0.466 pp` @ 120m (`w05=0.708`), 2-box `N=32` reaches `0.615 pp` @ 200m (`0.385 pp` with `M=48k`), 2-box `N=64` reaches `0.877 pp` @ 200m (`0.770 pp` with `M=48k`).
+
 
