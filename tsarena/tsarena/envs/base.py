@@ -48,6 +48,55 @@ class TaskSpec:
         )
 
 
+@dataclass(frozen=True)
+class ToolCall:
+    """Structured tool/function invocation returned by a chat policy."""
+
+    id: str
+    name: str
+    arguments: str  # JSON-encoded arguments string
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "type": "function",
+            "name": self.name,
+            "arguments": self.arguments,
+            "function": {
+                "name": self.name,
+                "arguments": self.arguments,
+            },
+        }
+
+    def to_openai_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "arguments": self.arguments,
+            },
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any], *, index: int = 0) -> "ToolCall":
+        import json as _json
+
+        fn = data.get("function")
+        if isinstance(fn, Mapping):
+            name = str(fn.get("name", data.get("name", "")))
+            raw_args = fn.get("arguments", data.get("arguments", "{}"))
+        else:
+            name = str(data.get("name", ""))
+            raw_args = data.get("arguments", "{}")
+        if isinstance(raw_args, str):
+            args_str = raw_args
+        else:
+            args_str = _json.dumps(raw_args, sort_keys=True)
+        call_id = str(data.get("id") or f"call_{index}")
+        return cls(id=call_id, name=name, arguments=args_str)
+
+
 @dataclass
 class PolicyResponse:
     """Single model generation turn from an eval engine."""
@@ -59,6 +108,18 @@ class PolicyResponse:
     finish_reason: str = "stop"
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+
+    def parsed_tool_calls(self) -> list[ToolCall]:
+        """Return ``tool_calls`` normalized into ``ToolCall`` instances."""
+        out: list[ToolCall] = []
+        for idx, tc in enumerate(self.tool_calls):
+            if isinstance(tc, ToolCall):
+                out.append(tc)
+            elif isinstance(tc, Mapping):
+                out.append(ToolCall.from_dict(tc, index=idx))
+        return out
 
 
 @runtime_checkable
@@ -74,6 +135,31 @@ class PolicyClientProtocol(Protocol):
         family: str,
         turn: int = 0,
         max_tokens: int = 1024,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> PolicyResponse: ...
+
+
+@runtime_checkable
+class ChatPolicyClientProtocol(Protocol):
+    """Chat + tools + multimodal (vision) inference client seam.
+
+    Accepts OpenAI-style ``messages`` (including multimodal content blocks such
+    as ``{"type": "image_url", "image_url": {"url": ...}}``), JSON-schema
+    ``tools``, and ``tool_choice``, returning ``PolicyResponse`` with structured
+    ``tool_calls``.
+    """
+
+    async def generate_chat(
+        self,
+        seat_id: str,
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        rollout_id: str,
+        family: str,
+        turn: int = 0,
+        max_tokens: int = 1024,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+        tool_choice: str | Mapping[str, Any] | None = None,
         metadata: Mapping[str, Any] | None = None,
     ) -> PolicyResponse: ...
 

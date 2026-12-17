@@ -15,4 +15,5 @@ __pycache__/
 logs/
 state/
 prototype/artifacts/
+tsarena/artifacts/
 prototype/model-source.json

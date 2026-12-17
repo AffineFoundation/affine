@@ -27,38 +27,17 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 
+from ..envs.fleet_protocol import (
+    AcquireTimeoutError,
+    PreemptedError,
+    SandboxFleetError,
+    SandboxLost,
+    classify_container_lost_error,
+)
 from .planner import PodDiskState
 from .transport import PodTransport, TransportError
 
 log = logging.getLogger("sandbox_fleet.router")
-
-
-# --------------------------------------------------------------------------- exceptions
-class SandboxFleetError(Exception):
-    """Base exception for sandbox fleet routing and client operations."""
-
-
-class SandboxLost(SandboxFleetError):
-    """Raised when an acquired sandbox's pod died/evicted or its container vanished."""
-
-    def __init__(self, pod_id: str, container_id: str, reason: str = "pod_lost") -> None:
-        super().__init__(f"sandbox lost on pod={pod_id} container={container_id}: {reason}")
-        self.pod_id = pod_id
-        self.container_id = container_id
-        self.reason = reason
-
-
-class PreemptedError(SandboxFleetError):
-    """Raised when a low-priority (gen) sandbox lease was preempted for a high-priority eval."""
-
-    def __init__(self, handle_id: str, reason: str = "preempted_for_eval") -> None:
-        super().__init__(f"sandbox handle {handle_id} preempted: {reason}")
-        self.handle_id = handle_id
-        self.reason = reason
-
-
-class AcquireTimeoutError(SandboxFleetError):
-    """Raised when acquiring a sandbox times out waiting in the backpressure queue."""
 
 
 # --------------------------------------------------------------------------- HRW consistent hashing
@@ -833,13 +812,16 @@ class FleetRouter:
                 max_output_bytes=max_output_bytes,
             )
         except TransportError as exc:
-            if exc.connection_error or exc.status == 404:
+            lost_reason = classify_container_lost_error(
+                f"{exc.reason or ''} {exc}"
+            )
+            if exc.connection_error or exc.status == 404 or lost_reason is not None:
                 if exc.connection_error:
                     self._record_pod_failure(slot)
                 raise SandboxLost(
                     handle.pod_id,
                     handle.container_id,
-                    reason=exc.reason or "pod_unreachable",
+                    reason=lost_reason or exc.reason or "pod_unreachable",
                 ) from exc
             raise SandboxFleetError(str(exc)) from exc
         finally:
@@ -848,12 +830,27 @@ class FleetRouter:
         if handle.preempted:
             raise PreemptedError(handle.handle_id)
 
+        stderr = str(res.get("stderr", ""))
+        exit_code = int(res.get("exit_code", -1))
+        timed_out = bool(res.get("timed_out", False))
+        lost_reason = classify_container_lost_error(
+            stderr,
+            exit_code=exit_code,
+            timed_out=timed_out,
+        )
+        if lost_reason is not None:
+            raise SandboxLost(
+                handle.pod_id,
+                handle.container_id,
+                reason=lost_reason,
+            )
+
         return ExecResult(
             stdout=str(res.get("stdout", "")),
-            stderr=str(res.get("stderr", "")),
-            exit_code=int(res.get("exit_code", -1)),
+            stderr=stderr,
+            exit_code=exit_code,
             duration_s=float(res.get("duration_s", 0.0)),
-            timed_out=bool(res.get("timed_out", False)),
+            timed_out=timed_out,
             truncated=bool(res.get("truncated", False)),
         )
 
