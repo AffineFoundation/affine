@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from .chaos import FAULT_TYPES, ChaosConfig, FaultInjector
-from .clock import SimClock
+from .clock import SchedulerPerturber, SimClock
 from .cluster import MockEngine, MockEvalCluster
 from .generator import TaskGeneratorService, build_synthetic_task
 from .mock_fleet import MockSandboxFleet, MockSandboxPod, create_rate_per_s
@@ -53,6 +53,7 @@ __all__ = [
     "MockSandboxPod",
     "OrchestratorCrashError",
     "QualityProfile",
+    "SchedulerPerturber",
     "SeatProgress",
     "SimClock",
     "SubmissionRecord",

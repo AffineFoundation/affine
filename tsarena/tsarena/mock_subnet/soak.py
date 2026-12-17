@@ -112,14 +112,18 @@ async def run_soak_async(
     scale_seats: int = 32,
     scale_tasks_per_epoch: int = 1050,
     custom_mix: FamilyMixConfig | None = None,
+    on_epoch_snapshot: Any = None,
 ) -> dict[str, Any]:
     """Run ``epochs`` consecutive mock SN120 epochs and return a deterministic metrics report."""
-    if profile not in ("default", "scale", "endurance"):
-        raise ValueError(f"profile must be 'default', 'scale', or 'endurance', got {profile!r}")
+    if profile not in ("default", "scale", "endurance", "endurance-long"):
+        raise ValueError(
+            f"profile must be 'default', 'scale', 'endurance', or 'endurance-long', got {profile!r}"
+        )
 
     chaos_cfg = _chaos_config_for(chaos)
     is_scale = profile == "scale"
-    is_endurance = profile == "endurance"
+    is_endurance = profile in ("endurance", "endurance-long")
+    is_endurance_long = profile == "endurance-long"
     mix = custom_mix or (_scale_soak_mix(scale_tasks_per_epoch) if is_scale else _default_soak_mix())
 
     clock = SimClock(start_s=0.0)
@@ -179,6 +183,7 @@ async def run_soak_async(
             call_timeout_s=5.0,
             breaker_threshold=8 if chaos == "extreme" else 6,
             breaker_cooldown_s=2.0,
+            max_audit_records_in_memory=300 if is_endurance_long else 2000,
         ),
         rng=random.Random(seed * 97 + 3),
         clock=clock,
@@ -193,10 +198,16 @@ async def run_soak_async(
         seed=seed * 53 + 11,
         target_pool_per_family=max(12, max(mix.tasks_per_family.values()) + 4) if is_scale else 10,
         tick_interval_s=30.0,
+        max_retired_history=200 if is_endurance_long else 500,
     )
     await generator.refill_once(epoch_hint=0, max_new_per_family=6)
 
-    queue = MockChainQueue(min_arrivals_per_hour=2.0, max_arrivals_per_hour=6.0)
+    queue = MockChainQueue(
+        min_arrivals_per_hour=2.0,
+        max_arrivals_per_hour=6.0,
+        max_records_history=200 if is_endurance_long else 500,
+        max_dedupe_entries=200 if is_endurance_long else 0,
+    )
     ledger = KingLedger(hold_epochs=5)
     checkpoint_dir = (out_dir / "checkpoints") if out_dir is not None else None
     if checkpoint_dir is not None:
@@ -446,15 +457,29 @@ async def run_soak_async(
             assert clock.now >= prev_sim_time, "virtual clock moved backwards!"
             prev_sim_time = clock.now
 
-            if epoch_id in (10, epochs):
-                state_snapshots[f"epoch_{epoch_id}"] = {
+            if epoch_id in (10, 50, 100, 150, epochs):
+                ckpt_files = (
+                    len(list(checkpoint_dir.glob("*.json")))
+                    if checkpoint_dir is not None and checkpoint_dir.exists()
+                    else 0
+                )
+                snap = {
                     "queue_records": len(queue.records),
+                    "queue_seen_reg": len(queue._seen_reg_keys),
+                    "queue_seen_sha": len(queue._seen_blob_sha),
                     "generator_retired": len(generator._retired),
+                    "generator_pool_total": sum(generator.pool_counts().values()),
                     "faults_in_flight": len(faults._records),
                     "judge_audit_in_memory": len(judge_pool.audit_records),
                     "fleet_active_handles": len(fleet._active_handles),
+                    "fleet_catalog_images": len(fleet.catalog_snapshot),
                     "cluster_sticky_routes": len(cluster._sticky_route),
+                    "checkpoint_files": ckpt_files,
+                    "ledger_history": len(ledger.history),
                 }
+                state_snapshots[f"epoch_{epoch_id}"] = snap
+                if on_epoch_snapshot is not None:
+                    on_epoch_snapshot(epoch_id, snap)
 
             for r in result.rollouts:
                 fam_stat = per_family.setdefault(
@@ -601,6 +626,7 @@ def run_soak(
     scale_seats: int = 32,
     scale_tasks_per_epoch: int = 1050,
     custom_mix: FamilyMixConfig | None = None,
+    on_epoch_snapshot: Any = None,
 ) -> dict[str, Any]:
     return asyncio.run(
         run_soak_async(
@@ -613,6 +639,7 @@ def run_soak(
             scale_seats=scale_seats,
             scale_tasks_per_epoch=scale_tasks_per_epoch,
             custom_mix=custom_mix,
+            on_epoch_snapshot=on_epoch_snapshot,
         )
     )
 
@@ -785,7 +812,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--epochs", type=int, default=5, help="Number of consecutive epochs.")
     parser.add_argument("--seed", type=int, default=1, help="Deterministic RNG seed.")
     parser.add_argument("--chaos", choices=("off", "heavy", "extreme"), default="off", help="Chaos mode.")
-    parser.add_argument("--profile", choices=("default", "scale", "endurance"), default="default", help="Workload scale profile.")
+    parser.add_argument(
+        "--profile",
+        choices=("default", "scale", "endurance", "endurance-long"),
+        default="default",
+        help="Workload scale profile.",
+    )
     parser.add_argument("--scale-seats", type=int, default=32, help="Seats per epoch in scale profile.")
     parser.add_argument("--scale-tasks", type=int, default=1050, help="Tasks per epoch in scale profile.")
     parser.add_argument("--out", type=Path, required=True, help="Output directory for report & checkpoints.")

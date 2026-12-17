@@ -91,6 +91,8 @@ class _BaseContainerAgenticEnv:
         )
         try:
             for cmd in command_log:
+                if ctx.perturber is not None:
+                    await ctx.perturber.perturb("agentic.replay.before_exec")
                 res = await fleet.exec(handle, cmd, timeout=ctx.exec_timeout_s)
                 if res.timed_out:
                     raise SandboxLost(
@@ -235,6 +237,8 @@ class _BaseContainerAgenticEnv:
                                     handle = None
                                     continue
                             try:
+                                if ctx.perturber is not None:
+                                    await ctx.perturber.perturb("agentic.rollout.before_exec")
                                 res = await fleet.exec(handle, cmd, timeout=ctx.exec_timeout_s)
                                 if res.timed_out:
                                     raise SandboxLost(

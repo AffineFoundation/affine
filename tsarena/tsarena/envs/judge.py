@@ -186,6 +186,7 @@ class JudgePool:
         audit_path: Path | None = None,
         on_recovery: Callable[[str], None] | None = None,
         on_fault_resolved: Callable[[str, str], None] | None = None,
+        perturber: Any = None,
     ) -> None:
         self.backend = backend
         self.config = config or JudgePoolConfig()
@@ -194,6 +195,7 @@ class JudgePool:
         self.audit_path = audit_path
         self.on_recovery = on_recovery
         self.on_fault_resolved = on_fault_resolved
+        self.perturber = perturber
         self.cancel_outcome: Callable[[], str] | None = None
 
         self._sem = asyncio.Semaphore(max(1, self.config.max_concurrency))
@@ -282,8 +284,12 @@ class JudgePool:
                     self._half_open_in_flight += 1
                     is_half_open_probe = True
 
+                if self.perturber is not None:
+                    await self.perturber.perturb("judge.before_sem")
                 recheck_breaker = False
                 async with self._sem:
+                    if self.perturber is not None:
+                        await self.perturber.perturb("judge.in_sem")
                     # Re-check breaker AFTER acquiring semaphore (fixes TOCTOU thundering-herd race)
                     if not is_half_open_probe and self._breaker_state != "closed":
                         recheck_breaker = True
@@ -338,8 +344,9 @@ class JudgePool:
                     await self._sleep(backoff + jitter)
 
             _resolve_faults("absorbed_infra_error")
-            assert last_exc is not None
-            raise last_exc
+            if last_exc is not None:
+                raise last_exc
+            raise JudgeCircuitOpenError("judge_circuit_open_retries_exhausted")
         except asyncio.CancelledError:
             fid = (
                 self.backend.pop_active_fault_id(req)

@@ -4,9 +4,42 @@ from __future__ import annotations
 
 import asyncio
 import heapq
+import random
 from typing import Any, Awaitable, TypeVar
 
 _T = TypeVar("_T")
+
+
+class SchedulerPerturber:
+    """Seeded asyncio interleaving perturber for concurrency fuzz testing.
+
+    Injects deterministic ``asyncio.sleep(0)`` yields (and optional tiny virtual-time
+    jitter) at await boundaries across fleet, cluster, judge, and orchestrator.
+    """
+
+    def __init__(
+        self,
+        *,
+        seed: int = 0,
+        max_yields: int = 3,
+        max_jitter_s: float = 0.0,
+        clock: "SimClock | None" = None,
+    ) -> None:
+        self.rng = random.Random(seed)
+        self.max_yields = max(0, int(max_yields))
+        self.max_jitter_s = max(0.0, float(max_jitter_s))
+        self.clock = clock
+        self.perturb_calls: int = 0
+
+    async def perturb(self, point_name: str = "") -> None:
+        self.perturb_calls += 1
+        n = self.rng.randint(0, self.max_yields) if self.max_yields > 0 else 0
+        for _ in range(n):
+            await asyncio.sleep(0)
+        if self.max_jitter_s > 0.0 and self.clock is not None:
+            dt = self.rng.uniform(0.0, self.max_jitter_s)
+            if dt > 0.0:
+                await self.clock.sleep(dt)
 
 
 class SimClock:
@@ -94,22 +127,30 @@ class SimClock:
             raise asyncio.TimeoutError()
 
         timer = asyncio.create_task(self.sleep(timeout))
-        done, pending = await asyncio.wait(
-            {task, timer},
-            return_when=asyncio.FIRST_COMPLETED,
-        )
+        try:
+            done, pending = await asyncio.wait(
+                {task, timer},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        except BaseException:
+            for t in (task, timer):
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(task, timer, return_exceptions=True)
+            raise
+
         if task in done:
             timer.cancel()
             try:
                 await timer
-            except asyncio.CancelledError:
+            except (asyncio.CancelledError, Exception):
                 pass
             return task.result()
 
         task.cancel()
         try:
             await task
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, Exception):
             pass
         raise asyncio.TimeoutError()
 

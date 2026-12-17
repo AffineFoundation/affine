@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
 import random
 from dataclasses import dataclass, field
@@ -214,13 +215,15 @@ class MockChainQueue:
         min_arrivals_per_hour: float = 2.0,
         max_arrivals_per_hour: float = 6.0,
         max_records_history: int = 500,
+        max_dedupe_entries: int = 0,
     ) -> None:
         self.min_arrivals_per_hour = min_arrivals_per_hour
         self.max_arrivals_per_hour = max_arrivals_per_hour
         self.max_records_history = max(0, int(max_records_history))
+        self.max_dedupe_entries = max(0, int(max_dedupe_entries))
         self._queue_seq: int = 0
-        self._seen_reg_keys: set[tuple[str, str]] = set()
-        self._seen_blob_sha: dict[str, str] = {}  # blob sha256 -> earliest bundle_id
+        self._seen_reg_keys: OrderedDict[tuple[str, str], None] = OrderedDict()
+        self._seen_blob_sha: OrderedDict[str, str] = OrderedDict()  # blob sha256 -> earliest bundle_id
         self._pending: list[SyntheticLoRABundle] = []
         self.records: list[SubmissionRecord] = []
         self.rejected_corrupted: int = 0
@@ -261,7 +264,9 @@ class MockChainQueue:
                     reason="duplicate_registration_for_hotkey",
                 )
             )
-        self._seen_reg_keys.add(reg_key)
+        self._seen_reg_keys[reg_key] = None
+        if self.max_dedupe_entries > 0 and len(self._seen_reg_keys) > self.max_dedupe_entries:
+            self._seen_reg_keys.popitem(last=False)
 
         # 3. Byte-identical duplicate exclusion (earliest queued wins, ignoring hotkey)
         blob_sha = bundle.computed_sha256()
@@ -278,6 +283,8 @@ class MockChainQueue:
             )
 
         self._seen_blob_sha[blob_sha] = bundle.bundle_id
+        if self.max_dedupe_entries > 0 and len(self._seen_blob_sha) > self.max_dedupe_entries:
+            self._seen_blob_sha.popitem(last=False)
         self._pending.append(bundle)
         return self._append_record(
             SubmissionRecord(bundle=bundle, queue_position=pos, accepted=True, reason="accepted")

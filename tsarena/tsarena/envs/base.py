@@ -189,6 +189,7 @@ class EvalContext:
     on_fault_resolved: Callable[[str, str], None] | None = None
     on_infra_wait: Callable[[float], None] | None = None
     cancel_outcome: Callable[[], str] | None = None
+    perturber: Any = None
     extra: dict[str, Any] = field(default_factory=dict)
 
 

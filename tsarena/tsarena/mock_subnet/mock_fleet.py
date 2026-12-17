@@ -45,6 +45,7 @@ class MockSandboxPod:
     max_containers: int = 64
     active_exec_cap: int = 16
     healthy: bool = True
+    disk_full: bool = False
     cached_images: set[str] = field(default_factory=set)
     warm_containers: dict[str, int] = field(default_factory=dict)
     live_containers: int = 0
@@ -80,9 +81,11 @@ class MockSandboxFleet:
         clock: SimClock | None = None,
         fault_injector: FaultInjector | None = None,
         pod_recovery_s: float = 15.0,
+        perturber: Any = None,
     ) -> None:
         self.clock = clock or SimClock()
         self.fault_injector = fault_injector
+        self.perturber = perturber
         self.cancel_outcome: Callable[[], str] | None = None
         self.image_replicas = max(1, image_replicas)
         self.pod_recovery_s = pod_recovery_s
@@ -125,6 +128,13 @@ class MockSandboxFleet:
         self.pre_created_total: int = 0
         self.manifests_applied: int = 0
         self.acquire_wait_polls: int = 0
+        self._slot_freed_event: asyncio.Event | None = None
+
+    def _notify_slot_freed(self) -> None:
+        ev = self._slot_freed_event
+        if ev is not None:
+            ev.set()
+            self._slot_freed_event = None
 
     def _refresh_pod_recoveries(self) -> None:
         now = self.clock.now
@@ -178,9 +188,12 @@ class MockSandboxFleet:
             best = max(cached, key=lambda p: (p.exec_headroom, p.container_headroom, p.pod_id))
             return best, True, False
 
-        # 3. Cold fallback: prefer HRW-ranked least-loaded pod
-        ranked = {pid: idx for idx, pid in enumerate(_hrw_rank(image, [p.pod_id for p in with_space]))}
-        best = max(with_space, key=lambda p: (p.container_headroom, p.exec_headroom, -ranked[p.pod_id]))
+        # 3. Cold fallback: prefer HRW-ranked least-loaded pod that is NOT disk_full
+        cold_eligible = [p for p in with_space if not p.disk_full]
+        if not cold_eligible:
+            return None, False, False
+        ranked = {pid: idx for idx, pid in enumerate(_hrw_rank(image, [p.pod_id for p in cold_eligible]))}
+        best = max(cold_eligible, key=lambda p: (p.container_headroom, p.exec_headroom, -ranked[p.pod_id]))
         return best, False, False
 
     def _try_preempt_generator(self) -> SandboxHandle | None:
@@ -237,7 +250,15 @@ class MockSandboxFleet:
         backoff = 0.5
         max_backoff = 8.0
         while True:
+            if self.perturber is not None:
+                await self.perturber.perturb("fleet.acquire.loop")
             pod, cache_hit, warm_hit = self._select_pod(image, priority)
+            if pod is None:
+                # If all healthy pods with container space are disk_full and lack the image, fail fast
+                cands = self._candidate_pods(priority)
+                with_space = [p for p in cands if p.live_containers < p.max_containers]
+                if with_space and all(p.disk_full and image not in p.cached_images for p in with_space):
+                    raise SandboxLost("fleet", "none", "disk_full_cannot_pull")
             if pod is None and priority in ("eval", "high"):
                 victim = self._try_preempt_generator()
                 if victim is not None:
@@ -295,8 +316,31 @@ class MockSandboxFleet:
             self.acquire_wait_polls += 1
             remaining = max(0.01, deadline - self.clock.now)
             sleep_s = min(backoff, remaining)
-            await self.clock.sleep(sleep_s)
-            backoff = min(max_backoff, backoff * 2.0)
+            if self._slot_freed_event is None:
+                self._slot_freed_event = asyncio.Event()
+            ev = self._slot_freed_event
+            sleep_task = asyncio.create_task(self.clock.sleep(sleep_s))
+            ev_task = asyncio.create_task(ev.wait())
+            try:
+                done, pending = await asyncio.wait(
+                    {sleep_task, ev_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for p_task in pending:
+                    p_task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+                if ev_task in done:
+                    # A slot actually freed -> reset backoff for fair acquisition
+                    backoff = 0.5
+                else:
+                    backoff = min(max_backoff, backoff * 2.0)
+            except asyncio.CancelledError:
+                for t in (sleep_task, ev_task):
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(sleep_task, ev_task, return_exceptions=True)
+                raise
 
     async def exec(
         self,
@@ -315,6 +359,9 @@ class MockSandboxFleet:
             raise SandboxLost(handle.pod_id, handle.container_id, "already_released")
         if handle.handle_id in self._lost_handles:
             raise SandboxLost(handle.pod_id, handle.container_id, "pod_lost")
+
+        if self.perturber is not None:
+            await self.perturber.perturb("fleet.exec.before")
 
         pod = self.pods.get(handle.pod_id)
         if pod is None or not pod.healthy:
@@ -423,6 +470,10 @@ class MockSandboxFleet:
     async def release(self, handle: SandboxHandle) -> None:
         if handle.released:
             return
+        if self.perturber is not None:
+            await self.perturber.perturb("fleet.release.before")
+        if handle.released:
+            return
         handle.released = True
         was_active = self._active_handles.pop(handle.handle_id, None)
         self._handle_pod_map.pop(handle.handle_id, None)
@@ -434,6 +485,7 @@ class MockSandboxFleet:
                 pod = self.pods.get(handle.pod_id)
                 if pod is not None and pod.live_containers > 0:
                     pod.live_containers -= 1
+            self._notify_slot_freed()
 
     @asynccontextmanager
     async def sandbox(
@@ -495,6 +547,8 @@ class MockSandboxFleet:
         evicted = 0
 
         for role in ("eval", "grading"):
+            if self.perturber is not None:
+                await self.perturber.perturb("fleet.push_manifest.role")
             role_pods = [p for p in self.pods.values() if p.healthy and p.role == role]
             if not role_pods:
                 continue
@@ -510,7 +564,7 @@ class MockSandboxFleet:
                     ranked = _hrw_rank(img, pod_ids)
                     for pid in ranked:
                         pod = self.pods[pid]
-                        if img not in pod.cached_images:
+                        if img not in pod.cached_images and not pod.disk_full:
                             pod.cached_images.add(img)
                             pulled += 1
                             need -= 1
@@ -563,8 +617,12 @@ class MockSandboxFleet:
         created = 0
         for i in range(n):
             pod = chosen[i % len(chosen)]
+            if pod.disk_full and image not in pod.cached_images:
+                continue
             if pod.live_containers + sum(pod.warm_containers.values()) >= pod.max_containers:
                 continue
+            if self.perturber is not None:
+                await self.perturber.perturb("fleet.pre_create.step")
             pod.cached_images.add(image)
             rate = create_rate_per_s(pod.live_containers + sum(pod.warm_containers.values()))
             await self.clock.sleep(1.0 / rate)

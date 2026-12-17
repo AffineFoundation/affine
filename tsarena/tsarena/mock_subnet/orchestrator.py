@@ -79,6 +79,8 @@ class SeatProgress:
     status: str = "running"  # running | finished | stalled | timed_out
     started_at: float = 0.0
     last_progress_at: float = 0.0
+    infra_pause_s: float = 0.0
+    max_observed_idle_s: float = 0.0
     finished_at: float | None = None
     completed_tasks: int = 0
     infra_error_tasks: int = 0
@@ -91,6 +93,7 @@ class SeatProgress:
             "status": self.status,
             "started_at": self.started_at,
             "last_progress_at": self.last_progress_at,
+            "infra_pause_s": self.infra_pause_s,
             "finished_at": self.finished_at,
             "completed_tasks": self.completed_tasks,
             "infra_error_tasks": self.infra_error_tasks,
@@ -105,6 +108,7 @@ class SeatProgress:
             status=str(data.get("status", "running")),
             started_at=float(data.get("started_at", 0.0)),
             last_progress_at=float(data.get("last_progress_at", 0.0)),
+            infra_pause_s=float(data.get("infra_pause_s", 0.0)),
             finished_at=None if data.get("finished_at") is None else float(data["finished_at"]),
             completed_tasks=int(data.get("completed_tasks", 0)),
             infra_error_tasks=int(data.get("infra_error_tasks", 0)),
@@ -186,6 +190,7 @@ class EpochController:
         config: EpochConfig | None = None,
         checkpoint_dir: Path | None = None,
         fault_injector: FaultInjector | None = None,
+        perturber: Any = None,
         seed: int = 0,
     ) -> None:
         self.cluster = cluster
@@ -197,6 +202,7 @@ class EpochController:
         self.config = config or EpochConfig()
         self.checkpoint_dir = checkpoint_dir
         self.fault_injector = fault_injector
+        self.perturber = perturber
         self.rng = random.Random(seed)
 
         self.checkpoints_written: int = 0
@@ -420,8 +426,10 @@ class EpochController:
             return
 
         def _on_infra_wait(wait_s: float) -> None:
-            # Exempt infra-recovery wait time from the seat's stall/no-progress timer.
-            sp.last_progress_at = max(sp.last_progress_at, self.clock.now + max(0.0, wait_s))
+            # Exempt infra-recovery wait time from the seat's stall/no-progress timer
+            # without wiping out prior idle time before the infra pause.
+            if wait_s > 0.0:
+                sp.infra_pause_s += float(wait_s)
 
         adapter = ENV_REGISTRY.create(task.family)
         ctx = EvalContext(
@@ -441,6 +449,7 @@ class EpochController:
             ),
             on_infra_wait=_on_infra_wait,
             cancel_outcome=cancel_outcome_fn,
+            perturber=self.perturber,
         )
 
         # Reuse checkpointed rollout if present; otherwise run rollout
@@ -453,7 +462,11 @@ class EpochController:
         grade = await adapter.grade(task, rollout, ctx)
         grades_map[key] = grade
 
+        task_idle_s = (self.clock.now - sp.last_progress_at) - sp.infra_pause_s
+        if task_idle_s > sp.max_observed_idle_s:
+            sp.max_observed_idle_s = task_idle_s
         sp.last_progress_at = self.clock.now
+        sp.infra_pause_s = 0.0
         if grade.status == "infra_error":
             sp.infra_error_tasks += 1
         else:
@@ -533,7 +546,7 @@ class EpochController:
                     return
 
                 now = self.clock.now
-                if now >= seat_deadline:
+                if now >= seat_deadline - 1e-9:
                     sp.status = "timed_out"
                     sp.finished_at = now
                     sp.reason = f"exceeded_{self.config.seat_minutes}m_seat_timeout"
@@ -543,7 +556,8 @@ class EpochController:
                     await worker_gather
                     return
 
-                if (now - sp.last_progress_at) >= stall_limit_s:
+                effective_idle_s = (now - sp.last_progress_at) - sp.infra_pause_s
+                if effective_idle_s >= stall_limit_s - 1e-9:
                     sp.status = "stalled"
                     sp.finished_at = now
                     sp.reason = f"no_progress_for_{self.config.stall_minutes}m"
@@ -553,8 +567,10 @@ class EpochController:
                     await worker_gather
                     return
 
-                # Wait for worker_gather, crash_waiter, or next timeout step
-                step = min(60.0, max(1.0, seat_deadline - now), max(1.0, stall_limit_s - (now - sp.last_progress_at)))
+                # Wait for worker_gather, crash_waiter, or next exact boundary step
+                rem_seat = max(0.01, seat_deadline - now)
+                rem_stall = max(0.01, stall_limit_s - effective_idle_s)
+                step = min(60.0, rem_seat, rem_stall)
                 timer = asyncio.create_task(self.clock.sleep(step))
                 wait_set: set[asyncio.Future[Any]] = {worker_gather, timer}
                 if crash_waiter is not None and not crash_waiter.done():
@@ -576,8 +592,20 @@ class EpochController:
             for res in results:
                 if isinstance(res, BaseException) and not isinstance(res, asyncio.CancelledError):
                     raise res
+            # Enforce exact inclusive boundary even if worker woke at the exact same tick as deadline
+            now = self.clock.now
+            if now >= seat_deadline - 1e-9:
+                sp.status = "timed_out"
+                sp.finished_at = now
+                sp.reason = f"exceeded_{self.config.seat_minutes}m_seat_timeout"
+                return
+            if sp.max_observed_idle_s >= stall_limit_s - 1e-9:
+                sp.status = "stalled"
+                sp.finished_at = now
+                sp.reason = f"no_progress_for_{self.config.stall_minutes}m"
+                return
             sp.status = "finished"
-            sp.finished_at = self.clock.now
+            sp.finished_at = now
         except asyncio.CancelledError:
             for pt in pending_tasks:
                 if not pt.done():
@@ -629,8 +657,8 @@ class EpochController:
 
         def _cluster_infra_wait(sid: str, wait_s: float) -> None:
             sp = seat_progress.get(sid)
-            if sp is not None:
-                sp.last_progress_at = max(sp.last_progress_at, self.clock.now + max(0.0, wait_s))
+            if sp is not None and wait_s > 0.0:
+                sp.infra_pause_s += float(wait_s)
 
         self.cluster.cancel_outcome = _epoch_cancel_outcome
         self.cluster.on_infra_wait = _cluster_infra_wait
@@ -654,6 +682,18 @@ class EpochController:
         try:
             if seat_coros:
                 await asyncio.gather(*seat_coros)
+        except asyncio.CancelledError:
+            # SIGTERM / external cancellation: persist durable mid-epoch checkpoint before exiting
+            self._save_checkpoint(
+                epoch_id=epoch_id,
+                phase="EVAL_PROGRESS",
+                opened_at=opened_at,
+                tasks=epoch_tasks,
+                seat_progress=seat_progress,
+                rollouts_map=rollouts_map,
+                grades_map=grades_map,
+            )
+            raise
         finally:
             self.cluster.cancel_outcome = None
             self.cluster.on_infra_wait = None
