@@ -99,6 +99,14 @@ DEFAULT_TARGETS: tuple[SmokeTarget, ...] = (
     ),
     SmokeTarget(
         slug="primeintellect/math500",
+        verifiers_pin="0.4.1",
+        loader_mode="auto",
+        strategy="math500",
+        extra_pip=("datasets",),
+        max_turns=1,
+    ),
+    SmokeTarget(
+        slug="primeintellect/math500",
         verifiers_pin="0.5.1",
         loader_mode="auto",
         strategy="math500",
@@ -109,7 +117,7 @@ DEFAULT_TARGETS: tuple[SmokeTarget, ...] = (
 
 
 class _ScriptedSmokePolicy:
-    """Deterministic scripted policy (oracle/strategy + wrong-answer control)."""
+    """Deterministic scripted oracle policy + wrong-answer control."""
 
     def __init__(self, strategy: str, *, wrong_control: bool = False) -> None:
         self.strategy = strategy
@@ -131,59 +139,83 @@ class _ScriptedSmokePolicy:
         if self.wrong_control:
             return PolicyResponse(text="WRONG_CONTROL_ANSWER_ZZZ", tokens=5)
 
+        meta = metadata or {}
+        oracle_answer = meta.get("oracle_answer")
+        oracle_info = meta.get("oracle_info") or {}
         user_msgs = [str(m.get("content", "")) for m in messages if m.get("role") == "user"]
         last_user = user_msgs[-1] if user_msgs else ""
 
         if self.strategy == "reverse_text":
-            # Extract quoted or last line text and reverse it inside <reversed_text>...</reversed_text>
-            text_to_rev = last_user.strip()
-            m = re.search(r"Reverse the following text[^:]*:\s*(.+)$", text_to_rev, flags=re.DOTALL | re.IGNORECASE)
-            if m:
-                text_to_rev = m.group(1).strip()
-            rev = text_to_rev[::-1]
+            if oracle_answer:
+                rev = str(oracle_answer)
+            else:
+                text_to_rev = last_user.strip()
+                m = re.search(
+                    r"Reverse the following text[^:]*:\s*(.+)$",
+                    text_to_rev,
+                    flags=re.DOTALL | re.IGNORECASE,
+                )
+                if m:
+                    text_to_rev = m.group(1).strip()
+                rev = text_to_rev[::-1]
             return PolicyResponse(text=f"<reversed_text>{rev}</reversed_text>", tokens=12)
 
         if self.strategy == "alphabet_sort":
-            # Sort names/words alphabetically
-            lines = [ln.strip() for ln in last_user.splitlines() if ln.strip()]
-            words = re.findall(r"[A-Za-z][A-Za-z\s'-]{1,40}", last_user)
-            sorted_lines = "\n".join(sorted(lines)) if lines else "\n".join(sorted(words))
-            return PolicyResponse(text=f"<alphabetical_sorted>\n{sorted_lines}\n</alphabetical_sorted>", tokens=20)
+            gts = oracle_info.get("ground_truths") if isinstance(oracle_info, Mapping) else None
+            if isinstance(gts, list) and turn < len(gts):
+                expected_lines = "\n".join(str(x) for x in gts[turn])
+                tag = "alphabetical_sorted" if turn == 0 else "combined_alphabetical_sorted"
+                return PolicyResponse(text=f"<{tag}>\n{expected_lines}\n</{tag}>", tokens=20)
+            return PolicyResponse(text="<alphabetical_sorted>\n</alphabetical_sorted>", tokens=6)
 
         if self.strategy == "wordle":
+            if oracle_answer:
+                return PolicyResponse(text=f"<guess>[{oracle_answer}]</guess>", tokens=6)
             guesses = ["crane", "sloth", "bumpy", "fjord", "waltz", "quick"]
             g = guesses[min(turn, len(guesses) - 1)]
             return PolicyResponse(text=f"<guess>[{g}]</guess>", tokens=6)
 
         if self.strategy == "tool_test":
             if turn == 0 and tools:
-                first_tool = tools[0].get("function", {})
-                tname = str(first_tool.get("name", ""))
-                props = (first_tool.get("parameters") or {}).get("properties") or {}
-                args: dict[str, Any] = {}
-                for k, schema in props.items():
-                    stype = schema.get("type", "string") if isinstance(schema, Mapping) else "string"
-                    if stype == "integer":
-                        args[k] = 1
-                    elif stype == "number":
-                        args[k] = 1.0
-                    elif stype == "boolean":
-                        args[k] = True
-                    else:
-                        args[k] = "test"
-                tc = ToolCall(id=f"call_{turn}", name=tname, arguments=json.dumps(args))
+                expected_names = []
+                if isinstance(oracle_info, Mapping) and isinstance(oracle_info.get("tool_names"), list):
+                    expected_names = [str(n) for n in oracle_info["tool_names"]]
+                if not expected_names:
+                    expected_names = [str(tools[0].get("function", {}).get("name", ""))]
+                tool_by_name = {
+                    str(t.get("function", {}).get("name", "")): t.get("function", {})
+                    for t in tools
+                }
+                calls: list[dict[str, Any]] = []
+                for idx, tname in enumerate(expected_names):
+                    fn = tool_by_name.get(tname, {})
+                    props = (fn.get("parameters") or {}).get("properties") or {}
+                    args: dict[str, Any] = {}
+                    for k, schema in props.items():
+                        stype = schema.get("type", "string") if isinstance(schema, Mapping) else "string"
+                        if stype == "integer":
+                            args[k] = 1
+                        elif stype == "number":
+                            args[k] = 1.5
+                        elif stype == "boolean":
+                            args[k] = True
+                        else:
+                            args[k] = "test"
+                    tc = ToolCall(id=f"call_{turn}_{idx}", name=tname, arguments=json.dumps(args))
+                    calls.append(tc.to_dict())
                 return PolicyResponse(
                     text="",
                     finish_reason="tool_calls",
-                    tool_calls=[tc.to_dict()],
-                    tokens=10,
+                    tool_calls=calls,
+                    tokens=10 * len(calls),
                 )
             tool_msgs = [str(m.get("content", "")) for m in messages if m.get("role") == "tool"]
             summary = tool_msgs[-1] if tool_msgs else "done"
             return PolicyResponse(text=f"Tool result: {summary}", tokens=10)
 
         if self.strategy == "math500":
-            return PolicyResponse(text="\\boxed{42}", tokens=6)
+            ans = str(oracle_answer) if oracle_answer is not None else "42"
+            return PolicyResponse(text=f"\\boxed{{{ans}}}", tokens=8)
 
         return PolicyResponse(text="ok", tokens=2)
 
@@ -206,6 +238,7 @@ def _docker_build(ctx_dir: Path, image_tag: str) -> tuple[bool, str]:
     cmd = [
         "docker",
         "build",
+        "--progress=plain",
         "--label",
         SMOKE_LABEL,
         "-t",
@@ -214,7 +247,7 @@ def _docker_build(ctx_dir: Path, image_tag: str) -> tuple[bool, str]:
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
     if proc.returncode != 0:
-        tail = (proc.stderr or proc.stdout)[-1500:]
+        tail = (proc.stderr or proc.stdout)[-3000:]
         return False, tail
     return True, ""
 
@@ -300,7 +333,7 @@ async def _run_target(
             package_archive_bytes=archive_bytes,
             prebake_env_init=True,
         )
-        ctx_dir = work_root / target.slug.replace("/", "_")
+        ctx_dir = work_root / f"{target.slug.replace('/', '_')}_{target.verifiers_pin}"
         prepare_build_context(
             manifest,
             ctx_dir,
@@ -352,7 +385,7 @@ async def _run_target(
                     task_id=f"{target.slug}:{idx}",
                     family=adapter.family,
                     prompt="",
-                    metadata={"task_index": idx},
+                    metadata={"task_index": idx, "expose_oracle_info": True},
                 )
                 rollout = await adapter.rollout(task, scripted, ctx)
                 grade = await adapter.grade(task, rollout, ctx)

@@ -462,6 +462,34 @@ def render_dockerfile(
     lines.append("RUN chmod 0555 /opt/tsarena/verifiers_worker.py")
     lines.append("")
 
+    # If nltk is installed, bake the 'words' corpus into NLTK_DATA, unzip if needed,
+    # ensure world-readable permissions, and verify UID 1000 can load it at build time.
+    if any("nltk" in p.lower() for p in extra_pips):
+        nltk_bake = (
+            "import os, zipfile, nltk; "
+            "d = os.environ.get('NLTK_DATA', '/opt/tsarena/nltk_data'); "
+            "os.makedirs(d, exist_ok=True); "
+            "pkgs = ('words', 'averaged_perceptron_tagger_eng', 'averaged_perceptron_tagger'); "
+            "assert all(nltk.download(p, download_dir=d, quiet=False) for p in pkgs), 'nltk.download failed'; "
+            "[zipfile.ZipFile(zp).extractall(os.path.dirname(zp)) for sub, p in (('corpora', 'words'), ('taggers', 'averaged_perceptron_tagger_eng'), ('taggers', 'averaged_perceptron_tagger')) for zp in (os.path.join(d, sub, p + '.zip'),) if os.path.exists(zp) and not os.path.isdir(os.path.join(d, sub, p))]"
+        )
+        nltk_verify = (
+            "import os, nltk; "
+            "os.setgid(1000); os.setuid(1000); "
+            "p1 = nltk.data.find('corpora/words'); "
+            "p2 = nltk.data.find('taggers/averaged_perceptron_tagger_eng'); "
+            "print('NLTK verified as uid 1000:', p1, p2)"
+        )
+        lines.append(
+            "RUN chown -R 0:0 /opt/tsarena/nltk_data && chmod 0755 /opt/tsarena/nltk_data && python3 -c "
+            + json.dumps(nltk_bake)
+            + " && chown -R 1000:1000 /opt/tsarena/nltk_data"
+            + " && chmod -R a+rX /opt/tsarena/nltk_data"
+            + " && python3 -c "
+            + json.dumps(nltk_verify)
+        )
+        lines.append("")
+
     # Pre-bake HF datasets at build time so eval runs with --network=none
     if hf_datasets:
         ds_json = json.dumps(hf_datasets)
@@ -484,12 +512,11 @@ def render_dockerfile(
             },
             sort_keys=True,
         )
-        # Pre-bake env datasets/resources (and NLTK words corpus if nltk is installed)
+        # Pre-bake env datasets/resources by invoking init once at build time
         prebake_script = (
-            "import asyncio, importlib.util, json, sys; "
+            "import asyncio, json, sys; "
             "sys.path.insert(0, '/opt/tsarena'); "
             "import verifiers_worker as vw; "
-            "(importlib.util.find_spec('nltk') and __import__('nltk').download('words', download_dir='/opt/tsarena/nltk_data', quiet=True)); "
             f"p = json.loads({init_payload!r}); "
             "w = vw.VerifiersWorker(vw._StdioRPCChannel()); "
             "asyncio.run(w.handle_init(p))"

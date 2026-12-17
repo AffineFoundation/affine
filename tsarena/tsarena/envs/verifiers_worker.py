@@ -776,12 +776,23 @@ class VerifiersWorker:
     async def handle_reset(self, params: Mapping[str, Any]) -> dict[str, Any]:
         task_index = int(params.get("task_index", 0))
         rollout_id = str(params.get("rollout_id") or uuid.uuid4().hex)
+        include_oracle_info = bool(params.get("include_oracle_info", False))
 
         if self.loader_mode == "v1":
-            return await self._reset_v1(rollout_id, task_index)
-        return await self._reset_legacy(rollout_id, task_index)
+            return await self._reset_v1(
+                rollout_id, task_index, include_oracle_info=include_oracle_info
+            )
+        return await self._reset_legacy(
+            rollout_id, task_index, include_oracle_info=include_oracle_info
+        )
 
-    async def _reset_v1(self, rollout_id: str, task_index: int) -> dict[str, Any]:
+    async def _reset_v1(
+        self,
+        rollout_id: str,
+        task_index: int,
+        *,
+        include_oracle_info: bool = False,
+    ) -> dict[str, Any]:
         if task_index < 0 or task_index >= len(self.v1_tasks):
             raise IndexError(f"task_index {task_index} out of range (0..{len(self.v1_tasks) - 1})")
         task = self.v1_tasks[task_index]
@@ -806,19 +817,31 @@ class VerifiersWorker:
             max_turns=self.max_turns,
         )
         self._v1_sessions[rollout_id] = session
+        info: dict[str, Any] = {
+            "task_index": task_index,
+            "task_id": str(getattr(data, "id", task_index)),
+            "loader_mode": "v1",
+        }
+        if include_oracle_info:
+            if hasattr(data, "answer"):
+                info["oracle_answer"] = _json_safe(getattr(data, "answer"))
+            elif hasattr(data, "expected"):
+                info["oracle_answer"] = _json_safe(getattr(data, "expected"))
         return {
             "rollout_id": rollout_id,
             "messages": messages,
             "tools": tools,
             "max_turns": session.max_turns,
-            "info": {
-                "task_index": task_index,
-                "task_id": str(getattr(data, "id", task_index)),
-                "loader_mode": "v1",
-            },
+            "info": info,
         }
 
-    async def _reset_legacy(self, rollout_id: str, task_index: int) -> dict[str, Any]:
+    async def _reset_legacy(
+        self,
+        rollout_id: str,
+        task_index: int,
+        *,
+        include_oracle_info: bool = False,
+    ) -> dict[str, Any]:
         if task_index < 0 or task_index >= len(self.dataset):
             raise IndexError(f"task_index {task_index} out of range (0..{len(self.dataset) - 1})")
         row = dict(self.dataset[task_index])
@@ -892,18 +915,22 @@ class VerifiersWorker:
             use_pydantic_messages=use_pydantic,
         )
         self._legacy_sessions[rollout_id] = session
+        info_out: dict[str, Any] = {
+            "task_index": task_index,
+            "example_id": row.get("example_id", task_index),
+            "loader_mode": "legacy",
+            "is_single_turn": is_single_turn,
+            "is_tool_env": is_tool_env,
+        }
+        if include_oracle_info:
+            info_out["oracle_answer"] = _json_safe(state.get("answer", row.get("answer", "")))
+            info_out["oracle_info"] = _json_safe(state.get("info", row.get("info", {})))
         return {
             "rollout_id": rollout_id,
             "messages": init_msgs,
             "tools": tools,
             "max_turns": session.max_turns,
-            "info": {
-                "task_index": task_index,
-                "example_id": row.get("example_id", task_index),
-                "loader_mode": "legacy",
-                "is_single_turn": is_single_turn,
-                "is_tool_env": is_tool_env,
-            },
+            "info": info_out,
         }
 
     def _to_verifiers_messages(

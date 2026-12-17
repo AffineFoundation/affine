@@ -704,6 +704,7 @@ class VerifiersBridgeAdapter:
                 )
                 assert self._transport is not None
 
+                expose_oracle = bool(task.metadata.get("expose_oracle_info", False))
                 t_reset = time.monotonic()
                 reset_res = await self._transport.call(
                     "reset",
@@ -711,6 +712,7 @@ class VerifiersBridgeAdapter:
                         "task_index": task_index,
                         "seed": seed,
                         "rollout_id": f"{rollout_key}:a{attempt}",
+                        "include_oracle_info": expose_oracle,
                     },
                     timeout_s=self._call_timeout_s,
                     reverse_rpc_handler=reverse_handler,
@@ -720,6 +722,7 @@ class VerifiersBridgeAdapter:
                 worker_rollout_id = str(reset_res["rollout_id"])
                 messages: list[dict[str, Any]] = list(reset_res.get("messages") or [])
                 tools: list[dict[str, Any]] = list(reset_res.get("tools") or [])
+                reset_info: dict[str, Any] = dict(reset_res.get("info") or {})
                 max_turns = int(
                     task.metadata.get(
                         "max_turns",
@@ -738,6 +741,17 @@ class VerifiersBridgeAdapter:
                 last_assistant_text = ""
 
                 for turn in range(max(1, max_turns)):
+                    policy_meta: dict[str, Any] = {
+                        "task_id": task.task_id,
+                        "task_index": task_index,
+                        "env_id": self.spec.resolved_env_id,
+                        "turn": turn,
+                        "max_turns": max_turns,
+                    }
+                    if expose_oracle:
+                        policy_meta["oracle_answer"] = reset_info.get("oracle_answer")
+                        policy_meta["oracle_info"] = reset_info.get("oracle_info")
+
                     resp = await chat_policy.generate_chat(
                         ctx.seat_id,
                         messages,
@@ -747,13 +761,7 @@ class VerifiersBridgeAdapter:
                         max_tokens=max_tokens,
                         tools=tools if tools else None,
                         tool_choice="auto" if tools else None,
-                        metadata={
-                            "task_id": task.task_id,
-                            "task_index": task_index,
-                            "env_id": self.spec.resolved_env_id,
-                            "turn": turn,
-                            "max_turns": max_turns,
-                        },
+                        metadata=policy_meta,
                     )
                     turns += 1
                     tokens_used += int(resp.tokens)
