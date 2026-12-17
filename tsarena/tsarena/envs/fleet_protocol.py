@@ -61,6 +61,32 @@ class AcquireTimeoutError(SandboxFleetError):
     """Raised when acquiring a sandbox times out waiting in the backpressure queue."""
 
 
+_CONTAINER_LOST_PATTERNS: tuple[tuple[str, str], ...] = (
+    ("is not running", "container_not_running"),
+    ("no such container", "no_such_container"),
+    ("is restarting", "container_restarting"),
+    ("cannot exec in a stopped", "container_stopped"),
+    ("container is dead", "container_dead"),
+    ("container not found", "no_such_container"),
+)
+
+
+def classify_container_lost_error(
+    message: str,
+    exit_code: int | None = None,
+    *,
+    timed_out: bool = False,
+) -> str | None:
+    """Return a canonical ``SandboxLost`` reason if a docker exec/CLI error indicates a dead container."""
+    low = (message or "").lower()
+    for needle, reason in _CONTAINER_LOST_PATTERNS:
+        if needle in low:
+            return reason
+    if not timed_out and exit_code == 137:
+        return "container_killed_sigkill"
+    return None
+
+
 @dataclass(frozen=True)
 class ExecResult:
     """Result of executing a command inside a sandbox container."""

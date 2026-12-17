@@ -16,9 +16,13 @@ from .manifest import (
 from .planner import PlannerConfig
 from .provisioner import FleetProvisioner, PodRecord
 from .router import (
+    AcquireTimeoutError,
     ExecResult,
     FleetRouter,
+    PreemptedError,
+    SandboxFleetError,
     SandboxHandle,
+    SandboxLost,
     pod_image_shards,
 )
 

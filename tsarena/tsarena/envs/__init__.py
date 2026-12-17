@@ -48,6 +48,7 @@ from .fleet_protocol import (
     SandboxFleetProtocol,
     SandboxHandle,
     SandboxLost,
+    classify_container_lost_error,
 )
 from .judge import (
     JudgeBackendProtocol,
@@ -118,6 +119,7 @@ __all__ = [
     "TranslationJudgeEnv",
     "VLLMPolicyClient",
     "WebBrowseEnv",
+    "classify_container_lost_error",
     "ensure_chat_policy",
     "flatten_messages_to_prompt",
     "math_equivalent",
