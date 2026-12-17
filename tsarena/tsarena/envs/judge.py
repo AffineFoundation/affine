@@ -80,12 +80,14 @@ class MockJudgeBackend:
         *,
         noise_std: float = 0.03,
         position_bias: float = 0.0,
+        pairwise_slope: float = 1.0,
         base_latency_s: float = 0.4,
         clock: Any = None,
         fault_hook: Callable[[JudgeRequest], str | tuple[str, str] | None] | None = None,
     ) -> None:
         self.noise_std = noise_std
         self.position_bias = position_bias
+        self.pairwise_slope = pairwise_slope
         self.base_latency_s = base_latency_s
         self.clock = clock
         self.fault_hook = fault_hook
@@ -146,7 +148,7 @@ class MockJudgeBackend:
             qb = self._infer_quality(request.candidate_b or "", request.quality_b)
             # Linear win probability centered at 0.5 plus injectable position bias
             # favouring whichever candidate is in slot A.
-            raw = 0.5 + 0.5 * (qa - qb) + self.position_bias + noise
+            raw = 0.5 + self.pairwise_slope * (qa - qb) + self.position_bias + noise
             score = max(0.0, min(1.0, raw))
             label = "A" if score >= 0.5 else "B"
             return JudgeVerdict(score=score, raw_label=label, latency_s=self.base_latency_s)
@@ -188,6 +190,7 @@ class JudgePool:
         self.audit_path = audit_path
         self.on_recovery = on_recovery
         self.on_fault_resolved = on_fault_resolved
+        self.cancel_outcome: Callable[[], str] | None = None
 
         self._sem = asyncio.Semaphore(max(1, self.config.max_concurrency))
         self._consecutive_failures = 0
@@ -302,7 +305,8 @@ class JudgePool:
             )
             if fid:
                 pending_fault_ids.append(fid)
-            _resolve_faults("trimmed")
+            outcome = self.cancel_outcome() if self.cancel_outcome is not None else "trimmed"
+            _resolve_faults(outcome)
             raise
 
     def record_audit(self, record: Mapping[str, Any]) -> None:

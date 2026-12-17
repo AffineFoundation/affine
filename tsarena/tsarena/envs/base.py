@@ -187,6 +187,8 @@ class EvalContext:
     grading_priority: str = "grading"
     exec_timeout_s: float = 30.0
     on_fault_resolved: Callable[[str, str], None] | None = None
+    on_infra_wait: Callable[[float], None] | None = None
+    cancel_outcome: Callable[[], str] | None = None
     extra: dict[str, Any] = field(default_factory=dict)
 
 

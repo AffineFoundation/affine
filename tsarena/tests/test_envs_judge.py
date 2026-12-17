@@ -48,16 +48,16 @@ class _DummyPolicy:
 
 
 def test_pairwise_ab_swap_cancels_position_bias(tmp_path: Path) -> None:
-    """Injecting +0.30 position bias toward slot A must be cancelled by A/B swap."""
+    """Injecting +0.20 position bias toward slot A must be cancelled by A/B swap."""
 
     async def _run() -> None:
         audit_file = tmp_path / "audit.jsonl"
-        biased_backend = MockJudgeBackend(noise_std=0.0, position_bias=0.30, base_latency_s=0.0)
+        biased_backend = MockJudgeBackend(noise_std=0.0, position_bias=0.20, base_latency_s=0.0)
         pool = JudgePool(biased_backend, rng=random.Random(7), audit_path=audit_file)
         env = LLMJudgeEnv()
 
         # Candidate and reference have identical quality 0.50 -> unbiased pairwise score MUST be 0.50
-        # even though raw AB score is 0.80 and raw BA score is 0.80!
+        # even though raw AB score is 0.70 and raw BA score is 0.70!
         task = TaskSpec(
             task_id="j-bias-1",
             family="llm_judge",
@@ -73,15 +73,15 @@ def test_pairwise_ab_swap_cancels_position_bias(tmp_path: Path) -> None:
         assert grade.details["swaps"] == 1
         raw_ab = grade.details["raw_verdicts"][0]["score"]
         raw_ba = grade.details["raw_verdicts"][1]["score"]
-        assert pytest.approx(raw_ab, abs=1e-6) == 0.80
-        assert pytest.approx(raw_ba, abs=1e-6) == 0.80
+        assert pytest.approx(raw_ab, abs=1e-6) == 0.70
+        assert pytest.approx(raw_ba, abs=1e-6) == 0.70
         assert pytest.approx(grade.score, abs=1e-6) == 0.50
 
-        # Stronger candidate (0.80 vs 0.50) -> unbiased score = 0.5 + 0.5*(0.8 - 0.5) = 0.65
-        rollout_hi = await env.rollout(task, _DummyPolicy("QUALITY=0.80 candidate", 0.80), ctx)
+        # Stronger candidate (0.70 vs 0.50) -> unbiased score = 0.5 + 1.0*(0.7 - 0.5) = 0.70 (unit slope, zero compression)
+        rollout_hi = await env.rollout(task, _DummyPolicy("QUALITY=0.70 candidate", 0.70), ctx)
         grade_hi = await env.grade(task, rollout_hi, ctx)
         assert grade_hi.status == "ok"
-        assert pytest.approx(grade_hi.score, abs=1e-6) == 0.65
+        assert pytest.approx(grade_hi.score, abs=1e-6) == 0.70
 
         # Audit JSONL written with structured records
         lines = [json.loads(ln) for ln in audit_file.read_text(encoding="utf-8").splitlines()]

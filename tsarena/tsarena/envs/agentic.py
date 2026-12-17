@@ -169,6 +169,8 @@ class _BaseContainerAgenticEnv:
                     fid = getattr(exc, "fault_id", None)
                     if fid:
                         pending_fault_ids.append(fid)
+                    if ctx.on_infra_wait is not None:
+                        ctx.on_infra_wait(0.0)
                     last_error = f"acquire_failed:{type(exc).__name__}:{exc}"
                     continue
 
@@ -257,6 +259,8 @@ class _BaseContainerAgenticEnv:
                                 fid = getattr(exc, "fault_id", None)
                                 if fid:
                                     pending_fault_ids.append(fid)
+                                if ctx.on_infra_wait is not None:
+                                    ctx.on_infra_wait(0.0)
                                 last_error = f"exec_lost:{type(exc).__name__}:{exc}"
                                 await self._safe_release(fleet, handle)
                                 handle = None
@@ -310,7 +314,7 @@ class _BaseContainerAgenticEnv:
                 metadata={"replays": replays, "restarts": restarts, "image": image},
             )
         except asyncio.CancelledError:
-            _resolve_faults("trimmed")
+            _resolve_faults(ctx.cancel_outcome() if ctx.cancel_outcome is not None else "trimmed")
             raise
 
     async def grade(
@@ -396,6 +400,8 @@ class _BaseContainerAgenticEnv:
                     fid = getattr(exc, "fault_id", None)
                     if fid:
                         pending_fault_ids.append(fid)
+                    if ctx.on_infra_wait is not None:
+                        ctx.on_infra_wait(0.0)
                     last_error = f"{type(exc).__name__}:{exc}"
                 finally:
                     await self._safe_release(fleet, handle)
@@ -411,7 +417,7 @@ class _BaseContainerAgenticEnv:
                 details={"reason": "grading_infra_exhausted", "error": last_error, "retries": retries},
             )
         except asyncio.CancelledError:
-            _resolve_faults("trimmed")
+            _resolve_faults(ctx.cancel_outcome() if ctx.cancel_outcome is not None else "trimmed")
             raise
 
     def _interpret_grade_result(
