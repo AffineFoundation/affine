@@ -94,7 +94,7 @@ class _BaseContainerAgenticEnv:
                 if res.timed_out:
                     raise SandboxLost(handle.pod_id, handle.container_id, "replay_timeout")
             return handle
-        except Exception:
+        except BaseException:
             await self._safe_release(fleet, handle)
             raise
 

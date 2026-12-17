@@ -15,7 +15,6 @@ from .orchestrator import (
     OrchestratorCrashError,
     SeatProgress,
 )
-from .soak import run_soak, run_soak_async
 from .submissions import (
     DEFAULT_BASE_MODEL,
     CrownRecord,
@@ -27,6 +26,14 @@ from .submissions import (
     generate_synthetic_lora,
     make_profile,
 )
+
+
+def __getattr__(name: str):
+    if name in ("run_soak", "run_soak_async"):
+        from . import soak
+
+        return getattr(soak, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __all__ = [
     "CHECKPOINT_SCHEMA_VERSION",
