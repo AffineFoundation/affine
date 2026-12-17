@@ -281,7 +281,7 @@ def test_runtime_lora_rounding_loses_the_small_update_that_merging_preserves():
 def planned_claims(params, loras):
     from sn120_v2.gpu.solo import SoloScheduler
 
-    ticket = SimpleNamespace(params=params, draw=SimpleNamespace(task_ids=tuple(f"t{i}" for i in range(params.n_tasks))))
+    ticket = SimpleNamespace(params=params, parent=None, draw=SimpleNamespace(task_ids=tuple(f"t{i}" for i in range(params.n_tasks))))
     runner = SimpleNamespace(settings=SoloSettings(steal_block_tasks=2), evaluator=SimpleNamespace(http=None))
     scheduler = SoloScheduler(runner, ticket, 10_000)
     for pos, lora in enumerate(loras):
@@ -613,7 +613,7 @@ def test_merged_server_switch_waits_for_inflight_requests(build):
     evaluator._rollout = rollout
     worker = SoloWorker(evaluator, ticket, scheduler.trained, 10_000, 0)
     answers, claims = [], [(NULL_MODEL, 0, 1), (lora.lora_hash, 1, 3)]
-    thread = threading.Thread(target=lambda: worker.run(steal=lambda gpu, owner: claims.pop(0) if claims else None, result=lambda *job: answers.append(job), judge=lambda *args: None, alive=lambda: True, deadline=0))
+    thread = threading.Thread(target=lambda: worker.run(steal=lambda gpu, owner, bound="": claims.pop(0) if claims else None, result=lambda *job: answers.append(job), judge=lambda *args: None, alive=lambda: True, deadline=0))
     thread.start()
     deadline = __import__("time").monotonic() + 10
     while len(active) < 1 and __import__("time").monotonic() < deadline:

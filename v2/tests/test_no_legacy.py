@@ -44,7 +44,7 @@ def imported_roots(tree: ast.AST) -> list[tuple[int, str]]:
 
 
 def violations(source: str, path: Path, approved: frozenset[str]) -> list[str]:
-    if path.name in ("test_rollout_site.py", "test_site_pull_pool.py", "test_kingx2_sqrt.py"):
+    if path.name in ("test_rollout_site.py", "test_site_pull_pool.py", "test_kingx2_sqrt.py", "test_trainer_options.py"):
         # These tests explicitly import standalone sibling helpers with the
         # marker below. They do not reach a legacy v1 module; production code
         # is not exempt.

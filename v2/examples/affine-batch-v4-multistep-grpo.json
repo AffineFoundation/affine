@@ -1,0 +1,27 @@
+{
+  "version": "affine-batch-v4",
+  "hotkey": "5ReplaceWithYourHotkey",
+  "stages": [
+    {
+      "train": {
+        "steps": 8,
+        "minibatches": 2
+      },
+      "groups": [
+        {
+          "prompt": "Replace with an official prompt",
+          "rollouts": [
+            {
+              "output": "Replace with reasoning and a correct answer \\boxed{1}",
+              "reward": 1.0
+            },
+            {
+              "output": "Replace with different reasoning and an incorrect answer \\boxed{0}",
+              "reward": 0.0
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

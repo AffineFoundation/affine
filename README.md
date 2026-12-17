@@ -9,7 +9,6 @@
 > - The last 10 distinct winning UIDs share weight equally while registered. Miner batches use K=1 on 4000 tasks; the king bank uses K=8.
 >
 > Production code is on [`live/code-epoch-20261214`](https://github.com/AffineFoundation/affine/tree/live/code-epoch-20261214). The v1, SPRT, z-gate and confirmation text below is historical, not the live protocol.
-
 # Affine epoch subnet
 
 ## Historical v1 documentation — not the live protocol

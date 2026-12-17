@@ -1,9 +1,10 @@
 """The one place where the benchmark service touches v2 state. It reads public objects of the store, with `get` and
 `presign_get`. It writes the result table at `layout.BENCHMARKS` and the public rollout artifacts named by `layout`.
 
-Rows come from the public chain of heads: the head pointer, and for each head the head it came from. A stacked head
-names that head as its parent. A folded head names its round, and the public round file names the head the round opened
-on. No journal is read and the controller is not called, so the service runs on any host that can read the store.
+Rows come from the public chain of heads: the head pointer, and each head's parent pointer. A folded head's immediate
+parent is its unfolded stacked crown. Walking through stacked parents retains every folded head when a confirmed fold
+lands after a later round has opened. No journal is read and the controller is not called, so the service runs on any
+host that can read the store.
 
 The node serves plain weights. So a king is benchmarked from the FOLDED head of its round (its LoRA merged into the
 base), and the launch model from the genesis head.
@@ -18,6 +19,7 @@ from . import config as C
 URL_TTL_S = 7200  # the node gets links that expire, never a store credential
 # A head version is content-addressed and the file of a closed round is written once, so a cached one never changes.
 _manifests = {}  # version_id -> HeadManifest
+_absent = set()  # stacked heads known to be absent from an older public store
 _rounds = {}  # round_id -> (version_id of the head the round opened on, uid of the winner, hotkey of the winner)
 _served = {}  # base_hash -> HeadManifest of a listed row
 
@@ -67,7 +69,16 @@ def lineage():
         if head.parent_version_id is None:
             return out
         try:
-            m = _manifest(_round(head.round_id)[0] if head.folded else head.parent_version_id)
+            if head.folded and head.parent_version_id not in _manifests:
+                if head.parent_version_id not in _absent:
+                    try:
+                        m = _manifest(head.parent_version_id)
+                    except KeyError:
+                        _absent.add(head.parent_version_id)
+                if head.parent_version_id in _absent:
+                    m = _manifest(_round(head.round_id)[0])  # an older store may not publish its stacked crown
+            else:
+                m = _manifest(head.parent_version_id)
         except KeyError:
             return out
 
