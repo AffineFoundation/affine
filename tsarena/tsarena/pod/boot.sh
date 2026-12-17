@@ -9,6 +9,7 @@ uv python install 3.12
   uv venv --allow-existing --python 3.12 /root/ts/venv
   uv pip install --python /root/ts/venv/bin/python -r "$freeze"
   uv pip install --python /root/ts/venv/bin/python trueskill
+  /root/ts/venv/bin/python "$(dirname "$0")/vllm_patches.py" --allow-missing
   touch venv.ready
 ) &
 installer=$!

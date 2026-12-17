@@ -196,8 +196,16 @@ def build_server_argv(
     return argv
 
 
-def build_server_env(gpu, work_dir, cache_root=DEFAULT_VLLM_CACHE_DIR):
+def build_server_env(
+    gpu,
+    work_dir,
+    cache_root=DEFAULT_VLLM_CACHE_DIR,
+    *,
+    king_spec=None,
+    enable_lora: bool = True,
+):
     from sn120_v2.gpu.evaluator import server_env
+    from tsarena.pod.vllm_patches import moe_vllm_env
 
     env = server_env(gpu, work_dir)
     gpu_cache = Path(cache_root) / f"gpu{gpu}"
@@ -209,6 +217,7 @@ def build_server_env(gpu, work_dir, cache_root=DEFAULT_VLLM_CACHE_DIR):
         d = gpu_cache / sub
         d.mkdir(parents=True, exist_ok=True)
         env[key] = str(d)
+    env.update(moe_vllm_env(king_spec, enable_lora=enable_lora))
     return env
 
 
@@ -973,7 +982,18 @@ class Arena:
             vllm_extra=getattr(self, "vllm_extra", ""),
             spec_config=getattr(self, "spec_config", None),
         )
-        env = build_server_env(gpu, self.a.out, getattr(self, "vllm_cache_dir", DEFAULT_VLLM_CACHE_DIR))
+        king_spec = getattr(self, "king_spec", None)
+        if king_spec is not None and king_spec.is_moe and enable_lora:
+            from tsarena.pod.vllm_patches import apply_vllm_moe_lora_patch
+
+            apply_vllm_moe_lora_patch(allow_missing=True)
+        env = build_server_env(
+            gpu,
+            self.a.out,
+            getattr(self, "vllm_cache_dir", DEFAULT_VLLM_CACHE_DIR),
+            king_spec=king_spec,
+            enable_lora=enable_lora,
+        )
         log_file = self.a.out / (log_name or f"server-{gpu}.log")
         proc = await spawn(argv, env, log_file)
         self.servers.append(proc)
