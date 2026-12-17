@@ -103,30 +103,30 @@ addEventListener('hashchange',legacyMine)
 </div>
 </div>
 </section>
-<section class="feature" id="live">
+<section class="feature" id="live" data-telemetry-base="/public/telemetry">
 <h2 id="evaluations">Live</h2>
-<div class="intro"><p>Miners test updates against the reigning model, the king. Select a bar to see how the miner’s score changed as tasks were graded. The highest eligible score at the end of the epoch wins. Green bars mark winners.</p></div>
-<div class="chart" id="evidence">
-<div class="activity-head">
-<div id="activity-count"></div>
-<div class="activity-key"><span>Running</span><span>Finished</span><span>Won</span></div>
-<div class="tabs" role="group" aria-label="Evaluation time window"><button data-hours="6">6h</button><button data-hours="24">24h</button><button data-hours="72">72h</button></div>
+<div class="intro"><p>Each bar is one miner’s evaluation, drawn at its score next to the king’s line. Select a bar to see that hotkey’s scores. The strip underneath shows how fast tasks are graded and how many hotkeys are waiting.</p></div>
+<div id="live-card">
+<div id="live-head">
+<div id="live-head-left">
+<span id="live-stats">0 running · 0 queued · 0 rollouts/min</span>
+<span id="live-legend" aria-hidden="true">
+<span class="live-key-item"><span class="live-swatch live-swatch-king"></span>King</span>
+<span class="live-key-item"><span class="live-swatch live-swatch-running"></span>Running</span>
+<span class="live-key-item"><span class="live-swatch live-swatch-finished"></span>Finished</span>
+<span class="live-key-item"><span class="live-swatch live-swatch-won"></span>Won</span>
+</span>
 </div>
-<div class="eval-grid">
-<div id="durations"></div>
-</div>
-<div class="score-footer"><div id="score-info" aria-live="polite"></div></div>
-<div id="run-detail" role="region" aria-labelledby="run-title" hidden>
-<div class="run-head">
-<h3 id="run-title">Performance against the king</h3>
-<button id="run-close" aria-label="Close evaluation details">×</button>
-</div>
-<p id="run-meta"></p>
-<dl id="run-stats"></dl>
-<div id="run-plot" tabindex="0" role="group" aria-label="Score difference in percentage points. Use the arrow keys to inspect checkpoints."></div>
-<div class="run-foot"><span id="run-note"></span><output id="run-readout"></output></div>
+<div id="live-windows" role="group" aria-label="Evaluation time window">
+<button type="button" data-live-hours="6" aria-pressed="false">6h</button>
+<button type="button" data-live-hours="24" aria-pressed="false">24h</button>
+<button type="button" data-live-hours="72" aria-pressed="true">72h</button>
 </div>
 </div>
+<div id="live-svg"></div>
+<div id="live-drawer" aria-live="polite"><span>Waiting for next run · UTC</span></div>
+</div>
+<div id="live-foot">Waiting for next run · UTC</div>
 </section>
 <section class="feature" id="benchmarks"><div id="comparison"><div id="starting-model"><h2>Benchmarks<span> / Affine</span></h2></div>
 <div class="intro"><p id="description"><strong aria-live="polite"></strong> against <select id="compare" aria-label="Comparison model"><option value="tests">Qwen3.5-9B</option><option value="start">Genesis</option></select></p></div>
@@ -167,4 +167,4 @@ addEventListener('hashchange',legacyMine)
 <div class="sample"><pre id="guest-code"></pre>
 <button id="copy-client" disabled aria-live="polite" title="Copy code"></button></div>
 </dialog>
-<script src="participation.js"></script><script src="chapters.js"></script><script src="scores.js"></script><script src="activity-snapshot.js"></script><script src="activity.js"></script><script src="site.js?v=performance"></script><script src="reel.js"></script><script defer src="kingbench-history.js"></script><script src="art.js?v=relay-size"></script></body></html>
+<script src="participation.js"></script><script src="chapters.js"></script><script src="scores.js"></script><script defer src="live_chart.js"></script><script src="site.js?v=performance"></script><script src="reel.js"></script><script defer src="kingbench-history.js"></script><script src="art.js?v=relay-size"></script></body></html>
