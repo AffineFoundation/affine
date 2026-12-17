@@ -23,6 +23,10 @@ from .base import (
 class JudgeError(Exception):
     """Base error from a judge backend call."""
 
+    def __init__(self, message: str = "", *, fault_id: str | None = None) -> None:
+        super().__init__(message)
+        self.fault_id = fault_id
+
 
 class JudgeHTTP500Error(JudgeError):
     """Transient HTTP 500 error from judge backend."""
@@ -78,7 +82,7 @@ class MockJudgeBackend:
         position_bias: float = 0.0,
         base_latency_s: float = 0.4,
         clock: Any = None,
-        fault_hook: Callable[[JudgeRequest], str | None] | None = None,
+        fault_hook: Callable[[JudgeRequest], str | tuple[str, str] | None] | None = None,
     ) -> None:
         self.noise_std = noise_std
         self.position_bias = position_bias
@@ -86,6 +90,10 @@ class MockJudgeBackend:
         self.clock = clock
         self.fault_hook = fault_hook
         self.calls_total = 0
+        self._active_fault_ids: dict[int, str] = {}
+
+    def pop_active_fault_id(self, request: JudgeRequest) -> str | None:
+        return self._active_fault_ids.pop(id(request), None)
 
     def _infer_quality(self, text: str, explicit: float | None) -> float:
         if explicit is not None:
@@ -103,17 +111,30 @@ class MockJudgeBackend:
 
     async def evaluate(self, request: JudgeRequest, rng: random.Random) -> JudgeVerdict:
         self.calls_total += 1
-        fault = self.fault_hook(request) if self.fault_hook is not None else None
+        raw_fault = self.fault_hook(request) if self.fault_hook is not None else None
+        fault: str | None = None
+        fault_id: str | None = None
+        if isinstance(raw_fault, tuple):
+            fault, fault_id = raw_fault
+        else:
+            fault = raw_fault
+
         if fault == "timeout":
-            if self.clock is not None:
-                await self.clock.sleep(9999.0)
-            else:
-                await asyncio.sleep(9999.0)
-            raise JudgeTimeoutError("simulated_judge_timeout")
+            if fault_id is not None:
+                self._active_fault_ids[id(request)] = fault_id
+            try:
+                if self.clock is not None:
+                    await self.clock.sleep(9999.0)
+                else:
+                    await asyncio.sleep(9999.0)
+            finally:
+                # If wait_for cancels us, JudgePool pops _active_fault_ids via pop_active_fault_id
+                pass
+            raise JudgeTimeoutError("simulated_judge_timeout", fault_id=fault_id)
         if fault == "http_500":
             if self.clock is not None:
                 await self.clock.sleep(0.05)
-            raise JudgeHTTP500Error("simulated_http_500")
+            raise JudgeHTTP500Error("simulated_http_500", fault_id=fault_id)
 
         if self.clock is not None and self.base_latency_s > 0:
             await self.clock.sleep(self.base_latency_s)
@@ -158,6 +179,7 @@ class JudgePool:
         clock: Any = None,
         audit_path: Path | None = None,
         on_recovery: Callable[[str], None] | None = None,
+        on_fault_resolved: Callable[[str, str], None] | None = None,
     ) -> None:
         self.backend = backend
         self.config = config or JudgePoolConfig()
@@ -165,6 +187,7 @@ class JudgePool:
         self.clock = clock
         self.audit_path = audit_path
         self.on_recovery = on_recovery
+        self.on_fault_resolved = on_fault_resolved
 
         self._sem = asyncio.Semaphore(max(1, self.config.max_concurrency))
         self._consecutive_failures = 0
@@ -172,6 +195,7 @@ class JudgePool:
         self.audit_records: list[dict[str, Any]] = []
         self.max_observed_concurrency = 0
         self._in_flight = 0
+        self.total_calls = 0
         self.total_retries = 0
         self.circuit_breaks = 0
 
@@ -193,60 +217,93 @@ class JudgePool:
             try:
                 return await self.clock.wait_for(coro, timeout=self.config.call_timeout_s)
             except asyncio.TimeoutError as exc:
-                raise JudgeTimeoutError("judge_call_timeout") from exc
+                fid = (
+                    self.backend.pop_active_fault_id(req)
+                    if hasattr(self.backend, "pop_active_fault_id")
+                    else None
+                )
+                raise JudgeTimeoutError("judge_call_timeout", fault_id=fid) from exc
         try:
             return await asyncio.wait_for(coro, timeout=self.config.call_timeout_s)
         except asyncio.TimeoutError as exc:
-            raise JudgeTimeoutError("judge_call_timeout") from exc
+            fid = (
+                self.backend.pop_active_fault_id(req)
+                if hasattr(self.backend, "pop_active_fault_id")
+                else None
+            )
+            raise JudgeTimeoutError("judge_call_timeout", fault_id=fid) from exc
 
     async def call_once(self, req: JudgeRequest) -> tuple[JudgeVerdict, int]:
         """Execute a single judge call with concurrency limit, retries, and circuit breaker."""
         retries = 0
         last_exc: Exception | None = None
         had_transient = False
+        pending_fault_ids: list[str] = []
 
-        for attempt in range(self.config.max_retries + 1):
-            now = self._now()
-            if self._breaker_open_until > now:
-                # Wait out remaining cooldown or raise if retries exhausted
-                if attempt >= self.config.max_retries:
-                    raise JudgeCircuitOpenError("judge_circuit_open")
-                await self._sleep(self._breaker_open_until - now + 0.01)
+        def _resolve_faults(outcome: str) -> None:
+            if self.on_fault_resolved is not None:
+                for fid in pending_fault_ids:
+                    self.on_fault_resolved(fid, outcome)
+            pending_fault_ids.clear()
 
-            async with self._sem:
-                self._in_flight += 1
-                if self._in_flight > self.max_observed_concurrency:
-                    self.max_observed_concurrency = self._in_flight
-                try:
-                    verdict = await self._call_with_timeout(req)
-                    self._consecutive_failures = 0
-                    self._breaker_open_until = -1.0
-                    if had_transient and self.on_recovery is not None:
-                        self.on_recovery("judge_retry_recovered")
-                    return verdict, retries
-                except (JudgeHTTP500Error, JudgeTimeoutError, JudgeError) as exc:
-                    last_exc = exc
-                    had_transient = True
-                    self._consecutive_failures += 1
-                    if self._consecutive_failures >= self.config.breaker_threshold:
-                        self._breaker_open_until = self._now() + self.config.breaker_cooldown_s
-                        self.circuit_breaks += 1
+        try:
+            for attempt in range(self.config.max_retries + 1):
+                now = self._now()
+                if self._breaker_open_until > now:
+                    if attempt >= self.config.max_retries:
+                        _resolve_faults("absorbed_infra_error")
+                        raise JudgeCircuitOpenError("judge_circuit_open")
+                    await self._sleep(self._breaker_open_until - now + 0.01)
+
+                async with self._sem:
+                    self._in_flight += 1
+                    self.total_calls += 1
+                    if self._in_flight > self.max_observed_concurrency:
+                        self.max_observed_concurrency = self._in_flight
+                    try:
+                        verdict = await self._call_with_timeout(req)
                         self._consecutive_failures = 0
-                finally:
-                    self._in_flight -= 1
+                        self._breaker_open_until = -1.0
+                        if had_transient and self.on_recovery is not None:
+                            self.on_recovery("judge_retry_recovered")
+                        _resolve_faults("recovered")
+                        return verdict, retries
+                    except (JudgeHTTP500Error, JudgeTimeoutError, JudgeError) as exc:
+                        last_exc = exc
+                        had_transient = True
+                        if exc.fault_id:
+                            pending_fault_ids.append(exc.fault_id)
+                        self._consecutive_failures += 1
+                        if self._consecutive_failures >= self.config.breaker_threshold:
+                            self._breaker_open_until = self._now() + self.config.breaker_cooldown_s
+                            self.circuit_breaks += 1
+                            self._consecutive_failures = 0
+                    finally:
+                        self._in_flight -= 1
 
-            if attempt < self.config.max_retries:
-                retries += 1
-                self.total_retries += 1
-                backoff = min(
-                    self.config.max_backoff_s,
-                    self.config.base_backoff_s * (2 ** attempt),
-                )
-                jitter = self.rng.uniform(0.0, backoff * 0.25)
-                await self._sleep(backoff + jitter)
+                if attempt < self.config.max_retries:
+                    retries += 1
+                    self.total_retries += 1
+                    backoff = min(
+                        self.config.max_backoff_s,
+                        self.config.base_backoff_s * (2 ** attempt),
+                    )
+                    jitter = self.rng.uniform(0.0, backoff * 0.25)
+                    await self._sleep(backoff + jitter)
 
-        assert last_exc is not None
-        raise last_exc
+            _resolve_faults("absorbed_infra_error")
+            assert last_exc is not None
+            raise last_exc
+        except asyncio.CancelledError:
+            fid = (
+                self.backend.pop_active_fault_id(req)
+                if hasattr(self.backend, "pop_active_fault_id")
+                else None
+            )
+            if fid:
+                pending_fault_ids.append(fid)
+            _resolve_faults("trimmed")
+            raise
 
     def record_audit(self, record: Mapping[str, Any]) -> None:
         entry = dict(record)

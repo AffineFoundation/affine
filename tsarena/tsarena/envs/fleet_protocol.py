@@ -26,20 +26,35 @@ class SandboxFleetError(Exception):
 class SandboxLost(SandboxFleetError):
     """Raised when an acquired sandbox's pod died/evicted or its container vanished."""
 
-    def __init__(self, pod_id: str, container_id: str, reason: str = "pod_lost") -> None:
+    def __init__(
+        self,
+        pod_id: str,
+        container_id: str,
+        reason: str = "pod_lost",
+        *,
+        fault_id: str | None = None,
+    ) -> None:
         super().__init__(f"sandbox lost on pod={pod_id} container={container_id}: {reason}")
         self.pod_id = pod_id
         self.container_id = container_id
         self.reason = reason
+        self.fault_id = fault_id
 
 
 class PreemptedError(SandboxFleetError):
     """Raised when a low-priority sandbox lease was preempted for a high-priority eval."""
 
-    def __init__(self, handle_id: str, reason: str = "preempted_for_eval") -> None:
+    def __init__(
+        self,
+        handle_id: str,
+        reason: str = "preempted_for_eval",
+        *,
+        fault_id: str | None = None,
+    ) -> None:
         super().__init__(f"sandbox handle {handle_id} preempted: {reason}")
         self.handle_id = handle_id
         self.reason = reason
+        self.fault_id = fault_id
 
 
 class AcquireTimeoutError(SandboxFleetError):
@@ -56,6 +71,7 @@ class ExecResult:
     duration_s: float
     timed_out: bool = False
     truncated: bool = False
+    fault_id: str | None = None
 
 
 @dataclass

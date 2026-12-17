@@ -11,6 +11,7 @@ Implements SWEEnv, TerminalEnv, and PrimeRLEnv over ``SandboxFleetProtocol``:
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from .base import (
@@ -92,7 +93,19 @@ class _BaseContainerAgenticEnv:
             for cmd in command_log:
                 res = await fleet.exec(handle, cmd, timeout=ctx.exec_timeout_s)
                 if res.timed_out:
-                    raise SandboxLost(handle.pod_id, handle.container_id, "replay_timeout")
+                    raise SandboxLost(
+                        handle.pod_id,
+                        handle.container_id,
+                        "replay_timeout",
+                        fault_id=res.fault_id,
+                    )
+                if res.exit_code == 137:
+                    raise SandboxLost(
+                        handle.pod_id,
+                        handle.container_id,
+                        "replay_oom",
+                        fault_id=res.fault_id,
+                    )
             return handle
         except BaseException:
             await self._safe_release(fleet, handle)
@@ -125,156 +138,180 @@ class _BaseContainerAgenticEnv:
         latency_s = 0.0
         engine_id = ""
         last_error: str | None = None
+        pending_fault_ids: list[str] = []
 
-        for restart_attempt in range(ctx.max_restart_retries + 1):
-            if restart_attempt > 0:
-                restarts += 1
-                retries += 1
+        def _resolve_faults(outcome: str) -> None:
+            if ctx.on_fault_resolved is not None:
+                for fid in pending_fault_ids:
+                    ctx.on_fault_resolved(fid, outcome)
+            pending_fault_ids.clear()
 
-            command_log: list[str] = []
-            outputs: list[str] = []
-            observation = task.prompt
-            handle: SandboxHandle | None = None
-            restart_needed = False
+        try:
+            for restart_attempt in range(ctx.max_restart_retries + 1):
+                if restart_attempt > 0:
+                    restarts += 1
+                    retries += 1
 
-            try:
-                handle = await fleet.acquire(
-                    image,
-                    task.task_id,
-                    priority=ctx.rollout_priority,
-                    timeout=ctx.exec_timeout_s,
-                )
-            except (SandboxLost, PreemptedError, AcquireTimeoutError, SandboxFleetError) as exc:
-                last_error = f"acquire_failed:{type(exc).__name__}:{exc}"
-                continue
+                command_log: list[str] = []
+                outputs: list[str] = []
+                observation = task.prompt
+                handle: SandboxHandle | None = None
+                restart_needed = False
 
-            try:
-                turn = 0
-                while turn < max_turns:
-                    resp = await policy_client.generate(
-                        ctx.seat_id,
-                        observation,
-                        rollout_id=rollout_id,
-                        family=self.family,
-                        turn=turn,
-                        max_tokens=int(task.metadata.get("max_tokens", 1024)),
-                        metadata={
-                            "task_id": task.task_id,
-                            "expected": task.expected,
-                            "difficulty": task.difficulty,
-                            "family": self.family,
-                            "turn": turn,
-                            "max_turns": max_turns,
-                        },
+                try:
+                    handle = await fleet.acquire(
+                        image,
+                        task.task_id,
+                        priority=ctx.rollout_priority,
+                        timeout=ctx.exec_timeout_s,
                     )
-                    tokens_used += resp.tokens
-                    latency_s += resp.latency_s
-                    if resp.engine_id:
-                        engine_id = resp.engine_id
+                except (SandboxLost, PreemptedError, AcquireTimeoutError, SandboxFleetError) as exc:
+                    fid = getattr(exc, "fault_id", None)
+                    if fid:
+                        pending_fault_ids.append(fid)
+                    last_error = f"acquire_failed:{type(exc).__name__}:{exc}"
+                    continue
 
-                    cmd = self._default_turn_command(task, turn, resp.text)
-                    outputs.append(resp.text)
+                try:
+                    turn = 0
+                    while turn < max_turns:
+                        resp = await policy_client.generate(
+                            ctx.seat_id,
+                            observation,
+                            rollout_id=rollout_id,
+                            family=self.family,
+                            turn=turn,
+                            max_tokens=int(task.metadata.get("max_tokens", 1024)),
+                            metadata={
+                                "task_id": task.task_id,
+                                "expected": task.expected,
+                                "difficulty": task.difficulty,
+                                "family": self.family,
+                                "turn": turn,
+                                "max_turns": max_turns,
+                            },
+                        )
+                        tokens_used += resp.tokens
+                        latency_s += resp.latency_s
+                        if resp.engine_id:
+                            engine_id = resp.engine_id
 
-                    # Execute turn command; on SandboxLost/PreemptedError replay command_log
-                    # on a fresh sandbox up to ctx.max_replay_retries before falling back to
-                    # a full turn-0 restart.
-                    exec_ok = False
-                    replay_attempts = 0
-                    while not exec_ok:
-                        if handle is None:
-                            if replay_attempts >= ctx.max_replay_retries:
-                                restart_needed = True
-                                break
-                            replay_attempts += 1
-                            replays += 1
-                            retries += 1
+                        cmd = self._default_turn_command(task, turn, resp.text)
+                        outputs.append(resp.text)
+
+                        # Execute turn command; on SandboxLost/PreemptedError replay command_log
+                        # on a fresh sandbox up to ctx.max_replay_retries before falling back to
+                        # a full turn-0 restart.
+                        exec_ok = False
+                        replay_attempts = 0
+                        while not exec_ok:
+                            if handle is None:
+                                if replay_attempts >= ctx.max_replay_retries:
+                                    restart_needed = True
+                                    break
+                                replay_attempts += 1
+                                replays += 1
+                                retries += 1
+                                try:
+                                    handle = await self._replay_on_fresh_sandbox(
+                                        fleet,
+                                        image,
+                                        task.task_id,
+                                        command_log,
+                                        ctx,
+                                    )
+                                except (
+                                    SandboxLost,
+                                    PreemptedError,
+                                    AcquireTimeoutError,
+                                    SandboxFleetError,
+                                ) as replay_exc:
+                                    fid = getattr(replay_exc, "fault_id", None)
+                                    if fid:
+                                        pending_fault_ids.append(fid)
+                                    last_error = f"replay_failed:{type(replay_exc).__name__}:{replay_exc}"
+                                    handle = None
+                                    continue
                             try:
-                                handle = await self._replay_on_fresh_sandbox(
-                                    fleet,
-                                    image,
-                                    task.task_id,
-                                    command_log,
-                                    ctx,
+                                res = await fleet.exec(handle, cmd, timeout=ctx.exec_timeout_s)
+                                if res.timed_out:
+                                    raise SandboxLost(
+                                        handle.pod_id,
+                                        handle.container_id,
+                                        "exec_timeout",
+                                        fault_id=res.fault_id,
+                                    )
+                                if res.exit_code == 137:
+                                    raise SandboxLost(
+                                        handle.pod_id,
+                                        handle.container_id,
+                                        "container_oom",
+                                        fault_id=res.fault_id,
+                                    )
+                                command_log.append(cmd)
+                                observation = (
+                                    f"turn={turn} exit={res.exit_code} stdout={res.stdout[:256]}"
                                 )
-                            except (
-                                SandboxLost,
-                                PreemptedError,
-                                AcquireTimeoutError,
-                                SandboxFleetError,
-                            ) as replay_exc:
-                                last_error = f"replay_failed:{type(replay_exc).__name__}:{replay_exc}"
+                                exec_ok = True
+                            except (SandboxLost, PreemptedError) as exc:
+                                fid = getattr(exc, "fault_id", None)
+                                if fid:
+                                    pending_fault_ids.append(fid)
+                                last_error = f"exec_lost:{type(exc).__name__}:{exc}"
+                                await self._safe_release(fleet, handle)
                                 handle = None
-                                continue
-                        try:
-                            res = await fleet.exec(handle, cmd, timeout=ctx.exec_timeout_s)
-                            if res.timed_out:
-                                raise SandboxLost(
-                                    handle.pod_id,
-                                    handle.container_id,
-                                    "exec_timeout",
-                                )
-                            if res.exit_code == 137:
-                                raise SandboxLost(
-                                    handle.pod_id,
-                                    handle.container_id,
-                                    "container_oom",
-                                )
-                            command_log.append(cmd)
-                            observation = (
-                                f"turn={turn} exit={res.exit_code} stdout={res.stdout[:256]}"
-                            )
-                            exec_ok = True
-                        except (SandboxLost, PreemptedError) as exc:
-                            last_error = f"exec_lost:{type(exc).__name__}:{exc}"
-                            await self._safe_release(fleet, handle)
-                            handle = None
-                            if replay_attempts >= ctx.max_replay_retries:
-                                restart_needed = True
-                                break
+                                if replay_attempts >= ctx.max_replay_retries:
+                                    restart_needed = True
+                                    break
 
-                    if restart_needed:
-                        break
-                    turn += 1
-                    if "DONE" in resp.text:
-                        break
+                        if restart_needed:
+                            break
+                        turn += 1
+                        if "DONE" in resp.text:
+                            break
 
-                if not restart_needed:
-                    return Rollout(
-                        task_id=task.task_id,
-                        family=self.family,
-                        seat_id=ctx.seat_id,
-                        output=outputs[-1] if outputs else "",
-                        turns=turn,
-                        command_log=command_log,
-                        status="ok",
-                        tokens_used=tokens_used,
-                        latency_s=latency_s,
-                        engine_id=engine_id,
-                        retries=retries,
-                        metadata={
-                            "replays": replays,
-                            "restarts": restarts,
-                            "image": image,
-                        },
-                    )
-            finally:
-                await self._safe_release(fleet, handle)
+                    if not restart_needed:
+                        _resolve_faults("recovered")
+                        return Rollout(
+                            task_id=task.task_id,
+                            family=self.family,
+                            seat_id=ctx.seat_id,
+                            output=outputs[-1] if outputs else "",
+                            turns=turn,
+                            command_log=command_log,
+                            status="ok",
+                            tokens_used=tokens_used,
+                            latency_s=latency_s,
+                            engine_id=engine_id,
+                            retries=retries,
+                            metadata={
+                                "replays": replays,
+                                "restarts": restarts,
+                                "image": image,
+                            },
+                        )
+                finally:
+                    await self._safe_release(fleet, handle)
 
-        return Rollout(
-            task_id=task.task_id,
-            family=self.family,
-            seat_id=ctx.seat_id,
-            output="",
-            turns=0,
-            command_log=[],
-            status="infra_error",
-            tokens_used=tokens_used,
-            latency_s=latency_s,
-            engine_id=engine_id,
-            retries=retries,
-            error=last_error or "rollout_infra_exhausted",
-            metadata={"replays": replays, "restarts": restarts, "image": image},
-        )
+            _resolve_faults("absorbed_infra_error")
+            return Rollout(
+                task_id=task.task_id,
+                family=self.family,
+                seat_id=ctx.seat_id,
+                output="",
+                turns=0,
+                command_log=[],
+                status="infra_error",
+                tokens_used=tokens_used,
+                latency_s=latency_s,
+                engine_id=engine_id,
+                retries=retries,
+                error=last_error or "rollout_infra_exhausted",
+                metadata={"replays": replays, "restarts": restarts, "image": image},
+            )
+        except asyncio.CancelledError:
+            _resolve_faults("trimmed")
+            raise
 
     async def grade(
         self,
@@ -307,58 +344,75 @@ class _BaseContainerAgenticEnv:
         grade_cmd = self._grading_command(task, rollout)
         last_error: str | None = None
         retries = 0
+        pending_fault_ids: list[str] = []
 
-        for attempt in range(ctx.max_grade_retries + 1):
-            if attempt > 0:
-                retries += 1
-            handle: SandboxHandle | None = None
-            try:
-                handle = await fleet.acquire(
-                    image,
-                    f"grade:{task.task_id}",
-                    priority=ctx.grading_priority,
-                    timeout=ctx.exec_timeout_s,
-                )
-                res = await fleet.exec(
-                    handle,
-                    grade_cmd,
-                    timeout=ctx.exec_timeout_s,
-                    env={"TSARENA_GRADE": "1", "TSARENA_FAMILY": self.family},
-                )
-                if res.timed_out or res.exit_code == 137:
-                    raise SandboxLost(
-                        handle.pod_id,
-                        handle.container_id,
-                        "grade_timeout" if res.timed_out else "grade_oom",
+        def _resolve_faults(outcome: str) -> None:
+            if ctx.on_fault_resolved is not None:
+                for fid in pending_fault_ids:
+                    ctx.on_fault_resolved(fid, outcome)
+            pending_fault_ids.clear()
+
+        try:
+            for attempt in range(ctx.max_grade_retries + 1):
+                if attempt > 0:
+                    retries += 1
+                handle: SandboxHandle | None = None
+                try:
+                    handle = await fleet.acquire(
+                        image,
+                        f"grade:{task.task_id}",
+                        priority=ctx.grading_priority,
+                        timeout=ctx.exec_timeout_s,
                     )
-                passed = self._interpret_grade_result(task, rollout, res.exit_code, res.stdout)
-                return Grade(
-                    task_id=task.task_id,
-                    family=self.family,
-                    seat_id=rollout.seat_id,
-                    score=1.0 if passed else 0.0,
-                    status="ok",
-                    details={
-                        "grading_pod": handle.pod_id,
-                        "grading_container": handle.container_id,
-                        "exit_code": res.exit_code,
-                        "retries": retries,
-                    },
-                )
-            except (SandboxLost, PreemptedError, AcquireTimeoutError, SandboxFleetError) as exc:
-                last_error = f"{type(exc).__name__}:{exc}"
-            finally:
-                await self._safe_release(fleet, handle)
+                    res = await fleet.exec(
+                        handle,
+                        grade_cmd,
+                        timeout=ctx.exec_timeout_s,
+                        env={"TSARENA_GRADE": "1", "TSARENA_FAMILY": self.family},
+                    )
+                    if res.timed_out or res.exit_code == 137:
+                        raise SandboxLost(
+                            handle.pod_id,
+                            handle.container_id,
+                            "grade_timeout" if res.timed_out else "grade_oom",
+                            fault_id=res.fault_id,
+                        )
+                    passed = self._interpret_grade_result(task, rollout, res.exit_code, res.stdout)
+                    _resolve_faults("recovered")
+                    return Grade(
+                        task_id=task.task_id,
+                        family=self.family,
+                        seat_id=rollout.seat_id,
+                        score=1.0 if passed else 0.0,
+                        status="ok",
+                        details={
+                            "grading_pod": handle.pod_id,
+                            "grading_container": handle.container_id,
+                            "exit_code": res.exit_code,
+                            "retries": retries,
+                        },
+                    )
+                except (SandboxLost, PreemptedError, AcquireTimeoutError, SandboxFleetError) as exc:
+                    fid = getattr(exc, "fault_id", None)
+                    if fid:
+                        pending_fault_ids.append(fid)
+                    last_error = f"{type(exc).__name__}:{exc}"
+                finally:
+                    await self._safe_release(fleet, handle)
 
-        # NEVER assign 0.0 on infrastructure failure!
-        return Grade(
-            task_id=task.task_id,
-            family=self.family,
-            seat_id=rollout.seat_id,
-            score=None,
-            status="infra_error",
-            details={"reason": "grading_infra_exhausted", "error": last_error, "retries": retries},
-        )
+            # NEVER assign 0.0 on infrastructure failure!
+            _resolve_faults("absorbed_infra_error")
+            return Grade(
+                task_id=task.task_id,
+                family=self.family,
+                seat_id=rollout.seat_id,
+                score=None,
+                status="infra_error",
+                details={"reason": "grading_infra_exhausted", "error": last_error, "retries": retries},
+            )
+        except asyncio.CancelledError:
+            _resolve_faults("trimmed")
+            raise
 
     def _interpret_grade_result(
         self,

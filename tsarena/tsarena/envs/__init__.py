@@ -2,8 +2,16 @@
 
 from __future__ import annotations
 
-from . import agentic, extra, judge, verifiers  # noqa: F401 - register built-in families
+from . import agentic, extended, extra, judge, verifiers  # noqa: F401 - register built-in families
 from .agentic import PrimeRLEnv, SWEEnv, TerminalEnv
+from .extended import (
+    LongContextQAEnv,
+    SQLDataVerifierEnv,
+    SafetyJudgeEnv,
+    TranslationJudgeEnv,
+    WebBrowseEnv,
+    register_synthetic_families,
+)
 from .base import (
     ENV_REGISTRY,
     EnvAdapter,
@@ -66,6 +74,7 @@ __all__ = [
     "JudgeTimeoutError",
     "JudgeVerdict",
     "LLMJudgeEnv",
+    "LongContextQAEnv",
     "MathEnv",
     "MockJudgeBackend",
     "PolicyClientProtocol",
@@ -73,7 +82,9 @@ __all__ = [
     "PreemptedError",
     "PrimeRLEnv",
     "Rollout",
+    "SQLDataVerifierEnv",
     "SWEEnv",
+    "SafetyJudgeEnv",
     "SandboxFleetError",
     "SandboxFleetProtocol",
     "SandboxHandle",
@@ -82,7 +93,10 @@ __all__ = [
     "TaskSpec",
     "TerminalEnv",
     "ToolUseEnv",
+    "TranslationJudgeEnv",
+    "WebBrowseEnv",
     "math_equivalent",
     "register_env",
+    "register_synthetic_families",
     "score_mixed_cohort",
 ]
