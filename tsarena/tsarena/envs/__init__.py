@@ -13,6 +13,7 @@ from .extended import (
     register_synthetic_families,
 )
 from .base import (
+    ChatPolicyClientProtocol,
     ENV_REGISTRY,
     EnvAdapter,
     EnvRegistry,
@@ -22,7 +23,20 @@ from .base import (
     PolicyResponse,
     Rollout,
     TaskSpec,
+    ToolCall,
     register_env,
+)
+from .policy import (
+    ChatToPromptPolicyAdapter,
+    HTTPResponse,
+    PolicyClientError,
+    PolicyConnectionError,
+    PolicyHTTPStatusError,
+    PromptToChatPolicyAdapter,
+    VLLMPolicyClient,
+    ensure_chat_policy,
+    flatten_messages_to_prompt,
+    parse_tool_calls_from_text,
 )
 from .extra import StructuredOutputEnv, ToolUseEnv
 from .fleet_protocol import (
@@ -53,6 +67,8 @@ from .verifiers import CodeVerifierEnv, IFEvalEnv, MathEnv, math_equivalent
 
 __all__ = [
     "AcquireTimeoutError",
+    "ChatPolicyClientProtocol",
+    "ChatToPromptPolicyAdapter",
     "CodeVerifierEnv",
     "CohortScoreResult",
     "ENV_REGISTRY",
@@ -63,6 +79,7 @@ __all__ = [
     "FamilyMixConfig",
     "FleetManifestProtocol",
     "Grade",
+    "HTTPResponse",
     "IFEvalEnv",
     "JudgeBackendProtocol",
     "JudgeCircuitOpenError",
@@ -77,10 +94,14 @@ __all__ = [
     "LongContextQAEnv",
     "MathEnv",
     "MockJudgeBackend",
+    "PolicyClientError",
     "PolicyClientProtocol",
+    "PolicyConnectionError",
+    "PolicyHTTPStatusError",
     "PolicyResponse",
     "PreemptedError",
     "PrimeRLEnv",
+    "PromptToChatPolicyAdapter",
     "Rollout",
     "SQLDataVerifierEnv",
     "SWEEnv",
@@ -92,10 +113,15 @@ __all__ = [
     "StructuredOutputEnv",
     "TaskSpec",
     "TerminalEnv",
+    "ToolCall",
     "ToolUseEnv",
     "TranslationJudgeEnv",
+    "VLLMPolicyClient",
     "WebBrowseEnv",
+    "ensure_chat_policy",
+    "flatten_messages_to_prompt",
     "math_equivalent",
+    "parse_tool_calls_from_text",
     "register_env",
     "register_synthetic_families",
     "score_mixed_cohort",
