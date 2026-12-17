@@ -1,6 +1,79 @@
-# TS-Arena Regret Research Leaderboard (Final Summary & Live-v1 Calibrated Results)
+# TS-Arena Regret Research Leaderboard (Measured N=16 & N=8, Live-Calibrated)
 
-## Final Summary (Plateau Reached After 3 Consecutive <1 SE Rounds)
+## N = 16 MEASURED REAL DATA Summary (Plateau Reached After 3 Consecutive <0.01 Regret / <0.1pp Gap Rounds)
+
+- **Dataset (MEASURED)**: 1,020 clean 100%-paired tasks x 16 real batches (+ `base`), merging `/home/bb/data/tsarena-gt16/gt_n16_outcomes_slim.jsonl.gz` (8 new batches + `base`) with `/home/bb/data/tsarena-g1b/g1b_outcomes_slim.jsonl.gz` (8 original G1b batches) on their exact 1,024-task intersection. Full-data best: `673-5FKPUK3M-f2e2bb80` (`65.69%`); top 6 within `0.8 pp` (`673` 65.69%, `337` 65.59%, `908` 65.29%, `769` 65.20%, `984` 65.00%, `157` 64.90%).
+- **Measured Prior Refit (Replacing Synthetic `58..68%`)**:
+  - Exact two-way paired ANOVA on 1,020 tasks x 16 batches: `obs_sd = 1.576 pp`, paired within-task noise `sqrt(MS_err/K) = 1.301 pp` (`sigma_e = 41.55 pp`), `F = 1.468 (p = 0.107)` -> **method-of-moments `sigma_true = 0.890 pp`, 95% CI `[0.00, 2.07] pp`** (and `0.675 pp`, 95% CI `[0.00, 2.13] pp` on G1b-8's 1,982 tasks; conservative paired-vs-base in `gain_n16.json` = `0.0 pp`).
+  - **How much of the earlier synthetic N=16 table (`sigma_true = 3.1 pp`) survives?** The **policy ranking survives 100%** (sharding + `score=surv1` beats `layout=shared` + `bt` by `-0.13 to -0.15` regret and `-0.65 to -0.90 pp` gap across all `sigma_true ∈ {0.7, 0.9, 1.5, 3.1} pp`), while **absolute regret jumps from `0.55` to `0.75–0.77`** under the measured near-tie spread (`0.7–0.9 pp`).
+- **Primary Objective Decision at `N >= 16`**: **`P(crown = best)` is NO LONGER a sensible primary objective** in this near-tie regime. On real N=16, `M=48k` scored *higher* `P(crown = best)` (`0.233` vs `0.188`) than uncapped `M=64k` solely because `673` is slightly shorter (`26.9k` tok) than `908`/`984` (`27.7–28.2k` tok), while `M=48k` was *worse* on Empirical Gap (`0.832` vs `0.748 pp`), `P(≤0.5pp)` (`0.625` vs `0.655`), and 5-split CV Holdout (`4.436` vs `4.325 pp`). **Use Expected Accuracy Gap (pp) and `P(crowned within 0.5 pp of best)` as the primary objectives at `N >= 16`.**
+- **Winning Policy at `N = 16`, `T = 30 min` (MEASURED REAL DATA)**:
+  - **`uniform:C=320:mtp=2:prio=task:shards=2:score=surv1`** (uncapped 64k, 2 GPU shards = 9+8 players/shard, MTP k=2, right-censored survival-imputed LFE; `0` preemptions at `87.6%` peak KV).
+  - **Empirical (vs 1,024-task best `673`, 800 task-bootstrap replays, 95% CIs)**:
+    - Expected Acc Gap: **`0.748 ± 0.072 pp`** (vs `1.257 ± 0.099 pp` unsharded `layout=shared` -> **-0.509 pp**)
+    - `P(within 0.5 pp of best)`: **`0.655 ± 0.033`** (vs `0.530 ± 0.035` -> **+12.5 pp**)
+    - `P(crown = 1024-task best)`: **`0.188 ± 0.027`** (vs `0.146 ± 0.024`)
+  - **World-Sampling Posterior (1,020 real tasks)**: Gap **`1.203 pp`** (vs `1.962 pp`), `P(≤0.5pp) = 0.412` (vs `0.273`), Regret `0.696` (vs `0.814`). *(Note: `elim:z=1.8:min=64` achieves slightly better in-sample WS regret `0.670` / `1.154 pp`, but loses to `uniform` on 5-split CV Holdout `4.471` vs `4.325 pp`.)*
+  - **5-Split CV Holdout (510 sim / 510 gt, 1,500 replays)**: **#1 across all metrics** — Gap **`4.325 pp`** (vs `4.436` for `M=48k`, `4.654` for `layout=shared`, `5.026` for `M=32k`), `P(≤0.5pp) = 0.1093`, Regret `0.9233 ± 0.0069`.
+
+### MEASURED Real N=16 Empirical Replay Leaderboard at T = 30 min (800 replays, 95% CIs)
+
+| Policy (`C=320:mtp=2:prio=task` unless noted) | **EMP Gap (pp ± 95%CI)** | **EMP P(≤0.5pp ± 95%CI)** | EMP P(=best) | WS Gap (pp) | WS P(≤0.5pp) | WS Regret | 5-CV Holdout Gap | Gens | PC | Peak KV% |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`uniform:shards=2:score=surv1` (uncapped 64k)** | **0.748 ± 0.072** | **0.655 ± 0.033** | 0.188 ± 0.027 | 1.203 | 0.412 | 0.696 | **4.325** | 4444 | 169 | 87.6% |
+| `uniform:shards=2:score=surv1b` *(base-anchored)* | 0.748 ± 0.072 | 0.652 ± 0.033 | 0.188 ± 0.027 | 1.207 | 0.411 | 0.699 | — | 4444 | 169 | 87.6% |
+| `uniform:M=56k:shards=2:score=surv1` | 0.748 ± 0.072 | 0.655 ± 0.033 | 0.188 ± 0.027 | 1.203 | 0.412 | 0.696 | — | 4444 | 169 | 87.6% |
+| `uniform:shards=2:score=surv_tok` | 0.756 ± 0.073 | 0.649 ± 0.033 | 0.196 ± 0.027 | 1.214 | 0.409 | 0.699 | — | 4444 | 169 | 87.6% |
+| `elim:z=2.0:min=64:shards=2:score=surv1` | 0.769 ± 0.073 | 0.661 ± 0.033 | 0.186 ± 0.027 | 1.172 | 0.420 | 0.685 | — | 4306 | 260 | 78.7% |
+| `uniform:shards=2:score=lfe` | 0.783 ± 0.075 | 0.647 ± 0.033 | 0.191 ± 0.027 | 1.252 | 0.405 | 0.704 | — | 4444 | 169 | 87.6% |
+| `elim:z=1.8:min=64:shards=2:score=surv1` | 0.795 ± 0.074 | 0.657 ± 0.033 | 0.195 ± 0.027 | **1.154** | **0.436** | **0.670** | 4.471 | 4263 | 302 | 76.6% |
+| `uniform:shards=4:score=surv1` (uncapped 64k) | 0.795 ± 0.076 | 0.644 ± 0.033 | 0.196 ± 0.027 | 1.226 | 0.414 | 0.690 | — | 4448 | 157 | 87.8% |
+| `uniform:M=48k:shards=2:score=surv1` | 0.832 ± 0.074 | 0.625 ± 0.034 | 0.233 ± 0.029 | 1.276 | 0.399 | 0.700 | 4.436 | 4924 | 236 | 85.4% |
+| `uniform:M=48k:shards=4:score=surv1` | 0.843 ± 0.075 | 0.614 ± 0.034 | 0.259 ± 0.030 | 1.255 | 0.407 | 0.690 | — | 4927 | 219 | 85.5% |
+| `uniform:M=48k:layout=shard:score=surv1` (`shards=8`) | 0.851 ± 0.078 | 0.619 ± 0.034 | 0.261 ± 0.030 | 1.296 | 0.405 | 0.703 | — | 4927 | 190 | 85.6% |
+| `uniform:M=48k:shards=2` *(BT paired-complete)* | 0.882 ± 0.077 | 0.609 ± 0.034 | 0.234 ± 0.029 | 1.422 | 0.369 | 0.724 | — | 4924 | 236 | 85.4% |
+| `uniform:M=48k:layout=shared:score=surv1` | 1.001 ± 0.088 | 0.591 ± 0.034 | 0.185 ± 0.027 | 1.539 | 0.349 | 0.748 | — | 3436 | 130 | 83.0% |
+| `uniform:M=40k:shards=2:score=surv1` | 1.084 ± 0.094 | 0.566 ± 0.034 | 0.258 ± 0.030 | 1.549 | 0.362 | 0.734 | — | 5249 | 259 | 80.9% |
+| `uniform:M=48k:layout=shared` *(unsharded BT baseline)* | 1.257 ± 0.099 | 0.530 ± 0.035 | 0.146 ± 0.024 | 1.962 | 0.273 | 0.814 | 4.654 | 3436 | 130 | 83.0% |
+| `uniform:M=32k:shards=2:score=surv1` | 1.427 ± 0.106 | 0.490 ± 0.035 | 0.159 ± 0.025 | 1.952 | 0.286 | 0.794 | 5.026 | 5739 | 287 | 73.8% |
+
+### MEASURED Real N=16 Empirical Gap (pp) vs T (min)
+
+| Policy (`C=320:mtp=2:prio=task`) | T=10m | T=20m | **T=30m** | T=45m | T=60m |
+|---|---:|---:|---:|---:|---:|
+| **`uniform:shards=2:score=surv1` (uncapped 64k)** | 1.449 | 1.208 | **0.748** | 0.735 | 0.642 |
+| `elim:z=2.0:min=64:shards=2:score=surv1` | 1.449 | 1.187 | **0.769** | 0.688 | 0.584 |
+| `elim:z=1.8:min=64:shards=2:score=surv1` | 1.449 | 1.190 | **0.795** | 0.665 | 0.599 |
+| `uniform:M=48k:shards=2:score=surv1` | 1.449 | 1.208 | **0.832** | 0.666 | 0.622 |
+| `uniform:M=48k:shards=2` *(BT)* | 1.443 | 1.312 | **0.882** | 0.695 | 0.610 |
+| `uniform:M=48k:layout=shared:score=surv1` | 1.621 | 1.343 | **1.001** | 0.766 | 0.670 |
+| `uniform:M=48k:layout=shared` *(BT baseline)* | 1.502 | 1.373 | **1.257** | 0.744 | 0.681 |
+| `uniform:M=32k:shards=2:score=surv1` | 1.449 | 1.519 | **1.427** | 1.308 | 1.289 |
+
+### Refit `lora_throughput_factor`, `K*(N)` Rule, and Multi-Node Compute Cost (`E[gap] <= 0.50 pp`)
+
+- **Refit `lora_throughput_factor(n_loras)`** (measured MTP k=2, `C=320`): `<=9` players/GPU = `1.00x` (`10.7–13.4k` tok/s/GPU; `v2` 2-GPU live check = `11.77k`, `gt-n16` = `10.7k`, 8-GPU sharded = `10.8–13.4k`), `49` players/GPU shared = `0.45x` (`5.5k` tok/s/GPU), linear in `log(n_loras)` between 9 and 49.
+- **Optimal sharding rule `K*(N)` on 8 GPUs**: smallest `K ∈ {1, 2, 4, 8}` with `ceil((N+1)/K) <= 9` -> **`K*(8)=1`, `K*(16)=2`, `K*(32)=4`, `K*(64)=8`** (keeps every GPU at `1.00x` speed while minimizing rounding imbalance — empirically validated on real N=16 where `shards=2` beat `shards=4` and `shards=8`).
+- **Compute Cost to Hit `E[gap] <= 0.50 pp`** (MODEL-BASED paired-Gaussian with measured `sigma_e = 41.55 pp` and measured `4,480` gens / 30 min / 8xB300 node under MTP k=2 + `K*(N)` + `surv1`; note if `sigma_true = 0.0 pp` literally, true gap is `0.0 pp` trivially):
+
+| Prior `sigma_true` | N | 1-Node @ 30m (`K_eff`) | 1-Node @ 30m `E[gap]` | 1-Node @ 30m `P(≤0.5pp)` | `K_req` for `≤0.50 pp` | **Nodes @ T=30m** | **Wall Time (1 Node)** |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| **0.7 pp** *(measured low)* | 16 | 244 | 0.920 pp | 0.319 | 1,915 | **7.85 nodes** | 221 min (3.7 h) |
+| **0.7 pp** *(measured low)* | 32 | 126 | 1.174 pp | 0.201 | 2,613 | **20.79 nodes** | 582 min (9.7 h) |
+| **0.7 pp** *(measured low)* | 64 | 64 | 1.426 pp | 0.113 | 3,263 | **51.13 nodes** | 1,430 min (23.8 h) |
+| **0.9 pp** *(measured MoM)* | 16 | 244 | 1.066 pp | 0.313 | 1,931 | **7.91 nodes** | 223 min (3.7 h) |
+| **0.9 pp** *(measured MoM)* | 32 | 126 | 1.421 pp | 0.184 | 2,430 | **19.33 nodes** | 542 min (9.0 h) |
+| **0.9 pp** *(measured MoM)* | 64 | 64 | 1.750 pp | 0.099 | 2,972 | **46.57 nodes** | 1,302 min (21.7 h) |
+| 1.5 pp *(moderate)* | 16 | 244 | 1.356 pp | 0.340 | 1,472 | **6.03 nodes** | 171 min (2.8 h) |
+| 1.5 pp *(moderate)* | 32 | 126 | 1.926 pp | 0.198 | 1,830 | **14.56 nodes** | 409 min (6.8 h) |
+| 1.5 pp *(moderate)* | 64 | 64 | 2.538 pp | 0.103 | 2,157 | **33.80 nodes** | 946 min (15.8 h) |
+| 2.0 pp *(upper 95% CI)* | 16 | 244 | 1.396 pp | 0.395 | 1,207 | **4.95 nodes** | 140 min (2.3 h) |
+| 2.0 pp *(upper 95% CI)* | 32 | 126 | 2.172 pp | 0.237 | 1,492 | **11.87 nodes** | 333 min (5.6 h) |
+| 2.0 pp *(upper 95% CI)* | 64 | 64 | 2.999 pp | 0.120 | 1,706 | **26.73 nodes** | 748 min (12.5 h) |
+
+---
+
+## N = 8 MEASURED Summary (Live-v1 Calibrated, Previous Phase)
 
 - **Winning rule + sampling config (`N = 8` LoRAs + `base`, `T = 30 min`, 8xB300)**:
   - **Config**: `uniform:S=1:C=320:M=48k:mtp=2:prio=task` (scoring: paired-complete `bt` or `mean`; add `score=surv1` when scaling to `N >= 16` where strict paired-complete collapses).

@@ -1,32 +1,35 @@
 # Live B300 Pod Requests (`tsarena/pod/run_pod.py`)
 
-Experiments that would most validate or unlock the next regret reduction on 8xB300 (drop outcomes + `eval_util` into `/home/bb/data/tsarena-v2/` etc.).
+## 1. [COMPLETED in `tsarena-v2`] Task-Major Dispatch + `M=48k`, `C=320`, `mtp:2`
+Verified on GPUs 0–1 (`/home/bb/data/tsarena-v2/`): balanced `156–167` graded/player, `11.77k tok/s/GPU`, `0.827` peak KV, `0` preemptions — matching simulator predictions (`11.7k`, `80.2%` KV, `0` preempts).
 
-## 1. [HIGHEST PRIORITY] True Task-Major Dispatch + `M=48k`, `C=320`, `mtp:2`
+## 2. [ACTIVE — 2-GPU LIVE CHECK ON GPUs 0–1] Uncapped `max_tokens=65536` + `C=320` + `mtp:2` + `priority=task`
 **Why**:
-- In `tsarena-v1` (`v1-mtp2-c384-m32k`), `base`, `337`, and `914` submitted all 2,048 tasks (`6,144` requests = 100% of `eval_inflight_mult=2.0`) between `t=125.6s..146.3s` before the other 6 LoRAs submitted a single request. As a result, `base/337/914` finished `1,023–1,223` tasks each while the other 6 LoRAs finished only `~610` each, costing ~30% of paired-complete tasks (`449` vs `~640` under true task-major).
-- On the live-calibrated simulator (5-split CV holdout + in-sample), `M=48k` beats `M=32k` by **-0.027 holdout regret** (`0.838` vs `0.865`) and **-0.33 pts holdout acc gap** (`2.317` vs `2.648`) by eliminating `M=32k` truncation bias while still cutting off the 37%-accurate 49k–65k tail.
-- `C=320` with `mtp:2` keeps Peak KV at **~83%** (0 preemptions), whereas `C=384` + `M=48k` + `mtp:2` hits `~98%` KV and triggers ~100+ preemptions.
+- On real N=16 empirical replay AND 5-split CV holdout, **uncapped `65536` + `shards=2` + `score=surv1`** beat `M=48k` (`0.748` vs `0.832 pp` empirical gap; `4.325` vs `4.436 pp` CV holdout; `0.655` vs `0.625` `P(≤0.5pp)`) because `score=surv1` eliminates the paired-complete penalty of long answers while removing all truncation bias against verbose strong batches.
+- Simulator predicts **87.6% peak KV and 0 preemptions** at `C=320, max_tokens=65536, mtp:2` (9 players/GPU). A 30-min 2-GPU check on GPUs 0 and 1 will verify whether uncapped 64k stays `< 92%` KV with `0` preemptions and measure steady-state `tok/s/GPU` at 64k vs `11.77k` at 48k.
 
-**Exact `run_pod.py` args** (once `EvalDispatcher` adds all players before filling the queue, or with `--eval-inflight-mult 1.1`):
+**Exact `run_pod.py` args (2 idle B300s, GPUs 0 and 1 only, 9 players = 8 LoRAs + base)**:
 ```bash
---samples-per-task 1 \
---max-tokens 49152 \
---max-num-seqs 320 \
---eval-inflight-mult 1.1 \
---priority task \
---eval-time-limit-s 1800 \
---spec-config mtp:2 \
---tasks 2048
+CUDA_VISIBLE_DEVICES=0,1 python -m tsarena.pod.run_pod ... \
+  --eval-gpus 0,1 \
+  --samples-per-task 1 \
+  --max-tokens 65536 \
+  --max-num-seqs 320 \
+  --eval-inflight-mult 1.1 \
+  --priority task \
+  --eval-time-limit-s 1800 \
+  --spec-config mtp:2 \
+  --tasks 1024
 ```
-*(Temperature: contract default.)*
+*(Drop outcomes + `eval_util` into `/home/bb/data/tsarena-v3/`.)*
+
 **What we will check**:
-1. Paired-complete tasks jump from `449` to `~475+` (at `M=48k`) or `~640` (at `M=32k`) with balanced per-player completion counts across all 9 players.
-2. Peak KV stays `~80–85%` with `0` preemptions at `C=320, M=48k, mtp:2`.
-3. Refit `R_mtp(320)` directly from `eval_util`.
+1. Peak KV stays `<= 92%` with `0` preemptions at `C=320, max_tokens=65536, mtp:2`.
+2. Steady-state `tok/s/GPU` with 9 players/GPU (expected `~10.7–11.5k`).
+3. If KV preempts at `C=320, 64k`, fall back to `C=288` or `M=56k` (`57344`).
 
-## 2. [CLOSED BY MODEL CHECK] Multi-Sample `S=2` — NOT Recommended
-Under a 1PL IRT generative model calibrated to G1b (`sigma_b=1.45`), `S=1` strictly dominated `S=2` and `S=4` at fixed `T=30m` in both tight (`0.720` vs `0.722/0.748`) and clearer (`0.628` vs `0.648/0.706`) regimes because repeating tasks shrinks unique task count `K` and raises `Var_task / K`. **Do not spend B300 time on `S > 1`; keep `--samples-per-task 1`.**
+## 3. [CLOSED BY MODEL CHECK] Multi-Sample `S=2` — NOT Recommended
+Under a 1PL IRT generative model calibrated to G1b (`sigma_b=1.45`), `S=1` strictly dominated `S=2` and `S=4` at fixed `T=30m` in both tight (`0.720` vs `0.722/0.748`) and clearer (`0.628` vs `0.648/0.706`) regimes because repeating tasks shrinks unique task count `K` and raises `Var_task / K`. **Keep `--samples-per-task 1`.**
 
-## 3. [SECOND PRIORITY] Independent Epoch / Wider-Gap LoRA Set (for Clean Holdout)
-**Why**: G1b has a 4-way tie within 0.9% (`65.1–66.0%`), which is smaller than the ~1.4% paired SE of a 991-task 50/50 holdout split (causing even the full-991-task sim oracle to get `0.895` holdout regret). A second full 2048-task eval run on a different epoch's LoRAs (or with `N=16` LoRAs to validate `score=surv1` live) will give a high-SNR out-of-sample benchmark.
+## 4. [PENDING ~00:00–02:00 LOCAL] Real `N=64` Ground Truth (`/home/bb/data/tsarena-gt64`)
+Once `tsarena-gt64` lands, re-run `eval_n16.py` generalized to `N=16, 32, 64` real paired cohorts, refit `sigma_true` and `lora_throughput_factor`, and verify `K*(N)` (`K*(32)=4`, `K*(64)=8`) + `score=surv1` empirically.

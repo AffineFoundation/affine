@@ -1520,8 +1520,10 @@ class _PairedStatsMixin:
                 return max(cands, key=lambda p: (round(theta[p], 10), self._tie_key[p]))
             return self._crown_scored(cands, src, "mean")
 
-        if mode in ("surv", "surv1", "surv_tok"):
-            w_cens = 1.0 if mode == "surv1" else 0.5
+        if mode in ("surv", "surv1", "surv1b", "surv_tok"):
+            w_cens = 1.0 if mode in ("surv1", "surv1b") else 0.5
+            include_base = mode == "surv1b" and self._has_base and self.base_player not in cands
+            lfe_players = ([self.base_player, *cands] if include_base else list(cands))
             # Build online empirical tail accuracy curve P(correct | toks >= g).
             done = self._done_tok_corr
             if done:
@@ -1550,13 +1552,13 @@ class _PairedStatsMixin:
             use_tok = mode == "surv_tok"
             beta = 0.0
             if use_tok:
-                all_keys = [k for k, o in src.items() if sum(1 for p in cands if o.get(p) is not None) >= 2]
-                beta = self._estimate_tok_beta(cands, all_keys, src)
+                all_keys = [k for k, o in src.items() if sum(1 for p in lfe_players if o.get(p) is not None) >= 2]
+                beta = self._estimate_tok_beta(lfe_players, all_keys, src)
 
             inflight = self._inflight_progress
             task_rows = []
             for key, obs in src.items():
-                done_vals = [(p, float(obs[p])) for p in cands if obs.get(p) is not None]
+                done_vals = [(p, float(obs[p])) for p in lfe_players if obs.get(p) is not None]
                 if len(done_vals) < 2:
                     continue
                 n_d = len(done_vals)
@@ -1580,7 +1582,7 @@ class _PairedStatsMixin:
                         y_adj = y
                     row.append((p, y_adj, 1.0))
                 if inf_t:
-                    for p in cands:
+                    for p in lfe_players:
                         if obs.get(p) is None and p in inf_t:
                             g = inf_t[p]
                             if g > 0.0:
@@ -1588,7 +1590,7 @@ class _PairedStatsMixin:
                                 row.append((p, y_imp, w_cens))
                 task_rows.append(row)
             if task_rows:
-                theta = self._solve_weighted_lfe(cands, task_rows, ridge=0.5)
+                theta = self._solve_weighted_lfe(lfe_players, task_rows, ridge=0.5)
                 return max(cands, key=lambda p: (round(theta[p], 10), self._tie_key[p]))
             return self._crown_scored(cands, src, "mean")
 
@@ -2405,7 +2407,7 @@ class AlgoConfig:
                     raise ValueError(f"unknown mtp mode: {v} (expected 0 or 2)")
             elif k == "SCORE":
                 score = v.lower()
-                if score not in ("bt", "mean", "lfe", "surv", "surv1", "tok", "surv_tok"):
+                if score not in ("bt", "mean", "lfe", "surv", "surv1", "surv1b", "tok", "surv_tok"):
                     raise ValueError(f"unknown score mode: {v}")
             elif k == "Z":
                 z_elim = float(v)
@@ -2634,7 +2636,7 @@ def simulate_trajectory(
         if kv.enabled:
             for s in servers:
                 s.sync_kv(mark_t)
-        if cfg.score in ("surv", "surv1", "surv_tok"):
+        if cfg.score in ("surv", "surv1", "surv1b", "surv_tok"):
             inflight: dict[tuple[int, int], dict[str, float]] = {}
             for s in servers:
                 if kv.enabled:

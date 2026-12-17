@@ -69,4 +69,20 @@ Dataset: `/home/bb/data/tsarena-g1b/` (2048 tasks x 9 players; 1982 clean paired
   - **N=64**: `layout=shared` (`0.9660`, gap `4.770`, `1` pc) -> **`layout=shard:score=surv1` (`0.9100`, gap `2.457`, `44` pc, `3.8x` gens)** (**-0.0560 regret, -2.31 pts gap**).
 - Ready to refit `lora_throughput_factor` and re-run on real `N=16` (~02:00Z) and `N=32/64` (~05:15Z) data once it lands in `/home/bb/data/`.
 
+## 2026-12-17 — Real N=16 Ground Truth Analysis, Prior Refit, Empirical Replay & Plateau (`eval_n16.py`)
+- **Live v2 check confirmed** (`/home/bb/data/tsarena-v2/`): 2-GPU live run of `C=320, M=48k, mtp=2, inflight=1.1, priority=task` with fixed task-major dispatcher hit `11.77k tok/s/GPU`, `0.827` peak KV, `0` preemptions, and completely balanced `156–167` graded/player (confirming our simulator calibration!).
+- **Real N=16 dataset** (`/home/bb/data/tsarena-gt16/` + `/home/bb/data/tsarena-g1b/`): all 1,024 tasks in `gt_n16_outcomes_slim.jsonl.gz` are a subset of G1b's 2,048 tasks -> **1,020 clean 100%-paired tasks x 16 batches (+ base)**. Full-data crown: `673` (`65.69%`), top 6 within `0.8 pp`.
+- **Measured Prior Refit**:
+  - Exact paired two-way ANOVA on 1,020 tasks x 16 batches: `obs_sd = 1.576 pp`, paired noise `sqrt(MS_err/K) = 1.301 pp` (`sigma_e = 41.55 pp`), `F = 1.468 (p = 0.107)` -> **`sigma_true = 0.890 pp`, 95% CI `[0.00, 2.07] pp`** (G1b-8 on 1,982 tasks: `sigma_true = 0.675 pp`, 95% CI `[0.00, 2.13] pp`; conservative paired-vs-base in `gain_n16.json`: `0.0 pp`).
+  - Prior sensitivity (`sigma_true ∈ {0.7, 0.9, 1.5, 3.1} pp`): **100% of the policy ranking from the earlier synthetic N=16 table survives**, while absolute regret rises from `0.55` to `0.75–0.77` under the measured near-tie spread.
+- **Empirical Replay Iterations on REAL N=16 (800 task-bootstrap replays + 5-split CV Holdout)**:
+  - **Round 1** (layout & scoring at `M=48k`): `shards=2:score=surv1` (`EMP gap 0.832 pp`, `w05 0.625`, `WS gap 1.276 pp`) beat `shards=4` (`0.843`), `shards=8` (`0.851`), and `layout=shared` (`1.257 pp`, `w05 0.530`). Empirically validated `K*(16) = 2` (9+8 players/shard avoids 3-vs-2 straggler imbalance).
+  - **Round 2** (token caps `32k/40k/48k/64k`, `lfe`, `surv_tok`, `nobase=1`, `elim:z=1.8`): **MAJOR FINDING — uncapped `M=64k` (`uniform:C=320:mtp=2:prio=task:shards=2:score=surv1`) beat `M=48k` (`0.748` vs `0.832 pp`), `M=40k` (`1.084 pp`), and `M=32k` (`1.427 pp`)** because `score=surv1` removes the paired-complete penalty of uncapped long answers while eliminating all truncation bias against verbose strong batches (`908`, `984`, `769`), staying at `87.6%` peak KV with `0` preemptions. On 5-split CV Holdout (1,500 replays), uncapped `shards=2:score=surv1` was **#1 across all metrics** (`4.325 pp` vs `4.436` for `M=48k`, `4.471` for `elim:z=1.8`, `4.654` for `layout=shared`, `5.026` for `M=32k`).
+  - **Round 3 (Plateau Check 1)**: `C=256`, `shards=4` uncapped, `elim:z=2.0`, `elim:z=1.5` -> no improvement over `0.748 pp` EMP / `0.670` WS (`elim:z=2.0` got `0.769 pp` EMP, `0.661` w05).
+  - **Round 4 (Plateau Check 2)**: `M=56k` (`0.748 pp`, identical), `drain=5` (`0.790 pp`), `elim:min=96` (`0.811 pp`), `elim:C=352` (`0.843 pp`) -> no improvement.
+  - **Round 5 (Plateau Check 3)**: implemented base-anchored `score=surv1b` (`0.748 pp` EMP, `0.670` WS with `elim`) and `score=surv` (`0.769 pp`) -> `<0.01` regret and `<0.1 pp` gap improvement. **Plateau reached.**
+- **Objective Decision**: `P(crown = best)` rewarded `M=48k`'s verbosity bias (`0.233` vs `0.188`) even though `M=48k` had worse Acc Gap, worse `P(≤0.5pp)`, and worse CV Holdout. At `N >= 16`, **Expected Acc Gap (pp) and `P(≤0.5pp)`** must replace `P(crown = best)` as primary objectives.
+- **Cost Model**: under measured `sigma_true = 0.7–0.9 pp` and `sigma_e = 41.55 pp`, hitting `E[gap] <= 0.50 pp` at `T = 30m` requires **~8 nodes (`N=16`)**, **~19–21 nodes (`N=32`)**, **~47–51 nodes (`N=64`)** (or `3.7h / 9–10h / 22–24h` on 1 node).
+- Standing by for `/home/bb/data/tsarena-gt64` (N=64 real ground truth).
+
 
