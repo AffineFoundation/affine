@@ -359,6 +359,22 @@ def run(a):
             cmd.extend(["--lora-dirs", str(a.lora_dirs)])
         if getattr(a, "players", None):
             cmd.extend(["--players", str(a.players)])
+        if getattr(a, "king_model", None):
+            cmd.extend(["--king-model", str(a.king_model)])
+        moe_targets = getattr(a, "moe_lora_targets", "attn+experts")
+        if moe_targets != "attn+experts":
+            cmd.extend(["--moe-lora-targets", str(moe_targets)])
+        num_boxes = int(getattr(a, "num_boxes", 1) or 1)
+        box_index = int(getattr(a, "box_index", 0) or 0)
+        if num_boxes > 1:
+            cmd.extend(["--box-index", str(box_index), "--num-boxes", str(num_boxes)])
+        if getattr(a, "epoch_plan", None) is not None:
+            pod.sync(a.epoch_plan, "epoch_plan.json")
+            cmd.extend(["--epoch-plan", "epoch_plan.json"])
+        if getattr(a, "outcome_stream_dir", None):
+            cmd.extend(["--outcome-stream-dir", str(a.outcome_stream_dir)])
+        if getattr(a, "outcome_stream_interval_s", 30.0) != 30.0:
+            cmd.extend(["--outcome-stream-interval-s", str(a.outcome_stream_interval_s)])
         serve_layout = getattr(a, "serve_layout", "multi")
         if serve_layout != "multi":
             cmd.extend(["--serve-layout", serve_layout])
@@ -574,6 +590,13 @@ def main():
     parser.add_argument("--reuse-train")
     parser.add_argument("--lora-dirs")
     parser.add_argument("--players")
+    parser.add_argument("--king-model", help="King model key (default: auto-detected, 9B fallback).")
+    parser.add_argument("--moe-lora-targets", choices=["attn", "attn+experts"], default="attn+experts")
+    parser.add_argument("--box-index", type=int, default=0, help="0-based box index m in multi-box 1/M LoRA sharding.")
+    parser.add_argument("--num-boxes", type=int, default=1, help="Total boxes M (default 1 = single-box unchanged).")
+    parser.add_argument("--epoch-plan", type=Path, help="Optional coordinator EpochPlan JSON path.")
+    parser.add_argument("--outcome-stream-dir", help="Optional store dir/prefix for 30s outcome streaming.")
+    parser.add_argument("--outcome-stream-interval-s", type=float, default=30.0)
     parser.add_argument("--mem-frac", type=float, default=0.40)
     parser.add_argument("--train-frac", type=float)
     parser.add_argument("--usd-per-hour", type=float, default=0)
@@ -601,6 +624,8 @@ def main():
         parser.error("supply --freeze-file or --skip-boot")
     if a.n < 1 or a.k < 2 or a.workers < 1 or a.train_cap_min <= 0 or a.heartbeat_s <= 0:
         parser.error("invalid count or cap")
+    if a.num_boxes < 1 or not (0 <= a.box_index < a.num_boxes):
+        parser.error("require --num-boxes >= 1 and 0 <= --box-index < --num-boxes")
     if a.train_cap_s is not None and a.train_cap_s <= 0:
         parser.error("invalid --train-cap-s")
     if a.max_tokens is not None and a.max_tokens < 1:

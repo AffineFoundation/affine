@@ -626,6 +626,61 @@ class Arena:
             raise ValueError("expected --batches or --lora-dirs")
         if len(self.seats) < 1:
             raise ValueError("expected at least 1 seat")
+        self.num_boxes = int(getattr(a, "num_boxes", 1) or 1)
+        self.box_index = int(getattr(a, "box_index", 0) or 0)
+        if self.num_boxes < 1 or not (0 <= self.box_index < self.num_boxes):
+            raise ValueError(f"invalid --box-index={self.box_index} --num-boxes={self.num_boxes}")
+        self.box_name = f"box{self.box_index}"
+        self.epoch_plan = None
+        self.outcome_streamer = None
+        epoch_plan_path = getattr(a, "epoch_plan", None)
+        if epoch_plan_path is not None or self.num_boxes > 1:
+            from tsarena.multibox import (
+                EpochPlan,
+                default_box_names,
+                plan_epoch as build_epoch_plan,
+                verify_stream_digest,
+            )
+
+            task_by_id = {str(getattr(t, "task_id", i)): (t, s) for i, (t, s) in enumerate(self.tasks)}
+            if epoch_plan_path is not None:
+                self.epoch_plan = EpochPlan.from_json(Path(epoch_plan_path).read_text(encoding="utf-8"))
+                self.box_name, assigned = self.epoch_plan.shard_for_index(self.box_index, self.num_boxes)
+                # Verify local tasks match the plan's deterministic stream digest.
+                local_ordered = [tid for tid in self.epoch_plan.stream if tid in task_by_id]
+                verify_stream_digest(self.epoch_plan, local_ordered)
+                self.tasks = [task_by_id[tid] for tid in self.epoch_plan.stream]
+            else:
+                boxes = default_box_names(self.num_boxes)
+                seat_names = [s.name for s in self.seats]
+                self.epoch_plan = build_epoch_plan(
+                    epoch=int(doc.get("epoch", 0)),
+                    seed=str(self.seed),
+                    parent_base_hash=str(doc.get("base_hash", "")),
+                    boxes=boxes,
+                    loras=seat_names,
+                    pool=list(task_by_id),
+                    n_tasks=len(task_by_id),
+                )
+                self.box_name, assigned = self.epoch_plan.shard_for_index(self.box_index, self.num_boxes)
+                self.tasks = [task_by_id[tid] for tid in self.epoch_plan.stream if tid in task_by_id]
+            assigned_set = set(assigned)
+            self.seats = [s for s in self.seats if s.name in assigned_set]
+            if self.lora_paths:
+                self.lora_paths = {k: v for k, v in self.lora_paths.items() if k in assigned_set}
+            log(
+                f"multibox shard box={self.box_name} ({self.box_index}/{self.num_boxes}) "
+                f"seats={len(self.seats)} stream_digest={self.epoch_plan.stream_digest[:12]}"
+            )
+        stream_dir = getattr(a, "outcome_stream_dir", None)
+        if stream_dir is not None:
+            from tsarena.multibox import LocalDirStore, OutcomeStreamer
+
+            ep_id = self.epoch_plan.epoch if self.epoch_plan is not None else int(doc.get("epoch", 0))
+            interval_s = float(getattr(a, "outcome_stream_interval_s", 30.0))
+            self.outcome_streamer = OutcomeStreamer(
+                LocalDirStore(Path(stream_dir)), ep_id, self.box_name, interval_s=interval_s
+            )
         if len(self.seats) > MAX_RESIDENT_LORAS and self.max_loras_opt is None:
             raise ValueError(f"seat count {len(self.seats)} exceeds max resident LoRAs ({MAX_RESIDENT_LORAS})")
         min_loras = len(self.seats) + 1
@@ -1165,6 +1220,17 @@ class Arena:
                         else:
                             row["correct"] = int(grade.reward)
                     f.write(json.dumps(row) + "\n")
+                    if getattr(self, "outcome_streamer", None) is not None and row.get("correct") is not None:
+                        from tsarena.multibox import Outcome
+
+                        self.outcome_streamer.append(
+                            Outcome(
+                                box=self.box_name,
+                                player=str(row["player"]),
+                                task=str(row["task_id"]),
+                                correct=int(row["correct"]),
+                            )
+                        )
                     if getattr(self, "_graded_hook", None) is not None:
                         self._graded_hook(row)
                 f.flush()
@@ -1172,6 +1238,8 @@ class Arena:
                 log(f"grade progress done={self.grade_done}/{self.grade_expected}")
                 if item is not None:
                     item = await self.queue.get()
+        if getattr(self, "outcome_streamer", None) is not None:
+            self.outcome_streamer.flush(force=True)
         log(
             f"grade done total={self.grade_done}/{self.grade_expected} "
             f"elapsed={time.monotonic() - t0:.1f}s"
@@ -2899,6 +2967,11 @@ def _build_arena_parser():
         default="attn+experts",
         help="MoE LoRA target set: attn (attention + linear-attn only) or attn+experts (+ shared_expert + 3D routed experts, rank <= 16).",
     )
+    parser.add_argument("--box-index", type=int, default=0, help="0-based box index m in 1/M LoRA sharding.")
+    parser.add_argument("--num-boxes", type=int, default=1, help="Number of eval boxes M (default 1 = single-box unchanged).")
+    parser.add_argument("--epoch-plan", type=Path, help="Optional coordinator EpochPlan JSON file.")
+    parser.add_argument("--outcome-stream-dir", type=Path, help="Optional store directory for periodic ~30s outcome streaming.")
+    parser.add_argument("--outcome-stream-interval-s", type=float, default=30.0)
     parser.add_argument("--overlap", choices=["none", "full"], default="none")
     parser.add_argument("--serve-layout", choices=["multi", "single"], default="multi")
     parser.add_argument("--single-mode", choices=["merged", "lora"], default="merged")
