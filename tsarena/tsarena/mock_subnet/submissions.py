@@ -319,6 +319,11 @@ class MockChainQueue:
     def pending_count(self) -> int:
         return len(self._pending)
 
+    @property
+    def pending(self) -> tuple[SyntheticLoRABundle, ...]:
+        """Read-only snapshot of pending bundles in FIFO queue order."""
+        return tuple(self._pending)
+
     def snapshot_for_epoch(self, max_seats: int = 16) -> list[SyntheticLoRABundle]:
         """Pop up to ``max_seats`` eligible bundles in FIFO queue order."""
         taken = self._pending[:max_seats]

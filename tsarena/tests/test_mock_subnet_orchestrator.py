@@ -172,3 +172,93 @@ def test_orchestrator_mid_epoch_crash_and_idempotent_checkpoint_resume(tmp_path:
             clock.close()
 
     asyncio.run(_run())
+
+
+def test_build_queue_and_training_feed_reports_pending_queued_hotkeys(tmp_path: Path) -> None:
+    from tsarena.mock_subnet.submissions import MockChainQueue
+
+    clock, faults, fleet, cluster, judge_pool, gen, ledger, cfg, ctrl = _make_harness(tmp_path, seed=31)
+    try:
+        queue = MockChainQueue()
+        for idx, hk in enumerate(["hk-1", "hk-2", "hk-1"]):
+            bundle = generate_synthetic_lora(
+                bundle_id=f"b-{idx}",
+                hotkey=hk,
+                registration_id=f"reg-{idx}",
+                seed=100 + idx,
+                profile=make_profile("strong_overall"),
+            )
+            rec = queue.submit(bundle)
+            assert rec.accepted
+        assert len(queue.pending) == 3
+        assert isinstance(queue.pending, tuple)
+
+        ctrl._telemetry_queue = queue
+        feed = ctrl._build_queue_and_training_feed(in_flight=1, now_iso="2026-01-01T00:00:00Z")
+        assert feed.queued_hotkeys_count == 2
+        assert feed.in_flight_training_count == 1
+    finally:
+        clock.close()
+
+
+def test_orchestrator_catches_unexpected_rollout_exception_as_infra_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tsarena.envs.base import ENV_REGISTRY
+
+    async def _run() -> None:
+        clock, faults, fleet, cluster, judge_pool, gen, ledger, cfg, ctrl = _make_harness(
+            tmp_path, seed=41
+        )
+        try:
+            await gen.refill_once(epoch_hint=1, max_new_per_family=4)
+            b1 = generate_synthetic_lora(
+                bundle_id="seat-winner",
+                hotkey="hk-winner",
+                registration_id="r1",
+                seed=10,
+                profile=make_profile("strong_overall", base_quality=0.95),
+            )
+            b2 = generate_synthetic_lora(
+                bundle_id="seat-other",
+                hotkey="hk-other",
+                registration_id="r2",
+                seed=20,
+                profile=make_profile("weak_baseline", base_quality=0.20),
+            )
+
+            orig_create = ENV_REGISTRY.create
+            raised_once = {"done": False}
+
+            def _wrapped_create(family: str):
+                adapter = orig_create(family)
+                orig_rollout = adapter.rollout
+
+                async def _flaky_rollout(task, policy, ctx):
+                    if ctx.seat_id == "seat-other" and not raised_once["done"]:
+                        raised_once["done"] = True
+                        raise KeyError("unexpected_policy_payload_key")
+                    return await orig_rollout(task, policy, ctx)
+
+                adapter.rollout = _flaky_rollout  # type: ignore[method-assign]
+                return adapter
+
+            monkeypatch.setattr(ENV_REGISTRY, "create", _wrapped_create)
+
+            res = await ctrl.run_epoch(1, bundles=[b1, b2])
+            assert raised_once["done"] is True
+            assert res.phase == "CLOSED"
+            assert res.crown is not None and res.crown.bundle_id == "seat-winner"
+            infra_grades = [
+                g for g in res.grades if g.seat_id == "seat-other" and g.status == "infra_error"
+            ]
+            assert len(infra_grades) == 1
+            assert infra_grades[0].score is None
+            assert "unexpected_rollout_exception:KeyError" in str(infra_grades[0].details.get("error", ""))
+            ckpt = json.loads((tmp_path / "ckpts" / "epoch_0001.checkpoint.json").read_text(encoding="utf-8"))
+            assert ckpt["seat_progress"]["seat-other"]["infra_error_tasks"] == 1
+            assert sum(ctrl._telemetry_infra_drops.values()) >= 1
+        finally:
+            clock.close()
+
+    asyncio.run(_run())

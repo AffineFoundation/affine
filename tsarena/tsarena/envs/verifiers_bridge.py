@@ -72,6 +72,11 @@ class WorkerProtocolError(VerifiersBridgeError):
     """Raised on malformed JSON, oversized frames, version mismatch, or RPC error."""
 
 
+# Excluded Prime Hub envs known to fail pre-launch qualification:
+# - primeintellect/deepscaler-math: 12/12 plain-string task payload failure.
+EXCLUDED_ENV_SLUGS: frozenset[str] = frozenset({"primeintellect/deepscaler-math"})
+
+
 # --------------------------------------------------------------------------- Spec
 @dataclass(frozen=True)
 class VerifiersEnvSpec:
@@ -93,6 +98,15 @@ class VerifiersEnvSpec:
     call_timeout_s: float = 30.0
     eval_split: bool = True
     family_name: str | None = None
+    allow_excluded: bool = False
+
+    def __post_init__(self) -> None:
+        slug = str(self.package).strip().lower()
+        if not self.allow_excluded and slug in EXCLUDED_ENV_SLUGS:
+            raise ValueError(
+                f"Environment {self.package!r} is excluded from SN120 "
+                "(12/12 plain-string task payload failure); pass allow_excluded=True to override."
+            )
 
     @property
     def resolved_env_id(self) -> str:

@@ -162,11 +162,11 @@ def test_genesis_is_benchmarked_once_and_each_new_king_once_each_on_a_pod_releas
     v2, store, node, removed = world
     genesis = v2.controller.state.head
     D.step()  # rent, fetch and launch the official reference first
-    assert states() == {"ref-qwen3.5-9b": "evaluating", ids(genesis): "queued"} and len(D.S["rents"]) == 1
+    assert states() == {"ref-qwen3.6-35b-a3b": "evaluating", ids(genesis): "queued"} and len(D.S["rents"]) == 1
     D.step()  # collect the reference, then genesis on the same pod
-    assert states() == {"ref-qwen3.5-9b": "scored", ids(genesis): "evaluating"}
+    assert states() == {"ref-qwen3.6-35b-a3b": "scored", ids(genesis): "evaluating"}
     D.step()  # collect genesis and release the one shared pod
-    assert states() == {"ref-qwen3.5-9b": "scored", ids(genesis): "scored"} and D.queue() == []
+    assert states() == {"ref-qwen3.6-35b-a3b": "scored", ids(genesis): "scored"} and D.queue() == []
     assert removed == [("rm", POD["id"], "--name-only", "-y")] and not D.C_POD
     for _ in range(3):  # listed again at each poll: no second run, no second rent, no second write of the table
         D.step()
@@ -181,7 +181,7 @@ def test_genesis_is_benchmarked_once_and_each_new_king_once_each_on_a_pod_releas
     king = green(v2, 1)
     assert [m["base_hash"] for m in D.queue()] == [king.base_hash]  # only the new king is queued
     D.step()
-    assert states() == {"ref-qwen3.5-9b": "scored", ids(genesis): "scored", ids(king): "evaluating"}
+    assert states() == {"ref-qwen3.6-35b-a3b": "scored", ids(genesis): "scored", ids(king): "evaluating"}
     D.step()
     row = next(m for m in table()["models"] if m["model_id"] == ids(king))
     assert (row["status"], row["benchmarks_done"], row["benchmarks_total"], row["fails"]) == ("scored", len(RUNNABLE), len(RUNNABLE), 0)
@@ -298,9 +298,9 @@ def test_release_gives_the_pod_back_and_the_next_start_runs_the_row_again(world)
     D.cli("release", [])
     assert removed == [("rm", POD["id"], "--name-only", "-y")] and not D.C_POD and not D.S["running"]
     D.step(); D.step()
-    assert states() == {"ref-qwen3.5-9b": "scored", ids(v2.controller.state.head): "evaluating"} and len(D.S["rents"]) == 2
+    assert states() == {"ref-qwen3.6-35b-a3b": "scored", ids(v2.controller.state.head): "evaluating"} and len(D.S["rents"]) == 2
     D.step()
-    assert states() == {"ref-qwen3.5-9b": "scored", ids(v2.controller.state.head): "scored"} and len(D.S["rents"]) == 2
+    assert states() == {"ref-qwen3.6-35b-a3b": "scored", ids(v2.controller.state.head): "scored"} and len(D.S["rents"]) == 2
     with pytest.raises(SystemExit):
         D.cli("no-such-command", [])
 

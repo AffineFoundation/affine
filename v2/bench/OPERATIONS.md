@@ -162,7 +162,7 @@ mkdir -p "$BDIR/state" "$BDIR/site" "$BDIR/secrets" && chmod 700 "$BDIR/secrets"
    bench status
    ```
 
-   The output has the official `ref-qwen3.5-9b` reference first under `next`, then `genesis-87de8304e9d33dde`, then any kings with missing enabled results. `"pod": null` while no pod is rented. A store error here means that the token cannot read.
+   The output has the official `ref-qwen3.6-35b-a3b` reference first under `next`, then `genesis-2b915db8c0552fa0`, then any kings with missing enabled results. `"pod": null` while no pod is rented. A store error here means that the token cannot read.
 
 6. **The official reference needs no seed or HF token.** `bench/config/references.toml` supplies its public model id, pinned revision and profile. The service builds that row itself and downloads the public snapshot on the node. The site's builder (`v2/site/build.py`) takes the other reference models from the frozen v1 history on AffineValidator, on each build, whatever this table holds. So start with an empty `$BDIR/site`: copy no file into it.
 
@@ -183,7 +183,7 @@ mkdir -p "$BDIR/state" "$BDIR/site" "$BDIR/secrets" && chmod 700 "$BDIR/secrets"
    bench publish
    ```
 
-   It prints a line with `"event": "table-read"`, a line with `"event": "table-written"` whose `rows` has `"ref-qwen3.5-9b": "queued"`, `"genesis-87de8304e9d33dde": "queued"`, and one entry for each other id that step 5 listed, then `published`. A store error here means that the token cannot write.
+   It prints a line with `"event": "table-read"`, a line with `"event": "table-written"` whose `rows` has `"ref-qwen3.6-35b-a3b": "queued"`, `"genesis-2b915db8c0552fa0": "queued"`, and one entry for each other id that step 5 listed, then `published`. A store error here means that the token cannot write.
 
    After the pull's next run (one minute): `curl -s -o /dev/null -w '%{http_code}\n' https://affine.io/public/benchmarks.json` prints `200`. The site's table has the same reference models as before, and its row `Genesis` has the state `queued` in place of `no run yet`.
 
@@ -217,7 +217,7 @@ The log has one JSON line for each event. For the launch model, in this order:
 | `rented` | A node is rented. The line has `pod`, `lium_id`, `gpu` and `usd_h`. `usd_h` is not above your cap. |
 | `bootstrapped` | The software is on the node. `minutes` is the time since the rent. |
 | `fetch` | The weights are on the node and each file's sha256 is checked. `status` is `rc0`. |
-| `launched` | The run is started. `model` is `ref-qwen3.5-9b` first, then `genesis-87de8304e9d33dde`; `bids` names 6 benchmarks. |
+| `launched` | The run is started. `model` is `ref-qwen3.6-35b-a3b` first, then `genesis-2b915db8c0552fa0`; `bids` names 6 benchmarks. |
 | `table-written` | The table is in the store. `rows` shows the row as `evaluating`. |
 | `collected` | The run is done. `scores` has a number for each of the 6 benchmarks. |
 | `table-written` | `rows` shows the row as `scored`. |
@@ -229,7 +229,7 @@ Checks from any machine:
 curl -s https://affine.io/public/benchmarks.json | python3 -c 'import json,sys; print([(m["model_id"], m["status"], m.get("benchmarks_done"), m.get("benchmarks_total")) for m in json.load(sys.stdin)["models"] if m.get("kind") in ("king", "genesis")])'
 ```
 
-- It prints `[('genesis-87de8304e9d33dde', 'scored', 6, 6)]` after the first run.
+- It prints `[('genesis-2b915db8c0552fa0', 'scored', 6, 6)]` after the first run.
 - After each round that a miner wins, a row `king-<16 hex>` comes within one poll (30 seconds) of the publication of the new head. It goes from `queued` to `evaluating` to `scored`.
 - The site's table shows the same rows. A state that is not `scored` is shown as a label on the row.
 - `"$LIUM" ps` has no pod with the name `affine-v2-bench-1` once the log says `released`.

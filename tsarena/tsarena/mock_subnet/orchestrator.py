@@ -889,13 +889,55 @@ class EpochController:
         )
 
         # Reuse checkpointed rollout if present; otherwise run rollout
+        rollout_exc: Exception | None = None
         if key in rollouts_map:
             rollout = rollouts_map[key]
         else:
-            rollout = await adapter.rollout(task, self.cluster, ctx)
+            try:
+                rollout = await adapter.rollout(task, self.cluster, ctx)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                rollout_exc = exc
+                rollout = Rollout(
+                    task_id=task.task_id,
+                    family=task.family,
+                    seat_id=seat_id,
+                    output="",
+                    status="infra_error",
+                    error=f"unexpected_rollout_exception:{type(exc).__name__}:{exc}",
+                )
             rollouts_map[key] = rollout
 
-        grade = await adapter.grade(task, rollout, ctx)
+        if rollout_exc is not None:
+            grade = Grade(
+                task_id=task.task_id,
+                family=task.family,
+                seat_id=seat_id,
+                score=None,
+                status="infra_error",
+                details={
+                    "error": f"unexpected_rollout_exception:{type(rollout_exc).__name__}",
+                    "message": str(rollout_exc)[:500],
+                },
+            )
+        else:
+            try:
+                grade = await adapter.grade(task, rollout, ctx)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                grade = Grade(
+                    task_id=task.task_id,
+                    family=task.family,
+                    seat_id=seat_id,
+                    score=None,
+                    status="infra_error",
+                    details={
+                        "error": f"unexpected_grade_exception:{type(exc).__name__}",
+                        "message": str(exc)[:500],
+                    },
+                )
         grades_map[key] = grade
 
         task_idle_s = sp.effective_idle(self.clock.now)

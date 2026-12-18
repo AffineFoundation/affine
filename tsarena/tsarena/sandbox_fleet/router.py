@@ -22,6 +22,7 @@ import enum
 import hashlib
 import heapq
 import logging
+import random
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -807,7 +808,10 @@ class FleetRouter:
             raise SandboxLost(handle.pod_id, handle.container_id, "pod_evicted")
 
         slot.active_execs += 1
-        max_busy_retries = 3
+        max_busy_retries = 20
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        base_backoff_s = 0.1
+        max_backoff_s = 2.0
         try:
             for attempt in range(max_busy_retries + 1):
                 try:
@@ -825,8 +829,12 @@ class FleetRouter:
                     break
                 except TransportError as exc:
                     if exc.status == 429 and attempt < max_busy_retries:
-                        await asyncio.sleep(0.05 * (2 ** attempt))
-                        continue
+                        remaining = deadline - time.monotonic()
+                        if remaining > 0.0:
+                            delay = min(max_backoff_s, base_backoff_s * (2 ** attempt))
+                            delay = delay * random.uniform(0.75, 1.25)
+                            await asyncio.sleep(min(delay, remaining))
+                            continue
                     lost_reason = classify_container_lost_error(
                         f"{exc.reason or ''} {exc}"
                     )

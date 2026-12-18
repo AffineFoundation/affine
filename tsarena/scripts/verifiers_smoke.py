@@ -52,6 +52,10 @@ from tsarena.envs import (
 PRIME_HUB_API = "https://api.primeintellect.ai/api/v1/environmentshub"
 SMOKE_LABEL = "tsarena.verifiers_smoke=1"
 
+# Excluded Prime Hub envs known to fail pre-launch qualification:
+# - primeintellect/deepscaler-math: 12/12 plain-string task payload failure.
+EXCLUDED_ENV_SLUGS: frozenset[str] = frozenset({"primeintellect/deepscaler-math"})
+
 
 @dataclass(frozen=True)
 class SmokeTarget:
@@ -113,7 +117,42 @@ DEFAULT_TARGETS: tuple[SmokeTarget, ...] = (
         extra_pip=("datasets",),
         max_turns=1,
     ),
+    SmokeTarget(
+        slug="primeintellect/gsm8k",
+        verifiers_pin="0.5.1",
+        loader_mode="auto",
+        strategy="math500",
+        extra_pip=("datasets",),
+        max_turns=1,
+    ),
 )
+
+
+def select_targets(
+    only: Sequence[str] | None = None,
+    *,
+    allow_excluded: bool = False,
+) -> list[SmokeTarget]:
+    """Select smoke targets, rejecting excluded env slugs unless explicitly overridden."""
+    if only and not allow_excluded:
+        for filt in only:
+            needle = filt.strip().lower()
+            if not needle:
+                continue
+            for excluded in EXCLUDED_ENV_SLUGS:
+                short = excluded.split("/")[-1]
+                if needle == excluded or needle == short or excluded in needle or short in needle:
+                    raise ValueError(
+                        f"Requested env filter {filt!r} matches excluded env {excluded!r} "
+                        "(12/12 plain-string task payload failure); pass --allow-excluded to override."
+                    )
+    targets = [
+        t
+        for t in DEFAULT_TARGETS
+        if (allow_excluded or t.slug.lower() not in EXCLUDED_ENV_SLUGS)
+        and (not only or any(k in t.slug for k in only))
+    ]
+    return targets
 
 
 class _ScriptedSmokePolicy:
@@ -459,9 +498,7 @@ async def _main(args: argparse.Namespace) -> int:
     artifacts_dir.mkdir(parents=True, exist_ok=True)
     report_path = artifacts_dir / "verifiers_smoke_report.json"
 
-    selected = [
-        t for t in DEFAULT_TARGETS if not args.only or any(k in t.slug for k in args.only)
-    ]
+    selected = select_targets(args.only, allow_excluded=getattr(args, "allow_excluded", False))
 
     saygm_client: VLLMPolicyClient | None = None
     if args.with_saygm:
@@ -517,6 +554,11 @@ def main() -> int:
     parser.add_argument("--with-saygm", action="store_true", help="Also run bounded SayGM proxy check (<=30 reqs)")
     parser.add_argument("--max-saygm-requests", type=int, default=10, help="Max SayGM requests (capped at 30)")
     parser.add_argument("--keep-images", action="store_true", help="Skip docker rmi cleanup")
+    parser.add_argument(
+        "--allow-excluded",
+        action="store_true",
+        help="Allow running env slugs listed in EXCLUDED_ENV_SLUGS",
+    )
     args = parser.parse_args()
     return asyncio.run(_main(args))
 

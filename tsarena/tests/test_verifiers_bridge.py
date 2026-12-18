@@ -1262,3 +1262,39 @@ def test_bridge_adapter_inside_epoch_controller(tmp_path: Path) -> None:
                 await a.close()
 
     asyncio.run(_run())
+
+
+def test_deepscaler_math_excluded_and_gsm8k_pinned_to_0_5_1() -> None:
+    import importlib.util
+    from tsarena.envs.verifiers_bridge import EXCLUDED_ENV_SLUGS, VerifiersEnvSpec
+
+    assert "primeintellect/deepscaler-math" in EXCLUDED_ENV_SLUGS
+    with pytest.raises(ValueError, match="excluded"):
+        VerifiersEnvSpec(package="primeintellect/deepscaler-math")
+    # Explicit override is allowed if needed for debugging
+    overridden = VerifiersEnvSpec(package="primeintellect/deepscaler-math", allow_excluded=True)
+    assert overridden.package == "primeintellect/deepscaler-math"
+
+    smoke_path = Path(__file__).resolve().parents[1] / "scripts" / "verifiers_smoke.py"
+    spec = importlib.util.spec_from_file_location("verifiers_smoke_mod", smoke_path)
+    assert spec is not None and spec.loader is not None
+    smoke_mod = importlib.util.module_from_spec(spec)
+    sys.modules["verifiers_smoke_mod"] = smoke_mod
+    spec.loader.exec_module(smoke_mod)
+
+    assert "primeintellect/deepscaler-math" in smoke_mod.EXCLUDED_ENV_SLUGS
+    assert all(t.slug != "primeintellect/deepscaler-math" for t in smoke_mod.DEFAULT_TARGETS)
+    gsm8k_targets = [t for t in smoke_mod.DEFAULT_TARGETS if t.slug == "primeintellect/gsm8k"]
+    assert len(gsm8k_targets) == 1
+    assert gsm8k_targets[0].verifiers_pin == "0.5.1"
+    assert gsm8k_targets[0].strategy == "math500"
+    assert gsm8k_targets[0].max_turns == 1
+
+    with pytest.raises(ValueError, match="excluded"):
+        smoke_mod.select_targets(only=["primeintellect/deepscaler-math"])
+    with pytest.raises(ValueError, match="excluded"):
+        smoke_mod.select_targets(only=["deepscaler-math"])
+
+    # Non-excluded math filters still work
+    assert [t.slug for t in smoke_mod.select_targets(only=["gsm8k"])] == ["primeintellect/gsm8k"]
+    assert all(t.slug == "primeintellect/math500" for t in smoke_mod.select_targets(only=["math500"]))

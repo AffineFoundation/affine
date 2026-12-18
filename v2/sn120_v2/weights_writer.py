@@ -22,6 +22,15 @@ store into that file, for a machine that does not run the controller. The
 pull only reads the store. When the store does not answer, the run uses the
 last valid journal that the file holds; with no such file it submits nothing.
 
+Optional payout roster. When ``DIR/payout_roster.json`` exists, the paid set is the roster
+(sorted by z, highest newest) followed by the real crowns of rounds after the roster's anchor
+round, newest first, and the window evicts the oldest. A roster takes the place of every real
+king up to the anchor round, and judged-null pruning is off for it. An empty ``entries: []``
+roster clears prior kings until a new-run crown after ``anchor_round`` is appended to the journal.
+The file is read only here: it is not in the journal, the controller and the public files never
+see it, and a roster file that cannot be read or does not validate makes the run defer, so the
+last valid weights stay.
+
 The write is signed by the hotkey. The run reads the hotkey file and no other
 key file: the coldkey is never needed on this machine.
 
@@ -37,10 +46,11 @@ import argparse
 import fcntl
 import json
 import os
+import re
 import sys
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Iterator, Sequence
@@ -63,6 +73,17 @@ except ImportError:  # boto3 is the optional "r2" extra: only --from-store needs
 JOURNAL_FILE = "journal.jsonl"
 LOCK_FILE = "weights.lock"
 STATE_FILE = "weights_state.json"
+ROSTER_FILE = "payout_roster.json"
+ROSTER_SCHEMA = "sn120-payout-roster-1"
+
+
+@dataclass(frozen=True)
+class Roster:
+    """An operator grant: these UIDs are the paid set from ``anchor_round`` on. Local to the writer; never in the journal."""
+
+    anchor_round: str  # rNNNNNN: the roster replaces every real king up to and including this round
+    label: str
+    kings: tuple[King, ...]  # oldest first: ascending z, so the highest z is the newest
 
 
 @dataclass(frozen=True)
@@ -74,6 +95,60 @@ class View:
     params: Params | None  # the parameters pinned in the journal
     source: str  # which journal was read, for the log
     null_rounds: tuple[str, ...] = ()  # judged nulls, oldest first; never trimmed by public history
+    roster: Roster | None = None  # from DIR/payout_roster.json, when that file exists
+    roster_error: str = ""  # why the roster file was refused; the run then defers
+
+
+_ROUND = re.compile(r"r\d{6}")
+
+
+def load_roster(state_dir: Path) -> tuple[Roster | None, str]:
+    """The roster in ``state_dir`` and an error text. No file: ``(None, "")``. A file that does not validate: ``(None, why)``."""
+    path = Path(state_dir) / ROSTER_FILE
+    if not path.exists():
+        return None, ""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if data.get("schema") != ROSTER_SCHEMA:
+            raise ValueError(f"schema is not {ROSTER_SCHEMA!r}")
+        anchor = data["anchor_round"]
+        if not isinstance(anchor, str) or not _ROUND.fullmatch(anchor):
+            raise ValueError("anchor_round must look like r000288")
+        entries = data["entries"]
+        if not isinstance(entries, list):
+            raise ValueError("entries must be a list")
+        seen: set[int] = set()
+        kings = []
+        for entry in entries:
+            uid, hotkey, z = entry["uid"], entry["hotkey"], entry["z"]
+            if type(uid) is not int or uid <= 0 or not isinstance(hotkey, str) or not hotkey:
+                raise ValueError(f"bad entry {entry!r}")
+            if type(z) not in (int, float) or z != z:
+                raise ValueError(f"bad z in entry {entry!r}")
+            if uid in seen:
+                raise ValueError(f"uid {uid} is listed twice")
+            seen.add(uid)
+            kings.append(King(uid, hotkey, anchor, "", 0, float(z)))
+        kings.sort(key=lambda king: (king.z, -king.uid))
+        return Roster(anchor, str(data.get("label", "")), tuple(kings)), ""
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        return None, f"{ROSTER_FILE} is refused: {exc}"
+
+
+def effective_payout(view: View, params: Params) -> tuple[list[King], list[str], Params]:
+    """The kings, null rounds and parameters the payout formula runs on.
+
+    Without a roster they are the journal's own. With one, the kings are the roster (oldest first)
+    followed by the real crowns of rounds after the anchor, and null pruning is off.
+    """
+    roster = view.roster
+    if roster is None:
+        return list(view.kings), list(view.null_rounds), params
+    if len(roster.kings) > params.kings_window:
+        raise ContractError(f"the roster has {len(roster.kings)} entries, more than the window of {params.kings_window}")
+    anchor = int(roster.anchor_round[1:])
+    newer = [king for king in view.kings if _ROUND.fullmatch(king.round_id) and int(king.round_id[1:]) > anchor]
+    return [*roster.kings, *newer], [], replace(params, null_prune_from_round="")
 
 
 ViewSource = Callable[[], View]
@@ -111,7 +186,8 @@ def read_view(state_dir: Path, open_store: Callable[[], ObjectStore] | None = No
                 source = f"the cache of the journal copy, because the store holds fewer records ({stored}) than the cache ({held})"
     if state.genesis is None:
         raise ContractError("the journal holds no genesis: the state is not bootstrapped")
-    return View(tuple(state.kings), state.genesis.validator_hotkey, state.params, source, tuple(state.null_rounds))
+    roster, roster_error = load_roster(state_dir)
+    return View(tuple(state.kings), state.genesis.validator_hotkey, state.params, source, tuple(state.null_rounds), roster, roster_error)
 
 
 def load_kings(state_dir: Path) -> tuple[list[King], str]:
@@ -214,8 +290,11 @@ def build_table(view_source: ViewSource, reader: ChainReader, params: Params, la
     # Judged-null history is append-only too, even when the paid set shrinks.
     if len(view.null_rounds) < last.get("null_rounds", 0):
         raise Keep(snapshot.block, "the null-round list went backwards, so the state did not load correctly")
+    if view.roster_error:
+        raise Keep(snapshot.block, view.roster_error)
     try:
-        table = payout.weights(view.kings, snapshot.hotkeys(), params, view.null_rounds)
+        kings, null_rounds, payout_params = effective_payout(view, params)
+        table = payout.weights(kings, snapshot.hotkeys(), payout_params, null_rounds)
     except V2Error as exc:
         raise Keep(snapshot.block, f"the payout refused the table: {exc}") from exc
     if not table or params.burn_uid in table:
@@ -283,9 +362,11 @@ def _attempt(
         "computed_at": now,
         "kings": len(view.kings),
         "null_rounds": len(view.null_rounds),
-        "newest_king_at": max(king.applied_at for king in view.kings),
+        "newest_king_at": max((king.applied_at for king in view.kings), default=0),
         "kings_from": view.source,
     }
+    if view.roster is not None:
+        state["last_valid"]["roster"] = {"anchor_round": view.roster.anchor_round, "label": view.roster.label}
     try:
         return setter.set_weights(table)
     except Exception as exc:
@@ -304,10 +385,11 @@ def dry_run(view_source: ViewSource, client: Any, reader: ChainReader, params: P
     validator_hotkey = view.validator_hotkey
     report: dict[str, Any] = {"status": "would set", "block": snapshot.block, "kings": len(view.kings), "weights": table}
     payout_params = view.params or params
-    report["paid_kings"] = [
-        king.uid for king in payout.paid_set(view.kings, view.null_rounds, payout_params) if king.uid in table
-    ]
-    report["pruned_by_null"] = payout.pruned_by_null(view.kings, view.null_rounds, payout_params)
+    kings, null_rounds, payout_params = effective_payout(view, payout_params)
+    report["paid_kings"] = [king.uid for king in payout.paid_set(kings, null_rounds, payout_params) if king.uid in table]
+    report["pruned_by_null"] = payout.pruned_by_null(kings, null_rounds, payout_params)
+    if view.roster is not None:
+        report["roster"] = {"anchor_round": view.roster.anchor_round, "label": view.roster.label, "uids": [king.uid for king in reversed(view.roster.kings)]}
     report |= {"validator_hotkey": validator_hotkey, "kings_from": view.source}
     uids = [uid for uid, hotkey in snapshot.hotkeys().items() if hotkey == validator_hotkey]
     report["validator_registered"] = bool(uids)

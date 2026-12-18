@@ -22,12 +22,13 @@ def test_option_a_registry_has_exact_six_counted_benches_at_k8():
 
 def test_official_qwen_reference_uses_pinned_public_model_and_explicit_profile():
     (reference,) = R.references()
-    assert reference == dict(model_id="ref-qwen3.5-9b", label="Qwen3.5-9B", kind="reference",
-                             repo="Qwen/Qwen3.5-9B", revision="c202236235762e1c871ad0ccb60c8ee5ba337b9a",
-                             profile="qwen3.5-family", reasoning_parser="qwen3", crowned_at=None)
+    assert reference == dict(model_id="ref-qwen3.6-35b-a3b", label="Qwen3.6-35B-A3B", kind="reference",
+                             repo="Qwen/Qwen3.6-35B-A3B", revision="345d467b117d1fd5eda9b879a5988de9ae5f47a7",
+                             profile="qwen3.6-family", reasoning_parser="qwen3", crowned_at=None)
     settings = R.resolve_settings(reference["model_id"], reference["kind"], reference["profile"])
-    assert settings["profile"] == "qwen3.5-family" and settings["presence_penalty"] == 1.5
+    assert settings["profile"] == "qwen3.6-family" and settings["presence_penalty"] == 1.5
     assert R.resolve_settings("a-king", "king")["profile"] == R.model_settings()["king_profile"]
+    assert R.resolve_settings("legacy-ref", "reference", "qwen3.5-family")["profile"] == "qwen3.5-family"
 
 
 def row(name, kind, at):
@@ -43,12 +44,12 @@ def test_model_rows_include_official_references_and_queue_priority(monkeypatch):
     monkeypatch.setattr(R, "bench_version", lambda bench: bench["id"] + "/v1")
     monkeypatch.setattr(D, "rj", lambda *args: None)
     rows = D.model_rows()
-    assert rows[0]["model_id"] == "ref-qwen3.5-9b"
+    assert rows[0]["model_id"] == "ref-qwen3.6-35b-a3b"
     assert [model["model_id"] for model in rows[1:]] == ["old", "genesis", "new"]
-    assert [model["model_id"] for model in D.queue()] == ["ref-qwen3.5-9b", "genesis", "new", "old"]
+    assert [model["model_id"] for model in D.queue()] == ["ref-qwen3.6-35b-a3b", "genesis", "new", "old"]
     # Three historical rows and a new live king: the new king is ahead of old backfill, never ahead of the reference/genesis.
     models.append(row("newest", "king", 300))
-    assert [model["model_id"] for model in D.queue()] == ["ref-qwen3.5-9b", "genesis", "newest", "new", "old"]
+    assert [model["model_id"] for model in D.queue()] == ["ref-qwen3.6-35b-a3b", "genesis", "newest", "new", "old"]
 
 
 def test_reference_fetch_is_public_pinned_hf_snapshot_with_no_credential(monkeypatch, tmp_path):
@@ -60,7 +61,7 @@ def test_reference_fetch_is_public_pinned_hf_snapshot_with_no_credential(monkeyp
     reference = R.references()[0]
     result = fetch.fetch_reference(reference, node)
     (command,) = node.commands
-    assert "snapshot_download" in command and "Qwen/Qwen3.5-9B" in command
+    assert "snapshot_download" in command and "Qwen/Qwen3.6-35B-A3B" in command
     assert reference["revision"] in command and "token=False" in command and ".verified" in command
     assert "huggingface_hub" in command and "venv-vllm/bin/python" in command
     assert f"/{reference['model_id']}" in command
@@ -91,6 +92,6 @@ def test_reference_uses_explicit_profile_and_its_own_model_dir(monkeypatch):
     monkeypatch.setattr(D, "save", lambda: None)
     monkeypatch.setattr(D, "log", lambda **kwargs: None)
     D.launch(reference, list(OPTION_A))
-    assert seen == [("ref-qwen3.5-9b", "reference", "qwen3.5-family")]
-    assert D.model_dir(reference).endswith("/ref-qwen3.5-9b")
-    assert D.S["running"]["model"]["model_id"] == "ref-qwen3.5-9b"
+    assert seen == [("ref-qwen3.6-35b-a3b", "reference", "qwen3.6-family")]
+    assert D.model_dir(reference).endswith("/ref-qwen3.6-35b-a3b")
+    assert D.S["running"]["model"]["model_id"] == "ref-qwen3.6-35b-a3b"

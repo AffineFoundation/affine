@@ -1321,3 +1321,53 @@ def test_e2e_simulated_fleet_1000_sandboxes_with_pod_kill_and_preemption() -> No
         assert router.status()["active_leases"] == 0
 
     asyncio.run(_run())
+
+
+def test_router_exec_widened_429_backoff_recovers_from_burst(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tsarena.envs.fleet_protocol import SandboxFleetError
+    from tsarena.sandbox_fleet.transport import TransportError
+
+    async def _run() -> None:
+        sleeps: list[float] = []
+
+        async def _fake_sleep(delay: float) -> None:
+            sleeps.append(delay)
+
+        monkeypatch.setattr(asyncio, "sleep", _fake_sleep)
+
+        m1 = ContainerManager(docker=FakeDocker(initial_images=["img/a:1"]), probe=FakeProbe())
+        await m1.startup(start_reaper=False)
+        transport = InMemoryDaemonTransport({"pod-1": m1})
+        router = FleetRouter(transport)
+        router.register_pod("pod-1", "mem://pod-1", max_containers=8, active_exec_cap=4)
+        await router.poll_pod_health("pod-1")
+
+        handle = await router.acquire("img/a:1", "task-429", priority="eval")
+        calls = {"n": 0}
+        orig_exec = transport.exec_container
+
+        async def _flaky_exec(pod_id: str, endpoint: str, container_id: str, cmd: Any, **kw: Any) -> dict[str, Any]:
+            calls["n"] += 1
+            if calls["n"] <= 6:
+                raise TransportError("exec_queue_full", status=429, reason="exec_queue_full")
+            return await orig_exec(pod_id, endpoint, container_id, cmd, **kw)
+
+        monkeypatch.setattr(transport, "exec_container", _flaky_exec)
+
+        res = await router.exec(handle, ["echo", "ok"], timeout=30.0)
+        assert res.exit_code == 0
+        assert calls["n"] == 7
+        assert len(sleeps) == 6
+        assert all(0.0 < s <= 2.5 for s in sleeps)
+
+        # Deadline exhaustion still raises SandboxFleetError
+        async def _always_429(pod_id: str, endpoint: str, container_id: str, cmd: Any, **kw: Any) -> dict[str, Any]:
+            raise TransportError("exec_queue_full", status=429, reason="exec_queue_full")
+
+        monkeypatch.setattr(transport, "exec_container", _always_429)
+        with pytest.raises(SandboxFleetError, match="exec_queue_full"):
+            await router.exec(handle, ["echo", "fail"], timeout=0.0)
+
+        await router.release(handle)
+
+    asyncio.run(_run())

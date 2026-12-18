@@ -27,9 +27,9 @@ SEED_SCOPES = ("round", "batch")
 
 # Identity of the launch model. The base hash is the manifest digest of the
 # published checkpoint files (see canonical.manifest_digest).
-GENESIS_MODEL_REPO = "XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B"
-GENESIS_MODEL_REVISION = "2367e865d009c13ac81713a2878291d33ab28177"
-GENESIS_BASE_HASH = "87de8304e9d33dde39b81a41fdbbf306426ea6fd993b7d85332e6a48e8a4bbae"
+GENESIS_MODEL_REPO = "Qwen/Qwen3.6-35B-A3B"
+GENESIS_MODEL_REVISION = "345d467b117d1fd5eda9b879a5988de9ae5f47a7"
+GENESIS_BASE_HASH = "2b915db8c0552fa0246d6a9f1e36f468f107b8d2bfc2925e5bb97f9f6feeb5af"
 
 
 def _need(ok: bool, message: str) -> None:

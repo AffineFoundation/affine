@@ -406,3 +406,76 @@ def test_a_missing_store_setting_is_one_clear_line_and_no_connection(host, monke
     monkeypatch.setattr(SubtensorClient, "connect", fail)
     assert main(host.argv, no_setting) == 2
     assert "nothing submitted: environment variable SN120_R2_ENDPOINT is not set" in capsys.readouterr().err
+
+
+def test_empty_roster_clears_prior_kings_until_new_run_crown_after_anchor(tmp_path):
+    from sn120_v2 import payout
+    from sn120_v2.weights_writer import ROSTER_FILE, ROSTER_SCHEMA, effective_payout, load_roster
+
+    # (a) Empty entries: [] roster + prior kings up to anchor_round r000304 -> payout.weights returns {burn_uid: 1.0}
+    roster_doc = {
+        "schema": ROSTER_SCHEMA,
+        "anchor_round": "r000304",
+        "label": "qwen3.6-35b-fresh-launch",
+        "entries": [],
+    }
+    (tmp_path / ROSTER_FILE).write_text(json.dumps(roster_doc), encoding="utf-8")
+    roster, err = load_roster(tmp_path)
+    assert err == "" and roster is not None
+    assert roster.anchor_round == "r000304" and roster.kings == ()
+
+    prior_kings = tuple(king(uid, 295 + uid) for uid in range(1, 10))  # r000296..r000304
+    params = Params()
+    registered = {uid: f"hk{uid}" for uid in range(16)}
+    view_before = View(prior_kings, VALIDATOR, params, "test", (), roster, "")
+    eff_kings, eff_nulls, eff_params = effective_payout(view_before, params)
+    assert eff_kings == [] and eff_nulls == [] and eff_params.null_prune_from_round == ""
+    assert payout.weights(eff_kings, registered, eff_params, eff_nulls) == {params.burn_uid: 1.0}
+
+    # (b) Appending a new-run crown (r000305) after anchor_round assigns 100% weight to the new-run king only
+    world = SimWorld(tmp_path / "run", sim_params())
+    world.register(1, 0.3)
+    assert world.round().outcome == "applied"  # r000001 prior king in journal
+    (world.root / ROSTER_FILE).write_text(json.dumps(roster_doc), encoding="utf-8")
+
+    # Before r000305, read_view sees the empty roster and clears prior king (UID 1)
+    view_pre = read_view(world.root)
+    assert view_pre.roster is not None and view_pre.roster_error == ""
+    eff_pre_kings, eff_pre_nulls, eff_pre_params = effective_payout(view_pre, view_pre.params or params)
+    assert eff_pre_kings == []
+    assert payout.weights(eff_pre_kings, {0: SIM_VALIDATOR, 1: "hk1", 7: "hk7"}, eff_pre_params, eff_pre_nulls) == {
+        params.burn_uid: 1.0
+    }
+
+    # Append a new-run crown for r000305 (UID 7) cleanly into the journal via the real controller
+    world.controller.state.round_seq = 304
+    world.register(7, 0.5)
+    rec305 = world.round()
+    assert rec305.round_id == "r000305" and rec305.outcome == "applied"
+
+    view_post = read_view(world.root)
+    assert [k.round_id for k in view_post.kings] == ["r000001", "r000305"]
+    eff_post_kings, eff_post_nulls, eff_post_params = effective_payout(view_post, view_post.params or params)
+    assert [k.uid for k in eff_post_kings] == [7]
+    assert payout.weights(eff_post_kings, {0: SIM_VALIDATOR, 1: "hk1", 7: "hk7"}, eff_post_params, eff_post_nulls) == {
+        7: 1.0
+    }
+
+    # End-to-end writer run sets 100% weight on UID 7 only (0% on prior king UID 1)
+    chain = FakeChain(
+        {0: SIM_VALIDATOR, **{uid: f"hk{uid}" for uid in range(1, 8)}},
+        SIM_VALIDATOR,
+        now=int(time.time()),
+    )
+    receipt = run_once(
+        view=partial(read_view, world.root),
+        reader=Reader(chain, 120, clock=lambda: chain.now),
+        setter=Setter(chain, SIM_VALIDATOR),
+        wallet_hotkey=SIM_VALIDATOR,
+        params=world.params,
+        state_dir=world.root,
+        now=chain.now,
+    )
+    assert receipt.status == "set"
+    assert chain.weights == {7: 1.0}
+    assert 1 not in chain.weights
