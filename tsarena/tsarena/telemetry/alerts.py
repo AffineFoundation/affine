@@ -225,7 +225,7 @@ def check_lium_balance(
 
 
 def parse_lium_balance_output(output: str) -> float | None:
-    """Extract a USD float balance from ``lium fund`` or ``lium status`` output.
+    """Extract a USD float balance from ``lium balance`` / ``lium fund`` / ``lium status`` output.
 
     Supports both JSON payloads and human-readable CLI output. Never returns
     raw CLI output or credentials.
@@ -299,13 +299,13 @@ def query_lium_balance(
     timeout_s: float = 15.0,
     runner: CommandRunner | None = None,
 ) -> float | None:
-    """Query Lium balance safely via ``lium fund`` with fallback to ``lium status``.
+    """Query Lium balance safely via ``lium balance`` with fallback to ``fund`` / ``status``.
 
     Returns the parsed USD balance as a float, or ``None`` if unavailable.
     Never logs or returns raw environment variables or credentials.
     """
     run = runner or _default_command_runner
-    for subcmd in ("fund", "status"):
+    for subcmd in ("balance", "fund", "status"):
         rc, stdout = run([lium_bin, subcmd], timeout_s)
         if rc == 0:
             bal = parse_lium_balance_output(stdout)
@@ -377,7 +377,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--zero-grace-seconds", type=float, default=300.0)
     parser.add_argument("--consecutive-zero-samples", type=int, default=1)
     parser.add_argument("--lium-balance", type=float, default=None, help="Explicit Lium balance in USD")
-    parser.add_argument("--query-lium", action="store_true", help="Query balance via lium fund / lium status")
+    parser.add_argument("--query-lium", action="store_true", help="Query balance via lium balance / fund / status")
     parser.add_argument("--lium-bin", default="lium", help="Path to lium CLI binary")
     parser.add_argument("--warn-usd", type=float, default=200.0)
     parser.add_argument("--critical-usd", type=float, default=50.0)

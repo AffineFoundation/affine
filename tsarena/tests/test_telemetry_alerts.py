@@ -109,6 +109,11 @@ def test_lium_balance_thresholds_and_non_finite() -> None:
         ('{"balance": "$1,250.75"}', 1250.75),
         ("Account status: active\nAvailable balance: $184.20 USD\n", 184.20),
         ("Balance: 42.50", 42.50),
+        (
+            "Current balance: 38382.28192513125 USD\n"
+            "Account: key sk_test_redacted from config:/home/box/.lium/config.ini  api_key\n",
+            38382.28192513125,
+        ),
         ("Current funds $99.00 remaining", 99.0),
         ("no numbers here", None),
         ("", None),
@@ -122,20 +127,40 @@ def test_parse_lium_balance_output(raw: str, expected: float | None) -> None:
         assert got == pytest.approx(expected)
 
 
-def test_query_lium_balance_falls_back_from_fund_to_status_without_leaking_secrets() -> None:
+def test_query_lium_balance_tries_balance_first_and_falls_back_safely() -> None:
+    # 1. Real CLI path: `lium balance` succeeds first without touching `fund` or `status`
+    balance_cmds: list[list[str]] = []
+
+    def _balance_runner(cmd, timeout_s):
+        balance_cmds.append(list(cmd))
+        return (
+            0,
+            "Current balance: 38382.28192513125 USD\n"
+            "Account: key sk_redacted from config:/home/box/.lium/config.ini  api_key\n",
+        )
+
+    bal_direct = query_lium_balance(lium_bin="/usr/local/bin/lium", runner=_balance_runner)
+    assert bal_direct == pytest.approx(38382.28192513125)
+    assert balance_cmds == [["/usr/local/bin/lium", "balance"]]
+
+    # 2. Fallback order: balance -> fund -> status without leaking secrets
     seen_cmds: list[list[str]] = []
 
-    def _runner(cmd, timeout_s):
+    def _fallback_runner(cmd, timeout_s):
         seen_cmds.append(list(cmd))
-        if cmd[-1] == "fund":
-            return 1, "error: unknown subcommand"
+        if cmd[-1] in ("balance", "fund"):
+            return 1, "error: unavailable"
         return 0, "API_KEY=secret-should-never-surface\nBalance: $145.60\n"
 
-    bal = query_lium_balance(lium_bin="/usr/local/bin/lium", runner=_runner)
+    bal = query_lium_balance(lium_bin="/usr/local/bin/lium", runner=_fallback_runner)
     assert bal == pytest.approx(145.60)
-    assert seen_cmds == [["/usr/local/bin/lium", "fund"], ["/usr/local/bin/lium", "status"]]
+    assert seen_cmds == [
+        ["/usr/local/bin/lium", "balance"],
+        ["/usr/local/bin/lium", "fund"],
+        ["/usr/local/bin/lium", "status"],
+    ]
 
-    # Both commands failing returns None
+    # 3. All commands failing returns None
     assert query_lium_balance(runner=lambda cmd, t: (1, "")) is None
 
 
