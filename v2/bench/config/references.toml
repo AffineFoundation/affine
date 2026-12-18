@@ -1,10 +1,10 @@
 # Official public references run with the same v2 protocol as genesis and kings.
 # Public, pinned Hugging Face weights only: no write token or store credential is sent to the node.
 [[reference]]
-model_id = "ref-qwen3.6-35b-a3b"
-label = "Qwen3.6-35B-A3B"
+model_id = "ref-qwen4-35b-a3b"
+label = "Qwen4-35B-A3B"
 kind = "reference"
-repo = "Qwen/Qwen3.6-35B-A3B"
-revision = "345d467b117d1fd5eda9b879a5988de9ae5f47a7"
-profile = "qwen3.6-family"
-reasoning_parser = "qwen3"
+repo = "Qwen/Qwen4-35B-A3B"
+revision = "c93e56b88723044caa5fb44d752795e41f7a0cc8"
+profile = "qwen4-family"
+reasoning_parser = "qwen4"

@@ -3052,7 +3052,7 @@ def _build_arena_parser():
         help="Comma-separated subset of seat names to evaluate (from --lora-dirs or --batches).",
     )
     parser.add_argument("--code", type=Path, default=Path("/root/ts/code"))
-    parser.add_argument("--king-model", help="Registered king model key (e.g. qwen3.5-9b, qwen3.6-35b-a3b); auto-detected from --base if omitted.")
+    parser.add_argument("--king-model", help="Registered king model key (e.g. qwen3.5-9b, qwen4-35b-a3b); auto-detected from --base if omitted.")
     parser.add_argument(
         "--moe-lora-targets",
         choices=["attn", "attn+experts"],

@@ -356,8 +356,8 @@ def default_sn120_v2_hparams(
 ) -> HparamsFeed:
     """Confirmed SN120 v2 network hyperparameters."""
     return HparamsFeed(
-        base_model="Qwen/Qwen3.6-35B-A3B",
-        base_model_key="qwen3.6-35b-a3b",
+        base_model="Qwen/Qwen4-35B-A3B",
+        base_model_key="qwen4-35b-a3b",
         lora_config={
             "target_mode": "attn+experts",
             "expert_max_rank": 16,

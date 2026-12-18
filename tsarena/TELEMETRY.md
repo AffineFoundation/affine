@@ -71,7 +71,7 @@ Defined in `tsarena/tsarena/telemetry/layout.py` (`TELEMETRY_ENDPOINTS` / `KEY_L
 - Every top-level feed dataclass carries `schema_version: str = "sn120-telemetry-v2.0"`.
 - Every public timestamp is validated as UTC ISO-8601 ending in `Z` via `require_utc_iso_z()` (`utc_now_iso()` / `format_utc_iso()`).
 - Machine IDs are anonymized with `anonymize_machine_id(raw_identifier, role, salt=...)` (salted HMAC-SHA256 -> `<role>-<16-hex>`).
-- `default_sn120_v2_hparams()` supplies the confirmed SN120 v2 defaults: `Qwen/Qwen3.6-35B-A3B`, LoRA `attn+experts` with expert max rank 16 and `fixed-order-v1` merge, `2x 8xB300` eval boxes, 200-min per-batch cap, 30-min stall trim, 5-epoch king emission, highest eligible score crowned with only byte-identical duplicates excluded.
+- `default_sn120_v2_hparams()` supplies the confirmed SN120 v2 defaults: `Qwen/Qwen4-35B-A3B`, LoRA `attn+experts` with expert max rank 16 and `fixed-order-v1` merge, `2x 8xB300` eval boxes, 200-min per-batch cap, 30-min stall trim, 5-epoch king emission, highest eligible score crowned with only byte-identical duplicates excluded.
 
 ---
 

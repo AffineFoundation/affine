@@ -307,7 +307,7 @@ class TestPrivacyGuardAdversarialLeaks(unittest.TestCase):
             "updated_at": "2026-04-16T12:34:56.789000Z",
             "public_url": "https://affine.io/public/telemetry/index.json",
             "pool_hash": "a" * 64,
-            "base_model": "Qwen/Qwen3.6-35B-A3B",
+            "base_model": "Qwen/Qwen4-35B-A3B",
             "machine_id": "eval-0123456789abcdef",
         }
         clean = self.guard.validate_and_sanitize(

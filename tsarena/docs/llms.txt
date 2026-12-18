@@ -5,7 +5,7 @@
 
 ## Network Overview
 
-- **Base model**: `Qwen/Qwen3.6-35B-A3B` (`qwen3.6-35b-a3b`, MoE)
+- **Base model**: `Qwen/Qwen4-35B-A3B` (`qwen4-35b-a3b`, MoE)
 - **LoRA configuration**: mode `attn+experts`, expert max rank `16`, dtype `bfloat16`, merge kernel `fixed-order-v1`
 - **Eval infrastructure**: `2x 8xB300` (`1/M` LoRA sharding, max `8` LoRAs/GPU)
 - **Epoch rules**: synchronous epochs; `200`-minute per-batch training cap; `30`-minute stall trim

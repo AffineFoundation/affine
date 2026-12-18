@@ -27,9 +27,9 @@ SEED_SCOPES = ("round", "batch")
 
 # Identity of the launch model. The base hash is the manifest digest of the
 # published checkpoint files (see canonical.manifest_digest).
-GENESIS_MODEL_REPO = "Qwen/Qwen3.6-35B-A3B"
-GENESIS_MODEL_REVISION = "345d467b117d1fd5eda9b879a5988de9ae5f47a7"
-GENESIS_BASE_HASH = "2b915db8c0552fa0246d6a9f1e36f468f107b8d2bfc2925e5bb97f9f6feeb5af"
+GENESIS_MODEL_REPO = "Qwen/Qwen4-35B-A3B"
+GENESIS_MODEL_REVISION = "c93e56b88723044caa5fb44d752795e41f7a0cc8"
+GENESIS_BASE_HASH = "f0d51e05016cc88c7374361e739c89cf87fd880749803b33e7e4646200468c3f"
 
 
 def _need(ok: bool, message: str) -> None:

@@ -8,7 +8,7 @@ import random
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
-DEFAULT_BASE_MODEL = "Qwen3.6-35B-A3B"
+DEFAULT_BASE_MODEL = "Qwen4-35B-A3B"
 DEFAULT_TARGET_MODULES: tuple[str, ...] = (
     "q_proj",
     "k_proj",

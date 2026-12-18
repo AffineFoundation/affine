@@ -25,7 +25,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-DEFAULT_REPO = "Qwen/Qwen3.6-35B-A3B"
+DEFAULT_REPO = "Qwen/Qwen4-35B-A3B"
 DEFAULT_REVISION = "main"
 MTP_FILENAME = "mtp.safetensors"
 INDEX_FILENAME = "model.safetensors.index.json"

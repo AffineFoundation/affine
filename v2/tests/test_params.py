@@ -384,7 +384,7 @@ def test_a_missing_environment_variable_or_genesis_digest_is_an_error_never_a_de
     for environ in ({}, {"SN120_STATE_DIR": ""}, {"SN120_STATE_DIR": "   "}):
         with pytest.raises(ConfigError):
             require_env("SN120_STATE_DIR", environ)
-    assert GENESIS_MODEL_REPO == "Qwen/Qwen3.6-35B-A3B" and GENESIS_BASE_HASH.startswith("2b915db8")
+    assert GENESIS_MODEL_REPO == "Qwen/Qwen4-35B-A3B" and GENESIS_BASE_HASH.startswith("f0d51e05")
     good = dict(model_repo=GENESIS_MODEL_REPO, model_revision="rev", base_hash=GENESIS_BASE_HASH, base_fp32_master_digest="c" * 64, validator_hotkey="5Validator")
     assert GenesisSpec(**good).base_hash == GENESIS_BASE_HASH
     for bad in ({"base_hash": "2b915db8"}, {"base_fp32_master_digest": ""}, {"validator_hotkey": ""}, {"model_repo": ""}):

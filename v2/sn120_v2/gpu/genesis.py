@@ -45,6 +45,9 @@ from .resident import hash_tree
 CHECKPOINT_FILES = (
     *("chat_template.jinja", "config.json", "generation_config.json", "merges.txt"),
     *("model.safetensors.index.json", "tokenizer.json", "tokenizer_config.json", "vocab.json"),
+    # Qwen4 ships its tokenizer as remote code plus a tiktoken vocabulary. Those
+    # files decide how text becomes tokens, so they are part of the pinned base.
+    *("tokenization_qwen4.py", "encoding_qwen4.py", "tiktoken.model"),
 )
 
 

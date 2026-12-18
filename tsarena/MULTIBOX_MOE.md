@@ -7,7 +7,7 @@
   - `K` batches per epoch of length `T` set from registration params.
 - Only **byte-identical duplicate batches** are excluded (the earliest-queued copy competes).
 
-## Sizing Defaults (`M = 2` boxes, 8xB300 each, Qwen3.6-35B-A3B)
+## Sizing Defaults (`M = 2` boxes, 8xB300 each, Qwen4-35B-A3B)
 With `1/M` LoRA sharding (`--box-index m --num-boxes 2`) and per-GPU expert LoRA cap `L_max = 8` (benchmarked: KV 63% at N=8, 70% at N=16, 89% at N=32 with 8k answers; 32k answers need KV headroom):
 
 | Epoch `K` | LoRAs/box (`K/2`) | GPU groups / box | GPUs / group | Max LoRAs / GPU | Replication / LoRA |

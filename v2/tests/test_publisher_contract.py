@@ -430,12 +430,12 @@ def test_a_bad_write_is_an_error_not_a_silent_stale_contract(tmp_path):
         published(snap, Down())
 
 
-def test_contract_publishes_qwen36_35b_base_model_and_lora_contract(tmp_path):
+def test_contract_publishes_qwen4_35b_base_model_and_lora_contract(tmp_path):
     doc, _, _ = published(world(tmp_path).publisher.snapshots[-1])
     c = doc["contract"]
-    assert c["base_model"] == GENESIS_MODEL_REPO == "Qwen/Qwen3.6-35B-A3B"
-    assert c["base_model_revision"] == GENESIS_MODEL_REVISION == "345d467b117d1fd5eda9b879a5988de9ae5f47a7"
-    assert c["base_model_key"] == "qwen3.6-35b-a3b"
+    assert c["base_model"] == GENESIS_MODEL_REPO == "Qwen/Qwen4-35B-A3B"
+    assert c["base_model_revision"] == GENESIS_MODEL_REVISION == "c93e56b88723044caa5fb44d752795e41f7a0cc8"
+    assert c["base_model_key"] == "qwen4-35b-a3b"
     assert c["lora_contract"] == {
         "target_mode": "attn+experts",
         "expert_max_rank": 16,

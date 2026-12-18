@@ -311,9 +311,46 @@ QWEN3_6_35B_A3B = KingModelSpec(
     default_lora_dtype="bfloat16",
 )
 
+QWEN4_35B_A3B = KingModelSpec(
+    key="qwen4-35b-a3b",
+    hf_id="Qwen/Qwen4-35B-A3B",
+    model_type="qwen4_moe",
+    architecture="Qwen4MoeForConditionalGeneration",
+    is_moe=True,
+    num_hidden_layers=40,
+    full_attention_layers=_FULL_35B,
+    linear_attention_layers=_LIN_35B,
+    hidden_size=2048,
+    intermediate_size=512,
+    moe_intermediate_size=512,
+    shared_expert_intermediate_size=512,
+    num_experts=256,
+    num_experts_per_tok=8,
+    num_attention_heads=16,
+    num_key_value_heads=2,
+    head_dim=256,
+    attn_output_gate=True,
+    linear_num_key_heads=16,
+    linear_key_head_dim=128,
+    linear_num_value_heads=32,
+    linear_value_head_dim=128,
+    linear_conv_kernel_dim=4,
+    vocab_size=248320,
+    mtp_layers=1,
+    lora_targets_attn=ATTN_LORA_MODULES,
+    lora_targets_mlp=MLP_LORA_MODULES,
+    lora_target_parameters_experts=MOE_EXPERT_TARGET_PARAMETERS,
+    experts_implementation="grouped_mm",
+    max_expert_lora_rank=MOE_EXPERT_MAX_RANK,
+    default_max_loras_per_gpu=8,
+    needs_triton_moe_lora_workaround=True,
+    default_lora_dtype="bfloat16",
+)
+
 KING_MODELS: dict[str, KingModelSpec] = {
     QWEN3_5_9B.key: QWEN3_5_9B,
     QWEN3_6_35B_A3B.key: QWEN3_6_35B_A3B,
+    QWEN4_35B_A3B.key: QWEN4_35B_A3B,
 }
 
 _ALIASES: dict[str, str] = {
@@ -326,8 +363,12 @@ _ALIASES: dict[str, str] = {
     "qwen3_5_moe": QWEN3_6_35B_A3B.key,
     "qwen3_5_moe_text": QWEN3_6_35B_A3B.key,
     "qwen/qwen3.6-35b-a3b": QWEN3_6_35B_A3B.key,
-    "35b": QWEN3_6_35B_A3B.key,
-    "35b-a3b": QWEN3_6_35B_A3B.key,
+    "qwen4-35b-a3b": QWEN4_35B_A3B.key,
+    "qwen4_moe": QWEN4_35B_A3B.key,
+    "qwen4_moe_text": QWEN4_35B_A3B.key,
+    "qwen/qwen4-35b-a3b": QWEN4_35B_A3B.key,
+    "35b": QWEN4_35B_A3B.key,
+    "35b-a3b": QWEN4_35B_A3B.key,
 }
 
 
@@ -366,12 +407,16 @@ def detect_king_model_from_config(cfg: dict[str, Any]) -> KingModelSpec:
     tcfg = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
     model_type = str(cfg.get("model_type") or tcfg.get("model_type") or "").lower()
     archs = [str(a) for a in (cfg.get("architectures") or ())]
+    if model_type.startswith("qwen4") or any("Qwen4" in a for a in archs):
+        return QWEN4_35B_A3B
+    if model_type in ("qwen3_5_moe", "qwen3_5_moe_text") or any("Qwen3_5Moe" in a for a in archs):
+        return QWEN3_6_35B_A3B
     if (
         "moe" in model_type
         or any("Moe" in a or "MoE" in a for a in archs)
         or int(tcfg.get("num_experts") or cfg.get("num_experts") or 0) > 1
     ):
-        return QWEN3_6_35B_A3B
+        return QWEN4_35B_A3B
     if model_type in _ALIASES:
         return KING_MODELS[_ALIASES[model_type]]
     return KING_MODELS[DEFAULT_KING_MODEL]

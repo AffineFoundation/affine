@@ -283,7 +283,7 @@ def contract(params: Params, public_url: str, links_url: str = "") -> dict[str, 
         "recipe_id": params.recipe_id,
         "base_model": GENESIS_MODEL_REPO,
         "base_model_revision": GENESIS_MODEL_REVISION,
-        "base_model_key": "qwen3.6-35b-a3b",
+        "base_model_key": "qwen4-35b-a3b",
         "lora_contract": {
             "target_mode": "attn+experts",
             "expert_max_rank": 16,

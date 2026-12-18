@@ -32,7 +32,7 @@
 <li>Follow live evaluation progress, scores, rollouts, and crowns via <code>https://affine.io/public/telemetry/index.json</code>.</li>
 </ol>
 <a class="back" href="#top">Back to top ↑</a></section><section id="live"><h2>1. Network, model, and epoch rules</h2><ul>
-<li><strong>Base model</strong>: <code>Qwen/Qwen3.6-35B-A3B</code> (<code>qwen3.6-35b-a3b</code>, MoE).</li>
+<li><strong>Base model</strong>: <code>Qwen/Qwen4-35B-A3B</code> (<code>qwen4-35b-a3b</code>, MoE).</li>
 <li><strong>LoRA configuration</strong>: mode <code>attn+experts</code>, expert max rank <code>16</code> (allowed ranks <code>8</code>, <code>16</code>), <code>alpha &lt;= min(128, 2 * rank)</code>, dtype <code>bfloat16</code>, fixed-order merge kernel.</li>
 <li><strong>Eval infrastructure</strong>: <code>2x 8xB300</code> (<code>1/M</code> LoRA sharding, max <code>8</code> LoRAs/GPU).</li>
 <li><strong>Synchronous short epochs</strong>: at epoch open, the validator snapshots the available paid batches, rents machines, and starts every evaluation at once. Batches that fail to start are pushed to the next epoch.</li>

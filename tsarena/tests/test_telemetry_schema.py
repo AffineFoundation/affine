@@ -236,7 +236,7 @@ class TestTelemetrySchema(unittest.TestCase):
 
     def test_default_hparams_has_confirmed_sn120_v2_values(self) -> None:
         hp = schema.default_sn120_v2_hparams()
-        self.assertEqual(hp.base_model, "Qwen/Qwen3.6-35B-A3B")
+        self.assertEqual(hp.base_model, "Qwen/Qwen4-35B-A3B")
         self.assertEqual(hp.epoch_rules["per_batch_train_cap_min"], 200)
         self.assertEqual(hp.epoch_rules["stall_trim_min"], 30)
         self.assertEqual(hp.epoch_rules["king_emission_epochs"], 5)
