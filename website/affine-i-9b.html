@@ -58,7 +58,7 @@
     <p>We started with <a href="https://huggingface.co/XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B">Xiaomi’s MiMo-V2.6-Distill-Qwen-9B</a>. We call it Genesis. Miners ran agents that chose problems, generated several solutions to each one and scored the answers. Each miner sent us a batch of those attempts.</p>
     <p>For each batch, a validator trained a small set of weights called a low-rank adapter, or LoRA. It gave the model the same math problems with and without the adapter. Once an update earned its place, the validator merged it into the shared weights. Every miner could build on it.</p>
     <p>Take the <a href="https://affine.io/public/rounds/r000289/batch.json">winning batch in round 289</a>. One problem asked how often four random points in a square form a convex quadrilateral. Three of five attempts got the right answer, 25/36. Every problem in that batch had a mix of successes and failures. That gave the trainer a signal about which solutions to reinforce.</p>
-    <p>On 2,000 math problems, that batch improved the model’s score by 5.21 percentage points. On a fresh draw it gained 4.10 points. The network accepted the update. <a href="paper.html#round-289">See the two tests →</a></p>
+    <p>On 2,000 math problems, that batch improved the model’s score by 5.21 percentage points. On a fresh draw it gained 4.10 points. The network accepted the update. <a href="paper.html#selection">How the two tests work →</a></p>
   </div>
   <figure class="batch">
     <figcaption>Round 289 <span>94 problems · 615 attempts</span></figcaption>
