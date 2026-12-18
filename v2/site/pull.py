@@ -309,7 +309,9 @@ class Pull:
                 time.sleep(PAIR_WAIT_S)  # the publisher writes one file after the other
         else:
             raise Refused(f"{layout.LLMS_TXT} and {layout.MINING_JSON} are not of the same snapshot; the last good pair stays")
-        for name, data in (("mining.json", mining), ("llms.txt", llms)):
+        # AFF-237 (Jacob 2026-12-18): the minute pull no longer writes llms.txt (root or public/).
+        # affine.io/llms.txt is the clean static v2 contract (repo website/llms.txt of 46937940).
+        for name, data in (("mining.json", mining),):
             self.put(ROOT_COPIES[name], data)
             build.write(self.site / name, data)
 
