@@ -3,7 +3,7 @@
 > Public base URL: `https://affine.io` | Discovery root: `https://affine.io/public/telemetry/index.json`
 > Schema version: `sn120-telemetry-v2.0` | Network version: `sn120-v2` | All timestamps: UTC ISO-8601 (`Z`)
 
-Miners submit one JSON training batch per registered hotkey on Bittensor Finney (netuid 120). At epoch open, the validator snapshots available paid batches, rents evaluation machines, trains one LoRA per batch on `Qwen/Qwen3.6-35B-A3B`, and starts every evaluation synchronously. The epoch closes automatically the moment every evaluation finishes and crowns the highest eligible composite score.
+Miners submit one JSON training batch per registered hotkey on Bittensor Finney (netuid 120). At epoch open, the validator snapshots available paid batches, rents evaluation machines, trains one LoRA per batch on `Qwen/Qwen4-35B-A3B`, and starts every evaluation synchronously. The epoch closes automatically the moment every evaluation finishes and crowns the highest eligible composite score.
 
 ## Quickstart
 
@@ -15,7 +15,7 @@ Miners submit one JSON training batch per registered hotkey on Bittensor Finney 
 
 ## 1. Network, model, and epoch rules
 
-- **Base model**: `Qwen/Qwen3.6-35B-A3B` (`qwen3.6-35b-a3b`, MoE).
+- **Base model**: `Qwen/Qwen4-35B-A3B` (`qwen4-35b-a3b`, MoE).
 - **LoRA configuration**: mode `attn+experts`, expert max rank `16` (allowed ranks `8`, `16`), `alpha <= min(128, 2 * rank)`, dtype `bfloat16`, fixed-order merge kernel.
 - **Eval infrastructure**: `2x 8xB300` (`1/M` LoRA sharding, max `8` LoRAs/GPU).
 - **Synchronous short epochs**: at epoch open, the validator snapshots the available paid batches, rents machines, and starts every evaluation at once. Batches that fail to start are pushed to the next epoch.
