@@ -233,10 +233,11 @@ def test_multi120_commit_burn_curve_spec_and_set_commitment_call():
         assert (c["call_params"]["netuid"], c["call_params"]["mecid"], c["call_params"]["channel"]) == (120, 0, 1)
     by = {c["call"]: c["call_params"] for c in spec["calls"]}
     assert by["sudo_set_commit_burn_max"]["value"] == 10_000_000_000
-    assert by["sudo_set_commit_burn_min"]["value"] == 1_000_000
-    assert by["sudo_set_commit_burn_half_life"]["value"] == 1000
-    # exact U64F64 bits as stored on Finney for SN3 Channel 1 (1.09)
-    assert by["sudo_set_commit_burn_increase_mult"]["value"] == {"bits": 20106951040343411261}
+    assert by["sudo_set_commit_burn_min"]["value"] == 10_000_000
+    assert by["sudo_set_commit_burn_half_life"]["value"] == 617
+    # exact decimal U64F64 bits for 1.15 (and verify SN3's 1.09 exact bits too)
+    assert by["sudo_set_commit_burn_increase_mult"]["value"] == {"bits": 21213755684765984358}
+    assert channel1.u64f64_bits(1.09) == 20106951040343411261
     assert by["sudo_set_commit_burn_enabled"]["enabled"] is True
     assert spec["readback"]["key"] == [120, 1]
     assert 7.9 <= spec["summary"]["equilibrium_batches_per_epoch"] <= 8.2

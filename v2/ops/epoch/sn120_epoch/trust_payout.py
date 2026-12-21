@@ -24,7 +24,7 @@ from typing import Any, Mapping, Optional, Sequence
 from .util import atomic_write_json, read_json
 
 DEFAULT_TRUST_WINDOW = 8
-DEFAULT_DELTA_TARGET = 0.01
+DEFAULT_DELTA_TARGET = 0.005
 DEFAULT_KINGS_WINDOW = 5
 DEFAULT_BURN_UID = 0
 

@@ -53,7 +53,7 @@ DEFAULTS: dict[str, Any] = {
     "trust_payout": {
         "enabled": False,
         "trust_window": 8,
-        "delta_target": 0.01,
+        "delta_target": 0.005,
         "kings_window": 5,
         "burn_uid": 0,
     },

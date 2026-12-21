@@ -27,12 +27,12 @@ MAX_FIELD_BYTES = 128
 MAX_FIELDS = 3
 RAO_PER_TAO = 1_000_000_000
 
-# Default MULTI120 Channel 1 curve targeting ~8 batches per ~200-min (1000-block) epoch:
-# 1.09^8 = 1.9926 (~2x) offsets one half_life = 1000 blocks.
-DEFAULT_MIN_BURN_TAO = 0.001
+# Default MULTI120 Channel 1 curve targeting ~8 batches per ~200-min (1000-block) epoch
+# with stronger anti-DDoS floor/ramp: ln(2)/ln(1.15) * (1000/617) = 8.04 batches/epoch.
+DEFAULT_MIN_BURN_TAO = 0.01
 DEFAULT_MAX_BURN_TAO = 10.0
-DEFAULT_INCREASE_MULT = 1.09
-DEFAULT_HALF_LIFE_BLOCKS = 1000
+DEFAULT_INCREASE_MULT = 1.15
+DEFAULT_HALF_LIFE_BLOCKS = 617
 
 
 @dataclass(frozen=True)
