@@ -58,13 +58,14 @@ def load_windows(root: Path | str) -> dict[str, Any]:
 
 def submission_window(root: Path | str, epoch_id: int, intake: Mapping[str, Any], snapshot_block: int) -> tuple[int, int]:
     """`(open_block, close_block)` for epoch `epoch_id`'s commitments; `open_block` is exclusive."""
-    if epoch_id <= 1:
+    windows = load_windows(root)
+    if epoch_id <= 1 or (not windows and intake.get("epoch1_open_block") is not None):
         first = intake.get("epoch1_open_block")
         if first is None:
             raise IntakeError("intake.epoch1_open_block is not set; the epoch 1 submission window is unknown")
         open_block = int(first) - 1
     else:
-        prev = (load_windows(root).get(str(epoch_id)) or {}).get("open_block")
+        prev = (windows.get(str(epoch_id)) or {}).get("open_block")
         if prev is None:
             raise IntakeError(f"no recorded window start for epoch {epoch_id} (epoch {epoch_id - 1} open did not record it)")
         open_block = int(prev)
@@ -211,19 +212,45 @@ class FinneyChannel1Reader:
         return cls(substrate, netuid)
 
     def current_block(self) -> int:
-        return int(self.substrate.get_block_number(None))
+        if hasattr(self.substrate, "get_block_number"):
+            return int(self.substrate.get_block_number(None))
+        return int(self.substrate.block)
 
     def metagraph(self) -> dict[int, str]:
         out: dict[int, str] = {}
-        for key, value in self.substrate.query_map("SubtensorModule", "Keys", [self.netuid], page_size=256):
+        if hasattr(self.substrate, "get_block_number"):
+            pairs = self.substrate.query_map("SubtensorModule", "Keys", [self.netuid], page_size=256)
+        else:
+            raw = self.substrate.query_map(("SubtensorModule", "Keys"), [self.netuid])
+            pairs = raw.items() if isinstance(raw, dict) else raw
+        for key, value in pairs:
             uid = int(getattr(key, "value", key))
             out[uid] = str(getattr(value, "value", value))
         return out
 
     def channel_commitments(self, hotkeys: Sequence[str], channel: int) -> list[RawChannelCommitment]:
-        rows = []
+        rows: list[RawChannelCommitment] = []
+        ch = int(channel)
+        if not hasattr(self.substrate, "get_block_number") and hasattr(self.substrate, "query_batch"):
+            hks = list(hotkeys)
+            for start in range(0, len(hks), 256):
+                chunk = hks[start:start + 256]
+                vals = self.substrate.query_batch(
+                    ("Commitments", "ChannelCommitmentOf"),
+                    [[self.netuid, hk, ch] for hk in chunk],
+                )
+                for hk, res in zip(chunk, vals):
+                    val = getattr(res, "value", res)
+                    if not val:
+                        continue
+                    rows.append(RawChannelCommitment(hotkey=hk, block=int(val.get("block", 0)),
+                                                     fields=(val.get("info") or {}).get("fields") or []))
+            return rows
         for hk in hotkeys:
-            res = self.substrate.query("Commitments", "ChannelCommitmentOf", [self.netuid, hk, int(channel)])
+            if hasattr(self.substrate, "get_block_number"):
+                res = self.substrate.query("Commitments", "ChannelCommitmentOf", [self.netuid, hk, ch])
+            else:
+                res = self.substrate.query(("Commitments", "ChannelCommitmentOf"), [self.netuid, hk, ch])
             val = getattr(res, "value", res)
             if not val:
                 continue
