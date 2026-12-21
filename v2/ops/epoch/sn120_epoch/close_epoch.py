@@ -207,6 +207,7 @@ def main(argv=None, hooks: open_epoch.Hooks | None = None, out=print) -> int:
                 delta_target=float(tp_cfg_raw["delta_target"]),
                 kings_window=int(tp_cfg_raw["kings_window"]),
                 burn_uid=int(tp_cfg_raw["burn_uid"]),
+                max_miner_emission=float(tp_cfg_raw.get("max_miner_emission", 1.0)),
             )
             state["trust_payout"] = trust_payout.record_epoch_trust_payout(
                 st.epochs_dir(root) / "trust-payout-state.json",

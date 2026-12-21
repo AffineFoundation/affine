@@ -146,6 +146,10 @@ def validate(cfg: dict) -> dict:
     dt = tp.get("delta_target")
     if isinstance(dt, bool) or not isinstance(dt, (int, float)) or dt <= 0:
         raise ConfigError("trust_payout.delta_target must be positive")
+    if "max_miner_emission" in tp:
+        mme = tp.get("max_miner_emission")
+        if isinstance(mme, bool) or not isinstance(mme, (int, float)) or not 0 <= mme <= 1:
+            raise ConfigError("trust_payout.max_miner_emission must be a number in [0, 1]")
     ik = cfg.get("intake")
     if not isinstance(ik, dict):
         raise ConfigError("intake must be an object")

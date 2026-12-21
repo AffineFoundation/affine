@@ -27,6 +27,7 @@ DEFAULT_TRUST_WINDOW = 8
 DEFAULT_DELTA_TARGET = 0.005
 DEFAULT_KINGS_WINDOW = 5
 DEFAULT_BURN_UID = 0
+DEFAULT_MAX_MINER_EMISSION = 1.0
 
 
 @dataclass(frozen=True)
@@ -35,6 +36,7 @@ class TrustPayoutConfig:
     delta_target: float = DEFAULT_DELTA_TARGET
     kings_window: int = DEFAULT_KINGS_WINDOW
     burn_uid: int = DEFAULT_BURN_UID
+    max_miner_emission: float = DEFAULT_MAX_MINER_EMISSION
 
     def __post_init__(self) -> None:
         if isinstance(self.trust_window, bool) or not isinstance(self.trust_window, int) or self.trust_window < 1:
@@ -45,6 +47,9 @@ class TrustPayoutConfig:
             raise ValueError(f"kings_window must be an int >= 1, got {self.kings_window!r}")
         if isinstance(self.burn_uid, bool) or not isinstance(self.burn_uid, int) or self.burn_uid < 0:
             raise ValueError(f"burn_uid must be an int >= 0, got {self.burn_uid!r}")
+        m = self.max_miner_emission
+        if isinstance(m, bool) or not isinstance(m, (int, float)) or not math.isfinite(m) or not 0.0 <= m <= 1.0:
+            raise ValueError(f"max_miner_emission must be a finite number in [0, 1], got {m!r}")
 
 
 @dataclass(frozen=True)
@@ -171,6 +176,7 @@ def compute_five_king_weights(
     *,
     kings_window: int = DEFAULT_KINGS_WINDOW,
     burn_uid: int = DEFAULT_BURN_UID,
+    max_miner_emission: float = DEFAULT_MAX_MINER_EMISSION,
 ) -> dict[int, float]:
     """Compute normalized chain weights from the last `kings_window` (default 5) crown slots.
 
@@ -181,7 +187,7 @@ def compute_five_king_weights(
       or deregistered hotkeys) goes to `burn_uid`.
     - Always sums to `1.0` (within floating-point tolerance) with no negative or non-finite weights.
     """
-    cfg = TrustPayoutConfig(kings_window=kings_window, burn_uid=burn_uid)
+    cfg = TrustPayoutConfig(kings_window=kings_window, burn_uid=burn_uid, max_miner_emission=max_miner_emission)
     recent = list(crown_slots[-cfg.kings_window :])
     slot_share = 1.0 / cfg.kings_window
 
@@ -198,6 +204,13 @@ def compute_five_king_weights(
             miner_weights[slot.uid] = miner_weights.get(slot.uid, 0.0) + payout_share
 
     miner_total = math.fsum(miner_weights.values())
+    cap = float(cfg.max_miner_emission)
+    if cap < 1.0 and miner_total > cap:
+        # Emission ramp (Jacob t1685u): scale all miner weights proportionally so their total is cap;
+        # the remainder (always >= 1 - cap) burns to burn_uid.
+        scale = cap / miner_total
+        miner_weights = {uid: w * scale for uid, w in miner_weights.items()}
+        miner_total = math.fsum(miner_weights.values())
     burn_weight = max(0.0, 1.0 - miner_total)
 
     table: dict[int, float] = {uid: w for uid, w in sorted(miner_weights.items()) if w > 0.0}
@@ -265,7 +278,8 @@ def record_epoch_trust_payout(
         reg = {s.uid: s.hotkey for s in slots if s.uid is not None and s.hotkey is not None}
 
     weights = compute_five_king_weights(
-        slots, reg, kings_window=cfg.kings_window, burn_uid=cfg.burn_uid
+        slots, reg, kings_window=cfg.kings_window, burn_uid=cfg.burn_uid,
+        max_miner_emission=cfg.max_miner_emission,
     )
 
     state_doc = {
