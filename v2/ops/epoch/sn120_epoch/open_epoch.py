@@ -156,12 +156,16 @@ def plan(cfg: dict, hooks: Hooks, *, skip_check: bool = False) -> dict:
     weights, digest = hooks.draw(seed, cfg)
     if len(weights) != cfg["n_tasks"]:
         problems.append(f"draw has {len(weights)} tasks, expected {cfg['n_tasks']}")
-    bank = find_bank(cfg, digest, head8)
-    if not bank["ready"] and not cfg["bank_building"]:
+    if cfg["concurrent"]:
+        # The reference set is built during the epoch (refs.py); no bank is needed to open.
+        bank = {"name": cfgmod.ref_bank_name(cfg, head=head_version, epoch=epoch_id), "K": cfg["ref_K"], "ready": False}
+    else:
+        bank = find_bank(cfg, digest, head8)
+    if not cfg["concurrent"] and not bank["ready"] and not cfg["bank_building"]:
         problems.append("no king bank matches the epoch draw digest (set bank_building=true to open anyway)")
-    if not bank["ready"] and not bank["name"]:
+    if not cfg["concurrent"] and not bank["ready"] and not bank["name"]:
         problems.append("bank_building needs king_bank_name")
-    if not bank["ready"] and bank["name"]:
+    if not cfg["concurrent"] and not bank["ready"] and bank["name"]:
         built = read_json(cfgmod.bank_dir(cfg) / bank["name"] / "bank.json", None)
         if built and built.get("draw_digest") != digest:
             problems.append(f"king_bank_name {bank['name']} is a bank for a different draw; this epoch's "
