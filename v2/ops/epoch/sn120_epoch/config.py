@@ -10,7 +10,10 @@ CROWN_BARS = ("none", "bonferroni", "positive_delta")
 SEED_SOURCES = ("fresh", "head_refjob")
 TIE_BREAK = "earliest_queue_pos"
 GATED = ("crown_bar", "participant_cap")
-COMMAND_FIELDS = ("crown_cmd", "eligibility_cmd", "prepare_cmd", "inference_status_cmd")
+COMMAND_FIELDS = ("crown_cmd", "eligibility_cmd", "prepare_cmd", "inference_status_cmd",
+                  "ref_prepare_cmd", "ref_start_cmd", "ref_validate_cmd")
+REF_K = 8                          # concurrent mode: king reference samples per task (fixed)
+REF_PLACEHOLDERS = ("epoch", "bank", "bank_dir", "head", "head8", "refjob", "seed_file", "base_hash")
 
 DEFAULTS: dict[str, Any] = {
     "schema": "sn120-epoch-config-v1",
@@ -36,6 +39,12 @@ DEFAULTS: dict[str, Any] = {
     "pod_king_bank_dir": "/root/liq/kingbank",
     "seat_minutes": 60,            # ETA only
     "crown_block": None,           # restart_check payout: receipt block must exceed this
+    "concurrent": False,
+    "ref_K": REF_K,
+    "ref_prepare_cmd": [],
+    "ref_start_cmd": [],
+    "ref_validate_cmd": [],
+    "ref_bank_name_fmt": "{head8}-e{epoch:04d}-s4000-k8",
     "journal_head_kinds": ["crown", "head", "head_change", "promote", "promotion", "king"],
     "intake": {
         "mode": "legacy",           # "legacy" (queue + gamma fee credits) or "channel1" (Commitments channel 1)
@@ -121,6 +130,7 @@ def validate(cfg: dict) -> dict:
         raise ConfigError("auto_crown needs crown_cmd")
     if not isinstance(cfg["seat_minutes"], (int, float)) or cfg["seat_minutes"] <= 0:
         raise ConfigError("seat_minutes must be positive")
+    _validate_concurrent(cfg)
     tp = cfg.get("trust_payout")
     if not isinstance(tp, dict):
         raise ConfigError("trust_payout must be an object")
@@ -157,6 +167,46 @@ def validate(cfg: dict) -> dict:
     if not isinstance(ik.get("content_type"), str) or not ik["content_type"]:
         raise ConfigError("intake.content_type must be a non-empty string")
     return cfg
+
+
+def _check_placeholders(key: str, text: str) -> None:
+    import string
+    for _, field, _, _ in string.Formatter().parse(text):
+        if field is not None and field.split(".")[0].split("[")[0] not in REF_PLACEHOLDERS:
+            raise ConfigError(f"{key}: unknown placeholder {{{field}}}; allowed {list(REF_PLACEHOLDERS)}")
+
+
+def _validate_concurrent(cfg: dict) -> None:
+    if not isinstance(cfg["concurrent"], bool):
+        raise ConfigError("concurrent must be a bool")
+    if isinstance(cfg["ref_K"], bool) or not isinstance(cfg["ref_K"], int) or cfg["ref_K"] < 1:
+        raise ConfigError("ref_K must be a positive int")
+    if not isinstance(cfg["ref_bank_name_fmt"], str) or not cfg["ref_bank_name_fmt"]:
+        raise ConfigError("ref_bank_name_fmt must be a nonempty string")
+    for key in ("ref_prepare_cmd", "ref_start_cmd", "ref_validate_cmd"):
+        for arg in cfg[key]:
+            _check_placeholders(key, arg)
+    _check_placeholders("ref_bank_name_fmt", cfg["ref_bank_name_fmt"])
+    if not cfg["concurrent"]:
+        return
+    if cfg["ref_K"] != REF_K:
+        raise ConfigError(f"ref_K must be {REF_K} when concurrent")
+    for key in ("ref_prepare_cmd", "ref_start_cmd", "ref_validate_cmd"):
+        if not cfg[key]:
+            raise ConfigError(f"concurrent needs {key}")
+    if not cfg["head_refjob"]:
+        raise ConfigError("concurrent needs head_refjob (the reference job is the head refjob with the epoch seed)")
+    name = ref_bank_name(cfg, head="0" * 64, epoch=1)
+    if not name or "/" in name or name.startswith("."):
+        raise ConfigError("ref_bank_name_fmt must give a plain directory name")
+
+
+def ref_bank_name(cfg: dict, *, head: str, epoch: int) -> str:
+    """Bank directory name for a concurrent epoch's reference set."""
+    try:
+        return cfg["ref_bank_name_fmt"].format(head8=head[:8], head=head, epoch=epoch)
+    except (KeyError, IndexError, ValueError) as exc:
+        raise ConfigError(f"ref_bank_name_fmt: {exc}") from exc
 
 
 def load(path: Path | str | None = None, overrides: dict | None = None) -> dict:
