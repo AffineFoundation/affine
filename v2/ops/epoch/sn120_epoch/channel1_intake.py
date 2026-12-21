@@ -230,3 +230,119 @@ class FinneyChannel1Reader:
             rows.append(RawChannelCommitment(hotkey=hk, block=int(val.get("block", 0)),
                                              fields=(val.get("info") or {}).get("fields") or []))
         return rows
+
+
+def _parse_env_file(path: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        out[k.strip()] = v.strip().strip('"').strip("'")
+    return out
+
+
+def make_live_r2_hooks(intake: Mapping[str, Any]) -> tuple[
+    Callable[[str], bytes | None],
+    Callable[[str, str], str],
+    Callable[[str, Mapping[str, Any]], None] | None,
+]:
+    """Build live boto3 S3 hooks for private submissions R2 and public presigned-URL R2."""
+    import boto3
+    from botocore.config import Config
+    from botocore.exceptions import ClientError
+    import json as _json
+
+    priv_path = intake.get("private_r2_credentials")
+    if not priv_path:
+        raise IntakeError("intake.private_r2_credentials is not set")
+    priv = read_json(priv_path)
+    if not isinstance(priv, dict):
+        raise IntakeError(f"could not read private_r2_credentials at {priv_path}")
+    priv_bucket = str(intake.get("submissions_bucket") or priv.get("R2_BUCKET") or "")
+    priv_endpoint = str(priv.get("R2_ENDPOINT") or "")
+    if not priv_bucket or not priv_endpoint:
+        raise IntakeError("private R2 credentials missing R2_BUCKET or R2_ENDPOINT")
+
+    s3_cfg = Config(signature_version="s3v4", retries={"max_attempts": 3, "mode": "standard"})
+    priv_client = boto3.client(
+        "s3",
+        endpoint_url=priv_endpoint,
+        aws_access_key_id=str(priv["R2_ACCESS_KEY_ID"]),
+        aws_secret_access_key=str(priv["R2_SECRET_ACCESS_KEY"]),
+        region_name="auto",
+        config=s3_cfg,
+    )
+    ttl = int(intake.get("presigned_ttl_s", 172800))
+
+    def fetch_submission(object_key: str) -> bytes | None:
+        try:
+            resp = priv_client.get_object(Bucket=priv_bucket, Key=object_key)
+            return resp["Body"].read()
+        except ClientError as exc:
+            code = str((exc.response or {}).get("Error", {}).get("Code", ""))
+            if code in ("NoSuchKey", "404", "NotFound"):
+                return None
+            raise
+
+    def presign_put(object_key: str, content_type: str) -> str:
+        return priv_client.generate_presigned_url(
+            "put_object",
+            Params={"Bucket": priv_bucket, "Key": object_key, "ContentType": content_type},
+            ExpiresIn=ttl,
+        )
+
+    put_public_json: Callable[[str, Mapping[str, Any]], None] | None = None
+    pub_env_path = intake.get("public_r2_env")
+    pub_bucket = intake.get("public_r2_bucket")
+    if pub_env_path and pub_bucket:
+        pub_env = _parse_env_file(Path(pub_env_path))
+        pub_endpoint = str(intake.get("public_r2_endpoint") or pub_env.get("R2_ENDPOINT") or priv_endpoint)
+        pub_client = boto3.client(
+            "s3",
+            endpoint_url=pub_endpoint,
+            aws_access_key_id=str(pub_env.get("R2_ACCESS_KEY_ID") or pub_env.get("SN120_R2_ACCESS_KEY_ID") or ""),
+            aws_secret_access_key=str(pub_env.get("R2_SECRET_ACCESS_KEY") or pub_env.get("SN120_R2_SECRET_ACCESS_KEY") or ""),
+            region_name="auto",
+            config=s3_cfg,
+        )
+
+        def _put_pub(key: str, obj: Mapping[str, Any]) -> None:
+            body = _json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            pub_client.put_object(
+                Bucket=str(pub_bucket),
+                Key=key,
+                Body=body,
+                ContentType="application/json",
+                CacheControl="no-cache, max-age=60",
+            )
+
+        put_public_json = _put_pub
+
+    return fetch_submission, presign_put, put_public_json
+
+
+def wire_live_hooks(cfg: Mapping[str, Any], hooks: Any) -> Any:
+    """Populate missing live Finney/R2 hooks when running open_epoch CLI in channel1 mode."""
+    intake = cfg.get("intake") or {}
+    if intake.get("mode") != "channel1":
+        return hooks
+    if hooks.channel1_reader is None:
+        hooks.channel1_reader = FinneyChannel1Reader.connect(
+            network=str(intake.get("network") or "finney"),
+            netuid=int(intake.get("netuid", channel1.SN120_NETUID)),
+        )
+    need_r2 = (
+        hooks.fetch_submission is None
+        or (intake.get("publish_presigned") and (hooks.presign_put is None or hooks.put_public_json is None))
+    )
+    if need_r2 and intake.get("private_r2_credentials"):
+        fetch_fn, presign_fn, pub_fn = make_live_r2_hooks(intake)
+        if hooks.fetch_submission is None:
+            hooks.fetch_submission = fetch_fn
+        if hooks.presign_put is None:
+            hooks.presign_put = presign_fn
+        if hooks.put_public_json is None and pub_fn is not None:
+            hooks.put_public_json = pub_fn
+    return hooks

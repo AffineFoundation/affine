@@ -117,9 +117,17 @@ def run(paths: dict, inference_status_cmd: list[str], *, crown_block: int | None
     receipt = ws.get("last_receipt") or {}
     uid = king_uid(head, root)
     block_ok = crown_block is None or int(receipt.get("block") or 0) > int(crown_block)
-    shape_ok = len(weights) == 10 and all(abs(w - 0.1) < 1e-6 for w in weights.values())
-    ok = uid is not None and int(uid) in weights and receipt.get("status") == "set" and block_ok and shape_ok
-    checks.append(_check("payout", ok, {"king_uid": uid, "in_roster": uid is not None and int(uid) in weights,
+    total_w = sum(weights.values())
+    norm_ok = bool(weights) and abs(total_w - 1.0) < 1e-4 and all(0.0 <= w <= 1.0 + 1e-6 for w in weights.values())
+    legacy_shape_ok = len(weights) == 10 and all(abs(w - 0.1) < 1e-6 for w in weights.values())
+    is_genesis = (head.get("round_id") == "genesis" and head.get("parent_version_id") is None and uid is None)
+    if is_genesis:
+        ok = receipt.get("status") == "set" and block_ok and norm_ok and (0 in weights)
+    else:
+        in_weights = uid is not None and (int(uid) in weights or (norm_ok and 0 in weights))
+        ok = uid is not None and in_weights and receipt.get("status") == "set" and block_ok and (legacy_shape_ok or norm_ok)
+    checks.append(_check("payout", ok, {"king_uid": uid, "genesis": is_genesis,
+                                        "in_roster": (0 in weights) if is_genesis else (uid is not None and int(uid) in weights),
                                         "roster": len(weights), "receipt": receipt.get("status"),
                                         "block": receipt.get("block"), "crown_block": crown_block}))
 

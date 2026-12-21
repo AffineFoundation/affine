@@ -316,8 +316,11 @@ def main(argv=None, hooks: Hooks | None = None, out=print) -> int:
     parser.add_argument("--i-have-owner-decision", action="store_true")
     parser.add_argument("--skip-check", action="store_true", help="dry-run only")
     args = parser.parse_args(argv)
+    injected = hooks is not None
     hooks = hooks or Hooks()
     cfg = cfgmod.load(args.config, {"paths": {"liquid_root": args.root}} if args.root else None)
+    if not injected:
+        channel1_intake.wire_live_hooks(cfg, hooks)
     if args.apply and args.skip_check:
         out("refusing: --skip-check is allowed only with --dry-run")
         return 2

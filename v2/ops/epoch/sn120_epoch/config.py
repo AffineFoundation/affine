@@ -47,7 +47,12 @@ DEFAULTS: dict[str, Any] = {
         "presigned_ttl_s": 172800,
         "max_batch_bytes": 268435456,
         "content_type": "application/json",
+        "network": "finney",
         "submissions_bucket": None,
+        "private_r2_credentials": None,
+        "public_r2_env": None,
+        "public_r2_endpoint": None,
+        "public_r2_bucket": None,
         "burn_uid": 0,
     },
     "trust_payout": {
