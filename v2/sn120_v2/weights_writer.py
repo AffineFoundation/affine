@@ -36,6 +36,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import json
+import math
 import os
 import sys
 import time
@@ -43,7 +44,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Iterator, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from . import payout
 from .chain import Reader, Setter, SubtensorClient
@@ -187,6 +188,79 @@ class Keep(Exception):
         self.block, self.reason = block, reason
 
 
+TRUST_PAYOUT_MODE = "trust_5king"
+
+
+def validate_trust_table(raw: Any, burn_uid: int, registered_uids: set[int] | None = None) -> dict[int, float]:
+    """Validate an intentional trust-payout table: non-negative finite weights, valid UIDs, sum 1,
+    and burn weight exactly `1 - sum(miner weights)`. Raises `ContractError` otherwise."""
+    if not isinstance(raw, Mapping) or not raw:
+        raise ContractError("trust weights must be a non-empty object of uid -> weight")
+    table: dict[int, float] = {}
+    for key, weight in raw.items():
+        if isinstance(key, bool) or not (isinstance(key, int) or (isinstance(key, str) and key.isdigit())):
+            raise ContractError(f"trust weights have an invalid uid {key!r}")
+        uid = int(key)
+        if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not math.isfinite(weight) or weight < 0:
+            raise ContractError(f"trust weight for uid {uid} is invalid: {weight!r}")
+        if uid in table:
+            raise ContractError(f"trust weights name uid {uid} twice")
+        table[uid] = float(weight)
+    if registered_uids is not None:
+        missing = sorted(set(table) - set(registered_uids))
+        if missing:
+            raise ContractError(f"trust weights name UIDs not on chain: {missing}")
+    total = math.fsum(table.values())
+    if not math.isclose(total, 1.0, rel_tol=0.0, abs_tol=1e-9):
+        raise ContractError(f"trust weights sum to {total!r}, not 1")
+    miners = math.fsum(w for uid, w in table.items() if uid != burn_uid)
+    burn = table.get(burn_uid, 0.0)
+    if not math.isclose(burn, max(0.0, 1.0 - miners), rel_tol=0.0, abs_tol=1e-9):
+        raise ContractError(f"burn uid {burn_uid} weight {burn!r} does not equal 1 - miner weights {1.0 - miners!r}")
+    return dict(sorted(table.items()))
+
+
+def load_trust_payout(path: Path) -> dict[str, Any]:
+    """Read the epoch close's `trust-payout-state.json`. It must explicitly opt in to trust payout."""
+    try:
+        doc = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ContractError(f"trust payout state is unreadable: {exc}") from exc
+    if not isinstance(doc, dict) or doc.get("schema") != "sn120-trust-payout-state-v1":
+        raise ContractError("trust payout state has the wrong schema")
+    if doc.get("payout_mode") != TRUST_PAYOUT_MODE or doc.get("allow_burn_uid_weight") is not True:
+        raise ContractError("trust payout state does not opt in (payout_mode trust_5king and allow_burn_uid_weight true)")
+    return doc
+
+
+def build_trust_table(trust_path: Path, view_source: ViewSource, reader: ChainReader, params: Params) -> tuple[dict[int, float], ChainSnapshot, View]:
+    """Trust-payout table from the epoch close's state and one complete chain snapshot.
+
+    Intentional weight on `burn_uid` is allowed here only because the state opted in. The journal
+    view is still read for the validator hotkey and the pinned parameters.
+    """
+    try:
+        snapshot = reader.snapshot()
+    except InfraError as exc:
+        raise Keep(0, f"no complete chain snapshot: {exc}") from exc
+    try:
+        view = view_source()
+    except Exception as exc:
+        raise Keep(snapshot.block, f"the state failed to load: {exc}") from exc
+    params = view.params or params
+    if snapshot.netuid != params.netuid:
+        raise Keep(snapshot.block, f"the chain snapshot is for netuid {snapshot.netuid}, not {params.netuid}")
+    try:
+        doc = load_trust_payout(trust_path)
+        burn_uid = int((doc.get("config") or {}).get("burn_uid", params.burn_uid))
+        if burn_uid != params.burn_uid:
+            raise ContractError(f"trust payout burn_uid {burn_uid} differs from params burn_uid {params.burn_uid}")
+        table = validate_trust_table(doc.get("latest_weights"), params.burn_uid, set(snapshot.hotkeys()))
+    except (ContractError, V2Error, ValueError, TypeError) as exc:
+        raise Keep(snapshot.block, f"the trust payout refused the table: {exc}") from exc
+    return table, snapshot, view
+
+
 def build_table(view_source: ViewSource, reader: ChainReader, params: Params, last_valid: dict[str, Any] | None = None) -> tuple[dict[int, float], ChainSnapshot, View]:
     """The payout table from one complete chain snapshot and a state that loaded. Anything less raises ``Keep``.
 
@@ -233,8 +307,10 @@ def run_once(
     state_dir: Path,
     now: int,
     force: bool = False,
+    trust_payout_path: Path | None = None,
 ) -> WeightReceipt:
-    """One attempt to set the weights.
+    """One attempt to set the weights. With `trust_payout_path` the table comes from the epoch close's
+    trust-payout state instead of the journal kings, and intentional UID burn weight is allowed.
 
     ``view`` reads the journal: the applied kings, oldest first, and the
     validator hotkey of the genesis. ``wallet_hotkey`` is the address the
@@ -255,7 +331,7 @@ def run_once(
             return WeightReceipt("deferred", 0, "this hour already had its attempt")
         state["last_run_at"] = now
         save_state(state_dir, state)  # saved before any chain call: a crash cannot become a retry loop
-        receipt = _attempt(view, reader, setter, wallet_hotkey, params, state, now)
+        receipt = _attempt(view, reader, setter, wallet_hotkey, params, state, now, trust_payout_path)
         state["last_receipt"] = receipt.to_dict()
         save_state(state_dir, state)
         return receipt
@@ -269,9 +345,13 @@ def _attempt(
     params: Params,
     state: dict[str, Any],
     now: int,
+    trust_payout_path: Path | None = None,
 ) -> WeightReceipt:
     try:
-        table, snapshot, view = build_table(view_source, reader, params, state.get("last_valid"))
+        if trust_payout_path is not None:
+            table, snapshot, view = build_trust_table(trust_payout_path, view_source, reader, params)
+        else:
+            table, snapshot, view = build_table(view_source, reader, params, state.get("last_valid"))
     except Keep as keep:
         return WeightReceipt("deferred", keep.block, f"{keep.reason}; nothing submitted, the last valid weights stay")
     if wallet_hotkey != view.validator_hotkey:
@@ -292,18 +372,24 @@ def _attempt(
         return WeightReceipt("deferred", snapshot.block, f"the weight setter failed: {exc}")
 
 
-def dry_run(view_source: ViewSource, client: Any, reader: ChainReader, params: Params, wallet_hotkey: str = "") -> dict[str, Any]:
+def dry_run(view_source: ViewSource, client: Any, reader: ChainReader, params: Params, wallet_hotkey: str = "",
+            trust_payout_path: Path | None = None) -> dict[str, Any]:
     """What a run would do now, with no chain write. It saves no writer state and takes no lock.
 
     With ``wallet_hotkey`` (the address read from the hotkey file) it also runs the setter's checks before a submission.
     """
     try:
-        table, snapshot, view = build_table(view_source, reader, params)
+        if trust_payout_path is not None:
+            table, snapshot, view = build_trust_table(trust_payout_path, view_source, reader, params)
+        else:
+            table, snapshot, view = build_table(view_source, reader, params)
     except Keep as keep:
         return {"status": "would defer", "block": keep.block, "reason": keep.reason}
     validator_hotkey = view.validator_hotkey
     report: dict[str, Any] = {"status": "would set", "block": snapshot.block, "kings": len(view.kings), "weights": table}
     payout_params = view.params or params
+    if trust_payout_path is not None:
+        report |= {"payout_mode": TRUST_PAYOUT_MODE, "burn_weight": table.get(payout_params.burn_uid, 0.0)}
     report["paid_kings"] = [
         king.uid for king in payout.paid_set(view.kings, view.null_rounds, payout_params) if king.uid in table
     ]
@@ -351,6 +437,8 @@ def main(argv: Sequence[str] | None = None, open_store: Callable[[], ObjectStore
     parser.add_argument("--params", help="optional check: refused when it differs from the parameters pinned in the journal. Not needed: the journal's parameters are used")
     parser.add_argument("--dry-run", action="store_true", help="compute and print the table: no chain write, no wallet needed; --wallet adds the checks before a submission")
     parser.add_argument("--force", action="store_true", help="run even if this hour already had its attempt")
+    parser.add_argument("--trust-payout-state", type=Path, default=None,
+                        help="epoch close trust-payout-state.json: use its 5-king trust weights (intentional UID 0 burn allowed) instead of the journal kings")
     args = parser.parse_args(argv)
     if not args.dry_run and not args.wallet:
         parser.error("--wallet is required unless --dry-run")
@@ -372,7 +460,7 @@ def main(argv: Sequence[str] | None = None, open_store: Callable[[], ObjectStore
         print(f"kings: not read: {exc}", file=sys.stderr)
     reader = Reader(client, params.netuid)
     if args.dry_run:
-        print(json.dumps({"dry_run": True} | dry_run(view, client, reader, params, wallet_hotkey), sort_keys=True))
+        print(json.dumps({"dry_run": True} | dry_run(view, client, reader, params, wallet_hotkey, args.trust_payout_state), sort_keys=True))
         return 0
     receipt = run_once(
         view=view,
@@ -383,6 +471,7 @@ def main(argv: Sequence[str] | None = None, open_store: Callable[[], ObjectStore
         state_dir=args.state_dir,
         now=int(time.time()),
         force=args.force,
+        trust_payout_path=args.trust_payout_state,
     )
     print(receipt.to_json().decode())
     return 0

@@ -37,6 +37,19 @@ DEFAULTS: dict[str, Any] = {
     "seat_minutes": 60,            # ETA only
     "crown_block": None,           # restart_check payout: receipt block must exceed this
     "journal_head_kinds": ["crown", "head", "head_change", "promote", "promotion", "king"],
+    "intake": {
+        "mode": "legacy",           # "legacy" (queue + gamma fee credits) or "channel1" (Commitments channel 1)
+        "netuid": 120,
+        "mecid": 0,
+        "channel": 1,
+        "epoch1_open_block": None,  # first block of epoch 1's submission window (channel1 mode)
+        "publish_presigned": False, # publish epoch N+1 sealed PUT URLs when epoch N opens
+        "presigned_ttl_s": 172800,
+        "max_batch_bytes": 268435456,
+        "content_type": "application/json",
+        "submissions_bucket": None,
+        "burn_uid": 0,
+    },
     "trust_payout": {
         "enabled": False,
         "trust_window": 8,
@@ -118,6 +131,26 @@ def validate(cfg: dict) -> dict:
     dt = tp.get("delta_target")
     if isinstance(dt, bool) or not isinstance(dt, (int, float)) or dt <= 0:
         raise ConfigError("trust_payout.delta_target must be positive")
+    ik = cfg.get("intake")
+    if not isinstance(ik, dict):
+        raise ConfigError("intake must be an object")
+    if ik.get("mode") not in ("legacy", "channel1"):
+        raise ConfigError("intake.mode must be 'legacy' or 'channel1'")
+    for key in ("netuid", "channel", "presigned_ttl_s", "max_batch_bytes"):
+        val = ik.get(key)
+        if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+            raise ConfigError(f"intake.{key} must be a positive int")
+    if isinstance(ik.get("mecid"), bool) or not isinstance(ik.get("mecid"), int) or ik["mecid"] < 0:
+        raise ConfigError("intake.mecid must be a non-negative int")
+    first = ik.get("epoch1_open_block")
+    if first is not None and (isinstance(first, bool) or not isinstance(first, int) or first < 0):
+        raise ConfigError("intake.epoch1_open_block must be null or a non-negative int")
+    if not isinstance(ik.get("publish_presigned"), bool):
+        raise ConfigError("intake.publish_presigned must be a bool")
+    if ik["publish_presigned"] and ik["mode"] != "channel1":
+        raise ConfigError("intake.publish_presigned needs intake.mode=channel1")
+    if not isinstance(ik.get("content_type"), str) or not ik["content_type"]:
+        raise ConfigError("intake.content_type must be a non-empty string")
     return cfg
 
 

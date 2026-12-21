@@ -782,12 +782,18 @@ def _run_channel1_cli(args: argparse.Namespace) -> dict[str, Any]:
             check(raw, payload['hotkey'], params, tokens, None)
         return presigned.upload_batch_via_presigned_url(raw, payload)
     if args.command == 'commit-channel1':
+        max_burn_rao = args.max_burn_rao
+        if args.live_burn_rao is not None:
+            guard = channel1.slippage_max_burn_rao(args.live_burn_rao)
+            max_burn_rao = guard if max_burn_rao is None else min(max_burn_rao, guard)
+        elif max_burn_rao is None:
+            max_burn_rao = 10_000_000_000
         spec = channel1.build_set_commitment_call_spec(
             hotkey_ss58=args.hotkey,
             epoch=args.epoch,
             sha256_hex=args.sha256,
             object_key=args.object_key,
-            max_burn_rao=args.max_burn_rao,
+            max_burn_rao=max_burn_rao,
             netuid=args.netuid,
             mecid=args.mecid,
             channel=args.channel,
@@ -842,7 +848,8 @@ def main(argv: list[str] | None = None) -> int:
     p_cc.add_argument('--hotkey', required=True, help='Ed25519 SS58 hotkey')
     p_cc.add_argument('--sha256', required=True, help='SHA-256 hex digest of uploaded batch')
     p_cc.add_argument('--object-key', required=True, help='private R2 object_key from presigned payload')
-    p_cc.add_argument('--max-burn-rao', type=int, default=10_000_000_000, help='max burn cap in rao (default 10 TAO)')
+    p_cc.add_argument('--max-burn-rao', type=int, default=None, help='max burn cap in rao (default 10 TAO unless --live-burn-rao is given)')
+    p_cc.add_argument('--live-burn-rao', type=int, default=None, help='current Channel 1 commit burn in rao; sets max burn to int(live * 1.25) + 0.01 TAO (slippage guard)')
     p_cc.add_argument('--netuid', type=int, default=120)
     p_cc.add_argument('--mecid', type=int, default=0)
     p_cc.add_argument('--channel', type=int, default=1)

@@ -399,6 +399,40 @@ def verify_epoch_snapshot(
     )
 
 
+U64F64_ONE = 1 << 64
+
+
+def u64f64_bits(value: float | str) -> int:
+    """Encode a decimal multiplier as substrate `fixed::types::U64F64` raw bits.
+
+    Uses exact decimal arithmetic truncated toward zero, matching `U64F64::from_num`
+    (Finney SN3 Channel 1 stores 1.09 as 20106951040343411261; float rounding gives
+    20106951040343412736, which is wrong).
+    """
+    from decimal import Decimal, ROUND_DOWN
+
+    d = Decimal(str(value))
+    return int((d * Decimal(U64F64_ONE)).to_integral_value(rounding=ROUND_DOWN))
+
+
+SLIPPAGE_FACTOR = 1.25
+SLIPPAGE_BUFFER_RAO = 10_000_000  # +0.01 TAO
+
+
+def slippage_max_burn_rao(live_burn_rao: int, *, factor: float = SLIPPAGE_FACTOR, buffer_rao: int = SLIPPAGE_BUFFER_RAO) -> int:
+    """Miner-side `max_burn` for `Commitments.set_commitment_to`: int(live_burn * 1.25) + 0.01 TAO.
+
+    The call fails instead of paying more than `max_burn`, so a miner that signs after
+    someone else bumped the price is protected, while small normal bumps still go through.
+    """
+    live = int(live_burn_rao)
+    if live < 0:
+        raise ValueError(f"live_burn_rao must be >= 0, got {live_burn_rao}")
+    if factor < 1.0 or buffer_rao < 0:
+        raise ValueError("factor must be >= 1.0 and buffer_rao >= 0")
+    return int(live * factor) + int(buffer_rao)
+
+
 def build_set_commitment_call_spec(
     *,
     hotkey_ss58: str,
@@ -429,9 +463,19 @@ def build_set_commitment_call_spec(
     }
 
 
+ADMIN_UTILS_COMMIT_BURN_CALLS = (
+    "sudo_set_commit_burn_max",
+    "sudo_set_commit_burn_min",
+    "sudo_set_commit_burn_half_life",
+    "sudo_set_commit_burn_increase_mult",
+    "sudo_set_commit_burn_enabled",
+)
+
+
 def build_multi120_commit_burn_curve_spec(
     *,
     netuid: int = SN120_NETUID,
+    mecid: int = SN120_MECID,
     channel: int = SN120_CHANNEL,
     min_burn_tao: float = DEFAULT_MIN_BURN_TAO,
     max_burn_tao: float = DEFAULT_MAX_BURN_TAO,
@@ -441,39 +485,64 @@ def build_multi120_commit_burn_curve_spec(
 ) -> dict[str, Any]:
     """Build an offline/dry-run MULTI120 Channel 1 commit-burn curve specification.
 
-    DOES NOT submit anything on chain. Intended for owner multisig (MULTI120) review
-    before launch. Equilibrium batches per half-life = ln(2) / ln(increase_mult).
+    DOES NOT submit anything on chain. On Finney the curve is set with five subnet-owner
+    `AdminUtils` calls (there is no single `Commitments.set_commit_burn_config` call):
+    max, min, half_life, increase_mult, enabled, each taking (netuid, mecid=0, channel=1, value).
+    The max is set before the min because an unset config has max_burn = 0 and
+    `sudo_set_commit_burn_min` rejects a floor above the current ceiling. `enabled` goes last
+    so the channel never charges with half-configured parameters.
+
+    Storage `Commitments.CommitBurnConfig` is keyed by (netuid, channel) only (no mecid);
+    for mecid 0 the storage index is the netuid.
+    Equilibrium batches per half-life = ln(2) / ln(increase_mult).
     """
     if min_burn_tao <= 0 or max_burn_tao < min_burn_tao:
         raise ValueError("Require 0 < min_burn_tao <= max_burn_tao")
-    if increase_mult <= 1.0:
-        raise ValueError("increase_mult must be > 1.0")
-    if half_life < 1:
-        raise ValueError("half_life must be >= 1 block")
+    if not 1.0 < increase_mult <= 3.0:
+        raise ValueError("increase_mult must be in (1.0, 3.0]")
+    if not 1 <= int(half_life) <= 65535:
+        raise ValueError("half_life must be a u16 in 1..=65535 blocks")
 
     min_burn_rao = round(min_burn_tao * RAO_PER_TAO)
     max_burn_rao = round(max_burn_tao * RAO_PER_TAO)
     target_batches_per_epoch = math.log(2.0) / math.log(increase_mult)
+    base = {"netuid": int(netuid), "mecid": int(mecid), "channel": int(channel)}
+    values: dict[str, Any] = {
+        "sudo_set_commit_burn_max": int(max_burn_rao),
+        "sudo_set_commit_burn_min": int(min_burn_rao),
+        "sudo_set_commit_burn_half_life": int(half_life),
+        "sudo_set_commit_burn_increase_mult": {"bits": u64f64_bits(increase_mult)},
+        "sudo_set_commit_burn_enabled": bool(enabled),
+    }
+    calls = [
+        {"order": i + 1, "pallet": "AdminUtils", "call": name, "call_params": {**base, "value" if name != "sudo_set_commit_burn_enabled" else "enabled": values[name]}}
+        for i, name in enumerate(ADMIN_UTILS_COMMIT_BURN_CALLS)
+    ]
 
     return {
         "dry_run": True,
         "multisig": "MULTI120",
-        "pallet": "Commitments",
-        "call": "set_commit_burn_config",
-        "call_params": {
-            "netuid": int(netuid),
-            "channel": int(channel),
-            "enabled": bool(enabled),
-            "min_burn": int(min_burn_rao),
-            "max_burn": int(max_burn_rao),
-            "increase_mult": float(increase_mult),
-            "half_life": int(half_life),
+        "pallet": "AdminUtils",
+        "calls": calls,
+        "readback": {
+            "pallet": "Commitments",
+            "storage": "CommitBurnConfig",
+            "key": [int(netuid), int(channel)],
+            "expected": {
+                "enabled": bool(enabled),
+                "min_burn": int(min_burn_rao),
+                "max_burn": int(max_burn_rao),
+                "half_life": int(half_life),
+                "increase_mult": {"bits": u64f64_bits(increase_mult)},
+            },
         },
         "summary": {
             "min_burn_tao": min_burn_tao,
             "max_burn_tao": max_burn_tao,
             "half_life_blocks": int(half_life),
-            "approx_epoch_minutes": round(half_life * 12.0 / 60.0, 1),
-            "equilibrium_batches_per_epoch": round(target_batches_per_epoch, 2),
+            "increase_mult": float(increase_mult),
+            "approx_half_life_minutes": round(half_life * 12.0 / 60.0, 1),
+            "equilibrium_batches_per_half_life": round(target_batches_per_epoch, 2),
+            "equilibrium_batches_per_epoch": round(target_batches_per_epoch * 1000 / int(half_life), 2),
         },
     }

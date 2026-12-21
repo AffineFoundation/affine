@@ -1,0 +1,591 @@
+{
+ "source": "SN120 Run 1 epoch state copies on the shared box (/workspace/sn120-refund-accounting/src/state/epochs), base model of that run (Affine-era head 51f86a13), NOT Qwen4",
+ "note": "Only per-epoch score deltas vs king are kept; seeds, hotkeys and batch data are not included. Miner ids are anonymised.",
+ "epochs": [
+  {
+   "epoch": 1,
+   "king_score": 0.689263,
+   "crown_delta": 0.011675,
+   "rows": [
+    {
+     "miner": "m01",
+     "delta": 0.001073,
+     "se": 0.006613,
+     "eligible": true
+    },
+    {
+     "miner": "m02",
+     "delta": 0.011675,
+     "se": 0.006535,
+     "eligible": true
+    },
+    {
+     "miner": "m03",
+     "delta": 0.000504,
+     "se": 0.006501,
+     "eligible": true
+    },
+    {
+     "miner": "m04",
+     "delta": -0.001157,
+     "se": 0.006572,
+     "eligible": true
+    },
+    {
+     "miner": "m05",
+     "delta": -0.000399,
+     "se": 0.006727,
+     "eligible": true
+    },
+    {
+     "miner": "m06",
+     "delta": -0.005195,
+     "se": 0.006628,
+     "eligible": true
+    },
+    {
+     "miner": "m07",
+     "delta": 0.001249,
+     "se": 0.006564,
+     "eligible": true
+    },
+    {
+     "miner": "m08",
+     "delta": -0.009715,
+     "se": 0.006622,
+     "eligible": true
+    },
+    {
+     "miner": "m09",
+     "delta": -0.005415,
+     "se": 0.006652,
+     "eligible": true
+    },
+    {
+     "miner": "m10",
+     "delta": -0.005357,
+     "se": 0.006722,
+     "eligible": true
+    },
+    {
+     "miner": "m11",
+     "delta": 0.004692,
+     "se": 0.006604,
+     "eligible": true
+    },
+    {
+     "miner": "m12",
+     "delta": -0.00342,
+     "se": 0.006643,
+     "eligible": true
+    },
+    {
+     "miner": "m13",
+     "delta": -0.00833,
+     "se": 0.006587,
+     "eligible": true
+    },
+    {
+     "miner": "m14",
+     "delta": 0.000395,
+     "se": 0.006569,
+     "eligible": true
+    },
+    {
+     "miner": "m15",
+     "delta": 0.009778,
+     "se": 0.006488,
+     "eligible": true
+    },
+    {
+     "miner": "m16",
+     "delta": -0.00021,
+     "se": 0.006543,
+     "eligible": true
+    },
+    {
+     "miner": "m17",
+     "delta": -0.004894,
+     "se": 0.006822,
+     "eligible": true
+    },
+    {
+     "miner": "m18",
+     "delta": -0.009527,
+     "se": 0.006704,
+     "eligible": true
+    },
+    {
+     "miner": "m19",
+     "delta": 0.001447,
+     "se": 0.006527,
+     "eligible": true
+    },
+    {
+     "miner": "m20",
+     "delta": -0.005933,
+     "se": 0.006783,
+     "eligible": true
+    },
+    {
+     "miner": "m21",
+     "delta": 0.000598,
+     "se": 0.006561,
+     "eligible": true
+    },
+    {
+     "miner": "m22",
+     "delta": 0.00805,
+     "se": 0.006534,
+     "eligible": true
+    },
+    {
+     "miner": "m23",
+     "delta": 0.011577,
+     "se": 0.006452,
+     "eligible": true
+    },
+    {
+     "miner": "m24",
+     "delta": 0.005226,
+     "se": 0.006564,
+     "eligible": true
+    },
+    {
+     "miner": "m25",
+     "delta": 0.00082,
+     "se": 0.006724,
+     "eligible": true
+    },
+    {
+     "miner": "m26",
+     "delta": -0.007223,
+     "se": 0.006778,
+     "eligible": true
+    },
+    {
+     "miner": "m27",
+     "delta": 0.006123,
+     "se": 0.006539,
+     "eligible": true
+    },
+    {
+     "miner": "m28",
+     "delta": -0.004239,
+     "se": 0.00664,
+     "eligible": true
+    }
+   ]
+  },
+  {
+   "epoch": 2,
+   "king_score": 0.687786,
+   "crown_delta": 0.010801,
+   "rows": [
+    {
+     "miner": "m29",
+     "delta": 0.000452,
+     "se": 0.006702,
+     "eligible": true
+    },
+    {
+     "miner": "m30",
+     "delta": 0.000214,
+     "se": 0.006562,
+     "eligible": true
+    },
+    {
+     "miner": "m31",
+     "delta": 0.004918,
+     "se": 0.006567,
+     "eligible": true
+    },
+    {
+     "miner": "m32",
+     "delta": -0.000884,
+     "se": 0.006575,
+     "eligible": true
+    },
+    {
+     "miner": "m33",
+     "delta": 0.010443,
+     "se": 0.00661,
+     "eligible": true
+    },
+    {
+     "miner": "m34",
+     "delta": -0.000526,
+     "se": 0.006616,
+     "eligible": true
+    },
+    {
+     "miner": "m35",
+     "delta": -0.003371,
+     "se": 0.006593,
+     "eligible": true
+    },
+    {
+     "miner": "m36",
+     "delta": -0.004545,
+     "se": 0.006689,
+     "eligible": true
+    },
+    {
+     "miner": "m37",
+     "delta": -0.000484,
+     "se": 0.006572,
+     "eligible": true
+    },
+    {
+     "miner": "m38",
+     "delta": -0.006805,
+     "se": 0.006673,
+     "eligible": true
+    },
+    {
+     "miner": "m39",
+     "delta": -0.007147,
+     "se": 0.006641,
+     "eligible": true
+    },
+    {
+     "miner": "m40",
+     "delta": -0.008346,
+     "se": 0.00665,
+     "eligible": true
+    },
+    {
+     "miner": "m41",
+     "delta": 0.006981,
+     "se": 0.006524,
+     "eligible": true
+    },
+    {
+     "miner": "m42",
+     "delta": -0.000266,
+     "se": 0.006616,
+     "eligible": true
+    },
+    {
+     "miner": "m43",
+     "delta": 0.002214,
+     "se": 0.00657,
+     "eligible": true
+    },
+    {
+     "miner": "m44",
+     "delta": 0.007075,
+     "se": 0.006678,
+     "eligible": true
+    },
+    {
+     "miner": "m45",
+     "delta": -0.00873,
+     "se": 0.00648,
+     "eligible": true
+    },
+    {
+     "miner": "m46",
+     "delta": -0.005298,
+     "se": 0.00642,
+     "eligible": true
+    },
+    {
+     "miner": "m47",
+     "delta": -0.002692,
+     "se": 0.006633,
+     "eligible": true
+    },
+    {
+     "miner": "m48",
+     "delta": 0.004247,
+     "se": 0.006538,
+     "eligible": true
+    },
+    {
+     "miner": "m49",
+     "delta": -0.000485,
+     "se": 0.006505,
+     "eligible": true
+    },
+    {
+     "miner": "m50",
+     "delta": -0.000418,
+     "se": 0.006546,
+     "eligible": true
+    },
+    {
+     "miner": "m51",
+     "delta": -0.017318,
+     "se": 0.006681,
+     "eligible": true
+    },
+    {
+     "miner": "m52",
+     "delta": -0.00018,
+     "se": 0.006634,
+     "eligible": true
+    },
+    {
+     "miner": "m53",
+     "delta": 0.010801,
+     "se": 0.006462,
+     "eligible": true
+    },
+    {
+     "miner": "m08",
+     "delta": -1.1e-05,
+     "se": 0.006559,
+     "eligible": true
+    },
+    {
+     "miner": "m09",
+     "delta": -0.000138,
+     "se": 0.006502,
+     "eligible": true
+    },
+    {
+     "miner": "m54",
+     "delta": -0.004201,
+     "se": 0.006676,
+     "eligible": true
+    },
+    {
+     "miner": "m55",
+     "delta": 0.007337,
+     "se": 0.006436,
+     "eligible": true
+    },
+    {
+     "miner": "m56",
+     "delta": 0.009112,
+     "se": 0.006731,
+     "eligible": true
+    },
+    {
+     "miner": "m57",
+     "delta": -0.007012,
+     "se": 0.006499,
+     "eligible": true
+    }
+   ]
+  },
+  {
+   "epoch": 3,
+   "king_score": 0.688023,
+   "crown_delta": 0.006173,
+   "rows": [
+    {
+     "miner": "m58",
+     "delta": -0.000251,
+     "se": 0.006529,
+     "eligible": true
+    },
+    {
+     "miner": "m59",
+     "delta": -0.005211,
+     "se": 0.00656,
+     "eligible": true
+    },
+    {
+     "miner": "m10",
+     "delta": -6.8e-05,
+     "se": 0.006558,
+     "eligible": true
+    },
+    {
+     "miner": "m29",
+     "delta": -0.003173,
+     "se": 0.006731,
+     "eligible": true
+    },
+    {
+     "miner": "m32",
+     "delta": -0.000145,
+     "se": 0.006715,
+     "eligible": true
+    },
+    {
+     "miner": "m38",
+     "delta": 0.004491,
+     "se": 0.006679,
+     "eligible": true
+    },
+    {
+     "miner": "m40",
+     "delta": 0.003537,
+     "se": 0.006546,
+     "eligible": true
+    },
+    {
+     "miner": "m49",
+     "delta": -0.007472,
+     "se": 0.006636,
+     "eligible": true
+    },
+    {
+     "miner": "m50",
+     "delta": 9.3e-05,
+     "se": 0.006544,
+     "eligible": true
+    },
+    {
+     "miner": "m46",
+     "delta": -0.005681,
+     "se": 0.006564,
+     "eligible": true
+    },
+    {
+     "miner": "m23",
+     "delta": -0.000116,
+     "se": 0.006581,
+     "eligible": true
+    },
+    {
+     "miner": "m60",
+     "delta": 0.002882,
+     "se": 0.006555,
+     "eligible": true
+    },
+    {
+     "miner": "m37",
+     "delta": 0.003754,
+     "se": 0.006539,
+     "eligible": true
+    },
+    {
+     "miner": "m61",
+     "delta": 0.004794,
+     "se": 0.00655,
+     "eligible": true
+    },
+    {
+     "miner": "m41",
+     "delta": -0.007231,
+     "se": 0.00661,
+     "eligible": true
+    },
+    {
+     "miner": "m21",
+     "delta": 0.00016,
+     "se": 0.006671,
+     "eligible": true
+    },
+    {
+     "miner": "m43",
+     "delta": -0.006546,
+     "se": 0.006569,
+     "eligible": true
+    },
+    {
+     "miner": "m62",
+     "delta": -0.002815,
+     "se": 0.006515,
+     "eligible": true
+    },
+    {
+     "miner": "m63",
+     "delta": -0.003957,
+     "se": 0.006683,
+     "eligible": true
+    },
+    {
+     "miner": "m64",
+     "delta": 0.00455,
+     "se": 0.006561,
+     "eligible": true
+    },
+    {
+     "miner": "m65",
+     "delta": -0.003163,
+     "se": 0.006645,
+     "eligible": true
+    },
+    {
+     "miner": "m66",
+     "delta": 0.00088,
+     "se": 0.006733,
+     "eligible": true
+    },
+    {
+     "miner": "m67",
+     "delta": 0.005846,
+     "se": 0.006571,
+     "eligible": true
+    },
+    {
+     "miner": "m68",
+     "delta": 0.00222,
+     "se": 0.006425,
+     "eligible": true
+    },
+    {
+     "miner": "m69",
+     "delta": -0.002357,
+     "se": 0.006541,
+     "eligible": true
+    },
+    {
+     "miner": "m70",
+     "delta": -0.008972,
+     "se": 0.006758,
+     "eligible": true
+    },
+    {
+     "miner": "m71",
+     "delta": -0.000295,
+     "se": 0.006571,
+     "eligible": true
+    },
+    {
+     "miner": "m72",
+     "delta": -0.002719,
+     "se": 0.006586,
+     "eligible": true
+    },
+    {
+     "miner": "m73",
+     "delta": -0.008431,
+     "se": 0.006619,
+     "eligible": true
+    },
+    {
+     "miner": "m52",
+     "delta": -0.008088,
+     "se": 0.006724,
+     "eligible": true
+    },
+    {
+     "miner": "m17",
+     "delta": -0.008494,
+     "se": 0.006699,
+     "eligible": true
+    },
+    {
+     "miner": "m74",
+     "delta": -0.003276,
+     "se": 0.006559,
+     "eligible": true
+    },
+    {
+     "miner": "m75",
+     "delta": 0.006173,
+     "se": 0.006549,
+     "eligible": true
+    },
+    {
+     "miner": "m48",
+     "delta": 0.004314,
+     "se": 0.006539,
+     "eligible": true
+    },
+    {
+     "miner": "m18",
+     "delta": -0.009287,
+     "se": 0.006803,
+     "eligible": true
+    }
+   ]
+  }
+ ]
+}

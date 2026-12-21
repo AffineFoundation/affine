@@ -220,15 +220,40 @@ def test_multi120_commit_burn_curve_spec_and_set_commitment_call():
     spec = channel1.build_multi120_commit_burn_curve_spec()
     assert spec["dry_run"] is True
     assert spec["multisig"] == "MULTI120"
-    assert spec["pallet"] == "Commitments"
-    params = spec["call_params"]
-    assert params["netuid"] == 120
-    assert params["channel"] == 1
-    assert params["min_burn"] == 1_000_000
-    assert params["max_burn"] == 10_000_000_000
-    assert params["increase_mult"] == 1.09
-    assert params["half_life"] == 1000
+    assert spec["pallet"] == "AdminUtils"
+    assert [c["call"] for c in spec["calls"]] == [
+        "sudo_set_commit_burn_max",
+        "sudo_set_commit_burn_min",
+        "sudo_set_commit_burn_half_life",
+        "sudo_set_commit_burn_increase_mult",
+        "sudo_set_commit_burn_enabled",
+    ]
+    for c in spec["calls"]:
+        assert c["pallet"] == "AdminUtils"
+        assert (c["call_params"]["netuid"], c["call_params"]["mecid"], c["call_params"]["channel"]) == (120, 0, 1)
+    by = {c["call"]: c["call_params"] for c in spec["calls"]}
+    assert by["sudo_set_commit_burn_max"]["value"] == 10_000_000_000
+    assert by["sudo_set_commit_burn_min"]["value"] == 1_000_000
+    assert by["sudo_set_commit_burn_half_life"]["value"] == 1000
+    # exact U64F64 bits as stored on Finney for SN3 Channel 1 (1.09)
+    assert by["sudo_set_commit_burn_increase_mult"]["value"] == {"bits": 20106951040343411261}
+    assert by["sudo_set_commit_burn_enabled"]["enabled"] is True
+    assert spec["readback"]["key"] == [120, 1]
     assert 7.9 <= spec["summary"]["equilibrium_batches_per_epoch"] <= 8.2
+
+    b = channel1.build_multi120_commit_burn_curve_spec(half_life=500, increase_mult=1.19)
+    byb = {c["call"]: c["call_params"] for c in b["calls"]}
+    assert byb["sudo_set_commit_burn_half_life"]["value"] == 500
+    assert byb["sudo_set_commit_burn_increase_mult"]["value"] == {"bits": 21951625447714366423}
+    for bad in ({"increase_mult": 3.5}, {"half_life": 70000}, {"half_life": 0}):
+        with pytest.raises(ValueError):
+            channel1.build_multi120_commit_burn_curve_spec(**bad)
+
+    assert channel1.slippage_max_burn_rao(1_000_000) == 11_250_000
+    assert channel1.slippage_max_burn_rao(0) == 10_000_000
+    assert channel1.slippage_max_burn_rao(9_978_265) == int(9_978_265 * 1.25) + 10_000_000
+    with pytest.raises(ValueError):
+        channel1.slippage_max_burn_rao(-1)
 
     _, hk = _make_ed25519_miner(9)
     obj_key = presigned.submission_object_key(1, 3, hk)
@@ -286,3 +311,19 @@ def test_miner_cli_fetch_presigned_and_commit_channel1_dry_run(tmp_path):
     assert out2["dry_run"] is True
     assert out2["call_params"]["netuid"] == 120
     assert out2["call_params"]["channel"] == 1
+
+
+def test_miner_cli_commit_channel1_slippage_guard():
+    _, hk = _make_ed25519_miner(11)
+    obj_key = presigned.submission_object_key(5, 3, hk)
+    miner_script = Path(__file__).resolve().parents[3] / "miner" / "affine_miner.py"
+    env = {"PYTHONPATH": str(Path(__file__).resolve().parents[3])}
+    base = [sys.executable, str(miner_script), "commit-channel1", "--epoch", "5", "--hotkey", hk,
+            "--sha256", "a" * 64, "--object-key", obj_key, "--dry-run"]
+    out = json.loads(subprocess.run(base + ["--live-burn-rao", "1000000"], capture_output=True, text=True, check=True, env=env).stdout)
+    assert out["call_params"]["max_burn"] == 11_250_000
+    out = json.loads(subprocess.run(base, capture_output=True, text=True, check=True, env=env).stdout)
+    assert out["call_params"]["max_burn"] == 10_000_000_000
+    out = json.loads(subprocess.run(base + ["--live-burn-rao", "1000000", "--max-burn-rao", "10500000"],
+                                   capture_output=True, text=True, check=True, env=env).stdout)
+    assert out["call_params"]["max_burn"] == 10_500_000

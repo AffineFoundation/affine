@@ -11,6 +11,7 @@ if not __package__:  # run as a plain script
     __package__ = "sn120_epoch"
 
 import argparse
+from typing import Any
 import dataclasses
 import hashlib
 import json
@@ -22,6 +23,7 @@ from typing import Callable
 
 from . import config as cfgmod
 from . import restart_check
+from . import channel1_intake
 from . import state as st
 from .cohort import build_cohort
 from .util import append_jsonl, atomic_write_json, atomic_write_text, read_json, read_jsonl, utcnow
@@ -53,6 +55,11 @@ class Hooks:
     run: Callable = subprocess.run
     check: Callable = restart_check.run
     now: Callable[[], str] = utcnow
+    # Channel 1 intake (only used when intake.mode == "channel1"); all injectable for tests.
+    channel1_reader: Any = None
+    fetch_submission: Callable[[str], bytes | None] | None = None
+    presign_put: Callable[[str, str], str] | None = None
+    put_public_json: Callable[[str, Any], None] | None = None
 
 
 def seed_commit(seed: str) -> str:
@@ -160,11 +167,24 @@ def plan(cfg: dict, hooks: Hooks, *, skip_check: bool = False) -> dict:
             problems.append(f"king_bank_name {bank['name']} is a bank for a different draw; this epoch's "
                             f"{source} draw needs its own bank")
     inputs = load_inputs(root, head8, epoch_id)
-    cohort, overflow, exclusions = (resume["cohort"], resume["overflow"], resume["exclusions"]) \
-        if resume and resume["cohort"] else build_cohort(
-            inputs["queue"], inputs["debits"], inputs["credits"], inputs["ledger"], epoch_id=epoch_id,
-            aborted=inputs["aborted"], carry=inputs["carry"], disqualified=inputs["disqualified"],
-            cap=cfg["participant_cap"])
+    intake = cfg.get("intake") or {"mode": "legacy"}
+    channel1_doc = None
+    if intake.get("mode") == "channel1":
+        frozen = channel1_intake.frozen_snapshot(root, epoch_id)
+        try:
+            channel1_doc = frozen or channel1_intake.take_snapshot(
+                root, epoch_id, intake, hooks.channel1_reader, hooks.fetch_submission)
+        except channel1_intake.IntakeError as exc:
+            problems.append(f"channel1 intake: {exc}")
+            channel1_doc = {"cohort": [], "exclusions": [], "error": str(exc)}
+        cohort, overflow, exclusions = channel1_doc["cohort"], [], channel1_doc["exclusions"]
+    elif resume and resume["cohort"]:
+        cohort, overflow, exclusions = resume["cohort"], resume["overflow"], resume["exclusions"]
+    else:
+        cohort, overflow, exclusions = build_cohort(
+                inputs["queue"], inputs["debits"], inputs["credits"], inputs["ledger"], epoch_id=epoch_id,
+                aborted=inputs["aborted"], carry=inputs["carry"], disqualified=inputs["disqualified"],
+                cap=cfg["participant_cap"])
     king = {"uid": restart_check.king_uid(head, cfgmod.root(cfg)), "hotkey": restart_check.king_hotkey(head, cfgmod.root(cfg))}
     return {"epoch_id": epoch_id, "resume": bool(resume), "problems": problems, "check": check, "seed": seed,
             "draw": {"seed_commit": seed_commit(seed), "seed": None, "digest": digest,
@@ -172,7 +192,8 @@ def plan(cfg: dict, hooks: Hooks, *, skip_check: bool = False) -> dict:
                      # Epoch 1 reuses the head's own draw (head round_seed): that seed is never revealed.
                      "seed_private": source == "head_refjob"},
             "head_version_id": head_version, "king": king, "king_bank": bank,
-            "cohort": cohort, "overflow": overflow, "exclusions": exclusions}
+            "cohort": cohort, "overflow": overflow, "exclusions": exclusions,
+            "intake_mode": intake.get("mode", "legacy"), "channel1_snapshot": channel1_doc}
 
 
 def public_plan(p: dict) -> dict:
@@ -182,7 +203,13 @@ def public_plan(p: dict) -> dict:
             "check": p.get("check"), "draw": p.get("draw"), "head_version_id": p.get("head_version_id"),
             "king_bank": p.get("king_bank"),
             "cohort": [{k: e.get(k) for k in keep} for e in p.get("cohort", [])],
-            "overflow": len(p.get("overflow", [])), "exclusions": p.get("exclusions", [])}
+            "overflow": len(p.get("overflow", [])), "exclusions": p.get("exclusions", []),
+            "intake_mode": p.get("intake_mode", "legacy"),
+            "channel1_snapshot": ({k: p["channel1_snapshot"].get(k) for k in
+                                   ("open_block_exclusive", "close_block", "snapshot_block", "channel_rows")}
+                                  | {"accepted": len(p["channel1_snapshot"].get("accepted", [])),
+                                     "rejected": len(p["channel1_snapshot"].get("rejected", []))})
+            if p.get("channel1_snapshot") else None}
 
 
 def _step(root, epoch_id, name):
@@ -201,6 +228,10 @@ def apply(cfg: dict, p: dict, hooks: Hooks, out=print) -> dict:
             _step(root, epoch_id, "created")
         state = st.load(root, epoch_id)
         if "cohort" not in done:
+            if p.get("intake_mode") == "channel1":
+                channel1_intake.save_snapshot(root, p["channel1_snapshot"])
+                channel1_intake.record_next_window_start(root, epoch_id, p["channel1_snapshot"]["snapshot_block"])
+                state["intake"] = {"mode": "channel1", "snapshot_block": p["channel1_snapshot"]["snapshot_block"]}
             state.update(cohort=p["cohort"], overflow=p["overflow"], exclusions=p["exclusions"])
             st.save(root, state)
             _step(root, epoch_id, "cohort")
@@ -224,6 +255,13 @@ def apply(cfg: dict, p: dict, hooks: Hooks, out=print) -> dict:
             for item in state["cohort"]:
                 patch_seat(root / "seats" / item["seat"], state, cfg)
             _step(root, epoch_id, "patched")
+        intake = cfg.get("intake") or {}
+        if "presigned" not in done and intake.get("mode") == "channel1" and intake.get("publish_presigned"):
+            rec = channel1_intake.publish_next_presigned(root, epoch_id, intake, hooks.channel1_reader,
+                                                         hooks.presign_put, hooks.put_public_json)
+            out(f"published sealed presigned PUT URLs for epoch {rec['epoch']}: {rec['published_count']} "
+                f"(skipped {rec['skipped_count']})")
+            _step(root, epoch_id, "presigned")
         if "opened" not in done:
             state = st.transition(st.load(root, epoch_id), "open", hooks.now())
             st.save(root, state)

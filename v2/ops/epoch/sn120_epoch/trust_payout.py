@@ -270,6 +270,8 @@ def record_epoch_trust_payout(
 
     state_doc = {
         "schema": "sn120-trust-payout-state-v1",
+        "payout_mode": "trust_5king",
+        "allow_burn_uid_weight": True,
         "config": asdict(cfg),
         "last_epoch": int(epoch_id),
         "history": [asdict(r) for r in history],
