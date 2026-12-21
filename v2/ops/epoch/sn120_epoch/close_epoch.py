@@ -16,6 +16,7 @@ from . import config as cfgmod
 from . import open_epoch
 from . import score
 from . import state as st
+from . import trust_payout
 from .dispatch_gate import read_record
 from .cohort import base_seat
 from .util import append_jsonl, atomic_write_json, read_json, read_jsonl
@@ -144,10 +145,13 @@ def carry_and_ledger(root, state: dict) -> dict:
 
 def crown_plan(state: dict) -> dict:
     result, winner = state["result"], (state["result"] or {}).get("winner") or {}
-    return {"epoch": state["epoch_id"], "crown": result["crown"], "reason": result["reason"],
+    plan = {"epoch": state["epoch_id"], "crown": result["crown"], "reason": result["reason"],
             "head_version_id": state["head_version_id"], "seat": winner.get("seat"), "uid": winner.get("uid"),
             "hotkey": winner.get("hotkey"), "score": winner.get("score"), "king_score": result["king_score"],
             "delta": winner.get("delta"), "z": winner.get("z"), "bar": result["bar"]}
+    if "trust_payout" in state:
+        plan["trust_payout"] = state["trust_payout"]
+    return plan
 
 
 def main(argv=None, hooks: open_epoch.Hooks | None = None, out=print) -> int:
@@ -196,6 +200,20 @@ def main(argv=None, hooks: open_epoch.Hooks | None = None, out=print) -> int:
             atomic_write_json(st.epochs_dir(root) / f"epoch-{state['epoch_id']:04d}.seed-reveal.json",
                               {"epoch": state["epoch_id"], "seed": seed, "seed_commit": state["draw"]["seed_commit"],
                                "revealed_at": state["closed_at"]})
+        tp_cfg_raw = cfg.get("trust_payout") or {}
+        if tp_cfg_raw.get("enabled"):
+            tp_cfg = trust_payout.TrustPayoutConfig(
+                trust_window=int(tp_cfg_raw["trust_window"]),
+                delta_target=float(tp_cfg_raw["delta_target"]),
+                kings_window=int(tp_cfg_raw["kings_window"]),
+                burn_uid=int(tp_cfg_raw["burn_uid"]),
+            )
+            state["trust_payout"] = trust_payout.record_epoch_trust_payout(
+                st.epochs_dir(root) / "trust-payout-state.json",
+                state["epoch_id"],
+                result,
+                cfg=tp_cfg,
+            )
         st.save(root, state)
         plan = crown_plan(state)
         atomic_write_json(st.epochs_dir(root) / f"epoch-{state['epoch_id']:04d}.crown-plan.json", plan)

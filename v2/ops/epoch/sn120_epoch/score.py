@@ -112,6 +112,13 @@ def decide(entries: Sequence[dict], weights: Sequence[float], king: dict | None,
         bar["z"] = row.get("z")
         if rule == "none":
             result["crown"], result["reason"] = True, "highest complete eligible score (crown_bar none)"
+        elif rule == "positive_delta":
+            if row.get("delta") is None:
+                result["reason"] = "positive_delta bar needs the king bank"
+            elif row["delta"] > 0:
+                result["crown"], result["reason"] = True, f"delta {row['delta']:+.6f} > 0 (positive_delta floor)"
+            else:
+                result["reason"] = f"delta {row['delta']:+.6f} <= 0 (positive_delta floor); king keeps the crown"
         elif row.get("z") is None:
             result["reason"] = "bonferroni bar needs the king bank"
         elif row["z"] >= bar["z_needed"]:

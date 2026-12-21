@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-CROWN_BARS = ("none", "bonferroni")
+CROWN_BARS = ("none", "bonferroni", "positive_delta")
 SEED_SOURCES = ("fresh", "head_refjob")
 TIE_BREAK = "earliest_queue_pos"
 GATED = ("crown_bar", "participant_cap")
@@ -37,6 +37,13 @@ DEFAULTS: dict[str, Any] = {
     "seat_minutes": 60,            # ETA only
     "crown_block": None,           # restart_check payout: receipt block must exceed this
     "journal_head_kinds": ["crown", "head", "head_change", "promote", "promotion", "king"],
+    "trust_payout": {
+        "enabled": False,
+        "trust_window": 8,
+        "delta_target": 0.01,
+        "kings_window": 5,
+        "burn_uid": 0,
+    },
     "paths": {
         "liquid_root": "/home/const/sn120-liquid",
         "site": None,              # default <liquid_root>/site
@@ -96,6 +103,21 @@ def validate(cfg: dict) -> dict:
         raise ConfigError("auto_crown needs crown_cmd")
     if not isinstance(cfg["seat_minutes"], (int, float)) or cfg["seat_minutes"] <= 0:
         raise ConfigError("seat_minutes must be positive")
+    tp = cfg.get("trust_payout")
+    if not isinstance(tp, dict):
+        raise ConfigError("trust_payout must be an object")
+    if not isinstance(tp.get("enabled"), bool):
+        raise ConfigError("trust_payout.enabled must be a bool")
+    for key in ("trust_window", "kings_window"):
+        val = tp.get(key)
+        if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+            raise ConfigError(f"trust_payout.{key} must be a positive int")
+    burn_uid = tp.get("burn_uid")
+    if isinstance(burn_uid, bool) or not isinstance(burn_uid, int) or burn_uid < 0:
+        raise ConfigError("trust_payout.burn_uid must be a non-negative int")
+    dt = tp.get("delta_target")
+    if isinstance(dt, bool) or not isinstance(dt, (int, float)) or dt <= 0:
+        raise ConfigError("trust_payout.delta_target must be positive")
     return cfg
 
 

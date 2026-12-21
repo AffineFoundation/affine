@@ -748,6 +748,55 @@ def load_backend(spec: str, workdir: str) -> tuple[ObjectStore, Trainer, Evaluat
     return getattr(importlib.import_module(module), name)(workdir)
 
 
+def _import_epoch_channel1():
+    """Lazy-import sn120_epoch.{presigned,channel1} so base miner commands stay stdlib-only."""
+    epoch_pkg_parent = Path(__file__).resolve().parents[1] / 'ops' / 'epoch'
+    if str(epoch_pkg_parent) not in sys.path:
+        sys.path.insert(0, str(epoch_pkg_parent))
+    from sn120_epoch import channel1, presigned
+    return presigned, channel1
+
+
+def _run_channel1_cli(args: argparse.Namespace) -> dict[str, Any]:
+    presigned, channel1 = _import_epoch_channel1()
+    if args.command == 'fetch-presigned':
+        if args.envelope:
+            envelope = json.loads(Path(args.envelope).read_text(encoding='utf-8'))
+        else:
+            if not args.r2_base_url or args.epoch is None or not args.hotkey:
+                raise ConfigError('provide --envelope or (--r2-base-url, --epoch, --hotkey)')
+            envelope = presigned.fetch_presigned_envelope(args.r2_base_url, args.epoch, args.hotkey)
+        return presigned.decrypt_presigned_url(args.ed25519_key, envelope)
+    if args.command == 'upload-sealed':
+        raw = Path(args.batch).read_bytes()
+        if args.envelope:
+            envelope = json.loads(Path(args.envelope).read_text(encoding='utf-8'))
+        else:
+            if not args.r2_base_url or args.epoch is None or not args.hotkey:
+                raise ConfigError('provide --envelope or (--r2-base-url, --epoch, --hotkey)')
+            envelope = presigned.fetch_presigned_envelope(args.r2_base_url, args.epoch, args.hotkey)
+        payload = presigned.decrypt_presigned_url(args.ed25519_key, envelope)
+        if args.mining_json:
+            params, head = load_contract(args.mining_json)
+            tokens = load_tokens(args.tokenizer, head.base_hash)
+            check(raw, payload['hotkey'], params, tokens, None)
+        return presigned.upload_batch_via_presigned_url(raw, payload)
+    if args.command == 'commit-channel1':
+        spec = channel1.build_set_commitment_call_spec(
+            hotkey_ss58=args.hotkey,
+            epoch=args.epoch,
+            sha256_hex=args.sha256,
+            object_key=args.object_key,
+            max_burn_rao=args.max_burn_rao,
+            netuid=args.netuid,
+            mecid=args.mecid,
+            channel=args.channel,
+        )
+        if not args.dry_run:
+            raise ConfigError('live on-chain submission is disabled in draft mode; pass --dry-run')
+        return spec
+    raise ConfigError(f'unknown channel1 command: {args.command}')
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -773,8 +822,36 @@ def main(argv: list[str] | None = None) -> int:
             command.add_argument("--backend", required=True, help="module:function that returns (store, trainer, evaluator, image digest)")
             command.add_argument("--null-cache", help="reuse full null M outcomes for this exact draw, head and scoring params; a mismatch is refused")
             command.add_argument("--work", help="work directory (default: a temporary directory)")
+    p_fp = commands.add_parser('fetch-presigned', help='fetch and unseal a per-epoch pre-signed R2 PUT URL')
+    p_fp.add_argument('--envelope', help='local sealed envelope JSON file (alternative to --r2-base-url)')
+    p_fp.add_argument('--r2-base-url', help='public R2 base URL hosting presigned/epoch_NNNN/<hotkey>.json')
+    p_fp.add_argument('--epoch', type=int, help='epoch number')
+    p_fp.add_argument('--hotkey', help='Ed25519 SS58 hotkey')
+    p_fp.add_argument('--ed25519-key', required=True, help='Ed25519 seed hex, JSON, or keyfile path')
+    p_us = commands.add_parser('upload-sealed', help='unseal presigned URL and upload batch to private R2')
+    p_us.add_argument('batch', help='path to batch JSON file')
+    p_us.add_argument('--envelope', help='local sealed envelope JSON file')
+    p_us.add_argument('--r2-base-url', help='public R2 base URL')
+    p_us.add_argument('--epoch', type=int, help='epoch number')
+    p_us.add_argument('--hotkey', help='Ed25519 SS58 hotkey')
+    p_us.add_argument('--ed25519-key', required=True, help='Ed25519 seed hex, JSON, or keyfile path')
+    p_us.add_argument('--mining-json', help='optional mining.json to validate batch before upload')
+    p_us.add_argument('--tokenizer', help='optional tokenizer path when --mining-json is set')
+    p_cc = commands.add_parser('commit-channel1', help='compose a Channel 1 Commitments.set_commitment_to call')
+    p_cc.add_argument('--epoch', type=int, required=True, help='epoch number')
+    p_cc.add_argument('--hotkey', required=True, help='Ed25519 SS58 hotkey')
+    p_cc.add_argument('--sha256', required=True, help='SHA-256 hex digest of uploaded batch')
+    p_cc.add_argument('--object-key', required=True, help='private R2 object_key from presigned payload')
+    p_cc.add_argument('--max-burn-rao', type=int, default=10_000_000_000, help='max burn cap in rao (default 10 TAO)')
+    p_cc.add_argument('--netuid', type=int, default=120)
+    p_cc.add_argument('--mecid', type=int, default=0)
+    p_cc.add_argument('--channel', type=int, default=1)
+    p_cc.add_argument('--dry-run', action='store_true', default=True, help='print call spec without submitting on chain')
     args = parser.parse_args(argv)
     try:
+        if args.command in ('fetch-presigned', 'upload-sealed', 'commit-channel1'):
+            print(json.dumps(_run_channel1_cli(args), indent=1))
+            return 0
         params, head = load_contract(args.mining_json)
         if args.command == "bounds":
             print(bounds_text(params))

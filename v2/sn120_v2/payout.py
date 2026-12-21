@@ -115,3 +115,58 @@ def check_weights(table: Mapping[int, float]) -> dict[int, float]:
     if total <= 0 or not math.isclose(total, 1.0, rel_tol=0, abs_tol=1e-9):
         raise ContractError(f"refusing weights that sum to {total!r}")
     return dict(table)
+
+
+class TrustCrownSlot:
+    """One epoch slot for 5-king rolling trust-score payout (uid/hotkey None -> null/burn slot)."""
+
+    __slots__ = ("epoch_id", "uid", "hotkey", "trust_score")
+
+    def __init__(self, epoch_id: int, uid: int | None, hotkey: str | None, trust_score: float) -> None:
+        self.epoch_id = int(epoch_id)
+        self.uid = None if uid is None else int(uid)
+        self.hotkey = None if not hotkey else str(hotkey)
+        self.trust_score = float(trust_score)
+
+
+def trust_weights(
+    crown_slots: Sequence[TrustCrownSlot],
+    registered: Mapping[int, str],
+    *,
+    kings_window: int = 5,
+    burn_uid: int = 0,
+) -> dict[int, float]:
+    """5-king rolling trust-score weights with UID 0 burn.
+
+    Each of the last kings_window slots allocates (1 / kings_window) * clip(T_winner, 0, 1)
+    to its crowned UID (provided the hotkey is still registered on that UID and uid != burn_uid),
+    summing across multiple slots held by the same hotkey. Unfilled slots (early epochs < 5),
+    null/burn slots, 1 - T_winner, and deregistered hotkeys burn to burn_uid.
+    """
+    if isinstance(kings_window, bool) or not isinstance(kings_window, int) or kings_window < 1:
+        raise ContractError(f"kings_window must be a positive int, got {kings_window!r}")
+    if isinstance(burn_uid, bool) or not isinstance(burn_uid, int) or burn_uid < 0:
+        raise ContractError(f"burn_uid must be a non-negative int, got {burn_uid!r}")
+
+    recent = list(crown_slots[-kings_window:])
+    slot_share = 1.0 / kings_window
+    miner_weights: dict[int, float] = {}
+    for slot in recent:
+        if slot.uid is None or not slot.hotkey:
+            continue
+        if slot.uid == burn_uid:
+            continue
+        if registered.get(slot.uid) != slot.hotkey:
+            continue
+        if not math.isfinite(slot.trust_score):
+            raise ContractError(f"non-finite trust_score {slot.trust_score!r} for epoch {slot.epoch_id}")
+        t_clamped = max(0.0, min(1.0, slot.trust_score))
+        share = slot_share * t_clamped
+        if share > 0.0:
+            miner_weights[slot.uid] = miner_weights.get(slot.uid, 0.0) + share
+
+    table: dict[int, float] = {uid: w for uid, w in sorted(miner_weights.items()) if w > 0.0}
+    burn_weight = max(0.0, 1.0 - math.fsum(table.values()))
+    if burn_weight > 1e-12 or not table:
+        table[burn_uid] = burn_weight if table else 1.0
+    return check_weights(table)
