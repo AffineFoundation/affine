@@ -110,8 +110,8 @@ def validate(cfg: dict) -> dict:
             raise ConfigError(f"capacity.{key} must be a positive int")
     if not isinstance(cfg["decided_by"], dict):
         raise ConfigError("decided_by must be an object {crown_bar, participant_cap}")
-    if cfg["n_tasks"] != 4000:
-        raise ConfigError("n_tasks is fixed at 4000")
+    if isinstance(cfg["n_tasks"], bool) or not isinstance(cfg["n_tasks"], int) or cfg["n_tasks"] < 100:
+        raise ConfigError("n_tasks must be an int >= 100")
     if cfg["draw"] != "fresh_per_epoch":
         raise ConfigError("draw must be fresh_per_epoch")
     if cfg["epoch1_seed_source"] not in SEED_SOURCES:
@@ -193,8 +193,8 @@ def _validate_concurrent(cfg: dict) -> None:
     _check_placeholders("ref_bank_name_fmt", cfg["ref_bank_name_fmt"])
     if not cfg["concurrent"]:
         return
-    if cfg["ref_K"] != REF_K:
-        raise ConfigError(f"ref_K must be {REF_K} when concurrent")
+    if isinstance(cfg["ref_K"], bool) or not isinstance(cfg["ref_K"], int) or cfg["ref_K"] < 1:
+        raise ConfigError("ref_K must be a positive int when concurrent")
     for key in ("ref_prepare_cmd", "ref_start_cmd", "ref_validate_cmd"):
         if not cfg[key]:
             raise ConfigError(f"concurrent needs {key}")

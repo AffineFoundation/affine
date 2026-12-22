@@ -1,0 +1,111 @@
+{
+  "schema": "sn120-epoch-config-v1",
+  "crown_bar": "positive_delta",
+  "fwer": 0.1,
+  "participant_cap": null,
+  "capacity": {
+    "target_gpus": 32,
+    "max_nodes": 4
+  },
+  "decided_by": {
+    "crown_bar": "Jacob Steeves 2026-12-21 UTC",
+    "participant_cap": "Jacob Steeves 2026-12-14 16:03 UTC"
+  },
+  "n_tasks": 1500,
+  "draw": "fresh_per_epoch",
+  "epoch1_seed_source": "head_refjob",
+  "head_refjob": "/home/const/sn120-liquid/epoch/refjob-run2-genesis-4894835e.json",
+  "tie_break": "earliest_queue_pos",
+  "auto_crown": false,
+  "auto_next": false,
+  "crown_cmd": [],
+  "eligibility_cmd": [
+    "/home/const/sn120-liquid/venv/bin/python",
+    "/home/const/sn120-liquid/epoch/eligibility.py",
+    "--seat",
+    "{seat}",
+    "--epoch",
+    "{epoch}"
+  ],
+  "prepare_cmd": [
+    "/home/const/sn120-liquid/epoch/adopt_seat.sh",
+    "{uid}",
+    "{hotkey}",
+    "{batch}",
+    "{seat}"
+  ],
+  "inference_status_cmd": [
+    "cat",
+    "/home/const/sn120-liquid/epoch/inference_status.json"
+  ],
+  "king_bank_dir": "/home/const/sn120-liquid/kingbank",
+  "king_bank_name": null,
+  "bank_building": false,
+  "pod_king_bank_dir": "/root/liq/kingbank",
+  "seat_minutes": 95,
+  "crown_block": null,
+  "paths": {
+    "liquid_root": "/home/const/sn120-liquid",
+    "site": "/home/const/subnet120/affine/website/public",
+    "weights_state": "/home/const/sn120-v2-weights/weights_state.json"
+  },
+  "concurrent": true,
+  "ref_K": 4,
+  "ref_prepare_cmd": [
+    "env",
+    "KB_K=4",
+    "SN120_CODE=/home/const/sn120-liquid/current-code",
+    "/home/const/sn120-liquid/venv/bin/python",
+    "/home/const/sn120-liquid/kb_prep.py",
+    "{refjob}",
+    "{bank_dir}"
+  ],
+  "ref_start_cmd": [
+    "/home/const/sn120-liquid/venv/bin/python",
+    "/home/const/sn120-liquid/bank_burst.py",
+    "{bank}",
+    "{base_hash}",
+    "--endpoints-file",
+    "/home/const/sn120-liquid/epoch/king_endpoints.txt",
+    "--kingbox-share",
+    "0",
+    "--rescan",
+    "120",
+    "--cap",
+    "192"
+  ],
+  "ref_validate_cmd": [
+    "env",
+    "SN120_CODE=/home/const/sn120-liquid/current-code",
+    "/home/const/sn120-liquid/venv/bin/python",
+    "/home/const/sn120-liquid/kb_grade.py",
+    "{refjob}",
+    "{bank_dir}"
+  ],
+  "intake": {
+    "mode": "channel1",
+    "netuid": 120,
+    "mecid": 0,
+    "channel": 1,
+    "network": "finney",
+    "epoch1_open_block": 9774050,
+    "publish_presigned": true,
+    "presigned_ttl_s": 172800,
+    "max_batch_bytes": 536870912,
+    "content_type": "application/json",
+    "submissions_bucket": "sn120-submissions-private",
+    "private_r2_credentials": "/home/const/subnet120-rewrite/state/private/sn120-submissions-private-r2.json",
+    "public_r2_env": "/home/const/subnet120-rewrite/state/private/r2-direct.env",
+    "public_r2_bucket": "affine-verification-mock-20260930",
+    "burn_uid": 0
+  },
+  "trust_payout": {
+    "enabled": true,
+    "trust_window": 8,
+    "delta_target": 0.005,
+    "kings_window": 5,
+    "burn_uid": 0,
+    "max_miner_emission": 0.1
+  },
+  "ref_bank_name_fmt": "{head8}-e{epoch:04d}-s1500-k4"
+}

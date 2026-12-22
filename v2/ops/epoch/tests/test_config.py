@@ -24,7 +24,7 @@ def test_code_defaults_are_undecided():
 
 @pytest.mark.parametrize("bad", [
     {"crown_bar": "max"}, {"fwer": 0}, {"participant_cap": 0}, {"participant_cap": True},
-    {"n_tasks": 2000}, {"epoch1_seed_source": "head_refjob"}, {"tie_break": "latest"},
+    {"n_tasks": 50}, {"epoch1_seed_source": "head_refjob"}, {"tie_break": "latest"},
     {"auto_crown": True}, {"crown_cmd": "crown"}, {"capacity": {"target_gpus": 0}}, {"surprise": 1},
 ])
 def test_invalid_configs_raise(bad):

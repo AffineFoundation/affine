@@ -1,0 +1,13 @@
+{
+  "start_window_minutes": 15,
+  "note": "Jacob 2026-12-22 02:31Z (8:31pm local): 1-2h epochs starting Epoch 5 -> 15 min start window + 95 min seat_minutes + 5 min grace = 115 min hard close (1h 55m).",
+  "epoch_close_grace_min": 5,
+  "epoch_overrides": {
+    "4": {
+      "window_start_utc": "2026-12-22T02:23:46Z",
+      "start_window_minutes": 20,
+      "epoch_close_grace_min": 5,
+      "reason": "Jacob 2026-12-22T01:47Z one-time Epoch 4 start-window extension once all 30 B300 eval GPUs were ready"
+    }
+  }
+}
