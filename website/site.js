@@ -111,7 +111,7 @@ function benchmarkValues(data,{crowns,selected}){
   // The published comparison predates the crown feed. It has no crown ID.
   q('#values-heading').textContent='Benchmark values'
   q('#values-note').textContent='Scores and point differences are rounded separately.'+(compare.value==='tests'?' New crowns will appear here as results are published.':'')
-  for(const label of [reference,'Affine-I-9B','Difference'])heading(head,label)
+  for(const label of [reference,'Affine-I-9B (Run 1)','Difference'])heading(head,label)
   columns.push(new Map(data))
  }
  for(const name of names){
@@ -150,7 +150,7 @@ function results(){
  const low=Math.floor(Math.min(compare.value==='start'?0:-30,...values)/10)*10
  const y=v=>100*(high-v)/(high-low)
  const chart=q('#results'),readout=q('#benchmark-value')
- q('#description strong').textContent=`Affine-I-9B leads on ${wins} of ${measured} benchmarks`
+ q('#description strong').textContent=`Run 1: Affine-I-9B leads on ${wins} of ${measured} benchmarks`
  const ticks=[]
  for(let v=high;v>=low;v-=low===0?5:10){
   ticks.push(`<div class="benchmark-tick ${v===0?'zero':''}" style="top:${y(v)}%"><span>${v>0?'+':''}${v}</span></div>`)

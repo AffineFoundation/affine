@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Affine — Open Recursive Intelligence</title>
-<meta name="description" content="Train an open model together on Bittensor. Explore Affine-I-9B, compare benchmarks and start mining on subnet 120."><link rel="icon" href="/favicon.ico" sizes="32x32"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><link rel="icon" href="/favicon.png" type="image/png" sizes="32x32"><link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180">
+<meta name="description" content="Train an open model together on Bittensor. SN120 Run 2 trains Qwen/Qwen4-35B-A3B. Compare benchmarks and start mining on subnet 120."><link rel="icon" href="/favicon.ico" sizes="32x32"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><link rel="icon" href="/favicon.png" type="image/png" sizes="32x32"><link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180">
 <link rel="preload" href="roboto.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="base.css"><link rel="stylesheet" href="site.css?v=release"><script>
 function legacyMine(){if(location.hash==='#mine')location.replace('developers.html#start')}
@@ -21,7 +21,7 @@ addEventListener('hashchange',legacyMine)
 <button class="toggle" aria-label="Menu" aria-controls="links" aria-expanded="false"><svg width="24" height="24" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path d="M4 5h16M4 12h16M4 19h16"/></svg></button></header>
 <script src="navigation.js"></script><script defer src="inference.js"></script>
 <main><section class="hero">
-<a class="release-link" href="affine-i-9b.html">Introducing Affine-I-9B →</a>
+<a class="release-link" href="developers.html">SN120 Run 2 is training Qwen/Qwen4-35B-A3B →</a>
 <h1>Open Recursive Intelligence</h1>
 <p>Affine rewards anyone who improves our shared models.</p>
 <div class="actions"><a class="btn" href="developers.html">Start mining</a><button class="btn light" data-inference>Use models</button></div>
@@ -57,8 +57,8 @@ addEventListener('hashchange',legacyMine)
 <a class="btn" href="developers.html#payout">See miner rewards</a></div></div><div class="diagram" data-diagram="cycle" role="img" aria-label="A winning update earns a miner reward. The miner can reinvest that reward in compute for the next round."></div></article>
 </div></div></section>
 <section id="models" class="feature">
-<h2>Affine-I-9B<span> / At the 9B frontier.</span></h2>
-<div class="intro"><p id="model-summary">Miners around the world are training Affine-I-9B together. Our 9-billion-parameter model already outperforms Qwen3.5-9B on <a class="report-link" href="#comparison">26 of 36 benchmarks</a>, including a 22.1-point lead on SWE-bench Verified.</p>
+<h2>Qwen4-35B-A3B<span> / SN120 Run 2.</span></h2>
+<div class="intro"><p id="model-summary">Miners around the world are training Qwen/Qwen4-35B-A3B together in SN120 Run 2, starting on math tasks. The benchmark results below are from Run 1, when Affine-I-9B outperformed Qwen3.5-9B on <a class="report-link" href="#comparison">26 of 36 benchmarks</a>, including a 22.1-point lead on SWE-bench Verified.</p>
 <div class="model-actions"><button data-inference class="btn">Use the model</button>
 <a class="btn light" href="#live">Live evaluations →</a></div></div>
 <div id="engine">
@@ -98,7 +98,7 @@ addEventListener('hashchange',legacyMine)
 </div>
 </figure>
 <div class="intro" id="coding-results">
-<p>Affine-9B excels at coding for its size. We chose its winning updates on math alone.</p>
+<p>Run 1 results: Affine-9B excels at coding for its size. We chose its winning updates on math alone.</p>
 <a class="btn light" href="research.html">View study →</a>
 </div>
 </div>
@@ -128,7 +128,7 @@ addEventListener('hashchange',legacyMine)
 </div>
 <div id="live-foot">Waiting for next run · UTC</div>
 </section>
-<section class="feature" id="benchmarks"><div id="comparison"><div id="starting-model"><h2>Benchmarks<span> / Affine</span></h2></div>
+<section class="feature" id="benchmarks"><div id="comparison"><div id="starting-model"><h2>Benchmarks<span> / Run 1 results · Affine-I-9B</span></h2></div>
 <div class="intro"><p id="description"><strong aria-live="polite"></strong> against <select id="compare" aria-label="Comparison model"><option value="tests">Qwen3.5-9B</option><option value="start">Genesis</option></select></p></div>
 <div id="tests">
 <div class="benchmark-key"><span>Performance difference (points)</span><output id="benchmark-value"></output></div>
