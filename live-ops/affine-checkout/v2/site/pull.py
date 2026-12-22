@@ -317,8 +317,11 @@ class Pull:
                 time.sleep(PAIR_WAIT_S)  # the publisher writes one file after the other
         else:
             raise Refused(f"{layout.LLMS_TXT} and {layout.MINING_JSON} are not of the same snapshot; the last good pair stays")
+        # AFF-237 (Jacob 2026-12-18): the minute pull no longer writes llms.txt (root or public/).
+        # affine.io/llms.txt is the clean static v2 contract (repo website/llms.txt of 46937940).
         mining = self.run2_irt_fix(mining)
-        for name, data in (("mining.json", mining), ("llms.txt", llms)):
+        mining = self.run2_final_digest(mining)
+        for name, data in (("mining.json", mining),):
             self.put(ROOT_COPIES[name], data)
             build.write(self.site / name, data)
 
@@ -353,8 +356,35 @@ class Pull:
             self.notes.append(f"irt correction skipped: {type(exc).__name__}")
             return mining
 
+    def run2_final_digest(self, mining: bytes) -> bytes:
+        """AFF-237 (Dec 22 2026): snapshot_digest over the final served mining.json.
+
+        The queue refresh computes snapshot_digest before its Run 2 decoration rewrites kings and
+        paid_kings, and the site corrects irt_snapshot_id, so the served digest did not match the
+        served content. Recompute it here, after every served field is final.
+        """
+        try:
+            from sn120_v2.canonical import digest
+            doc = json.loads(mining)
+            final = digest({k: v for k, v in doc.items() if k not in ("snapshot_digest", "contract")})
+            if doc.get("snapshot_digest") == final:
+                return mining
+            doc["snapshot_digest"] = final
+            return (json.dumps(doc, indent=1, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+        except Exception as exc:
+            self.notes.append(f"snapshot_digest recompute skipped: {type(exc).__name__}")
+            return mining
+
     def confirmation_stats(self) -> None:
         """Mirror only the exact confirmations object of the contract pair; no private journal is read."""
+        # AFF-237 (Dec 22 2026): serve the Run 2 confirmation record built from the served mining.json.
+        # The stored file is Run 1 data from Dec 8 and no longer matches mining.json.
+        mining = json.loads((self.site / layout.MINING_JSON).read_bytes())
+        data = (json.dumps(self.run2_confirmation_stats(mining), indent=1, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+        refuse_private(json.loads(data), "confirmation-stats")
+        self.put(layout.CONFIRMATION_STATS, data)
+        return
+
         mining = json.loads((self.site / layout.MINING_JSON).read_bytes())
         try:
             data = self.store.get(layout.CONFIRMATION_STATS)
@@ -367,7 +397,59 @@ class Pull:
         refuse_private(json.loads(data), "confirmation-stats")
         self.put(layout.CONFIRMATION_STATS, data)
 
+    @staticmethod
+    def run2_kings(mining: dict) -> list:
+        kings = mining.get("kings")
+        return [k for k in kings if isinstance(k, dict)] if isinstance(kings, list) else []
+
+    def run2_confirmation_stats(self, mining: dict) -> dict:
+        """Run 2 crown confirmation record. Run 2 has no next-round confirmation test, so before the
+        first Run 2 king the record is empty. Counts are null, not 0, so nothing reads as a measured result."""
+        kings = self.run2_kings(mining)
+        if not kings:
+            return {"schema": "sn120-run2-confirmation-stats-1", "run": "run2", "generated_at": mining.get("generated_at"),
+                    "status": "no Run 2 king crowned yet",
+                    "rows": [], "bands": [], "cumulative": [], "total": None,
+                    "first_round_id": None, "last_round_id": None, "lowest_paid_z": None, "highest_unpaid_z": None}
+        rows = [{"round_id": k.get("round_id"), "epoch": k.get("epoch"), "uid": k.get("uid"), "hotkey": k.get("hotkey"),
+                 "z": None, "delta": None, "status": "crowned", "confirmation_z": None, "confirmation_delta": None,
+                 "confirmed": None, "paid": None} for k in kings]
+        return {"schema": "sn120-run2-confirmation-stats-1", "run": "run2", "generated_at": mining.get("generated_at"),
+                "status": "Run 2 kings; Run 2 has no next-round confirmation test",
+                "rows": rows, "bands": [], "cumulative": [], "total": None,
+                "first_round_id": rows[-1]["round_id"], "last_round_id": rows[0]["round_id"],
+                "lowest_paid_z": None, "highest_unpaid_z": None}
+
+    def run2_winner_stats(self, mining: dict) -> dict:
+        """Crowned Run 2 kings from the served mining.json. Empty until the first Run 2 crown.
+        Batch counts and train knobs are not in mining.json, so they are null."""
+        base = (self.public_url or "").rstrip("/")
+        rows = []
+        for k in self.run2_kings(mining):
+            rid = k.get("round_id")
+            row = {"round_id": rid, "uid": k.get("uid")}
+            for name in ("hotkey", "epoch", "applied_at", "z", "delta", "se", "lora", "batch_sha256"):
+                if k.get(name) is not None:
+                    row[name] = k[name]
+            row.setdefault("z", None); row.setdefault("delta", None)
+            row["head"] = k.get("head_version_id") or k.get("new_head")
+            row["batch_prompts"] = None
+            row["batch_rollouts"] = None
+            row["confirmed"] = None
+            row["paid"] = None
+            rows.append(row)
+        return {"schema": "sn120-v2-winner-stats-1", "run": "run2", "generated_at": mining.get("generated_at"), "winners": rows}
+
     def winner_stats(self) -> None:
+        """AFF-237 (Dec 22 2026): serve Run 2 crowned kings built from the served mining.json."""
+        mining = json.loads((self.site / layout.MINING_JSON).read_bytes())
+        stats = self.run2_winner_stats(mining)
+        refuse_private(stats, "winner-stats")
+        data = (json.dumps(stats, indent=1, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+        self.put(layout.WINNER_STATS, data)
+        build.write(self.site / layout.WINNER_STATS_ALIAS, data)
+        return
+
         """Crowned-only history, checked before its first mirror. A legacy store gets the safe public projection."""
         mining = json.loads((self.site / layout.MINING_JSON).read_bytes())
         try:

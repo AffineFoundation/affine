@@ -495,10 +495,18 @@ def build_and_write(st):
     for n in ((head_name, f"{head_name}-s4000", f"{head_name}-c2000") if head_name else ()):
         try: head_full = json.loads((KB / n / "meta.json").read_text())["head_version_id"]; break
         except Exception: pass
+    if not head_full:
+        try:
+            _sh = json.loads((PUB / "head.json").read_text())
+            _vid = (_sh.get("head") or _sh).get("version_id")
+            if _vid and (not head_name or str(_vid).startswith(head_name)):
+                head_full = _vid
+        except Exception:
+            pass
     weights = None
     try:
         w = json.loads(WEIGHTS.read_text())["last_valid"]
-        weights = {"block": w.get("block"), "computed_at": utc(w.get("computed_at")), "rule": "equal split over the 10 most recent kings (sliding window; oldest drops on each new crown)",
+        weights = {"block": w.get("block"), "computed_at": utc(w.get("computed_at")), "rule": "Run 2 trust payout: UID 0 receives 1.0 until the first Run 2 king is crowned. After that, the last 5 crown slots each hold 1/5 of emission, and a crowned slot pays its king (1/5) x that king's rolling 8-epoch trust score if the hotkey is still registered on that UID. Miner emission is capped at 10% in total. All remaining weight burns to UID 0.",
                    "weights": {str(k): v for k, v in sorted(w.get("weights", {}).items(), key=lambda kv: int(kv[0]))}}
     except Exception: pass
     with_r = [e for e in evals if e["rollouts"]]
@@ -507,19 +515,18 @@ def build_and_write(st):
                     "(seq_l, seq_theta_a, seq_alpha), and candidate rollouts are published as they are scored (in_flight[].live_rollouts; append-only gzip files, listed in "
                     "rollouts/index.json with live=true). The live head's king bank (all 4000 eval prompts) is held until a new king is crowned, then published. Miner batch files stay private. "
                     "Seats whose training batch contains live eval tasks are disqualified (status 'disqualified', reason eval_contamination)."),
-           "rules": {"eval": "async: a valid committed batch gets a GPU immediately, no queue",
-                     "sequential": ("SEQ-Balanced (since 2026-12-11 UTC): one paired sequential test per model vs the king on a single 4000-task draw, "
-                                    "judged every 128 tasks from 256. Crown at once when ln_lambda >= L, the per-seat cutoff L(M) = max(0.91, 0.91 + 0.383*ln M) for M seats on the head (0.91 with one seat; refit 2026-12-14T00:45:20Z UTC, see llms.txt) (half-normal mixture, tau 0.005); "
-                                    "drop as lost when ln_fut >= ln 10 (futility vs a +0.015 gain); lost if neither by 4000 tasks. "
-                                    "No confirmation round. Calibrated so the family-wise false-crown rate across the seats on a head is at most 10% at zero gain (refit 2026-12-14 UTC to the measured K=8 spread; was 0.766 + 0.32*ln M from 2026-12-13T21:24:29Z, 0.766 flat before)."),
+           "rules": {"eval": ("Epochs (since 2026-12-14 17:40 UTC): when an epoch starts, every paid batch that has not been evaluated yet and was uploaded "
+                     "before the start runs; unpaid or already-evaluated batches never run, and later uploads wait for the next epoch. No participant cap."),
+                     "sequential": ("Retired 2026-12-14 17:40 UTC: there is no sequential test and scoring never stops early. Every batch runs all 4000 tasks of the "
+                     "epoch draw; score = draw-weighted pass rate. The epoch closes automatically when every evaluation finishes, and the highest final "
+                     "eligible score is crowned (no bar; ties go to the earliest queued). A batch byte-identical to an earlier-queued batch apart from the "
+                     "hotkey is ineligible (only the earliest copy competes). A batch is cut at 200 minutes of runtime or after 30 minutes with no "
+                     "progress: it fails and is ineligible, and the epoch does not wait for it. sequential_params are historical and decide nothing."),
                      "sequential_params": {"tau": 0.005, "L": 0.91, "L_rule": "max(0.91, 0.91 + 0.383*ln(M)), M = seats on the head at dispatch (1..64), per-seat seq_l shown on each run", "theta_a": 0.015, "K": 10, "chunk": 128, "n_min": 256, "max_n": 4000, "alpha": 0.10},
-                     "king_bank": ("Since 2026-12-13 UTC every new head's king bank has K=8 king samples per task (was K=2): head.king_bank.k and "
-                                   "head.king_bank.rows (= k x 4000) show the live bank. SEQ-Balanced's paired se is the spread of d_t = lora_t - mean of the K king samples, "
-                                   "so it already includes the finite-K king term Var(king_t)/K; head.king_bank.king_bank_se is the sd of the bank's shared bias. "
-                                   "Deepening guard: when a head has >= 20 finished valid seats, 0 crowns and median delta < -0.5 pp, an extra king pass "
-                                   "raises that head's bank to K=16 once (head.bank_guard)."),
-                     "legacy": "seats started before the switch: gate 2000 tasks z > 1.5, then confirmation on positions 2000-4000 z > 0.5",
-                     "payout": "equal split over the 10 most recent kings"},
+                     "king_bank": ("Each head has a king bank of K=8 king samples per task on the epoch's 4000-task draw (head.king_bank.k and head.king_bank.rows); "
+                     "the king's score is the bank's draw-weighted pass rate. A bank is published after the next crown."),
+                     "legacy": "runs before epochs (before 2026-12-14 17:40 UTC) used retired round-era gates (z gates, confirmation, SEQ-Balanced); their fields decide nothing now.",
+                     "payout": "Run 2 trust payout: UID 0 receives 1.0 until the first Run 2 king is crowned. After that, the last 5 crown slots each hold 1/5 of emission, and a crowned slot pays its king (1/5) x that king's rolling 8-epoch trust score if the hotkey is still registered on that UID. Miner emission is capped at 10% in total. All remaining weight burns to UID 0."},
            "head": {"version_id": head_full,
                     "king_bank": ({"bank": head_bank, "k": kings[head_bank].get("samples_per_task"), "rows": kings[head_bank].get("rows"),
                                    "n_tasks": kings[head_bank].get("n_tasks"), "phase": kings[head_bank].get("phase"),
@@ -557,7 +564,14 @@ def build_and_write(st):
             from sn120_epoch import state as _est, publish as _epub, config as _ecfg
             _ec = _ecfg.load("/home/operator/sn120-liquid/epoch/epoch_config.json")
             _st = _est.latest("/home/operator/sn120-liquid")
-            doc.setdefault("rules", {})["epoch"] = _epub.rules_markdown(_ec)
+            _rm = _epub.rules_markdown(_ec)
+            if "200 minutes" not in _rm and "\n\n" in _rm:  # 2026-12-15 UTC: match llms.txt sections 4-6
+                _h, _b = _rm.split("\n\n", 1)
+                _rm = (_h + "\n\n- Runs at the epoch start: every paid batch that has not been evaluated yet and was uploaded before the start;\n"
+                       "  unpaid or already-evaluated batches never run.\n"
+                       "- A batch past 200 minutes of runtime, or with no progress for 30 minutes, is cut: it fails, is ineligible, and the\n"
+                       "  epoch does not wait for it.\n" + _b)
+            doc.setdefault("rules", {})["epoch"] = _rm
             if _st and _st["status"] != "draft": doc["epoch"] = _epub.public_block(_st)
         except Exception as _e:
             print("epoch_block_error", type(_e).__name__, str(_e)[:200], flush=True)

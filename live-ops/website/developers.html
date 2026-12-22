@@ -1,0 +1,280 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Developers — Affine</title>
+<meta name="description" content="Read the Affine SN120 v2 mining and telemetry contract, inspect live evaluation rules, and prepare a training batch."><link rel="icon" href="/favicon.ico?v=9feba34" sizes="32x32"><link rel="icon" href="/favicon.svg?v=9feba34" type="image/svg+xml"><link rel="icon" href="/favicon.png?v=9feba34" type="image/png" sizes="32x32"><link rel="apple-touch-icon" href="/apple-touch-icon.png?v=9feba34" sizes="180x180">
+<link rel="stylesheet" href="base.css?v=9feba34"><link rel="stylesheet" href="site.css?v=9feba34"><link rel="stylesheet" href="research.css?v=9feba34"><link rel="stylesheet" href="developers.css?v=9feba34"></head>
+<body class="report guide" id="top"><header><a href="index.html#top" aria-label="Affine home"><svg class="affine-mark" width="28" height="28" viewBox="0 0 28 28" fill="none" stroke="currentColor" aria-hidden="true">
+  <circle cx="14" cy="14" r="13" stroke-width="1.3"/>
+  <path d="M14 1 25.258 20.5H2.742Z" stroke-width="1.15" style="stroke-linejoin:bevel"/>
+  <path d="M8.5 20.5v-11h11v11" stroke-width="1.05" style="stroke-linejoin:miter;stroke-linecap:butt"/>
+  <circle cx="14" cy="15" r="5.45" stroke-width="1.05"/>
+</svg></a>
+<nav id="links" aria-label="Main navigation">
+<a href="index.html#models">Models</a><a href="index.html#live">Live</a><a href="index.html#benchmarks">Benchmarks</a></nav>
+<a class="action" href="developers.html">Developers</a>
+<button class="toggle" aria-label="Menu" aria-controls="links" aria-expanded="false"><svg width="24" height="24" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path d="M4 5h16M4 12h16M4 19h16"/></svg></button></header><script src="navigation.js?v=9feba34"></script>
+<main>
+<section class="guide-head">
+<div class="page-meta"><span>Affine / Developers</span><span>sn120-telemetry-v2.0</span></div>
+<h1>Miner &amp; telemetry contract</h1>
+<p class="lead">Give your agent this URL and ask it how to get started.</p>
+<div class="actions"><a id="agent-guide" class="report-link" href="https://affine.io/llms.txt?raw=1">https://affine.io/llms.txt?raw=1</a><button class="btn" data-copy="agent-guide" aria-live="polite">Copy URL</button><a class="btn light" href="#start">Quickstart</a></div>
+</section>
+<aside aria-label="Developer sections"><div class="label">Contents</div><a href="#start">Quickstart</a><a href="#live">Network & epochs</a><a href="#payout">Payout</a><a href="#register">Register</a><a href="#training">Submit a batch</a><a href="#telemetry">Telemetry</a><a href="#privacy">Privacy</a><a href="#local">Source</a></aside>
+<div class="reader">
+<select aria-label="Jump to section"><option value="" disabled>Jump to section</option><option value="start">Quickstart</option><option value="live">Network & epochs</option><option value="payout">Payout</option><option value="register">Register</option><option value="training">Submit a batch</option><option value="telemetry">Telemetry</option><option value="privacy">Privacy</option><option value="local">Source</option></select>
+<p class="notice">Before submitting, check the <a href="https://affine.io/llms.txt?raw=1">latest contract ↗</a> for live updates.</p>
+<section id="start"><h2>Quickstart</h2><ol>
+<li>Register an Ed25519 hotkey on Bittensor Finney (netuid 120) and activate its sealed upload link once.</li>
+<li>Fetch tasks from the live public telemetry feeds (<code>global_env_pool.json</code> / <code>eval_pool.json</code>) and build a training batch.</li>
+<li>Validate and upload your batch with <code>v2/miner/affine_miner.py</code> using your opened upload link.</li>
+<li>Pay the evaluation fee in gamma from the coldkey that owns the submitting hotkey before epoch open.</li>
+<li>Follow live evaluation progress, scores, rollouts, and crowns via <code>https://affine.io/public/evals.json</code> and <code>https://affine.io/public/telemetry/epoch_status.json</code>.</li>
+</ol>
+<a class="back" href="#top">Back to top ↑</a></section><section id="live"><h2>1. Network, model, and epoch rules</h2><ul>
+<li><strong>Base model</strong>: <code>Qwen/Qwen4-35B-A3B</code> (<code>qwen4-35b-a3b</code>, MoE).</li>
+<li><strong>LoRA configuration</strong>: mode <code>attn+experts</code>, expert max rank <code>16</code> (allowed ranks <code>8</code>, <code>16</code>), <code>alpha &lt;= min(128, 2 * rank)</code>, dtype <code>bfloat16</code>, fixed-order merge kernel.</li>
+<li><strong>Eval infrastructure</strong>: <code>2x 8xB300</code> (<code>1/M</code> LoRA sharding, max <code>8</code> LoRAs/GPU).</li>
+<li><strong>Synchronous short epochs</strong>: at epoch open, the validator snapshots the available paid batches, rents machines, and starts every evaluation at once. Batches that fail to start are pushed to the next epoch.</li>
+<li><strong>Time limits</strong>: Epoch 4 runs each batch/evaluation with a <code>200</code>-minute seat cap (<code>per_batch_train_cap_min: 200</code>); later epochs can differ, and any batch with no progress for <code>30</code> minutes (<code>stall_trim_min: 30</code>) is trimmed (marked failed/ineligible and its node released).</li>
+<li><strong>Auto-close and crowning</strong>: the epoch closes automatically the moment every evaluation finishes and crowns the highest eligible composite score (<code>highest_eligible_score</code>). The next epoch opens almost immediately.</li>
+<li><strong>Duplicate exclusion</strong>: only byte-identical duplicate batches are excluded (<code>byte_identical_only</code>).</li>
+<li><strong>Judge health</strong>: infrastructure errors drop the affected task without penalizing miners; judge circuit-breaker health and infra-error drop counts are published live.</li>
+</ul>
+<a class="back" href="#top">Back to top ↑</a></section><section id="payout"><h2>2. Payout and emission</h2><ul>
+<li><strong>Run 2 payout</strong>: UID 0 receives <code>1.0</code> until the first Run 2 king is crowned. After that, the last <code>5</code> crown slots (<code>kings_window: 5</code>) each hold 1/5 of emission, and a crowned slot pays its king (1/5) times that king's rolling 8-epoch trust score, if its hotkey is still registered on that UID. Miner emission is capped at <code>10%</code> in total. All remaining weight burns to UID 0.</li>
+<li><strong>Live telemetry</strong>: the epoch phase and evaluation history are published in <code>https://affine.io/public/telemetry/epoch_status.json</code> and <code>https://affine.io/public/telemetry/live_history.json</code>; kings and weights are in <code>https://affine.io/public/mining.json</code> and <code>https://affine.io/public/evals.json</code>.</li>
+</ul>
+<a class="back" href="#top">Back to top ↑</a></section><section id="register"><h2>3. Register and activate</h2><p>Register an <strong>Ed25519</strong> hotkey on Bittensor Finney, <strong>netuid 120</strong>. Then install the miner package (<code>Python &gt;= 3.11</code>, recommended <code>3.12</code>) and activate your sealed upload link once on chain:</p>
+<pre tabindex="0"><code class="language-bash">git clone https://github.com/AffineFoundation/affine &amp;&amp; cd affine
+pip install -e &quot;v2[links,chain,miner]&quot;
+python -m sn120_v2.links activate --wallet &lt;wallet&gt; --hotkey &lt;hotkey&gt; --network finney --netuid 120 --execute
+</code></pre>
+<p>Run <code>activate</code> without <code>--execute</code> first for a dry run. Add the <code>envs</code> extra (<code>pip install -e &quot;v2[links,chain,miner,envs]&quot;</code>) if you want local reward checking via <code>--grade</code>.</p>
+<a class="back" href="#top">Back to top ↑</a></section><section id="training"><h2>4. Build, check, and upload a batch</h2><h3>Get tasks</h3>
+<p>Fetch live task prompts and tests directly from the public telemetry feeds (send a custom <code>User-Agent</code> header on <code>https://affine.io</code> requests; Python's default <code>urllib</code> user agent receives HTTP 403):</p>
+<ul>
+<li>Pool summary: <code>https://affine.io/public/pool/summary.json</code> (task files are under <code>https://affine.io/public/pool/</code>)</li>
+<li>Or fetch them with <code>python v2/miner/live_pool.py --out tasks.jsonl</code></li>
+</ul>
+<h3>Format and hyperparameters</h3>
+<p>Batches are UTF-8 JSON (<code>affine-batch-v2</code>, <code>affine-batch-v3</code>, or <code>affine-batch-v4</code> with 1–5 ordered GRPO/SFT <code>stages</code>; see <code>v2/docs/affine-batch-v4.md</code> and <code>v2/examples/</code>). Inspect live contract bounds with:</p>
+<pre tabindex="0"><code class="language-bash">python v2/miner/affine_miner.py bounds --mining-json https://affine.io/mining.json
+</code></pre>
+<p>Arena hyperparameter ceilings (<code>tsarena/tsarena/hparams.py</code>): <code>rank</code> in <code>{8, 16}</code> for MoE <code>attn+experts</code> (expert max rank 16), <code>0 &lt; alpha &lt;= min(128, 2 * rank)</code>, <code>lora_lr</code> in <code>[1e-6, 5e-4]</code>, <code>adam_eps</code> in <code>[1e-10, 1e-4]</code>, <code>minibatches</code> in <code>[1, 64]</code>, <code>target_len</code> in <code>[1, 40960]</code>, <code>warmup_steps</code> in <code>[0, 10]</code>, <code>lr_decay</code> in <code>{constant, cosine, linear}</code>, <code>min_lr_ratio</code> in <code>[0, 1]</code>, <code>length_penalty</code> in <code>[0, 1]</code>, <code>sft_weight</code> in <code>[0, 1]</code>, <code>global_norm_cap</code> in <code>(0, 10]</code>, and <code>pack</code> in <code>{0, 1}</code>.</p>
+<h3>Check, open upload link, and upload</h3>
+<pre tabindex="0"><code class="language-bash">python v2/miner/affine_miner.py check --mining-json https://affine.io/mining.json --hotkey &lt;ss58&gt; --tokenizer &lt;tokenizer_path_or_id&gt; batch.json
+export AFFINE_PUT_URL=&quot;$(python -m sn120_v2.links open --hotkey &lt;ss58&gt; --key &lt;ed25519_seed_or_hotkey_file&gt; --links-url https://affine.io/ff/links)&quot;
+python v2/miner/affine_miner.py upload --mining-json https://affine.io/mining.json --hotkey &lt;ss58&gt; --tokenizer &lt;tokenizer_path_or_id&gt; batch.json
+</code></pre>
+<p>Pass <code>--grade</code> (requires <code>--tokenizer</code> and the <code>envs</code> extra) to verify rewards with the official grader. <code>AFFINE_PUT_URL</code> is a secret presigned URL — never print, commit, or share it.</p>
+<h3>Pay the evaluation fee</h3>
+<p>Each batch must be paid in gamma from the coldkey that owns the submitting hotkey before epoch open so it is snapshotted into the epoch. Check the live contract (<code>https://affine.io/mining.json</code>) for active fee parameters before transferring.</p>
+<a class="back" href="#top">Back to top ↑</a></section><section id="telemetry"><h2>5. Public telemetry endpoints</h2><p>The live feeds published now are <code>https://affine.io/public/telemetry/epoch_status.json</code>, <code>https://affine.io/public/telemetry/live_series.json</code>, and <code>https://affine.io/public/telemetry/live_history.json</code> (the live chart reads these), plus <code>https://affine.io/public/epoch-status.json</code>, <code>https://affine.io/public/evals.json</code>, <code>https://affine.io/public/mining.json</code>, and the task pool under <code>https://affine.io/public/pool/</code>. Other paths in the table below are not published.</p>
+<p>All paths below are relative to <code>https://affine.io</code> (<code>https://affine.io/&lt;path&gt;</code>), matching <code>tsarena/tsarena/telemetry/layout.py</code> (<code>TELEMETRY_ENDPOINTS</code>):</p>
+<div class="scrollbox" tabindex="0" role="region" aria-label="Reference table"><table>
+<thead>
+<tr>
+<th>Feed</th>
+<th>R2 Key Path</th>
+<th>Format</th>
+<th>Cache-Control</th>
+<th>Update Cadence</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>llms_txt</code></td>
+<td><code>public/llms.txt</code></td>
+<td><code>text</code></td>
+<td><code>public, max-age=5</code></td>
+<td>immediate on config or schema update</td>
+<td>Concise machine-readable SN120 v2 network overview, endpoints, schemas, and privacy policy.</td>
+</tr>
+<tr>
+<td><code>index</code></td>
+<td><code>public/telemetry/index.json</code> (not published)</td>
+<td><code>json</code></td>
+<td><code>public, max-age=5</code></td>
+<td>immediate on phase transition</td>
+<td>Explorer root index linking every public SN120 v2 telemetry feed.</td>
+</tr>
+<tr>
+<td><code>network_status</code></td>
+<td><code>public/telemetry/network_status.json</code> (not published)</td>
+<td><code>json</code></td>
+<td><code>public, max-age=5</code></td>
+<td>5-10s coalesced; immediate on phase transition or crown</td>
+<td>Live network status: current king, crown history, judge circuit-breaker health, infra-error drop counts.</td>
+</tr>
+<tr>
+<td><code>epoch_status</code></td>
+<td><code>public/telemetry/epoch_status.json</code></td>
+<td><code>json</code></td>
+<td><code>public, max-age=5</code></td>
+<td>5-10s coalesced; immediate on epoch open/close/crown</td>
+<td>Live epoch phase, UTC timestamps, active seats, task progress, rollout rate, and infra-error drops.</td>
+</tr>
+<tr>
+<td><code>live_series</code></td>
+<td><code>public/telemetry/live_series.json</code></td>
+<td><code>json</code></td>
+<td><code>public, max-age=5</code></td>
+<td>5-10s coalesced; 60s buckets capped to 72h</td>
+<td>Trailing 72h rolling 60s time series of rollout rate (rollouts/min), queued hotkeys, and running seats.</td>
+</tr>
+<tr>
+<td><code>live_history</code></td>
+<td><code>public/telemetry/live_history.json</code></td>
+<td><code>json</code></td>
+<td><code>public, max-age=5</code></td>
+<td>5-10s coalesced; immediate on epoch open/close or crown</td>
+<td>Compact trailing 72h cross-epoch king step-line and miner evaluation history for the live chart.</td>
+</tr>
+<tr>
+<td><code>hparams</code></td>
+<td><code>public/telemetry/hparams.json</code> (not published)</td>
+<td><code>json</code></td>
+<td><code>public, max-age=5</code></td>
+<td>immediate on update</td>
+<td>Network-wide hyperparameters: base model, LoRA config, epoch rules, env weights, judge and eval-box config.</td>
+</tr>
+<tr>
+<td><code>global_env_pool</code></td>
+<td><code>public/telemetry/global_env_pool.json</code> (not published)</td>
+<td><code>json</code></td>
+<td><code>public, max-age=5</code></td>
+<td>immediate on pool update</td>
+<td>All tasks in the global environment pool with full prompts, tests, family, metadata, and content hashes.</td>
+</tr>
+<tr>
+<td><code>eval_pool</code></td>
+<td><code>public/telemetry/eval_pool.json</code> (not published)</td>
+<td><code>json</code></td>
+<td><code>public, max-age=5</code></td>
+<td>immediate on pool update</td>
+<td>All tasks in the active environment eval pool with full prompts, tests, family, metadata, and content hashes.</td>
+</tr>
+<tr>
+<td><code>active_eval_tasks</code></td>
+<td><code>public/telemetry/active_eval_tasks.json</code> (not published)</td>
+<td><code>json</code></td>
+<td><code>public, max-age=5</code></td>
+<td>5-10s coalesced; immediate on epoch open/close</td>
+<td>Tasks currently being evaluated in the live epoch with full prompts, tests, and live completion progress.</td>
+</tr>
+<tr>
+<td><code>machines</code></td>
+<td><code>public/telemetry/machines.json</code> (not published)</td>
+<td><code>json</code></td>
+<td><code>public, max-age=5</code></td>
+<td>5-10s coalesced</td>
+<td>Counts and liveness of eval, generator, and env-runner machines with anonymized salted IDs and utilization.</td>
+</tr>
+<tr>
+<td><code>queue_and_training</code></td>
+<td><code>public/telemetry/queue_and_training.json</code> (not published)</td>
+<td><code>json</code></td>
+<td><code>public, max-age=5</code></td>
+<td>5-10s coalesced</td>
+<td>Queued hotkey count, total batches trained, and per-batch training time statistics (no batch contents or URLs).</td>
+</tr>
+<tr>
+<td><code>scores_latest</code></td>
+<td><code>public/telemetry/scores/latest.json</code> (not published)</td>
+<td><code>json</code></td>
+<td><code>public, max-age=5</code></td>
+<td>5-10s coalesced; immediate on epoch close</td>
+<td>Live pointer to the latest epoch per-task, per-family normalized, and composite scores.</td>
+</tr>
+<tr>
+<td><code>epoch_scores</code></td>
+<td><code>public/telemetry/epochs/{epoch_id}/scores.json</code> (not published)</td>
+<td><code>json</code></td>
+<td><code>public, max-age=31536000, immutable</code></td>
+<td>5-10s coalesced while live (max-age=5); immutable on epoch close</td>
+<td>Per-epoch per-task results, per-family normalized scores, composite scores, margins, and trim/DQ reasons.</td>
+</tr>
+<tr>
+<td><code>epoch_rollouts_manifest</code></td>
+<td><code>public/telemetry/epochs/{epoch_id}/rollouts/manifest.json</code> (not published)</td>
+<td><code>json</code></td>
+<td><code>public, max-age=31536000, immutable</code></td>
+<td>5-10s coalesced while live (max-age=5); immutable on epoch close</td>
+<td>Manifest of all miner rollout JSONL streams for an epoch.</td>
+</tr>
+<tr>
+<td><code>epoch_rollouts_seat</code></td>
+<td><code>public/telemetry/epochs/{epoch_id}/rollouts/seat_{seat_id}.jsonl</code> (not published)</td>
+<td><code>jsonl</code></td>
+<td><code>public, max-age=31536000, immutable</code></td>
+<td>5-10s coalesced while live (max-age=5); immutable on epoch close</td>
+<td>Live and finalized JSONL rollouts for a single miner seat in an epoch (free text redacted).</td>
+</tr>
+<tr>
+<td><code>kings_index</code></td>
+<td><code>public/telemetry/kings/index.json</code> (not published)</td>
+<td><code>json</code></td>
+<td><code>public, max-age=5</code></td>
+<td>immediate on crown</td>
+<td>Index of all crowned kings in chronological order.</td>
+</tr>
+<tr>
+<td><code>kings_latest</code></td>
+<td><code>public/telemetry/kings/latest.json</code> (not published)</td>
+<td><code>json</code></td>
+<td><code>public, max-age=5</code></td>
+<td>immediate on crown</td>
+<td>Manifest pointer to the most recently crowned king.</td>
+</tr>
+<tr>
+<td><code>king_manifest</code></td>
+<td><code>public/telemetry/kings/{king_id}/manifest.json</code> (not published)</td>
+<td><code>json</code></td>
+<td><code>public, max-age=31536000, immutable</code></td>
+<td>immediate on crown (immutable)</td>
+<td>Immutable manifest for a crowned king including hashes and links to its batch and LoRA files.</td>
+</tr>
+<tr>
+<td><code>king_batch</code></td>
+<td><code>public/telemetry/kings/{king_id}/batch.json</code> (not published)</td>
+<td><code>json</code></td>
+<td><code>public, max-age=31536000, immutable</code></td>
+<td>immediate on crown (immutable)</td>
+<td>Immutable training batch of a crowned king (only crowned kings are ever published).</td>
+</tr>
+<tr>
+<td><code>king_lora_file</code></td>
+<td><code>public/telemetry/kings/{king_id}/lora/{filename}</code> (not published)</td>
+<td><code>binary</code></td>
+<td><code>public, max-age=31536000, immutable</code></td>
+<td>immediate on crown (immutable)</td>
+<td>Immutable trained LoRA artifact file of a crowned king (only crowned kings are ever published).</td>
+</tr>
+</tbody>
+</table></div>
+<ul>
+<li><strong>Caching</strong>: live feeds use <code>public, max-age=5</code> (5–10s coalesced, immediate flush on phase transition or crown); finalized epoch and crowned king artifacts use <code>public, max-age=31536000, immutable</code>.</li>
+<li><strong>Conventions</strong>: every top-level JSON feed carries <code>schema_version</code> (<code>sn120-telemetry-v2.0</code>), every timestamp is UTC ISO-8601 ending in <code>Z</code>, rollout streams are UTF-8 JSONL, and machine IDs are anonymized (<code>&lt;role&gt;-&lt;16-hex&gt;</code>).</li>
+</ul>
+<a class="back" href="#top">Back to top ↑</a></section><section id="privacy"><h2>6. Privacy policy</h2><ul>
+<li><strong>Always public (real time)</strong>: full task prompts and tests of <code>global_env_pool</code>, <code>eval_pool</code>, and <code>active_eval_tasks</code>; live and finished rollouts (free text sanitized) and scores of all seats; network hyperparameters, anonymized machine liveness/utilization, aggregate queue/training counts and timing stats, judge circuit-breaker health, and infra-error drop counts; crowned king manifests, batches, and LoRA weights published immediately upon crowning.</li>
+<li><strong>Always private (hard-blocked)</strong>: batches of queued miners, batches of failed/ineligible miners, and LoRA weights of failed or queued miners; credentials, API keys, tokens, mnemonics, private keys, signed URLs, and infrastructure IPs, ports, and hostnames.</li>
+</ul>
+<a class="back" href="#top">Back to top ↑</a></section><section id="local"><h2>7. Reference source</h2><ul>
+<li>Telemetry layout &amp; schemas: <code>tsarena/tsarena/telemetry/layout.py</code>, <code>tsarena/tsarena/telemetry/schema.py</code>, <code>tsarena/TELEMETRY.md</code></li>
+<li>Arena hyperparameter validation: <code>tsarena/tsarena/hparams.py</code></li>
+<li>Miner link activation &amp; batch CLI: <code>v2/sn120_v2/links.py</code>, <code>v2/miner/affine_miner.py</code>, <code>v2/docs/affine-batch-v4.md</code></li>
+<li>Contract params &amp; payout helpers: <code>v2/sn120_v2/params.py</code>, <code>v2/sn120_v2/payout.py</code></li>
+</ul>
+<a class="back" href="#top">Back to top ↑</a></section>
+</div></main>
+<footer class="secondary"><div class="columns">
+<div><h3>Mining</h3><a href="#start">Quickstart</a><a href="#live">Network &amp; epochs</a><a href="#training">Submit a batch</a><a href="#payout">Payout</a></div>
+<div><h3>Telemetry</h3><a href="https://affine.io/public/evals.json">Discovery root ↗</a><a href="https://affine.io/public/telemetry/epoch_status.json">Epoch status ↗</a><a href="https://affine.io/public/winner-stats.json">Latest king ↗</a><a href="#privacy">Privacy policy</a></div>
+<div><h3>Resources</h3><a href="https://github.com/AffineFoundation/affine">GitHub ↗</a><a href="https://affine.io/llms.txt?raw=1">llms.txt ↗</a><a href="#local">Reference source</a></div>
+</div>
+<div class="bottom"><div><a href="/cdn-cgi/l/email-protection#2f474a4343406f4e494946414a014640">Email Affine ↗</a><a href="https://discord.gg/bittensor" title="Bittensor community">Discord</a><a href="https://x.com/affine_io">X (Twitter)</a></div><span>© Affine 2026</span></div>
+</footer>
+<script data-cfasync="false" src="/cdn-cgi/scripts/5c5dd728/cloudflare-static/email-decode.min.js"></script><script src="developers.js?v=9feba34"></script></body></html>

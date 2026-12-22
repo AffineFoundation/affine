@@ -1,0 +1,11 @@
+[Unit]
+Description=SN120 upload-envelope mirror every 2 minutes
+
+[Timer]
+OnCalendar=*-*-* *:0/2:15
+AccuracySec=5s
+Persistent=true
+Unit=sn120-presigned-sync.service
+
+[Install]
+WantedBy=timers.target

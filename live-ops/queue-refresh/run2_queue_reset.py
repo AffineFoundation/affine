@@ -147,6 +147,14 @@ def decorate_mining(mining: bytes) -> bytes:
                                "then miner emission is capped at 10%") if not crowned else \
                               f"{len(crowned)} Run 2 king(s) crowned; miner emission capped at 10%, remainder burned to UID 0"
                 r2["run1_kings"] = "Run 1 kings are history only and are not paid in Run 2"
+    # AFF-237 (Dec 22 2026): snapshot_digest is computed by render() before this Run 2 decoration
+    # rewrites kings/paid_kings and irt_snapshot_id. Recompute it over the final document.
+    # Takes effect when the queue refresh next starts; until then the site pull recomputes it.
+    try:
+        from .canonical import digest
+        doc["snapshot_digest"] = digest({k: v for k, v in doc.items() if k not in ("snapshot_digest", "contract")})
+    except Exception:
+        pass
     return (json.dumps(doc, indent=1, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
 
 

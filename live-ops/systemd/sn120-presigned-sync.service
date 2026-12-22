@@ -1,0 +1,11 @@
+[Unit]
+Description=SN120 mirror sealed upload envelopes (current and next epoch) from public R2 to affine.io
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=const
+WorkingDirectory=/home/operator/sn120-liquid/epoch
+ExecStart=/home/operator/sn120-liquid/venv/bin/python /home/operator/sn120-liquid/epoch/sync_presigned_current.py
+TimeoutStartSec=900
