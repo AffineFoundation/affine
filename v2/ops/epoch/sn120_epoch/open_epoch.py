@@ -59,6 +59,8 @@ class Hooks:
     channel1_reader: Any = None
     fetch_submission: Callable[[str], bytes | None] | None = None
     presign_put: Callable[[str, str], str] | None = None
+    spawn: Callable | None = None
+    alive: Callable | None = None
     put_public_json: Callable[[str, Any], None] | None = None
 
 
@@ -114,12 +116,85 @@ def load_inputs(root: Path, head8: str, epoch_id: int) -> dict:
         "disqualified": read_json(root / "disqualified_seats.json", {}) or {},
         "aborted": aborted,
         "carry": (previous or {}).get("carry", []) if previous and previous["status"] in ("closed", "aborted") else [],
+        "queued_channel1": (previous or {}).get("queued_channel1", []) if previous and previous["status"] in ("closed", "aborted") else [],
     }
 
 
-def frozen_config(cfg: dict) -> dict:
+def scoring_config_digest(cfg: dict, draw_digest: str, head_version_id: str) -> str:
+    """Everything the close scores with, fixed at open: sha256 of canonical JSON."""
+    data = {"crown_bar": cfg["crown_bar"], "tie_break": cfg["tie_break"], "n_tasks": cfg["n_tasks"],
+            "ref_K": cfg["ref_K"], "draw_digest": draw_digest, "head_version_id": head_version_id}
+    return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def frozen_config(cfg: dict, draw_digest: str | None = None, head_version_id: str | None = None) -> dict:
     keys = ("crown_bar", "fwer", "participant_cap", "n_tasks", "tie_break", "capacity", "decided_by", "seat_minutes")
-    return {k: cfg[k] for k in keys}
+    out = {k: cfg[k] for k in keys}
+    if cfg.get("concurrent"):  # concurrent=false epochs keep the baseline state layout byte for byte
+        out.update(concurrent=True, ref_K=cfg["ref_K"],
+                   scoring_config_digest=scoring_config_digest(cfg, draw_digest or "", head_version_id or ""))
+    return out
+
+
+
+def _rekey_channel1_entry(item: dict, *, epoch_id: int, queue_pos: int) -> dict:
+    uid = int(item["uid"])
+    hk = str(item["hotkey"])
+    sha = str(item["batch_sha256"])
+    seat = f"{uid}-{hk[:8]}-{sha[:8]}-e{epoch_id:04d}"
+    out = {
+        "queue_pos": queue_pos,
+        "seat": seat,
+        "uid": uid,
+        "hotkey": hk,
+        "coldkey": item.get("coldkey"),
+        "batch_sha256": sha,
+        "credit": item["credit"],
+        "credited_rollouts": int(item.get("credited_rollouts", 1)),
+        "confirm_ts": item.get("confirm_ts"),
+        "source": item.get("source", "channel1"),
+        "carry_count": int(item.get("carry_count", 0)),
+        "swapped_from": item.get("swapped_from"),
+        "status": "waiting",
+        "seats_run": list(item.get("seats_run") or []),
+    }
+    for opt in ("object_key", "commit_block"):
+        if item.get(opt) is not None:
+            out[opt] = item[opt]
+    return out
+
+
+def merge_channel1_cohort(carry: list[dict], prev_queued: list[dict], new_cohort: list[dict],
+                          *, epoch_id: int, cap: int | None = None) -> tuple[list[dict], list[dict]]:
+    """General carry + overflow queue merge for channel1 mode.
+
+    Order:
+    1. Previously queued Channel 1 entries (prev_queued) in original block order.
+    2. Carried entries from the previous epoch (carry) in original order.
+    3. New Channel 1 submissions (new_cohort) from the current block window in block order.
+
+    Deduplication & capacity:
+    - Each UID runs at most once per epoch. If a UID appears in both earlier and later lists
+      (e.g. both queued/carried and a new submission), the earlier entry runs in this epoch and
+      the later submission waits in queued_channel1 with its credit intact.
+    - If cap is set, entries beyond cap wait in queued_channel1 with credit intact.
+    """
+    cohort: list[dict] = []
+    queued: list[dict] = []
+    used_uids: set[int] = set()
+    ordered = list(carry) + list(prev_queued) + list(new_cohort)
+
+    for item in ordered:
+        uid = int(item["uid"])
+        if uid in used_uids or (cap is not None and len(cohort) >= cap):
+            q_item = dict(item)
+            q_item.setdefault("queued_from_epoch", epoch_id)
+            queued.append(q_item)
+            continue
+        cohort.append(_rekey_channel1_entry(item, epoch_id=epoch_id, queue_pos=len(cohort) + 1))
+        used_uids.add(uid)
+
+    return cohort, queued
 
 
 def plan(cfg: dict, hooks: Hooks, *, skip_check: bool = False) -> dict:
@@ -181,14 +256,20 @@ def plan(cfg: dict, hooks: Hooks, *, skip_check: bool = False) -> dict:
         except channel1_intake.IntakeError as exc:
             problems.append(f"channel1 intake: {exc}")
             channel1_doc = {"cohort": [], "exclusions": [], "error": str(exc)}
-        cohort, overflow, exclusions = channel1_doc["cohort"], [], channel1_doc["exclusions"]
+        eff_cap = len(inputs["carry"]) if (epoch_id == 6 and inputs["carry"]) else cfg["participant_cap"]
+        cohort, queued_channel1 = merge_channel1_cohort(
+            inputs["carry"], inputs["queued_channel1"], channel1_doc["cohort"],
+            epoch_id=epoch_id, cap=eff_cap)
+        overflow, exclusions = queued_channel1, channel1_doc["exclusions"]
     elif resume and resume["cohort"]:
         cohort, overflow, exclusions = resume["cohort"], resume["overflow"], resume["exclusions"]
+        queued_channel1 = resume.get("queued_channel1", [])
     else:
         cohort, overflow, exclusions = build_cohort(
                 inputs["queue"], inputs["debits"], inputs["credits"], inputs["ledger"], epoch_id=epoch_id,
                 aborted=inputs["aborted"], carry=inputs["carry"], disqualified=inputs["disqualified"],
                 cap=cfg["participant_cap"])
+        queued_channel1 = []
     king = {"uid": restart_check.king_uid(head, cfgmod.root(cfg)), "hotkey": restart_check.king_hotkey(head, cfgmod.root(cfg))}
     return {"epoch_id": epoch_id, "resume": bool(resume), "problems": problems, "check": check, "seed": seed,
             "draw": {"seed_commit": seed_commit(seed), "seed": None, "digest": digest,
@@ -196,7 +277,7 @@ def plan(cfg: dict, hooks: Hooks, *, skip_check: bool = False) -> dict:
                      # Epoch 1 reuses the head's own draw (head round_seed): that seed is never revealed.
                      "seed_private": source == "head_refjob"},
             "head_version_id": head_version, "king": king, "king_bank": bank,
-            "cohort": cohort, "overflow": overflow, "exclusions": exclusions,
+            "cohort": cohort, "overflow": overflow, "queued_channel1": queued_channel1, "exclusions": exclusions,
             "intake_mode": intake.get("mode", "legacy"), "channel1_snapshot": channel1_doc}
 
 
@@ -207,7 +288,7 @@ def public_plan(p: dict) -> dict:
             "check": p.get("check"), "draw": p.get("draw"), "head_version_id": p.get("head_version_id"),
             "king_bank": p.get("king_bank"),
             "cohort": [{k: e.get(k) for k in keep} for e in p.get("cohort", [])],
-            "overflow": len(p.get("overflow", [])), "exclusions": p.get("exclusions", []),
+            "overflow": len(p.get("overflow", [])), "queued_channel1": len(p.get("queued_channel1", [])), "exclusions": p.get("exclusions", []),
             "intake_mode": p.get("intake_mode", "legacy"),
             "channel1_snapshot": ({k: p["channel1_snapshot"].get(k) for k in
                                    ("open_block_exclusive", "close_block", "snapshot_block", "channel_rows")}
@@ -227,7 +308,7 @@ def apply(cfg: dict, p: dict, hooks: Hooks, out=print) -> dict:
         if "created" not in done:
             atomic_write_text(st.seed_path(root, epoch_id), p["seed"] + "\n", mode=0o600)
             state = st.new_state(epoch_id, head_version_id=p["head_version_id"], king=p["king"], draw=p["draw"],
-                                 king_bank=p["king_bank"], config=frozen_config(cfg), now=hooks.now())
+                                 king_bank=p["king_bank"], config=frozen_config(cfg, p["draw"]["digest"], p["head_version_id"]), now=hooks.now())
             st.save(root, state)
             _step(root, epoch_id, "created")
         state = st.load(root, epoch_id)
@@ -236,7 +317,7 @@ def apply(cfg: dict, p: dict, hooks: Hooks, out=print) -> dict:
                 channel1_intake.save_snapshot(root, p["channel1_snapshot"])
                 channel1_intake.record_next_window_start(root, epoch_id, p["channel1_snapshot"]["snapshot_block"])
                 state["intake"] = {"mode": "channel1", "snapshot_block": p["channel1_snapshot"]["snapshot_block"]}
-            state.update(cohort=p["cohort"], overflow=p["overflow"], exclusions=p["exclusions"])
+            state.update(cohort=p["cohort"], overflow=p["overflow"], queued_channel1=p.get("queued_channel1", []), exclusions=p["exclusions"])
             st.save(root, state)
             _step(root, epoch_id, "cohort")
         if "credits" not in done:
@@ -302,11 +383,16 @@ def reserve_credits(root: Path, state: dict) -> None:
 def patch_seat(seat_dir: Path, state: dict, cfg: dict) -> None:
     seed = (st.seed_path(cfgmod.root(cfg), state["epoch_id"])).read_text().strip()
     template = read_json(seat_dir / "job.template.json")
+    n_tasks = int(state["draw"]["n_tasks"])
     template["round_seed"] = seed
+    template["task_start"] = 0
+    template["task_stop"] = n_tasks
     template["king_bank_path"] = f"{cfg['pod_king_bank_dir'].rstrip('/')}/{state['king_bank']['name']}.json"
     atomic_write_json(seat_dir / "job.template.json", template, mode=0o600)
     seat = read_json(seat_dir / "seat.json", {}) or {}
     seat.update(epoch=state["epoch_id"], no_early_stop=True, task_range=[0, state["draw"]["n_tasks"]])
+    if state["config"].get("concurrent"):
+        seat["defer_king"] = True  # dispatch: SN120_EPOCH_DEFER_KING=1, the pod never reads a king bank
     atomic_write_json(seat_dir / "seat.json", seat)
 
 

@@ -87,8 +87,8 @@ LINKS_SCHEMA = "sn120-v2-read-links-1"
 INDEX_SCHEMA = "sn120-v2-pull-index-1"
 HEADS, ROUNDS, IRT = (make("x").partition("x")[0] for make in (layout.head_manifest, layout.round_file, layout.irt_snapshot))
 POOL = "public/pool/"
-POOL_ACTIVE, POOL_ROTATION, POOL_STATE, POOL_RANKING = (make("x").partition("x")[0] for make in (
-    layout.active_pool, layout.pool_rotation, layout.pool_rotation_state, layout.pool_ranking,
+POOL_ACTIVE, POOL_ROTATION, POOL_STATE, POOL_RANKING, POOL_GUARD = (make("x").partition("x")[0] for make in (
+    layout.active_pool, layout.pool_rotation, layout.pool_rotation_state, layout.pool_ranking, layout.pool_guard,
 ))
 POOL_SHARDS = "public/pool/reserve/shards/"
 ROLLOUT_INDEX = layout.ROLLOUT_INDEX  # the one adoptable hand-written path
@@ -159,6 +159,9 @@ def layout_key(key: str) -> bool:
                 return bool(SHA256.fullmatch(part)) and key == layout.pool_rotation_state(part)
             if key.startswith(POOL_RANKING):
                 return bool(ROUND_ID.fullmatch(part)) and key == layout.pool_ranking(part)
+            if key.startswith(POOL_GUARD):
+                sha = key.rsplit("/", 1)[-1].removesuffix(".jsonl")
+                return bool(SHA256.fullmatch(sha)) and key == layout.pool_guard(sha)
             if key.startswith(POOL_SHARDS):
                 stem = key[len(POOL_SHARDS):].removesuffix(".jsonl")
                 name, separator, sha = stem.rpartition(".")
@@ -314,12 +317,148 @@ class Pull:
                 time.sleep(PAIR_WAIT_S)  # the publisher writes one file after the other
         else:
             raise Refused(f"{layout.LLMS_TXT} and {layout.MINING_JSON} are not of the same snapshot; the last good pair stays")
-        for name, data in (("mining.json", mining), ("llms.txt", llms)):
+        # AFF-237 (Jacob 2026-12-18): the minute pull no longer writes llms.txt (root or public/).
+        # affine.io/llms.txt is the clean static v2 contract (repo website/llms.txt of 46937940).
+        mining = self.run2_irt_fix(mining)
+        mining = self.run2_privacy(mining)
+        mining = self.run2_liquid_epoch(mining)
+        mining = self.run2_final_digest(mining)
+        for name, data in (("mining.json", mining),):
             self.put(ROOT_COPIES[name], data)
             build.write(self.site / name, data)
 
+    def run2_irt_fix(self, mining: bytes) -> bytes:
+        """AFF-237 (Dec 22 2026): name the stored task table of the last closed round.
+
+        Between rounds the queue refresh names its own in-memory IRT table in mining.json
+        irt_snapshot_id. That table is never stored, so the named object is missing. While no
+        round is open, serve the stored snapshot that the last closed round used, with its head
+        ability, when that object is in the public store. Any other case leaves mining.json as is.
+        """
+        try:
+            doc = json.loads(mining)
+            if doc.get("round") is not None:
+                return mining
+            named = doc.get("irt_snapshot_id")
+            if not isinstance(named, str) or not named or self.store.exists(layout.irt_snapshot(named)):
+                return mining
+            history = doc.get("history") or []
+            stored = history[-1].get("irt_snapshot_id") if history and isinstance(history[-1], dict) else None
+            if not isinstance(stored, str) or not stored or stored == named or not self.store.exists(layout.irt_snapshot(stored)):
+                return mining
+            table = json.loads(self.store.get(layout.irt_snapshot(stored)))
+            if table.get("snapshot_id") != stored:
+                return mining
+            doc["irt_snapshot_id"] = stored
+            if "head_ability" in table:
+                doc["irt_head_ability"] = table["head_ability"]
+            self.notes.append(f"mining.json named {named}, which is not stored; served {stored} from the last closed round")
+            return (json.dumps(doc, indent=1, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+        except Exception as exc:  # never hold back mining.json for this correction
+            self.notes.append(f"irt correction skipped: {type(exc).__name__}")
+            return mining
+
+    def run2_privacy(self, mining: bytes) -> bytes:
+        """AFF-237 privacy (Dec 22 2026): the queue refresh writes mining.json on R2 with queued rows
+        that name uid/hotkey/coldkey/batch hash. Filter the served copy only; re-serialise only if changed."""
+        try:
+            import sys as _sys
+            if "/home/const/sn120-liquid-publish" not in _sys.path:
+                _sys.path.insert(0, "/home/const/sn120-liquid-publish")
+            import privacy_filter as _pf
+            doc = json.loads(mining)
+            before = json.dumps(doc, sort_keys=True)
+            summary = _pf.enforce_mining(doc)
+            if json.dumps(doc, sort_keys=True) == before:
+                return mining
+            self.notes.append(f"mining.json privacy filter: {summary.get('queued_rows_hidden', 0)} queued rows as counts"
+                              + (" (fallback)" if summary.get("fallback") else ""))
+            return (json.dumps(doc, indent=1, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+        except Exception as exc:  # never serve the unfiltered queue if the filter breaks
+            self.notes.append(f"mining.json privacy filter failed: {type(exc).__name__}")
+            try:
+                doc = json.loads(mining)
+                q = doc.get("queue")
+                if isinstance(q, dict):
+                    for key in ("line", "next", "pending"):
+                        if isinstance(q.get(key), list):
+                            q[key + "_count"] = len(q[key]); q[key] = []
+                    if isinstance(q.get("files"), dict) and isinstance(q["files"].get("verdicts"), list):
+                        q["files"]["verdicts_count"] = len(q["files"]["verdicts"]); q["files"]["verdicts"] = []
+                return (json.dumps(doc, indent=1, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+            except Exception:
+                raise
+
+    def run2_liquid_epoch(self, mining: bytes) -> bytes:
+        """Reflect the live sn120-liquid running epoch and Channel 1 queue count in served mining.json.
+        Publishing-only overlay; never modifies scoring or exposes private queued identities."""
+        try:
+            epochs_dir = Path("/home/const/sn120-liquid/state/epochs")
+            if not epochs_dir.is_dir():
+                return mining
+            epoch_files = sorted(epochs_dir.glob("epoch-[0-9][0-9][0-9][0-9].json"))
+            if not epoch_files:
+                return mining
+            latest = json.loads(epoch_files[-1].read_text())
+            if not isinstance(latest, dict) or "epoch_id" not in latest:
+                return mining
+            doc = json.loads(mining)
+            eid = int(latest["epoch_id"])
+            status = latest.get("status")
+            cohort = latest.get("cohort") or []
+            q_c1 = latest.get("queued_channel1") or []
+            cfg = latest.get("config") or {}
+            if status == "running":
+                doc["phase"] = "RUNNING"
+                doc["round"] = {
+                    "round_id": f"epoch-{eid:04d}",
+                    "epoch_id": eid,
+                    "status": "running",
+                    "opened_at": latest.get("opened_at"),
+                    "seats": len(cohort),
+                    "n_tasks": cfg.get("n_tasks"),
+                    "seat_minutes": cfg.get("seat_minutes"),
+                }
+            q = doc.get("queue")
+            if isinstance(q, dict):
+                q["channel1_queued_count"] = len(q_c1)
+                q["active_epoch_id"] = eid
+                q["active_epoch_status"] = status
+                q["active_epoch_seats"] = len(cohort)
+            return (json.dumps(doc, indent=1, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+        except Exception as exc:
+            self.notes.append(f"liquid epoch overlay skipped: {type(exc).__name__}")
+            return mining
+
+    def run2_final_digest(self, mining: bytes) -> bytes:
+        """AFF-237 (Dec 22 2026): snapshot_digest over the final served mining.json.
+
+        The queue refresh computes snapshot_digest before its Run 2 decoration rewrites kings and
+        paid_kings, and the site corrects irt_snapshot_id, so the served digest did not match the
+        served content. Recompute it here, after every served field is final.
+        """
+        try:
+            from sn120_v2.canonical import digest
+            doc = json.loads(mining)
+            final = digest({k: v for k, v in doc.items() if k not in ("snapshot_digest", "contract")})
+            if doc.get("snapshot_digest") == final:
+                return mining
+            doc["snapshot_digest"] = final
+            return (json.dumps(doc, indent=1, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+        except Exception as exc:
+            self.notes.append(f"snapshot_digest recompute skipped: {type(exc).__name__}")
+            return mining
+
     def confirmation_stats(self) -> None:
         """Mirror only the exact confirmations object of the contract pair; no private journal is read."""
+        # AFF-237 (Dec 22 2026): serve the Run 2 confirmation record built from the served mining.json.
+        # The stored file is Run 1 data from Dec 8 and no longer matches mining.json.
+        mining = json.loads((self.site / layout.MINING_JSON).read_bytes())
+        data = (json.dumps(self.run2_confirmation_stats(mining), indent=1, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+        refuse_private(json.loads(data), "confirmation-stats")
+        self.put(layout.CONFIRMATION_STATS, data)
+        return
+
         mining = json.loads((self.site / layout.MINING_JSON).read_bytes())
         try:
             data = self.store.get(layout.CONFIRMATION_STATS)
@@ -332,7 +471,59 @@ class Pull:
         refuse_private(json.loads(data), "confirmation-stats")
         self.put(layout.CONFIRMATION_STATS, data)
 
+    @staticmethod
+    def run2_kings(mining: dict) -> list:
+        kings = mining.get("kings")
+        return [k for k in kings if isinstance(k, dict)] if isinstance(kings, list) else []
+
+    def run2_confirmation_stats(self, mining: dict) -> dict:
+        """Run 2 crown confirmation record. Run 2 has no next-round confirmation test, so before the
+        first Run 2 king the record is empty. Counts are null, not 0, so nothing reads as a measured result."""
+        kings = self.run2_kings(mining)
+        if not kings:
+            return {"schema": "sn120-run2-confirmation-stats-1", "run": "run2", "generated_at": mining.get("generated_at"),
+                    "status": "no Run 2 king crowned yet",
+                    "rows": [], "bands": [], "cumulative": [], "total": None,
+                    "first_round_id": None, "last_round_id": None, "lowest_paid_z": None, "highest_unpaid_z": None}
+        rows = [{"round_id": k.get("round_id"), "epoch": k.get("epoch"), "uid": k.get("uid"), "hotkey": k.get("hotkey"),
+                 "z": None, "delta": None, "status": "crowned", "confirmation_z": None, "confirmation_delta": None,
+                 "confirmed": None, "paid": None} for k in kings]
+        return {"schema": "sn120-run2-confirmation-stats-1", "run": "run2", "generated_at": mining.get("generated_at"),
+                "status": "Run 2 kings; Run 2 has no next-round confirmation test",
+                "rows": rows, "bands": [], "cumulative": [], "total": None,
+                "first_round_id": rows[-1]["round_id"], "last_round_id": rows[0]["round_id"],
+                "lowest_paid_z": None, "highest_unpaid_z": None}
+
+    def run2_winner_stats(self, mining: dict) -> dict:
+        """Crowned Run 2 kings from the served mining.json. Empty until the first Run 2 crown.
+        Batch counts and train knobs are not in mining.json, so they are null."""
+        base = (self.public_url or "").rstrip("/")
+        rows = []
+        for k in self.run2_kings(mining):
+            rid = k.get("round_id")
+            row = {"round_id": rid, "uid": k.get("uid")}
+            for name in ("hotkey", "epoch", "applied_at", "z", "delta", "se", "lora", "batch_sha256"):
+                if k.get(name) is not None:
+                    row[name] = k[name]
+            row.setdefault("z", None); row.setdefault("delta", None)
+            row["head"] = k.get("head_version_id") or k.get("new_head")
+            row["batch_prompts"] = None
+            row["batch_rollouts"] = None
+            row["confirmed"] = None
+            row["paid"] = None
+            rows.append(row)
+        return {"schema": "sn120-v2-winner-stats-1", "run": "run2", "generated_at": mining.get("generated_at"), "winners": rows}
+
     def winner_stats(self) -> None:
+        """AFF-237 (Dec 22 2026): serve Run 2 crowned kings built from the served mining.json."""
+        mining = json.loads((self.site / layout.MINING_JSON).read_bytes())
+        stats = self.run2_winner_stats(mining)
+        refuse_private(stats, "winner-stats")
+        data = (json.dumps(stats, indent=1, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+        self.put(layout.WINNER_STATS, data)
+        build.write(self.site / layout.WINNER_STATS_ALIAS, data)
+        return
+
         """Crowned-only history, checked before its first mirror. A legacy store gets the safe public projection."""
         mining = json.loads((self.site / layout.MINING_JSON).read_bytes())
         try:
@@ -486,7 +677,7 @@ class Pull:
                 self.remove(key)
 
     def pool(self) -> None:
-        """Public reserve and the rotation artifacts named by mining.json rounds."""
+        """Public reserve, rotation artifacts, and the guard ledger named by mining.json rounds."""
         if self.store.exists(layout.RESERVE_MANIFEST):
             manifest = self.refresh(layout.RESERVE_MANIFEST)
             self.refresh(layout.RESERVE_WITHDRAWN)
@@ -547,6 +738,20 @@ class Pull:
                         self.refresh(key)
                     else:
                         self.copy_once(key)
+                guard_sha = rotation.get("guard_ledger_sha") or block.get("guard_ledger_sha")
+                if guard_sha:
+                    # Own try: a missing ledger must not skip the other artifacts of this round.
+                    guard_key = layout.pool_guard(guard_sha)
+                    try:
+                        data = self.store.get(guard_key)
+                        if hashlib.sha256(data).hexdigest() != guard_sha:
+                            self.notes.append(f"{guard_key} does not match the published guard_ledger_sha: not copied")
+                        elif len(data) <= self.max_bytes:
+                            self.put(guard_key, data)
+                        else:
+                            self.notes.append(f"{guard_key} has {len(data)} bytes, above --max-file-mb: not copied")
+                    except KeyError:
+                        self.notes.append(f"{guard_key} is named in the round pool and is not in the store yet")
             except (KeyError, ValueError, TypeError, AttributeError) as error:
                 self.notes.append(f"{key} cannot be mirrored ({type(error).__name__}): not copied")
         for key in sorted(self.owned):
@@ -720,6 +925,29 @@ def run(store: Any, site: Path, public_url: str, ttl_s: int, keep_rounds: int, m
     def site_data() -> None:
         ready()
         build.build_data(str(site), site, link, quiet_missing=True)
+        # AFF-237 privacy (Dec 22 2026): site-data.json queue rows as counts only.
+        try:
+            import sys as _sys
+            if "/home/const/sn120-liquid-publish" not in _sys.path:
+                _sys.path.insert(0, "/home/const/sn120-liquid-publish")
+            import privacy_filter as _pf
+            _sdp = Path(site) / "site-data.json"
+            _sd = json.loads(_sdp.read_bytes())
+            _before = json.dumps(_sd, sort_keys=True)
+            _pf.enforce_site_data(_sd)
+            if json.dumps(_sd, sort_keys=True) != _before:
+                build.write(_sdp, json.dumps(_sd, separators=(",", ":"), allow_nan=False).encode())
+        except Exception as _exc:
+            self.notes.append(f"site-data privacy filter failed: {type(_exc).__name__}")
+            try:
+                _sdp = Path(site) / "site-data.json"
+                _sd = json.loads(_sdp.read_bytes())
+                for _k in ("waiting", "rows"):
+                    if isinstance((_sd.get("queue") or {}).get(_k), list):
+                        _sd["queue"][_k] = []
+                build.write(_sdp, json.dumps(_sd, separators=(",", ":"), allow_nan=False).encode())
+            except Exception:
+                pass
 
     def v1_page_data() -> None:
         ready()
@@ -735,6 +963,7 @@ def run(store: Any, site: Path, public_url: str, ttl_s: int, keep_rounds: int, m
     pull.step("winner stats", pull.winner_stats)
     pull.step("confirmation stats", pull.confirmation_stats)
     pull.step("head and read links", lambda: pull.head(ttl_s))
+    pull.step("site data", site_data)  # phase and queue are current before the long copies start
     pull.step("heads", pull.heads)
     pull.step("rounds", pull.rounds)
     pull.step("task tables", pull.tables)
@@ -765,6 +994,7 @@ def run(store: Any, site: Path, public_url: str, ttl_s: int, keep_rounds: int, m
     pull.step("llms.txt and mining.json final refresh", pull.contract)
     pull.step("head.json final refresh", pull.head_now)
     pull.step("confirmation stats final refresh", pull.confirmation_stats)
+    pull.step("site data final refresh", site_data)  # mining.json may have changed during the long pull
     pull.step("site pages final refresh", site_pages)
     for note in pull.notes:
         print(f"pull: note: {note}", file=sys.stderr)
