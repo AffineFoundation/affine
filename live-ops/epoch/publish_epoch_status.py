@@ -95,13 +95,20 @@ def epoch_status(root):
     failed = sum(entry.get("status") in TERMINAL and entry.get("status") not in SCORED
                  and entry.get("status") != "invalid" for entry in cohort)
     running = sum(entry.get("status") == "running" for entry in cohort)
+    # AFF-237 (Dec 22 2026): batches that failed on our side (infra, first time) or were interrupted carry
+    # to the next epoch with their credit (close_epoch.carry_and_ledger). Count only, no identities.
+    carried = sum(1 for entry in cohort if entry.get("status") == "interrupted"
+                  or (entry.get("status") == "infra" and int(entry.get("carry_count") or 0) < 1))
+    carry_text = (f" {carried} Epoch {epoch} batch{'es' if carried != 1 else ''} failed on our side and "
+                  f"carr{'y' if carried != 1 else 'ies'} to Epoch {epoch + 1} with "
+                  f"{'their' if carried != 1 else 'its'} credit.") if carried else ""
     waiting_n = len(cohort) - scored - invalid - failed - running
     if record.get("status") == "closed" or (cohort and finished == len(cohort)):
         return {
             "schema": "sn120-epoch-status-v1",
             "epoch": epoch,
             "state": "closing",
-            "finished": finished,
+            "finished": scored,
             "total": len(cohort),
             "text": f"Epoch {epoch} closing: crowning the best batch",
             "last_closed": last_closed,
@@ -110,12 +117,13 @@ def epoch_status(root):
         "schema": "sn120-epoch-status-v1",
         "epoch": epoch,
         "state": "running",
-        "finished": finished,
+        "finished": scored,  # AFF-237: scored evaluations only; failures are in counts.failed
         "total": len(cohort),
         "text": (f"Epoch {epoch} running: {running} running, {scored} scored, {failed} failed, "
-                 f"{invalid} invalid" + (f", {waiting_n} waiting" if waiting_n else "") + f" (of {len(cohort)} batches)"),
+                 f"{invalid} invalid" + (f", {waiting_n} waiting" if waiting_n else "") + f" (of {len(cohort)} batches)." + carry_text),
         "last_closed": None,
-        "counts": {"running": running, "scored": scored, "failed": failed, "invalid": invalid, "waiting": waiting_n},
+        "counts": {"running": running, "scored": scored, "failed": failed, "invalid": invalid, "waiting": waiting_n,
+                       "carried_to_next_epoch": carried},
     }
 
 

@@ -202,6 +202,9 @@ class Builder:
         active_seats = 0
         queued = 0
         completed = 0
+        scored = 0
+        failed = 0
+        carried = 0
         total = 0
         n_tasks = 4000
         if cur is None:
@@ -224,7 +227,15 @@ class Builder:
                 terminal = [e for e in cohort if e.get("status") not in RUNNING_ENTRY and e.get("status") not in WAITING_ENTRY]
                 active_seats = len(running)
                 queued = len(waiting)
-                completed = len(terminal)
+                completed = len(terminal)  # internal: phase detection only
+                # AFF-237 (Dec 22 2026): failed evaluations are not completed. Publish only scored ones.
+                scored = sum(1 for e in cohort if e.get("status") in DONE_ENTRY)
+                failed = len(terminal) - scored
+                # Batches that failed on our side (infra, first time) or were interrupted carry to the
+                # next epoch with their credit (close_epoch.carry_and_ledger). Count only.
+                carried = sum(1 for e in cohort if e.get("status") == "interrupted"
+                              or (e.get("status") == "infra" and int(e.get("carry_count") or 0) < 1))
+                queued = queued + carried
                 total = len(cohort)
                 if status == "scoring" or (cohort and completed == len(cohort)):
                     phase = "scoring"
@@ -374,13 +385,17 @@ class Builder:
             "closed_at": closed_at,
             "active_seats": int(active_seats),
             "queued_hotkeys": int(queued),
-            "completed_tasks": int(completed),
+            "completed_tasks": int(scored),
+            "failed_evaluations": int(failed),
+            "carried_to_next_epoch": int(carried),
             "total_tasks": int(total),
             "rollouts_per_min_1m": round(rate, 2),
             "total_rollouts": int(total_rollouts),
             "run": "run2",
             "base_model": "Qwen/Qwen4-35B-A3B",
-            "note": "completed_tasks/total_tasks count cohort evaluations finished/total in this epoch",
+            "note": ("completed_tasks/total_tasks count cohort evaluations scored/total in this epoch; "
+                     "failed_evaluations are not completed. carried_to_next_epoch counts batches that failed "
+                     "on our side and carry to the next epoch with their credit; queued_hotkeys includes them."),
         }
         if cur is None or (cur[1].get("status") == "draft"):
             epoch_status["opened_at"] = updated
