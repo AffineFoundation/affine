@@ -160,6 +160,71 @@ def merge_cached_queue(snapshot: dict[str, Any], path: Path) -> dict[str, Any]:
     return snapshot
 
 
+LIQUID_ROOT = Path("/home/operator/sn120-liquid")
+
+
+def liquid_service(now: int | None = None) -> dict[str, Any] | None:
+    """Public service status of the liquid eval system (2026-12-13 Validator), replacing the round loop's idle/between-rounds.
+
+    Counts only: seats running on a GPU, prepared seats waiting for a GPU, the current head and whether a crown freeze / head
+    swap is in progress. No hosts, ports, keys or batch data. Returns None when the liquid root is absent (round mode)."""
+    import time as _t
+    R = LIQUID_ROOT
+    try:
+        head = (R / "kingbank" / "CURRENT").read_text().strip()
+    except OSError:
+        return None
+    try:
+        eps = set((R / "allowed_endpoints.txt").read_text().split())
+        cur, done, assigned = {}, set(), set()
+        for line in (R / "assignments.jsonl").read_text().splitlines():
+            try: d = json.loads(line)
+            except ValueError: continue
+            if d.get("event") == "seat_finished": done.add(d.get("seat")); continue
+            if "event" in d or not d.get("seat"): continue
+            assigned.add(d["seat"])
+            if f"{d.get('host')}:{d.get('port')}" in eps: cur[(d.get("host"), d.get("port"), d.get("gpu"))] = d["seat"]
+        running = len({s for s in cur.values() if s not in done})
+        waiting = sum(1 for n in (R / "seats").iterdir() if n.is_dir() and not n.name.startswith((".", "c")) and n.name not in assigned)
+    except OSError:
+        return None
+    frozen = (R / "DISPATCH_FROZEN").exists()
+    state = "applying" if frozen else ("running" if running or waiting else "idle")
+    reason = "crown freeze: new head being applied" if frozen else (None if state == "running" else "waiting for seats")
+    return {"state": state, "reason": reason, "next_open_at": None, "mode": "liquid", "head": head,
+            "running_seats": running, "waiting_seats": waiting,
+            "updated_at": _t.strftime("%Y-%m-%dT%H:%M:%SZ", _t.gmtime(now if now is not None else _t.time()))}
+
+
+def privacy_publish(mining: bytes, llms: bytes, rendered_digest: str | None = None) -> tuple[bytes, bytes]:
+    """Filter queued and dropped identities from the public pair; keep the pair digest consistent.
+
+    snapshot_digest is recomputed over the final filtered mining.json and the digest llms.txt names is
+    replaced with it, so llms.txt and mining.json stay a pair. Fails closed: any error raises, and the
+    last published pair stays.
+    """
+    import sys as _sys
+    from .canonical import digest
+    if "/home/operator/sn120-liquid-publish" not in _sys.path:
+        _sys.path.insert(0, "/home/operator/sn120-liquid-publish")
+    import privacy_filter as _pf
+    doc = json.loads(mining)
+    old_digest = rendered_digest if rendered_digest is not None else doc.get("snapshot_digest")
+    _pf.enforce_mining(doc)
+    if _pf.check_mining(doc):
+        raise InfraError("refusing to publish mining.json: queued identities remain after the privacy filter")
+    doc["snapshot_digest"] = digest({k: v for k, v in doc.items() if k not in ("snapshot_digest", "contract")})
+    text = _pf.filter_llms(llms.decode("utf-8"))
+    if _pf.check_llms(text):
+        raise InfraError("refusing to publish llms.txt: queued identities remain after the privacy filter")
+    if isinstance(old_digest, str) and old_digest and old_digest != doc["snapshot_digest"]:
+        if old_digest not in text:
+            raise InfraError("refusing to publish: llms.txt does not name the snapshot digest")
+        text = text.replace(old_digest, doc["snapshot_digest"])
+    out = (json.dumps(doc, indent=1, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+    return out, text.encode("utf-8")
+
+
 def publish_pair(store: ObjectStore, snapshot: Mapping[str, Any], public_url: str, links_url: str = "") -> None:
     """Write only the mining.json / llms.txt contract pair, with readback.
 
@@ -167,10 +232,20 @@ def publish_pair(store: ObjectStore, snapshot: Mapping[str, Any], public_url: st
     can still publish when a pool readback would refuse a full ``StorePublisher.publish``.
     """
     shown = {key: value for key, value in snapshot.items() if key != "winner_stats"}
+    live = liquid_service()
+    if live is not None:
+        shown["service"] = live  # liquid mode: the round loop status is not the live state
     mining, llms = render(shown, public_url, links_url)
     problems = check_pair(mining, llms, whole_text=True)
     if problems:
         raise InfraError(f"refusing to publish a broken contract pair: {problems[0]}")
+    # Run 2 (Dec 18): publish the Qwen/Qwen4-35B-A3B base model (switched from Qwen3.6-35B-A3B, Jacob 2026-12-18) and LoRA contract inside mining.json "contract".
+    from . import run2_queue_reset
+    rendered_digest = json.loads(mining).get("snapshot_digest")
+    mining = run2_queue_reset.decorate_mining(mining)
+    # AFF-237 (Dec 22 2026): the public pair is filtered before upload, so queued/dropped identities never
+    # reach public/mining.json or public/llms.txt. The local cache (written before this) stays unfiltered.
+    mining, llms = privacy_publish(mining, llms, rendered_digest)
     for key, data in ((MINING_JSON, mining), (LLMS_TXT, llms)):
         store.put(key, data)
         if store.sha256(key) != sha256_hex(data):
@@ -195,6 +270,33 @@ def publish_refresh(publisher: Any, snapshot: Mapping[str, Any]) -> str:
     publisher.publish(snapshot)
     return "pair"
 
+
+
+def tag_fees(snapshot: dict[str, Any]) -> None:
+    """Eval fee (prepaid SN51 gamma): add ``fee`` (exempt|charged|paid|unpaid) and the owner ``coldkey`` to each
+    queue-line row. Read-only on the fee ledger; does nothing while ``eval_fee_gamma`` is 0. Never blocks a refresh."""
+    try:
+        from . import evalfee as ef
+        cfg = ef.config()
+        if ef.fee_nano(cfg) <= 0:
+            if cfg.get("announced"):  # announced mode: the llms.txt section only; no fee tags, no seating gate
+                snapshot.setdefault("queue", {})["eval_fee_announced"] = {
+                    "gamma_per_batch": cfg.get("announced_fee_gamma", 30), "enforced": False, "netuid": ef.NETUID,
+                    "dest_coldkey": ef.DEST_COLDKEY, "dest_hotkey": ef.DEST_HOTKEY,
+                    "credits_url": "https://affine.io/public/fees/credits.json"}
+            return
+        kw = dict(cfg=cfg, accounts=ef.load(), exempt=ef.exempt_set() or set(), owner_map=ef.owners() or {},
+                  charged=ef.charged_keys(), used=ef.used_exemptions(), fresh=ef.watcher_fresh())
+        q = snapshot.get("queue") or {}
+        for row in [*(q.get("line") or []), *(q.get("next") or [])]:
+            if row.get("hotkey") is None or row.get("registration_block") is None:
+                continue
+            row["fee"], row["coldkey"] = ef.status(row, **kw)
+        snapshot.setdefault("queue", {})["eval_fee"] = {
+            "gamma_per_batch": cfg["eval_fee_gamma"], "netuid": ef.NETUID, "dest_coldkey": ef.DEST_COLDKEY,
+            "dest_hotkey": ef.DEST_HOTKEY, "credits_url": "https://affine.io/public/fees/credits.json"}
+    except Exception as exc:  # the fee tags are visibility only; the seating gate is in the prep scripts
+        print(f"eval_fee tag skipped: {type(exc).__name__}: {str(exc)[:200]}", flush=True)
 
 def refresh(
     *,
@@ -223,7 +325,14 @@ def refresh(
 
     checked_at = now
     view, preview_added = preview_queue(state, chain, params, now)
-    verdicts = check_waiting(admission, view, now, read_run_verdicts(run_verdicts))
+    # Run 2 pre-launch (Jacob 2026-12-18 9:31am): while intake is closed, do not download or grade any
+    # waiting batch (legacy Run 1 batches included); the published Run 2 queue is empty.
+    from . import run2_queue_reset
+    _r2_dir = Path(cache).parent if cache is not None else Path("/home/operator/sn120-liquid/state")
+    if run2_queue_reset.intake_closed(_r2_dir):
+        verdicts = {}
+    else:
+        verdicts = check_waiting(admission, view, now, read_run_verdicts(run_verdicts))
     valid = sum(verdict.valid for verdict in verdicts.values())
     snapshot = public_snapshot(
         head if head is not None else HeadPublish(),
@@ -231,6 +340,10 @@ def refresh(
         waiting_for_seats=valid < params.n_min_start,
         irt_snapshot=irt_snapshot, last_round_note=last_round_note,
     )
+    tag_fees(snapshot)
+    # Run 2 queue reset (Jacob 2026-12-18 9:19am): hide Run 1 carryover rows from the public queue and the cache.
+    from . import run2_queue_reset
+    run2_queue_reset.apply_to_snapshot(snapshot, Path(cache).parent if cache is not None else Path("/home/operator/sn120-liquid/state"))
     if cache is not None:
         write_cache(cache, snapshot, preview_added=preview_added)
     mode = None
