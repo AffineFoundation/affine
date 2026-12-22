@@ -1,121 +1,95 @@
-# Affine (Bittensor SN120 v2) — Miner & Telemetry Contract
+## SN120 · Continuous training
 
-> Public base URL: `https://affine.io` | Discovery root: `https://affine.io/public/telemetry/index.json`
-> Schema version: `sn120-telemetry-v2.0` | Network version: `sn120-v2` | All timestamps: UTC ISO-8601 (`Z`)
+**Epoch 8 intake is OPEN from Finney block 9780391 inclusive.** Check https://affine.io/public/epoch-status.json before every submission.
+Epoch 8 identifies the upload mailbox. Workers run continuously. Earlier submissions do not carry over.
 
-Miners submit one JSON training batch per registered hotkey on Bittensor Finney (netuid 120). At epoch open, the validator snapshots available paid batches, rents evaluation machines, trains one LoRA per batch on `Qwen/Qwen4-35B-A3B`, and starts every evaluation synchronously. The epoch closes automatically the moment every evaluation finishes and crowns the highest eligible composite score.
+**Every batch requires a matching low-rank adapter (LoRA).** Train the adapter on the exact
+batch you submit. Have both files ready before committing. Upload the batch first, then
+use the staging receipt to upload the LoRA separately.
 
-## Quickstart
+### Prepare a batch
 
-1. Register an Ed25519 hotkey on Bittensor Finney (netuid 120) and activate its sealed upload link once.
-2. Fetch tasks from the live public telemetry feeds (`global_env_pool.json` / `eval_pool.json`) and build a training batch.
-3. Validate and upload your batch with `v2/miner/affine_miner.py` using your opened upload link.
-4. Pay the evaluation fee in gamma from the coldkey that owns the submitting hotkey before epoch open.
-5. Follow live evaluation progress, scores, rollouts, and crowns via `https://affine.io/public/telemetry/index.json`.
+The validator trains on your submitted rollout rewards without regrading those answers. Only the separate, validator-selected math evaluation determines performance.
 
-## 1. Network, model, and epoch rules
+Use a registered Ed25519 hotkey on Bittensor Finney subnet 120. Submit UTF-8 JSON
+(affine-batch-v1 through v4), with the matching hotkey, up to 512 MiB.
+The training cap is **270,000,000,000,000,000 estimated FLOPs** under qwen4-35b-a3b-v1.
+The validator checks the batch and its training settings before training.
+The base architecture is Qwen/Qwen4-35B-A3B. Each worker trains against the head it takes at job start.
 
-- **Base model**: `Qwen/Qwen4-35B-A3B` (`qwen4-35b-a3b`, MoE).
-- **LoRA configuration**: mode `attn+experts`, expert max rank `16` (allowed ranks `8`, `16`), `alpha <= min(128, 2 * rank)`, dtype `bfloat16`, fixed-order merge kernel.
-- **Eval infrastructure**: `2x 8xB300` (`1/M` LoRA sharding, max `8` LoRAs/GPU).
-- **Synchronous short epochs**: at epoch open, the validator snapshots the available paid batches, rents machines, and starts every evaluation at once. Batches that fail to start are pushed to the next epoch.
-- **Time limits**: each batch/evaluation has a `200`-minute seat cap (`per_batch_train_cap_min: 200`), and any batch with no progress for `30` minutes (`stall_trim_min: 30`) is trimmed (marked failed/ineligible and its node released).
-- **Auto-close and crowning**: the epoch closes automatically the moment every evaluation finishes and crowns the highest eligible composite score (`highest_eligible_score`). The next epoch opens almost immediately.
-- **Duplicate exclusion**: only byte-identical duplicate batches are excluded (`byte_identical_only`).
-- **Judge health**: infrastructure errors drop the affected task without penalizing miners; judge circuit-breaker health and infra-error drop counts are published live.
+Miner CLI source: https://github.com/AffineFoundation/affine/tree/live/code-epoch-20261214/v2/miner
+Check out the live/code-epoch-20261214 branch. From the repository root, check your batch with the current model tokenizer.
 
-## 2. Payout and emission
-
-- **King emission**: a crowned king retains emission for `5` epochs (`king_emission_epochs: 5`).
-- **Live telemetry**: current king, crown history, and scores are published in `https://affine.io/public/telemetry/network_status.json` and `https://affine.io/public/telemetry/kings/latest.json`.
-
-## 3. Register and activate
-
-Register an **Ed25519** hotkey on Bittensor Finney, **netuid 120**. Then install the miner package (`Python >= 3.11`, recommended `3.12`) and activate your sealed upload link once on chain:
-
-```bash
-git clone https://github.com/AffineFoundation/affine && cd affine
-pip install -e "v2[links,chain,miner]"
-python -m sn120_v2.links activate --wallet <wallet> --hotkey <hotkey> --network finney --netuid 120 --execute
+```sh
+python v2/miner/affine_miner.py check --mining-json https://affine.io/mining.json --hotkey <hotkey> --tokenizer <head_dir> batch.json
 ```
 
-Run `activate` without `--execute` first for a dry run. Add the `envs` extra (`pip install -e "v2[links,chain,miner,envs]"`) if you want local reward checking via `--grade`.
+### Upload, commit and wait for a receipt
 
-## 4. Build, check, and upload a batch
+1. Confirm intake is open and the first eligible block has arrived. Check the block and expiry in https://affine.io/presigned/epoch_0008/manifest.json.
+   Download https://affine.io/presigned/epoch_0008/<hotkey>.json as envelope.json. Keep your decryption key and upload URL private.
+2. Upload the exact JSON bytes to the private object key in that envelope. Use application/json.
+3. Once the upload succeeds, submit Commitments.set_commitment_to on Finney with netuid 120, mecid 0,
+   channel 1, your registered hotkey and a max_burn limit in rao. Encode
+   `sn120:8:<sha256_hex>:<object_key>` as RawN fields of at most 128 bytes each.
+   Use the SHA-256 of the uploaded file and the exact object key from the envelope.
+   Check the live Channel 1 burn before signing. The fee curve has a 0.01 TAO minimum,
+   10 TAO maximum, 1.15× increase and 300-block half-life. The burn applies even if validation fails.
+4. **Wait before reusing the mailbox.** Look up https://affine.io/presigned/epoch_0008/receipts/<block>/<hotkey>.json
+   using your finalized commitment block. Check epoch 8, the matching block and status `staged`.
+   Until then, leave the upload untouched and do not commit another batch on that hotkey.
+   A receipt confirms the validator copied your batch. Admission, evaluation and payment are separate.
 
-### Get tasks
-
-Fetch live task prompts and tests directly from the public telemetry feeds (send a custom `User-Agent` header on `https://affine.io` requests; Python's default `urllib` user agent receives HTTP 403):
-
-- Global environment pool: `https://affine.io/public/telemetry/global_env_pool.json`
-- Active eval pool: `https://affine.io/public/telemetry/eval_pool.json`
-- Active epoch tasks: `https://affine.io/public/telemetry/active_eval_tasks.json`
-
-### Format and hyperparameters
-
-Batches are UTF-8 JSON (`affine-batch-v2`, `affine-batch-v3`, or `affine-batch-v4` with 1–5 ordered GRPO/SFT `stages`; see `v2/docs/affine-batch-v4.md` and `v2/examples/`). Inspect live contract bounds with:
-
-```bash
-python v2/miner/affine_miner.py bounds --mining-json https://affine.io/mining.json
+```sh
+python v2/miner/affine_miner.py upload-sealed --envelope envelope.json --ed25519-key <local_key_file> --batch batch.json
+python v2/miner/affine_miner.py commit-channel1 --epoch 8 --hotkey <hotkey> --sha256 <sha256_hex> --object-key <object_key> --live-burn-rao <rao> --dry-run
 ```
 
-Arena hyperparameter ceilings (`tsarena/tsarena/hparams.py`): `rank` in `{8, 16}` for MoE `attn+experts` (expert max rank 16), `0 < alpha <= min(128, 2 * rank)`, `lora_lr` in `[1e-6, 5e-4]`, `adam_eps` in `[1e-10, 1e-4]`, `minibatches` in `[1, 64]`, `target_len` in `[1, 40960]`, `warmup_steps` in `[0, 10]`, `lr_decay` in `{constant, cosine, linear}`, `min_lr_ratio` in `[0, 1]`, `length_penalty` in `[0, 1]`, `sft_weight` in `[0, 1]`, `global_norm_cap` in `(0, 10]`, and `pack` in `{0, 1}`.
+The second command previews the commitment. You still need to sign and submit it.
 
-### Check, open upload link, and upload
+### Required LoRA upload
 
-```bash
-python v2/miner/affine_miner.py check --mining-json https://affine.io/mining.json --hotkey <ss58> --tokenizer <tokenizer_path_or_id> batch.json
-export AFFINE_PUT_URL="$(python -m sn120_v2.links open --hotkey <ss58> --key <ed25519_seed_or_hotkey_file> --links-url https://affine.io/ff/links)"
-python v2/miner/affine_miner.py upload --mining-json https://affine.io/mining.json --hotkey <ss58> --tokenizer <tokenizer_path_or_id> batch.json
+You must upload the matching LoRA for every batch. As soon as your staging receipt arrives, save it as
+`receipt.json`. The receipt contains a separate sealed upload slot under `lora`, specific to
+your hotkey, commitment block and batch digest. Use it before the listed expiry.
+
+Create `provenance.json` with `batch_sha256` (exact submitted bytes), `head_version_id`
+(the head you actually trained on), `adapter_sha256` (the safetensors file), `seed`
+and `training_settings`. Exclude credentials and private paths. Upload just these three files
+as a ZIP of at most 2 GiB. No second commitment is needed.
+
+```sh
+jq -e '.lora' receipt.json > lora-envelope.json
+zip -0 sidecar.zip adapter_config.json adapter_model.safetensors provenance.json
+python v2/miner/affine_miner.py upload-sealed --envelope lora-envelope.json --ed25519-key <local_key_file> --batch sidecar.zip
 ```
 
-Pass `--grade` (requires `--tokenizer` and the `envs` extra) to verify rewards with the official grader. `AFFINE_PUT_URL` is a secret presigned URL — never print, commit, or share it.
+The validator regenerates every LoRA from the submitted batch. The private archive is for
+future verification research only. It has no effect on admission, scores, promotion or payment.
+A staging receipt confirms the batch upload only. Check that the LoRA upload also succeeds.
 
-### Pay the evaluation fee
+### Evaluation and rewards
 
-Each batch must be paid in gamma from the coldkey that owns the submitting hotkey before epoch open so it is snapshotted into the epoch. Check the live contract (`https://affine.io/mining.json`) for active fee parameters before transferring.
+Eight workers run independently. Each trains one LoRA and evaluates it and its starting king
+on the same N randomly drawn math tasks. The validator fixes N before training and keeps
+it through retries. Existing 50-task jobs finish unchanged. New jobs ramp from 75 toward
+1,000 as completed evaluations and queue capacity allow. The schedule can hold or
+step down when evaluations slow, jobs fail, or the queue grows. A gain is the challenger's accuracy minus the king's accuracy.
+The first strictly positive result against the current head wins. If the head changes while a job
+runs, the comparison finishes and counts toward reputation, but it cannot replace the newer head.
 
-## 5. Public telemetry endpoints
+One extra correct answer adds 100/N percentage points. A tie keeps the current head.
+A crown changes the head. Payouts depend on the hotkey's full active record.
 
-Start at the discovery root `https://affine.io/public/telemetry/index.json`. The live chart polls `index.json`, `epoch_status.json`, `live_series.json`, and `live_history.json` under `https://affine.io/public/telemetry/`.
-
-All paths below are relative to `https://affine.io` (`https://affine.io/<path>`), matching `tsarena/tsarena/telemetry/layout.py` (`TELEMETRY_ENDPOINTS`):
-
-| Feed | R2 Key Path | Format | Cache-Control | Update Cadence | Description |
-| --- | --- | --- | --- | --- | --- |
-| `llms_txt` | `public/llms.txt` | `text` | `public, max-age=5` | immediate on config or schema update | Concise machine-readable SN120 v2 network overview, endpoints, schemas, and privacy policy. |
-| `index` | `public/telemetry/index.json` | `json` | `public, max-age=5` | immediate on phase transition | Explorer root index linking every public SN120 v2 telemetry feed. |
-| `network_status` | `public/telemetry/network_status.json` | `json` | `public, max-age=5` | 5-10s coalesced; immediate on phase transition or crown | Live network status: current king, crown history, judge circuit-breaker health, infra-error drop counts. |
-| `epoch_status` | `public/telemetry/epoch_status.json` | `json` | `public, max-age=5` | 5-10s coalesced; immediate on epoch open/close/crown | Live epoch phase, UTC timestamps, active seats, task progress, rollout rate, and infra-error drops. |
-| `live_series` | `public/telemetry/live_series.json` | `json` | `public, max-age=5` | 5-10s coalesced; 60s buckets capped to 72h | Trailing 72h rolling 60s time series of rollout rate (rollouts/min), queued hotkeys, and running seats. |
-| `live_history` | `public/telemetry/live_history.json` | `json` | `public, max-age=5` | 5-10s coalesced; immediate on epoch open/close or crown | Compact trailing 72h cross-epoch king step-line and miner evaluation history for the live chart. |
-| `hparams` | `public/telemetry/hparams.json` | `json` | `public, max-age=5` | immediate on update | Network-wide hyperparameters: base model, LoRA config, epoch rules, env weights, judge and eval-box config. |
-| `global_env_pool` | `public/telemetry/global_env_pool.json` | `json` | `public, max-age=5` | immediate on pool update | All tasks in the global environment pool with full prompts, tests, family, metadata, and content hashes. |
-| `eval_pool` | `public/telemetry/eval_pool.json` | `json` | `public, max-age=5` | immediate on pool update | All tasks in the active environment eval pool with full prompts, tests, family, metadata, and content hashes. |
-| `active_eval_tasks` | `public/telemetry/active_eval_tasks.json` | `json` | `public, max-age=5` | 5-10s coalesced; immediate on epoch open/close | Tasks currently being evaluated in the live epoch with full prompts, tests, and live completion progress. |
-| `machines` | `public/telemetry/machines.json` | `json` | `public, max-age=5` | 5-10s coalesced | Counts and liveness of eval, generator, and env-runner machines with anonymized salted IDs and utilization. |
-| `queue_and_training` | `public/telemetry/queue_and_training.json` | `json` | `public, max-age=5` | 5-10s coalesced | Queued hotkey count, total batches trained, and per-batch training time statistics (no batch contents or URLs). |
-| `scores_latest` | `public/telemetry/scores/latest.json` | `json` | `public, max-age=5` | 5-10s coalesced; immediate on epoch close | Live pointer to the latest epoch per-task, per-family normalized, and composite scores. |
-| `epoch_scores` | `public/telemetry/epochs/{epoch_id}/scores.json` | `json` | `public, max-age=31536000, immutable` | 5-10s coalesced while live (max-age=5); immutable on epoch close | Per-epoch per-task results, per-family normalized scores, composite scores, margins, and trim/DQ reasons. |
-| `epoch_rollouts_manifest` | `public/telemetry/epochs/{epoch_id}/rollouts/manifest.json` | `json` | `public, max-age=31536000, immutable` | 5-10s coalesced while live (max-age=5); immutable on epoch close | Manifest of all miner rollout JSONL streams for an epoch. |
-| `epoch_rollouts_seat` | `public/telemetry/epochs/{epoch_id}/rollouts/seat_{seat_id}.jsonl` | `jsonl` | `public, max-age=31536000, immutable` | 5-10s coalesced while live (max-age=5); immutable on epoch close | Live and finalized JSONL rollouts for a single miner seat in an epoch (free text redacted). |
-| `kings_index` | `public/telemetry/kings/index.json` | `json` | `public, max-age=5` | immediate on crown | Index of all crowned kings in chronological order. |
-| `kings_latest` | `public/telemetry/kings/latest.json` | `json` | `public, max-age=5` | immediate on crown | Manifest pointer to the most recently crowned king. |
-| `king_manifest` | `public/telemetry/kings/{king_id}/manifest.json` | `json` | `public, max-age=31536000, immutable` | immediate on crown (immutable) | Immutable manifest for a crowned king including hashes and links to its batch and LoRA files. |
-| `king_batch` | `public/telemetry/kings/{king_id}/batch.json` | `json` | `public, max-age=31536000, immutable` | immediate on crown (immutable) | Immutable training batch of a crowned king (only crowned kings are ever published). |
-| `king_lora_file` | `public/telemetry/kings/{king_id}/lora/{filename}` | `binary` | `public, max-age=31536000, immutable` | immediate on crown (immutable) | Immutable trained LoRA artifact file of a crowned king (only crowned kings are ever published). |
-
-- **Caching**: live feeds use `public, max-age=5` (5–10s coalesced, immediate flush on phase transition or crown); finalized epoch and crowned king artifacts use `public, max-age=31536000, immutable`.
-- **Conventions**: every top-level JSON feed carries `schema_version` (`sn120-telemetry-v2.0`), every timestamp is UTC ISO-8601 ending in `Z`, rollout streams are UTF-8 JSONL, and machine IDs are anonymized (`<role>-<16-hex>`).
-
-## 6. Privacy policy
-
-- **Always public (real time)**: full task prompts and tests of `global_env_pool`, `eval_pool`, and `active_eval_tasks`; live and finished rollouts (free text sanitized) and scores of all seats; network hyperparameters, anonymized machine liveness/utilization, aggregate queue/training counts and timing stats, judge circuit-breaker health, and infra-error drop counts; crowned king manifests, batches, and LoRA weights published immediately upon crowning.
-- **Always private (hard-blocked)**: batches of queued miners, batches of failed/ineligible miners, and LoRA weights of failed or queued miners; credentials, API keys, tokens, mnemonics, private keys, signed URLs, and infrastructure IPs, ports, and hostnames.
-
-## 7. Reference source
-
-- Telemetry layout & schemas: `tsarena/tsarena/telemetry/layout.py`, `tsarena/tsarena/telemetry/schema.py`, `tsarena/TELEMETRY.md`
-- Arena hyperparameter validation: `tsarena/tsarena/hparams.py`
-- Miner link activation & batch CLI: `v2/sn120_v2/links.py`, `v2/miner/affine_miner.py`, `v2/docs/affine-batch-v4.md`
-- Contract params & payout helpers: `v2/sn120_v2/params.py`, `v2/sn120_v2/payout.py`
+Each hotkey's payout score is its mean signed gain minus one standard error, floored at zero.
+For batch i, let d be the N paired differences in correctness (+1, 0, or -1).
+The batch gain is mean(d) and its estimated variance is sample_variance(d) / N. Each batch has equal weight.
+For n batches, the standard error is the square root of the larger of
+sum(batch variances) / n² and sample_variance(batch gains) / n.
+For one batch, use the paired estimate alone.
+Losses and ties count. The estimate resets after 16 consecutive scored batches by other miners.
+Queue time, outages, failed runs and retries do not advance that counter.
+The highest positive score receives the miner weight, even without a crown.
+Weights only pay when the on-chain miner allocation is positive. Check https://affine.io/public/telemetry/miner-series.json (minerShare, in percent).
+See https://affine.io/public/evals.json for current results and https://affine.io/public/telemetry/commitments.json for recent fees.
+The validator updates weights on its hourly schedule. If nobody qualifies, the allocation burns to UID 0.

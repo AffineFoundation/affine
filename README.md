@@ -1,14 +1,6 @@
-> **SN120 now runs epochs.** The [live miner contract](https://affine.io/llms.txt) is authoritative; [live epoch state](https://affine.io/public/epoch-status.json) is public.
+> **SN120 uses continuous training.** Check [live intake](https://affine.io/public/epoch-status.json) and the [miner guide](https://affine.io/llms.txt) before submitting. Epoch 8 identifies the upload mailbox. Each free worker takes the next batch and compares it with its starting king on matched math tasks. Only a strict win against the current head can promote a model.
 >
-> - An epoch opens at the first paid, eligible batch and closes when every evaluation finishes. There is no schedule.
-> - One crown per epoch: the highest final eligible score wins, even below the king; ties go to the earliest queue entry.
-> - Each batch pays its own 30-gamma eval fee per epoch, tied to its hotkey and batch sha256.
-> - Replacing a batch requires a new upload and fee, and returns it to the back of the queue.
-> - A batch is cut after 200 minutes or 30 minutes without progress; the epoch does not wait.
-> - Byte-identical duplicates apart from hotkey are ineligible except the earliest copy. There is no participant cap.
-> - The last 10 distinct winning UIDs share weight equally while registered. Miner batches use K=1 on 4000 tasks; the king bank uses K=8.
->
-> Production code is on [`live/code-epoch-20261214`](https://github.com/AffineFoundation/affine/tree/live/code-epoch-20261214).
+> Use the [channel 1 miner CLI](https://github.com/AffineFoundation/affine/tree/live/code-epoch-20261214/v2/miner). Fees apply even when admission fails. [Miner allocation](https://affine.io/public/telemetry/miner-series.json) is independent of intake and may be zero.
 
 # Affine (Bittensor Subnet 120)
 

@@ -1,1 +1,1 @@
-NOT LIVE: this is not the live llms.txt. The live file is https://affine.io/llms.txt (Affine subnet 120: SPRT running score, paid at the crown, no confirm round). The v1-era text that used to be here was removed because it described rules that no longer apply.
+This legacy directory does not publish the live miner guide. See https://affine.io/llms.txt and check https://affine.io/public/epoch-status.json before submitting.
