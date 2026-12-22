@@ -1,0 +1,15 @@
+[Unit]
+Description=SN120 Run 2 live-chart telemetry: epoch_status/live_series/live_history to R2 public/telemetry (affine.io Live chart)
+After=network-online.target
+[Service]
+Type=simple
+User=const
+UMask=0022
+Nice=10
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/operator/sn120-liquid/venv/bin/python -B /home/operator/sn120-liquid-publish/live_telemetry.py --loop
+Restart=always
+RestartSec=10
+NoNewPrivileges=true
+[Install]
+WantedBy=multi-user.target
