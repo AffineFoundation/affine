@@ -463,6 +463,23 @@ def public(state: dict[str, Any], verdicts: dict[str, str], scope: dict[str, Any
     }
 
 
+# AFF-237 (Dec 22 2026): R2 public/mining.json is published with the queued rows' hotkeys withheld.
+# The verdict table of the waiting line therefore comes from the queue refresh's private local cache,
+# which keeps the hotkeys. If that cache cannot be read, the snapshot from the store is used as before.
+LOCAL_QUEUE = Path("/home/operator/sn120-liquid/state/public-queue-refresh.json")
+
+
+def with_private_queue(snap: dict[str, Any]) -> dict[str, Any]:
+    try:
+        local = json.loads(LOCAL_QUEUE.read_bytes())
+        queue = local.get("queue") if isinstance(local, dict) else None
+        if isinstance(queue, dict) and isinstance(queue.get("length"), int):
+            return {**snap, "queue": queue}
+    except (OSError, ValueError):
+        pass
+    return snap
+
+
 def poll(listing: Listing, state: dict[str, Any] | None, host_now: int) -> tuple[dict[str, Any], dict[str, Any]]:
     """One run on a record (None: the first run). Returns the record and the public file.
 
@@ -483,7 +500,7 @@ def poll(listing: Listing, state: dict[str, Any] | None, host_now: int) -> tuple
     }
     state = new_state(now) if state is None else state
     proofs, state["rounds"] = round_proofs(listing, state["rounds"], snap)
-    verdicts, scope = file_check(snap)
+    verdicts, scope = file_check(with_private_queue(snap))
     record(state, files, proofs, verdicts, scope["checked_at"], now)
     takes, state["round_files"] = round_time(listing, state.get("round_files") or {}, snap)
     return state, public(state, verdicts, scope, snap, now, clock, takes)

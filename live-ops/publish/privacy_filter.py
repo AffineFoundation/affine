@@ -176,9 +176,22 @@ def filter_mining(doc):
                 for f in QUEUE_ID_FIELDS:
                     r.pop(f, None)
                 r["private"] = True
-    if n or (isinstance(files, dict) and files.get("verdicts")):
+    # queue.dropped: batches removed at the Run 2 switch that never became kings. Public copy keeps counts and
+    # reasons only (no uid, hotkey, registration block or round).
+    dropped = q.get("dropped")
+    nd = 0
+    if isinstance(dropped, list) and dropped:
+        reasons = {}
+        for r in dropped:
+            reason = str(r.get("reason") or "unknown") if isinstance(r, dict) else "unknown"
+            reasons[reason] = reasons.get(reason, 0) + 1
+        q["dropped_count"] = len(dropped)
+        q["dropped_reasons"] = dict(sorted(reasons.items()))
+        q["dropped"] = []
+        nd = len(dropped)
+    if n or nd or (isinstance(files, dict) and files.get("verdicts")):
         q["privacy_note"] = NOTE
-    return {"queued_rows_hidden": n}
+    return {"queued_rows_hidden": n, "dropped_rows_hidden": nd}
 
 
 def filter_api_live(doc):
@@ -260,6 +273,10 @@ def check_mining(doc):
         if isinstance(r, dict) and any(r.get(k) not in (None, "") for k in QUEUE_ID_FIELDS):
             probs.append("queued row names a private identifier")
             break
+    for r in q.get("dropped") or []:
+        if isinstance(r, dict) and any(r.get(k) not in (None, "") for k in QUEUE_ID_FIELDS):
+            probs.append("dropped row names a private identifier")
+            break
     return probs
 
 
@@ -331,6 +348,9 @@ def enforce_mining(doc):
         if isinstance(q.get("files"), dict) and isinstance(q["files"].get("verdicts"), list):
             q["files"]["verdicts_count"] = len(q["files"]["verdicts"])
             q["files"]["verdicts"] = []
+        if isinstance(q.get("dropped"), list) and q["dropped"]:
+            q["dropped_count"] = len(q["dropped"])
+            q["dropped"] = []
         summary["fallback"] = probs
     return summary
 
@@ -410,3 +430,63 @@ def enforce_site_data(doc):
                 q[key] = []
         summary["fallback"] = probs
     return summary
+
+
+# ---------------- llms.txt queue table (R2 public/llms.txt) ----------------
+
+HK_RE = re.compile(r"\b5[A-HJ-NP-Za-km-z1-9]{47}\b")
+SHA_RE = re.compile(r"\b[0-9a-f]{64}\b")
+LLMS_QUEUE_ID_COLUMNS = ("uid", "hotkey", "batch_sha256", "coldkey")
+
+
+def _queue_table_span(lines):
+    """Line indexes [start, end) of the data rows of the '## 4. The queue' table, and its header cells."""
+    start = None
+    for i, line in enumerate(lines):
+        if line.startswith("## 4. The queue"):
+            start = i
+            break
+    if start is None:
+        return None
+    j = start + 1
+    while j < len(lines) and not lines[j].startswith("|"):
+        if lines[j].startswith("## "):
+            return None
+        j += 1
+    if j + 1 >= len(lines):
+        return None
+    header = [c.strip() for c in lines[j].strip().strip("|").split("|")]
+    k = j + 2
+    while k < len(lines) and lines[k].startswith("|"):
+        k += 1
+    return j + 2, k, header
+
+
+def filter_llms(text):
+    """Public copy of llms.txt: the queue table keeps every column but uid, hotkey, batch_sha256 and coldkey
+    become 'private'. Kings/history tables and the rest of the text are unchanged."""
+    lines = text.split("\n")
+    span = _queue_table_span(lines)
+    if span is None:
+        return text
+    a, b, header = span
+    cols = [header.index(c) for c in LLMS_QUEUE_ID_COLUMNS if c in header]
+    for i in range(a, b):
+        cells = lines[i].split("|")
+        # cells[0] and cells[-1] are the empty edges
+        for c in cols:
+            if c + 1 < len(cells) - 1:
+                cells[c + 1] = " private "
+        lines[i] = "|".join(cells)
+    return "\n".join(lines)
+
+
+def check_llms(text):
+    """Queued hotkeys/batch hashes left in the queue table of llms.txt (counts only in the result)."""
+    lines = text.split("\n")
+    span = _queue_table_span(lines)
+    if span is None:
+        return []
+    a, b, header = span
+    bad = sum(1 for i in range(a, b) if HK_RE.search(lines[i]))
+    return [f"{bad} queue rows name a hotkey"] if bad else []
