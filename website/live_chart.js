@@ -406,6 +406,23 @@
             visibleEvals.push(ev);
           }
         }
+        // AFF-237 (Dec 22 2026): count every evaluation in the window by status. The footer used to
+        // count only bars with a score, so running and failed evaluations showed as "0 evaluations".
+        var windowEvals = [];
+        for (var wi = 0; wi < data.evals.length; wi++) {
+          var wev = data.evals[wi];
+          if (wev.end >= t0 && wev.start <= nowMs) windowEvals.push(wev);
+        }
+        var nRunning = 0, nFailed = 0, nDone = 0;
+        for (var wj = 0; wj < windowEvals.length; wj++) {
+          var ws = windowEvals[wj].status;
+          if (ws === "running") nRunning++;
+          else if (ws === "failed") nFailed++;
+          else nDone++;
+        }
+        var evalSummary = windowEvals.length + (windowEvals.length === 1 ? " evaluation" : " evaluations") +
+          " (" + nRunning + " running, " + nDone + " finished, " + nFailed + " failed)";
+
         var visibleKings = [];
         for (var k = 0; k < data.kingSteps.length; k++) {
           var ks = data.kingSteps[k];
@@ -714,8 +731,8 @@
         if (footEl) {
           footEl.textContent = isIdle
             ? "Waiting for next run \u00b7 UTC"
-            : visibleEvals.length +
-              " evaluations \u00b7 " +
+            : evalSummary +
+              " \u00b7 " +
               data.rateNow +
               " rollouts/min \u00b7 " +
               data.queued +

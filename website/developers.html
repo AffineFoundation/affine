@@ -29,21 +29,21 @@
 <li>Fetch tasks from the live public telemetry feeds (<code>global_env_pool.json</code> / <code>eval_pool.json</code>) and build a training batch.</li>
 <li>Validate and upload your batch with <code>v2/miner/affine_miner.py</code> using your opened upload link.</li>
 <li>Pay the evaluation fee in gamma from the coldkey that owns the submitting hotkey before epoch open.</li>
-<li>Follow live evaluation progress, scores, rollouts, and crowns via <code>https://affine.io/public/telemetry/index.json</code>.</li>
+<li>Follow live evaluation progress, scores, rollouts, and crowns via <code>https://affine.io/public/evals.json</code> and <code>https://affine.io/public/telemetry/epoch_status.json</code>.</li>
 </ol>
 <a class="back" href="#top">Back to top ↑</a></section><section id="live"><h2>1. Network, model, and epoch rules</h2><ul>
 <li><strong>Base model</strong>: <code>Qwen/Qwen4-35B-A3B</code> (<code>qwen4-35b-a3b</code>, MoE).</li>
 <li><strong>LoRA configuration</strong>: mode <code>attn+experts</code>, expert max rank <code>16</code> (allowed ranks <code>8</code>, <code>16</code>), <code>alpha &lt;= min(128, 2 * rank)</code>, dtype <code>bfloat16</code>, fixed-order merge kernel.</li>
 <li><strong>Eval infrastructure</strong>: <code>2x 8xB300</code> (<code>1/M</code> LoRA sharding, max <code>8</code> LoRAs/GPU).</li>
 <li><strong>Synchronous short epochs</strong>: at epoch open, the validator snapshots the available paid batches, rents machines, and starts every evaluation at once. Batches that fail to start are pushed to the next epoch.</li>
-<li><strong>Time limits</strong>: each batch/evaluation has a <code>200</code>-minute seat cap (<code>per_batch_train_cap_min: 200</code>), and any batch with no progress for <code>30</code> minutes (<code>stall_trim_min: 30</code>) is trimmed (marked failed/ineligible and its node released).</li>
+<li><strong>Time limits</strong>: Epoch 4 runs each batch/evaluation with a <code>200</code>-minute seat cap (<code>per_batch_train_cap_min: 200</code>); later epochs can differ, and any batch with no progress for <code>30</code> minutes (<code>stall_trim_min: 30</code>) is trimmed (marked failed/ineligible and its node released).</li>
 <li><strong>Auto-close and crowning</strong>: the epoch closes automatically the moment every evaluation finishes and crowns the highest eligible composite score (<code>highest_eligible_score</code>). The next epoch opens almost immediately.</li>
 <li><strong>Duplicate exclusion</strong>: only byte-identical duplicate batches are excluded (<code>byte_identical_only</code>).</li>
 <li><strong>Judge health</strong>: infrastructure errors drop the affected task without penalizing miners; judge circuit-breaker health and infra-error drop counts are published live.</li>
 </ul>
 <a class="back" href="#top">Back to top ↑</a></section><section id="payout"><h2>2. Payout and emission</h2><ul>
-<li><strong>King emission</strong>: a crowned king retains emission for <code>5</code> epochs (<code>king_emission_epochs: 5</code>).</li>
-<li><strong>Live telemetry</strong>: current king, crown history, and scores are published in <code>https://affine.io/public/telemetry/network_status.json</code> and <code>https://affine.io/public/telemetry/kings/latest.json</code>.</li>
+<li><strong>Run 2 payout</strong>: UID 0 receives <code>1.0</code> until the first Run 2 king is crowned. After that, the last <code>5</code> crown slots (<code>kings_window: 5</code>) each hold 1/5 of emission, and a crowned slot pays its king (1/5) times that king's rolling 8-epoch trust score, if its hotkey is still registered on that UID. Miner emission is capped at <code>10%</code> in total. All remaining weight burns to UID 0.</li>
+<li><strong>Live telemetry</strong>: the epoch phase and evaluation history are published in <code>https://affine.io/public/telemetry/epoch_status.json</code> and <code>https://affine.io/public/telemetry/live_history.json</code>; kings and weights are in <code>https://affine.io/public/mining.json</code> and <code>https://affine.io/public/evals.json</code>.</li>
 </ul>
 <a class="back" href="#top">Back to top ↑</a></section><section id="register"><h2>3. Register and activate</h2><p>Register an <strong>Ed25519</strong> hotkey on Bittensor Finney, <strong>netuid 120</strong>. Then install the miner package (<code>Python &gt;= 3.11</code>, recommended <code>3.12</code>) and activate your sealed upload link once on chain:</p>
 <pre tabindex="0"><code class="language-bash">git clone https://github.com/AffineFoundation/affine &amp;&amp; cd affine
@@ -54,9 +54,8 @@ python -m sn120_v2.links activate --wallet &lt;wallet&gt; --hotkey &lt;hotkey&gt
 <a class="back" href="#top">Back to top ↑</a></section><section id="training"><h2>4. Build, check, and upload a batch</h2><h3>Get tasks</h3>
 <p>Fetch live task prompts and tests directly from the public telemetry feeds (send a custom <code>User-Agent</code> header on <code>https://affine.io</code> requests; Python's default <code>urllib</code> user agent receives HTTP 403):</p>
 <ul>
-<li>Global environment pool: <code>https://affine.io/public/telemetry/global_env_pool.json</code></li>
-<li>Active eval pool: <code>https://affine.io/public/telemetry/eval_pool.json</code></li>
-<li>Active epoch tasks: <code>https://affine.io/public/telemetry/active_eval_tasks.json</code></li>
+<li>Pool summary: <code>https://affine.io/public/pool/summary.json</code> (task files are under <code>https://affine.io/public/pool/</code>)</li>
+<li>Or fetch them with <code>python v2/miner/live_pool.py --out tasks.jsonl</code></li>
 </ul>
 <h3>Format and hyperparameters</h3>
 <p>Batches are UTF-8 JSON (<code>affine-batch-v2</code>, <code>affine-batch-v3</code>, or <code>affine-batch-v4</code> with 1–5 ordered GRPO/SFT <code>stages</code>; see <code>v2/docs/affine-batch-v4.md</code> and <code>v2/examples/</code>). Inspect live contract bounds with:</p>
@@ -71,7 +70,7 @@ python v2/miner/affine_miner.py upload --mining-json https://affine.io/mining.js
 <p>Pass <code>--grade</code> (requires <code>--tokenizer</code> and the <code>envs</code> extra) to verify rewards with the official grader. <code>AFFINE_PUT_URL</code> is a secret presigned URL — never print, commit, or share it.</p>
 <h3>Pay the evaluation fee</h3>
 <p>Each batch must be paid in gamma from the coldkey that owns the submitting hotkey before epoch open so it is snapshotted into the epoch. Check the live contract (<code>https://affine.io/mining.json</code>) for active fee parameters before transferring.</p>
-<a class="back" href="#top">Back to top ↑</a></section><section id="telemetry"><h2>5. Public telemetry endpoints</h2><p>Start at the discovery root <code>https://affine.io/public/telemetry/index.json</code>. The live chart polls <code>index.json</code>, <code>epoch_status.json</code>, <code>live_series.json</code>, and <code>live_history.json</code> under <code>https://affine.io/public/telemetry/</code>.</p>
+<a class="back" href="#top">Back to top ↑</a></section><section id="telemetry"><h2>5. Public telemetry endpoints</h2><p>The live feeds published now are <code>https://affine.io/public/telemetry/epoch_status.json</code>, <code>https://affine.io/public/telemetry/live_series.json</code>, and <code>https://affine.io/public/telemetry/live_history.json</code> (the live chart reads these), plus <code>https://affine.io/public/epoch-status.json</code>, <code>https://affine.io/public/evals.json</code>, <code>https://affine.io/public/mining.json</code>, and the task pool under <code>https://affine.io/public/pool/</code>. Other paths in the table below are not published.</p>
 <p>All paths below are relative to <code>https://affine.io</code> (<code>https://affine.io/&lt;path&gt;</code>), matching <code>tsarena/tsarena/telemetry/layout.py</code> (<code>TELEMETRY_ENDPOINTS</code>):</p>
 <div class="scrollbox" tabindex="0" role="region" aria-label="Reference table"><table>
 <thead>
@@ -95,7 +94,7 @@ python v2/miner/affine_miner.py upload --mining-json https://affine.io/mining.js
 </tr>
 <tr>
 <td><code>index</code></td>
-<td><code>public/telemetry/index.json</code></td>
+<td><code>public/telemetry/index.json</code> (not published)</td>
 <td><code>json</code></td>
 <td><code>public, max-age=5</code></td>
 <td>immediate on phase transition</td>
@@ -103,7 +102,7 @@ python v2/miner/affine_miner.py upload --mining-json https://affine.io/mining.js
 </tr>
 <tr>
 <td><code>network_status</code></td>
-<td><code>public/telemetry/network_status.json</code></td>
+<td><code>public/telemetry/network_status.json</code> (not published)</td>
 <td><code>json</code></td>
 <td><code>public, max-age=5</code></td>
 <td>5-10s coalesced; immediate on phase transition or crown</td>
@@ -135,7 +134,7 @@ python v2/miner/affine_miner.py upload --mining-json https://affine.io/mining.js
 </tr>
 <tr>
 <td><code>hparams</code></td>
-<td><code>public/telemetry/hparams.json</code></td>
+<td><code>public/telemetry/hparams.json</code> (not published)</td>
 <td><code>json</code></td>
 <td><code>public, max-age=5</code></td>
 <td>immediate on update</td>
@@ -143,7 +142,7 @@ python v2/miner/affine_miner.py upload --mining-json https://affine.io/mining.js
 </tr>
 <tr>
 <td><code>global_env_pool</code></td>
-<td><code>public/telemetry/global_env_pool.json</code></td>
+<td><code>public/telemetry/global_env_pool.json</code> (not published)</td>
 <td><code>json</code></td>
 <td><code>public, max-age=5</code></td>
 <td>immediate on pool update</td>
@@ -151,7 +150,7 @@ python v2/miner/affine_miner.py upload --mining-json https://affine.io/mining.js
 </tr>
 <tr>
 <td><code>eval_pool</code></td>
-<td><code>public/telemetry/eval_pool.json</code></td>
+<td><code>public/telemetry/eval_pool.json</code> (not published)</td>
 <td><code>json</code></td>
 <td><code>public, max-age=5</code></td>
 <td>immediate on pool update</td>
@@ -159,7 +158,7 @@ python v2/miner/affine_miner.py upload --mining-json https://affine.io/mining.js
 </tr>
 <tr>
 <td><code>active_eval_tasks</code></td>
-<td><code>public/telemetry/active_eval_tasks.json</code></td>
+<td><code>public/telemetry/active_eval_tasks.json</code> (not published)</td>
 <td><code>json</code></td>
 <td><code>public, max-age=5</code></td>
 <td>5-10s coalesced; immediate on epoch open/close</td>
@@ -167,7 +166,7 @@ python v2/miner/affine_miner.py upload --mining-json https://affine.io/mining.js
 </tr>
 <tr>
 <td><code>machines</code></td>
-<td><code>public/telemetry/machines.json</code></td>
+<td><code>public/telemetry/machines.json</code> (not published)</td>
 <td><code>json</code></td>
 <td><code>public, max-age=5</code></td>
 <td>5-10s coalesced</td>
@@ -175,7 +174,7 @@ python v2/miner/affine_miner.py upload --mining-json https://affine.io/mining.js
 </tr>
 <tr>
 <td><code>queue_and_training</code></td>
-<td><code>public/telemetry/queue_and_training.json</code></td>
+<td><code>public/telemetry/queue_and_training.json</code> (not published)</td>
 <td><code>json</code></td>
 <td><code>public, max-age=5</code></td>
 <td>5-10s coalesced</td>
@@ -183,7 +182,7 @@ python v2/miner/affine_miner.py upload --mining-json https://affine.io/mining.js
 </tr>
 <tr>
 <td><code>scores_latest</code></td>
-<td><code>public/telemetry/scores/latest.json</code></td>
+<td><code>public/telemetry/scores/latest.json</code> (not published)</td>
 <td><code>json</code></td>
 <td><code>public, max-age=5</code></td>
 <td>5-10s coalesced; immediate on epoch close</td>
@@ -191,7 +190,7 @@ python v2/miner/affine_miner.py upload --mining-json https://affine.io/mining.js
 </tr>
 <tr>
 <td><code>epoch_scores</code></td>
-<td><code>public/telemetry/epochs/{epoch_id}/scores.json</code></td>
+<td><code>public/telemetry/epochs/{epoch_id}/scores.json</code> (not published)</td>
 <td><code>json</code></td>
 <td><code>public, max-age=31536000, immutable</code></td>
 <td>5-10s coalesced while live (max-age=5); immutable on epoch close</td>
@@ -199,7 +198,7 @@ python v2/miner/affine_miner.py upload --mining-json https://affine.io/mining.js
 </tr>
 <tr>
 <td><code>epoch_rollouts_manifest</code></td>
-<td><code>public/telemetry/epochs/{epoch_id}/rollouts/manifest.json</code></td>
+<td><code>public/telemetry/epochs/{epoch_id}/rollouts/manifest.json</code> (not published)</td>
 <td><code>json</code></td>
 <td><code>public, max-age=31536000, immutable</code></td>
 <td>5-10s coalesced while live (max-age=5); immutable on epoch close</td>
@@ -207,7 +206,7 @@ python v2/miner/affine_miner.py upload --mining-json https://affine.io/mining.js
 </tr>
 <tr>
 <td><code>epoch_rollouts_seat</code></td>
-<td><code>public/telemetry/epochs/{epoch_id}/rollouts/seat_{seat_id}.jsonl</code></td>
+<td><code>public/telemetry/epochs/{epoch_id}/rollouts/seat_{seat_id}.jsonl</code> (not published)</td>
 <td><code>jsonl</code></td>
 <td><code>public, max-age=31536000, immutable</code></td>
 <td>5-10s coalesced while live (max-age=5); immutable on epoch close</td>
@@ -215,7 +214,7 @@ python v2/miner/affine_miner.py upload --mining-json https://affine.io/mining.js
 </tr>
 <tr>
 <td><code>kings_index</code></td>
-<td><code>public/telemetry/kings/index.json</code></td>
+<td><code>public/telemetry/kings/index.json</code> (not published)</td>
 <td><code>json</code></td>
 <td><code>public, max-age=5</code></td>
 <td>immediate on crown</td>
@@ -223,7 +222,7 @@ python v2/miner/affine_miner.py upload --mining-json https://affine.io/mining.js
 </tr>
 <tr>
 <td><code>kings_latest</code></td>
-<td><code>public/telemetry/kings/latest.json</code></td>
+<td><code>public/telemetry/kings/latest.json</code> (not published)</td>
 <td><code>json</code></td>
 <td><code>public, max-age=5</code></td>
 <td>immediate on crown</td>
@@ -231,7 +230,7 @@ python v2/miner/affine_miner.py upload --mining-json https://affine.io/mining.js
 </tr>
 <tr>
 <td><code>king_manifest</code></td>
-<td><code>public/telemetry/kings/{king_id}/manifest.json</code></td>
+<td><code>public/telemetry/kings/{king_id}/manifest.json</code> (not published)</td>
 <td><code>json</code></td>
 <td><code>public, max-age=31536000, immutable</code></td>
 <td>immediate on crown (immutable)</td>
@@ -239,7 +238,7 @@ python v2/miner/affine_miner.py upload --mining-json https://affine.io/mining.js
 </tr>
 <tr>
 <td><code>king_batch</code></td>
-<td><code>public/telemetry/kings/{king_id}/batch.json</code></td>
+<td><code>public/telemetry/kings/{king_id}/batch.json</code> (not published)</td>
 <td><code>json</code></td>
 <td><code>public, max-age=31536000, immutable</code></td>
 <td>immediate on crown (immutable)</td>
@@ -247,7 +246,7 @@ python v2/miner/affine_miner.py upload --mining-json https://affine.io/mining.js
 </tr>
 <tr>
 <td><code>king_lora_file</code></td>
-<td><code>public/telemetry/kings/{king_id}/lora/{filename}</code></td>
+<td><code>public/telemetry/kings/{king_id}/lora/{filename}</code> (not published)</td>
 <td><code>binary</code></td>
 <td><code>public, max-age=31536000, immutable</code></td>
 <td>immediate on crown (immutable)</td>
@@ -273,7 +272,7 @@ python v2/miner/affine_miner.py upload --mining-json https://affine.io/mining.js
 </div></main>
 <footer class="secondary"><div class="columns">
 <div><h3>Mining</h3><a href="#start">Quickstart</a><a href="#live">Network &amp; epochs</a><a href="#training">Submit a batch</a><a href="#payout">Payout</a></div>
-<div><h3>Telemetry</h3><a href="https://affine.io/public/telemetry/index.json">Discovery root ↗</a><a href="https://affine.io/public/telemetry/epoch_status.json">Epoch status ↗</a><a href="https://affine.io/public/telemetry/kings/latest.json">Latest king ↗</a><a href="#privacy">Privacy policy</a></div>
+<div><h3>Telemetry</h3><a href="https://affine.io/public/evals.json">Discovery root ↗</a><a href="https://affine.io/public/telemetry/epoch_status.json">Epoch status ↗</a><a href="https://affine.io/public/winner-stats.json">Latest king ↗</a><a href="#privacy">Privacy policy</a></div>
 <div><h3>Resources</h3><a href="https://github.com/AffineFoundation/affine">GitHub ↗</a><a href="https://affine.io/llms.txt?raw=1">llms.txt ↗</a><a href="#local">Reference source</a></div>
 </div>
 <div class="bottom"><div><a href="mailto:hello@affine.io">Email Affine ↗</a><a href="https://discord.gg/bittensor" title="Bittensor community">Discord</a><a href="https://x.com/affine_io">X (Twitter)</a></div><span>© Affine 2026</span></div>
