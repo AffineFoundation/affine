@@ -320,6 +320,7 @@ class Pull:
         # AFF-237 (Jacob 2026-12-18): the minute pull no longer writes llms.txt (root or public/).
         # affine.io/llms.txt is the clean static v2 contract (repo website/llms.txt of 46937940).
         mining = self.run2_irt_fix(mining)
+        mining = self.run2_privacy(mining)
         mining = self.run2_final_digest(mining)
         for name, data in (("mining.json", mining),):
             self.put(ROOT_COPIES[name], data)
@@ -355,6 +356,37 @@ class Pull:
         except Exception as exc:  # never hold back mining.json for this correction
             self.notes.append(f"irt correction skipped: {type(exc).__name__}")
             return mining
+
+    def run2_privacy(self, mining: bytes) -> bytes:
+        """AFF-237 privacy (Dec 22 2026): the queue refresh writes mining.json on R2 with queued rows
+        that name uid/hotkey/coldkey/batch hash. Filter the served copy only; re-serialise only if changed."""
+        try:
+            import sys as _sys
+            if "/home/operator/sn120-liquid-publish" not in _sys.path:
+                _sys.path.insert(0, "/home/operator/sn120-liquid-publish")
+            import privacy_filter as _pf
+            doc = json.loads(mining)
+            before = json.dumps(doc, sort_keys=True)
+            summary = _pf.enforce_mining(doc)
+            if json.dumps(doc, sort_keys=True) == before:
+                return mining
+            self.notes.append(f"mining.json privacy filter: {summary.get('queued_rows_hidden', 0)} queued rows as counts"
+                              + (" (fallback)" if summary.get("fallback") else ""))
+            return (json.dumps(doc, indent=1, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+        except Exception as exc:  # never serve the unfiltered queue if the filter breaks
+            self.notes.append(f"mining.json privacy filter failed: {type(exc).__name__}")
+            try:
+                doc = json.loads(mining)
+                q = doc.get("queue")
+                if isinstance(q, dict):
+                    for key in ("line", "next", "pending"):
+                        if isinstance(q.get(key), list):
+                            q[key + "_count"] = len(q[key]); q[key] = []
+                    if isinstance(q.get("files"), dict) and isinstance(q["files"].get("verdicts"), list):
+                        q["files"]["verdicts_count"] = len(q["files"]["verdicts"]); q["files"]["verdicts"] = []
+                return (json.dumps(doc, indent=1, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+            except Exception:
+                raise
 
     def run2_final_digest(self, mining: bytes) -> bytes:
         """AFF-237 (Dec 22 2026): snapshot_digest over the final served mining.json.

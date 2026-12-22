@@ -168,6 +168,23 @@ def once(web, out_dir):
     if sv: out["suites"] = sv
     ev = evals_view(load(os.path.join(web, "public", "evals.json"), False))
     if ev: out["evals"] = ev
+    # AFF-237 privacy (Dec 22 2026): waiting and failed Run 2 rows as counts only.
+    try:
+        import sys as _sys
+        if "/home/operator/sn120-liquid-publish" not in _sys.path: _sys.path.insert(0, "/home/operator/sn120-liquid-publish")
+        import privacy_filter as _pf
+        _pf.enforce_api_live(out)
+        if isinstance(out.get("evals"), dict) and not out["evals"].get("waiting_count"):
+            _src = load(os.path.join(web, "public", "evals.json"), False) or {}
+            _wc = _src.get("waiting_count")
+            if _wc is None and isinstance(_src.get("counts"), dict): _wc = _src["counts"].get("waiting")
+            if _wc is not None: out["evals"]["waiting_count"] = _wc
+    except Exception:
+        if isinstance(out.get("evals"), dict):
+            _w = out["evals"].get("waiting")
+            if isinstance(_w, list): out["evals"]["waiting_count"] = len(_w)
+            out["evals"]["waiting"] = []
+            out["evals"]["finished"] = [r for r in out["evals"].get("finished") or [] if not (isinstance(r, dict) and r.get("status") in ("infra", "invalid", "interrupted", "timed_out", "failed"))]
     dst = os.path.join(out_dir, "api"); os.makedirs(dst, exist_ok=True)
     tmp = os.path.join(dst, ".live.json.tmp")
     with open(tmp, "w") as fh: json.dump(out, fh, separators=(",", ":"), allow_nan=False)

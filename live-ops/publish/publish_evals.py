@@ -576,6 +576,13 @@ def build_and_write(st):
         except Exception as _e:
             print("epoch_block_error", type(_e).__name__, str(_e)[:200], flush=True)
         LM.apply(doc, idx, _ls)
+        # AFF-237 privacy (Dec 22 2026): public copy only; failed/queued Run 2 batches become counts.
+        try:
+            import privacy_filter as _pf
+            print("privacy", json.dumps({"evals": _pf.enforce_evals(doc), "rollouts_index": _pf.enforce_index(idx)}), flush=True)
+        except Exception as _pe:
+            print("privacy_filter_error", type(_pe).__name__, flush=True)
+            doc["waiting_count"] = len(doc.get("waiting") or []); doc["waiting"] = []
         for name, obj in (("evals.json", doc), ("evals/rollouts/index.json", idx)):
             scrub_check(obj)
             ip = re.search(r"(?<![\d.])\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}(?![\d.])", json.dumps(obj))

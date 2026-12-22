@@ -61,7 +61,7 @@ def apply(doc, idx, st, urlbase="https://affine.io/public"):
         livee = []
         for sid, ss in sorted(sts.items()):
             if sid in have or not ss.get("rows"): continue
-            f = Path("/home/operator/subnet120/affine/website/public/evals/rollouts/seats") / f"{sid}.jsonl.gz"
+            f = Path("/home/const/subnet120/affine/website/public/evals/rollouts/seats") / f"{sid}.jsonl.gz"
             if not f.exists(): continue
             sp = ss.get("sp") or {}
             livee.append({"seat": sid, "phase": "sequential", "uid": None, "hotkey": None, "head_version_id": None, "status": "finished-pending" if ss.get("done") else "running",
@@ -104,7 +104,7 @@ def _write(path, obj):
     tmp.write_bytes(json.dumps(obj, indent=1, ensure_ascii=False).encode()); os.chmod(tmp, 0o644); os.replace(tmp, path)
 
 def lock():
-    f = open("/home/operator/sn120-liquid-publish/state/.evals_json.lock", "w"); fcntl.flock(f, fcntl.LOCK_EX); return f
+    f = open("/home/const/sn120-liquid-publish/state/.evals_json.lock", "w"); fcntl.flock(f, fcntl.LOCK_EX); return f
 
 def patch_public(st, P):
     """read-modify-write of public/evals.json, rollouts/index.json and evals/live.json under the shared lock."""
@@ -114,6 +114,13 @@ def patch_public(st, P):
         doc, idx = _read(pub / "evals.json"), _read(pub / "evals/rollouts/index.json")
         if not doc: return
         apply(doc, idx, st)
+        # AFF-237 privacy (Dec 22 2026): keep the public copy filtered on every live patch.
+        try:
+            import privacy_filter as _pf
+            _pf.enforce_evals(doc)
+            if idx is not None: _pf.enforce_index(idx)
+        except Exception:
+            doc["waiting_count"] = doc.get("waiting_count", len(doc.get("waiting") or [])); doc["waiting"] = []
         for name, obj in (("evals.json", doc), ("evals/rollouts/index.json", idx)):
             if obj is None: continue
             P.scrub_check(obj)
@@ -122,7 +129,13 @@ def patch_public(st, P):
         livedoc = {"schema": SCHEMA_LIVE, "generated_at": doc["live"]["generated_at"], "head": (doc.get("head") or {}).get("version_id"),
                    "sequential_params_history": HISTORY, "live": doc["live"],
                    "in_flight": [r for r in doc["in_flight"] if r.get("phase") == "sequential"]}
+        sd = series_doc(doc, st)
+        try:
+            import privacy_filter as _pf
+            _pf.enforce_live(livedoc); _pf.enforce_live(sd)
+        except Exception:
+            pass
         P.scrub_check(livedoc); _write(pub / "evals/live.json", livedoc)
-        sd = series_doc(doc, st); P.scrub_check(sd); _write(pub / "evals/live-series.json", sd)
+        P.scrub_check(sd); _write(pub / "evals/live-series.json", sd)
     finally:
         f.close()
