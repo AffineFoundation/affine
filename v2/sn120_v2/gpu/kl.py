@@ -31,6 +31,7 @@ from .trainer import job_env
 
 LOGIT_CHUNK = 2048
 ROWS_PER_LOAD = 16
+MIN_KL_ROWS = 4
 TOKENIZATION = "head chat-template(prompt) + head-tokenizer(completion_text); <|im_end|> restored for uncapped replies"
 
 
@@ -73,13 +74,15 @@ def tokenize_rows(tokenizer: Any, rows: Sequence[dict], max_tokens: int = 0) -> 
         text = tokenizer.apply_chat_template(row["prompt"], add_generation_prompt=True, tokenize=False, **CHAT_TEMPLATE_KWARGS)
         prompt = tokenizer.encode(text, add_special_tokens=False)
         completion = tokenizer.encode(row["completion_text"], add_special_tokens=False)
+        if not completion:
+            if row.get("outcome") == "C":
+                continue
+            raise InfraError(f"KL rollout at task position {row['task_pos']} has no completion tokens")
         if row.get("outcome") != "C":
             completion = [*completion, eos]
         if max_tokens > 0:
             # A token cap is a strict prefix: never manufacture an end token at the cut.
             completion = completion[:max_tokens]
-        if not completion:
-            raise InfraError(f"KL rollout at task position {row['task_pos']} has no completion tokens")
         encoded.append({"prompt_ids": prompt, "completion_ids": completion})
     return encoded
 
@@ -168,20 +171,22 @@ def run_worker(job_dir: Path) -> None:
         out = job_dir / f"result-{item['shard']}.json"
         candidate = encoded = None
         try:
-            tokenizer = transformers.AutoTokenizer.from_pretrained(head_path, local_files_only=True)
+            tokenizer = transformers.AutoTokenizer.from_pretrained(head_path, local_files_only=True, trust_remote_code=True)
             encoded = tokenize_rows(tokenizer, item["rows"], item.get("max_tokens", 0))
-            if head is None:
-                head = _load_model(head_path, job["dtype"])
-            candidate_path = Path(item["candidate_dir"])
-            candidate = head if candidate_path == head_path else _load_model(candidate_path, job["dtype"])
+            skipped_empty_cap = len(item["rows"]) - len(encoded)
             started = time.monotonic()
-            # Even null calibration performs two separate forward invocations.
             sequences, tokens = [], 0
-            for row in encoded:
-                value, count = sequence_kl(candidate, head, row, "cuda:0")
-                sequences.append(value)
-                tokens += count
-            result = {"metrics": {"sequences": sequences, "kl_tokens": tokens},
+            if encoded:
+                if head is None:
+                    head = _load_model(head_path, job["dtype"])
+                candidate_path = Path(item["candidate_dir"])
+                candidate = head if candidate_path == head_path else _load_model(candidate_path, job["dtype"])
+                # Even null calibration performs two separate forward invocations.
+                for row in encoded:
+                    value, count = sequence_kl(candidate, head, row, "cuda:0")
+                    sequences.append(value)
+                    tokens += count
+            result = {"metrics": {"sequences": sequences, "kl_tokens": tokens, "kl_skipped_empty_cap": skipped_empty_cap},
                       "wall_s": time.monotonic() - started, "tokenization": TOKENIZATION}
         except Exception as exc:  # one entry's OOM/exception never kills its peers
             result = {"error": f"{type(exc).__name__}: {exc}"}
@@ -289,10 +294,13 @@ class KLRunner:
                             if not isinstance(metrics, dict):
                                 raise InfraError("KL child returned invalid metrics")
                             sequences, tokens = metrics.get("sequences"), metrics.get("kl_tokens")
-                            if (not isinstance(sequences, list) or len(sequences) != len(item["rows"])
+                            skipped = metrics.get("kl_skipped_empty_cap", 0)
+                            if (not isinstance(sequences, list)
+                                    or type(skipped) is not int or skipped < 0
+                                    or len(sequences) + skipped != len(item["rows"])
                                     or any(type(value) not in (int, float) or not math.isfinite(value) or value < 0
                                            for value in sequences)
-                                    or type(tokens) is not int or tokens < len(item["rows"])):
+                                    or type(tokens) is not int or tokens < len(sequences)):
                                 raise InfraError("KL child returned an invalid shard metric set")
                         completed[item["shard"]] = result
                     except (OSError, ValueError) as exc:
@@ -336,9 +344,16 @@ class KLRunner:
                     raise InfraError(error)
                 sequences = [value for piece in pieces for value in piece["metrics"]["sequences"]]
                 tokens = sum(piece["metrics"]["kl_tokens"] for piece in pieces)
-                if key != "null" and len(sequences) != expected[key]:
+                skipped = sum(piece["metrics"].get("kl_skipped_empty_cap", 0) for piece in pieces)
+                total_expected = expected[key] if key != "null" else len(job["rows"])
+                if key != "null" and len(sequences) + skipped != total_expected:
                     raise InfraError("KL child measured a different number of rollouts")
-                metrics = summarize(sequences, tokens)
+                min_rows = min(MIN_KL_ROWS, total_expected)
+                if len(sequences) < min_rows:
+                    raise InfraError(
+                        f"KL has too few measurable rollouts ({len(sequences)} measured, {skipped} empty-CAP skipped, need >= {min_rows})"
+                    )
+                metrics = summarize(sequences, tokens) | {"kl_measured": len(sequences), "kl_skipped_empty_cap": skipped}
                 wall_s = math.fsum(piece.get("wall_s", 0.0) for piece in pieces)
                 if key == "null":
                     output["null"] = metrics

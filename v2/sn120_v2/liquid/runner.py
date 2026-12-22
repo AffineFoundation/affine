@@ -36,7 +36,7 @@ from ..irt import draw_from_snapshot
 from ..params import GENESIS_BASE_HASH, GENESIS_MODEL_REPO, GENESIS_MODEL_REVISION, GenesisSpec, Params
 from ..replicate import GRADE_TIMEOUT_S, GRADE_WORKERS, NO_ROUND_LIMIT_S, BaseOnly, Contract, fetch, head_tokens, local_params, parts
 from ..store import LocalStore
-from ..types import CAP, FAIL, NOT_RUN, NULL_MODEL, OUTCOME_CODES, Entry, FrozenBatch, HeadManifest, Registration, RoundTicket
+from ..types import CAP, FAIL, NOT_RUN, NULL_MODEL, OUTCOME_CODES, SCORED, Entry, FrozenBatch, HeadManifest, Registration, RoundTicket
 from ..anchors import gate_draw, gate_outcomes
 from .decide import SEQ_L, SEQ_MC_FWER, SEQ_MC_M, SEQ_N_MIN, SEQ_PRESET, SEQ_SPEC, PrefixDecision, king_bank_se, look_fractions, prefix_decision, seq_decision, seq_look_points
 from .schema import Job, ResultRecord, write_result
@@ -44,7 +44,8 @@ from .schema import Job, ResultRecord, write_result
 
 def contract_head(job: Job) -> str:
     return contract_for(job).head.version_id
-from .vgpu import VGpuEvaluator, gpu_name, physical_env, physical_gpu
+from . import answer_fanout
+from .vgpu import AnswerFanoutMixin, VGpuEvaluator, gpu_name, physical_env, physical_gpu, train_physical_env
 from .pooled import (PoolIdentity, PoolSample, PoolSnapshot, append_rows, covered_tasks, eligible_rows,
                      pooled_score_tasks, read_snapshot, reorder_draw, row_key, sampling_params_digest)
 
@@ -157,6 +158,8 @@ class LazyKingBank:
     first king claim (wait up to 3 h), then validate exactly as read_king_bank."""
     def __init__(self, path, job, draw, null_samples):
         self.path, self.job, self.draw, self.null_samples, self._v = path, job, draw, null_samples, None
+        if not Path(self.path).exists():
+            raise InfraError(f"king bank file missing at startup: {self.path} (set SN120_EPOCH_DEFER_KING=1 for deferred-king epochs)")
     def _load(self):
         import time as _t
         end = _t.time() + 3 * 3600
@@ -178,10 +181,32 @@ def king_bank(job: Job, draw, outcomes) -> dict:
             "draw_digest": digest(draw.to_dict()), "null_outcomes": list(outcomes)}
 
 
+EPOCH_DEFER_KING_ENV = "SN120_EPOCH_DEFER_KING"
+DEFERRED_KING_REASON = "epoch deferred king: full draw evaluated; the king comparison runs once at epoch close"
+
+
+def epoch_defer_king(job, env: Mapping[str, str] = os.environ) -> bool:
+    """Epoch concurrent execution (STAGING): SN120_EPOCH_DEFER_KING=1 means this pod never reads a king bank, issues no
+    king (NULL_MODEL) claims, evaluates the challenger on every task of the draw and makes no king-based decision.
+
+    Honoured only with SN120_SEQ_NO_EARLY_STOP=1 and king_mode "bank"; any other combination is a ConfigError at startup.
+    Unset (or "0") leaves every existing path unchanged."""
+    value = env.get(EPOCH_DEFER_KING_ENV, "")
+    if value in ("", "0"):
+        return False
+    if value != "1":
+        raise ConfigError(f"{EPOCH_DEFER_KING_ENV} must be 1 or unset")
+    if env.get("SN120_SEQ_NO_EARLY_STOP") != "1":
+        raise ConfigError(f"{EPOCH_DEFER_KING_ENV}=1 needs SN120_SEQ_NO_EARLY_STOP=1")
+    if getattr(job, "king_mode", "") != "bank":
+        raise ConfigError(f"{EPOCH_DEFER_KING_ENV}=1 needs king_mode bank")
+    return True
+
+
 def liquid_parts(work: Path, *, vgpu, pool, fold_input=None, grades=None, train_spawn=Child, serve=None):
     """Prod parts with liquid-only physical-device and port isolation."""
     def spawn(argv, env, log):
-        return train_spawn(argv, physical_env(env), log)
+        return train_spawn(argv, train_physical_env(env), log)
     built = parts(work, gpus=vgpu.slots, pool=pool, fold_input=fold_input, grades=grades,
                   train_spawn=spawn, serve=serve)
     old = built.evaluator
@@ -255,9 +280,17 @@ class SeqClaimGate:
 class LiquidSoloScheduler(SoloScheduler):
     """Same ordered outcomes and claims, with only the look rule overridden."""
 
-    def __init__(self, *args, job: Job, bank: tuple[str, ...] | None = None, **kwargs):
+    def __init__(self, *args, job: Job, bank: tuple[str, ...] | None = None, defer_king: bool = False, **kwargs):
         super().__init__(*args, **kwargs)
         self.job, self.bank = job, bank
+        # Epoch deferred king: no king work at all. NULL_MODEL is marked fully claimed so choose_claim never offers it,
+        # and there is no null outcome to compare against before the epoch close.
+        self.defer_king = bool(defer_king)
+        if self.defer_king:
+            if bank is not None:
+                raise ConfigError("deferred-king scheduling must not carry a king bank")
+            self.remaining[NULL_MODEL] = self.n
+            self.null = []
         self._bank_fed = False
         self.stop_decision: PrefixDecision | None = None
         # SEQ-Balanced early crown: evaluation stops at this prefix and the
@@ -307,6 +340,8 @@ class LiquidSoloScheduler(SoloScheduler):
             self._feed_bank()
             while True:
                 claim = super().steal(gpu, owner, bound)
+                if claim is not None and claim[0] == NULL_MODEL and self.defer_king:
+                    raise InfraError("deferred-king scheduling issued a king claim")
                 if claim is not None and claim[0] == NULL_MODEL and self.bank is not None:
                     # A bank claim is fulfilled synchronously and never returned to a
                     # worker: no king HTTP rollout is generated in bank mode.
@@ -325,6 +360,8 @@ class LiquidSoloScheduler(SoloScheduler):
                 self.changed.wait(self.runner.settings.poll_s)
 
     def judge(self, pos: int, look: int) -> None:
+        if self.defer_king:
+            return  # no king outcomes on the pod: nothing is judged before the epoch close
         if self.job.decision.preset == "prod":
             return super().judge(pos, look)
         if self.seq:
@@ -356,6 +393,8 @@ class LiquidSoloScheduler(SoloScheduler):
 
     def _seq_judge(self, pos: int) -> None:
         """SEQ-Balanced: one decision per complete 128-task prefix (final look is judged on the sealed result)."""
+        if self.defer_king:
+            return
         with self.changed:
             if pos not in self.alive or self.seq_win is not None or self.cut or self.failure is not None:
                 return
@@ -394,6 +433,8 @@ class LiquidSoloScheduler(SoloScheduler):
                 return
 
     def finish(self):
+        if self.defer_king:
+            return self._deferred_finish()
         if self.seq_win is None:
             return super().finish()
         with self.lock:
@@ -408,8 +449,23 @@ class LiquidSoloScheduler(SoloScheduler):
             pad = lambda strings: tuple(text + NOT_RUN * (self.n - len(text)) for text in strings)
             return pad(self.null), {pos: pad(strings) for pos, strings in self.scored.items()}, self.dropped, True
 
+    def _deferred_finish(self):
+        """Every live challenger must hold the whole draw; there is no null (empty, never padded)."""
+        with self.lock:
+            if self.failure is not None:
+                raise self.failure
+            if self.cut:
+                raise InfraError("deferred-king epoch evaluation was cut before the full draw")
+            for pos in self.alive:
+                if any(len(text) != self.n for text in self.scored[pos]):
+                    raise InfraError("deferred-king epoch evaluation ended before the challenger completed the full draw")
+            pad = lambda strings: tuple(text + NOT_RUN * (self.n - len(text)) for text in strings)
+            return (), {pos: pad(strings) for pos, strings in self.scored.items()}, self.dropped, False
+
     def _drain(self, model: str, sample: int) -> None:
         super()._drain(model, sample)
+        if self.defer_king:
+            return
         if self.seq:
             for pos in list(self.alive):
                 self._seq_judge(pos)
@@ -617,7 +673,7 @@ def _priority_http(http):
     return call
 
 
-class PooledVGpuEvaluator(VGpuEvaluator):
+class PooledVGpuEvaluator(AnswerFanoutMixin, VGpuEvaluator):
     def _rollout(self, request, url, job, written):
         _PRIO.index = job[2]
         before = len(written)
@@ -764,6 +820,8 @@ class LiquidSoloRunner(SoloRunner):
         self.last_scheduler = None
         def make_scheduler(owner, ticket, deadline):
             arguments = {"pool_store": pool_store} if pool_store is not None else {}
+            if getattr(self, "_liquid_defer_king", False):
+                arguments["defer_king"] = True
             scheduler = scheduler_class(owner, ticket, deadline, job=self.job, bank=self._liquid_bank, **arguments)
             # SN120 seq-record 2026-12-14: with kl_floor_on, SoloRunner._solo_run_round calls
             # evaluator.close() (which sets _solo_scheduler = None) before measure_kl, i.e. before
@@ -803,6 +861,7 @@ class LiquidRunner:
 
     def __init__(self, job: Job, work: Path, *, built=None, clock: Callable[[], float] = time.time, pool_exchange=None, pod_id: str = ""):
         self.job, self.work, self.clock = job, work.resolve(), clock
+        self.defer_king = epoch_defer_king(job)  # ConfigError at startup for an invalid combination
         self.gpu_name = gpu_name()
         self.contract = contract_for(job)
         self.params = self.contract.params
@@ -849,7 +908,12 @@ class LiquidRunner:
                            "text": "Evaluation has no round limit on one B300; the prod training budget is unchanged."})
         if self.job.king_mode == "own1":
             self.local = dataclasses.replace(self.local, null_samples_per_task=1)
-        if self.job.king_mode == "bank":
+        if getattr(self, "defer_king", False):
+            # Epoch deferred king: the bank is never read on the pod (not even its sample count).
+            self.notes.append({"what": "liquid-epoch-deferred-king",
+                               "text": "Epoch concurrent execution: no king claims, no king bank and no early look on the pod; "
+                                       "the full draw is evaluated and the king comparison runs once at epoch close."})
+        elif self.job.king_mode == "bank":
             # AFF-153/AFF-154 (Jacob 2026-12-13 03:00 UTC): king banks may carry more king samples per task than the
             # contract's null_samples_per_task (K=8 default since 2026-12-13; the deepening guard may push K=16).
             # Size the scheduler's king sampling to the bank so every bank sample enters the paired estimate;
@@ -925,7 +989,9 @@ class LiquidRunner:
         runner = LiquidSoloRunner(self.built.trainer, self.built.evaluator, self.clock, image)
         self._solo_runner = runner
         runner._liquid_job = self.job
-        runner._liquid_bank = LazyKingBank(self.job.king_bank_path, self.job, self.draw, self.local.null_samples_per_task) if self.job.king_mode == "bank" else None  # SN120HOTFIX L: king box bank, loaded at first king claim
+        defer = getattr(self, "defer_king", False)
+        runner._liquid_defer_king = defer
+        runner._liquid_bank = LazyKingBank(self.job.king_bank_path, self.job, self.draw, self.local.null_samples_per_task) if self.job.king_mode == "bank" and not defer else None  # SN120HOTFIX L: king box bank, loaded at first king claim
         runner._liquid_pool = self.pool
         if self.pool is not None:
             self.built.evaluator._liquid_pool_store = self.pool
@@ -933,6 +999,8 @@ class LiquidRunner:
         try:
             result = runner.run(self.ticket)
         except InfraError:
+            if defer:
+                raise  # nothing stops early in deferred-king mode
             scheduler = self._live_scheduler()
             if not isinstance(scheduler, LiquidSoloScheduler) or scheduler.stop_decision is None:
                 raise
@@ -943,7 +1011,7 @@ class LiquidRunner:
             if scheduler.seq:
                 raise
             return self.early_drop_record(scheduler.stop_decision, code, image)
-        record = self.record_from_box(result, code, image)
+        record = self.deferred_record(result, code, image) if defer else self.record_from_box(result, code, image)
         return dataclasses.replace(record, wall_s=time.monotonic() - started,
                                    gpu_hours=(time.monotonic() - started) / 3600,
                                    phase_wall_s=phase_timings(self.work), gpu_name=self.gpu_name,
@@ -1059,6 +1127,32 @@ class LiquidRunner:
                f"z {score.z:.3f} is not above {params.z_bar:g}"}
         return all(reason in bar for reason in score.reasons)
 
+    def deferred_record(self, result, code, image):
+        """Epoch deferred king: the full challenger outcomes, no king evidence and no king-based verdict.
+
+        Status is ``no_decision`` (never win/lost); the epoch close classifies a complete record as done and scores it
+        against the validated reference set. judging.decide is never called (there is no null to judge against)."""
+        mine = result.entries[0]
+        n = len(self.draw.task_ids)
+        outcomes = tuple(mine.outcomes) if mine.status == SCORED else ()
+        complete = bool(outcomes) and all(len(text) == n and NOT_RUN not in text for text in outcomes)
+        reason = DEFERRED_KING_REASON if complete else (getattr(mine, "reason", "") or f"epoch deferred king: entry {mine.status}")
+        gate = {"enabled": self.ticket.params.kl_floor_on}
+        gate.update({name: value for name in ("kl_seq", "kl_seq_se", "kl_tok", "kl_k", "kl_tokens", "kl_measured", "kl_skipped_empty_cap")
+                     if (value := getattr(mine, name, None)) is not None})
+        lora = mine.lora if mine.status == SCORED else None
+        return ResultRecord("sn120-liquid-result-v1", self.job.runner_id, self.job.batch_sha256, self.job.hotkey, self.job.uid,
+                            self.job.registration_block, self.contract.head.version_id, self.params.params_hash, self.job.round_seed,
+                            self.job.block_hash, digest(self.draw.to_dict()), "no_decision", reason,
+                            n=n if complete else 0, stop_reason=reason if not complete else "",
+                            kl_gate=gate, lora_hash=lora.lora_hash if lora else "",
+                            lora_artifact=lora.to_dict() if lora else {},
+                            train_report=lora.report.to_dict() if lora else {}, code_digest=code, install_digest=image,
+                            local_param_notes=self.notes, king_mode=self.job.king_mode, serve_mode=self.job.serve_mode,
+                            king_bank_digest="", null_outcomes=(), challenger_outcomes=outcomes,
+                            merged_weights_sha256=getattr(mine, "tested_base_hash", "") if mine.status == SCORED else "",
+                            king_deferred=True, n_tasks=n)
+
     def record_from_box(self, result, code, image):
         decision = judging.decide([(self.ticket, result)])
         row, mine = decision.entries[0], result.entries[0]
@@ -1113,7 +1207,7 @@ class LiquidRunner:
             seq_extra = self._seq_fields(scheduler if live else None, seq, scheduler_missing=not live,
                                          null_outcomes=result.null_outcomes)
         gate = {"enabled": self.ticket.params.kl_floor_on}
-        gate.update({name: value for name in ("kl_seq", "kl_seq_se", "kl_tok", "kl_k", "kl_tokens")
+        gate.update({name: value for name in ("kl_seq", "kl_seq_se", "kl_tok", "kl_k", "kl_tokens", "kl_measured", "kl_skipped_empty_cap")
                      if (value := getattr(mine, name, None)) is not None})
         cap = {}
         if row.score:
@@ -1243,6 +1337,7 @@ def main(argv: list[str] | None = None) -> int:
         if not Path(job.batch_path).resolve().is_relative_to(work):
             raise ConfigError("batch_path must be inside work")
         fetch_head(job, work)
+        answer_fanout.install_signal_cleanup(work)
         record = LiquidRunner(job, work, pool_exchange=file_pool_exchange(work) if job.decision.preset == "pooled" else None).run()
         code = 0
     except Invalid as exc:
@@ -1258,12 +1353,17 @@ def main(argv: list[str] | None = None) -> int:
             return code
         record = failure_record(job, f"infrastructure: {type(exc).__name__}", "infra")
         preserve_traceback(work)
+        traceback.print_exc(file=sys.stderr)
+        sys.stderr.flush()
     elapsed = time.monotonic() - started
     record = dataclasses.replace(record, wall_s=elapsed, gpu_hours=elapsed / 3600, gpu_name=gpu_name())
     destination = work / RECORD
     write_result(record, destination)
     extra: tuple[Path, ...] = ()
-    if job is not None and job.decision.preset == SEQ_PRESET and record.status == "win":
+    # Epoch mode (SN120_SEQ_NO_EARLY_STOP=1 / SN120_EPOCH_DEFER_KING=1): every batch is ranked by the epoch close, so the evaluated
+    # LoRA of EVERY epoch batch is kept (refill carries work/lora-keep in seat.tgz) for the crown path. Fix 2026-12-14T22:50Z.
+    epoch_mode = os.environ.get("SN120_SEQ_NO_EARLY_STOP") == "1" or os.environ.get("SN120_EPOCH_DEFER_KING") == "1"
+    if job is not None and job.decision.preset == SEQ_PRESET and (record.status == "win" or (epoch_mode and record.status != "infra")):
         with contextlib.suppress(Exception):
             kept = keep_winner_lora(work)
             extra = (kept,) if kept is not None else ()

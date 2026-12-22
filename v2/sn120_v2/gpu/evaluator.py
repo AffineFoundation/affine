@@ -411,6 +411,62 @@ def lora_table(params: Params, batches: int = 0) -> int:
     return batches or params.max_loras_per_box
 
 
+
+
+# Tuned vLLM flags for Qwen/Qwen4-35B-A3B (measured 2026-12-18 with vllm/vllm-openai:qwen4).
+# MTP speculative decoding plus the NVFP4 KV cache was the fastest config that kept reasoning,
+# code and tool-call output correct (~5,500 output tok/s at concurrency 64 on the merged checkpoint).
+QWEN4_SPECULATIVE_CONFIG = '{"method":"mtp","num_speculative_tokens":3,"index_share_for_mtp_iteration":true}'
+QWEN4_VLLM_IMAGE = "vllm/vllm-openai:qwen4"
+
+
+def is_qwen4_checkpoint(base_dir: str) -> bool:
+    """True when ``base_dir/config.json`` names the Qwen4 MoE architecture."""
+    try:
+        cfg = json.loads((Path(base_dir) / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(cfg, dict):
+        return False
+    text = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else {}
+    types = (str(cfg.get("model_type") or ""), str(text.get("model_type") or ""))
+    archs = [str(a) for a in (cfg.get("architectures") or ())]
+    return any(t.startswith("qwen4") for t in types) or any(a.startswith("Qwen4") for a in archs)
+
+
+def qwen4_server_flags(argv: list[str]) -> list[str]:
+    """Apply the Qwen4 serving flags (MTP-3 + NVFP4 KV + indexer FP8, trust_remote_code) to ``argv``.
+
+    The Run 1 params carry kv_cache_dtype fp8, so an existing ``--kv-cache-dtype`` is replaced by nvfp4
+    (the verified winning config), not kept.
+    """
+    out: list[str] = []
+    skip = False
+    for a in argv:
+        if skip:
+            skip = False
+            continue
+        if a == "--kv-cache-dtype":
+            skip = True
+            continue
+        if a.startswith("--kv-cache-dtype="):
+            continue
+        out.append(a)
+    out += ["--kv-cache-dtype", "nvfp4"]
+    if "--trust-remote-code" not in out:
+        out.append("--trust-remote-code")
+    if "--reasoning-parser" not in out:
+        out += ["--reasoning-parser", "qwen4"]
+    if "--tool-call-parser" not in out:
+        out += ["--enable-auto-tool-choice", "--tool-call-parser", "qwen4"]
+    if not any(a.startswith("--attention-config") for a in out):
+        out += ["--attention-config.indexer_kv_dtype", "fp8"]
+    if "--speculative-config" not in out:
+        out += ["--speculative-config", QWEN4_SPECULATIVE_CONFIG]
+    if "--gpu-memory-utilization" not in out:
+        out += ["--gpu-memory-utilization", "0.90"]
+    return out
+
 def server_argv(
     base_dir: str,
     port: int,
@@ -427,7 +483,7 @@ def server_argv(
     merged = params.eval_merged if merged is None else merged
     if merged and not params.eval_merged:
         raise ContractError("a merged-model server requires eval_merged")
-    return [
+    argv = [
         *(sys.executable, "-m", "vllm.entrypoints.openai.api_server"),
         *("--model", base_dir, "--served-model-name", model_name),
         *("--host", "127.0.0.1", "--port", str(port)),
@@ -436,6 +492,9 @@ def server_argv(
         *((("--max-loras", str(max_loras or lora_table(params)), "--max-lora-rank", str(max_rank))) if not merged else ()),
         *("--limit-mm-per-prompt", '{"image":0,"video":0}'),
     ]
+    if is_qwen4_checkpoint(base_dir):
+        argv = qwen4_server_flags(argv)
+    return argv
 
 
 def server_env(gpu: int, work_dir: Path) -> dict[str, str]:
@@ -473,12 +532,20 @@ def chat_body(model: str, messages: list[dict[str, str]], seed: int, params: Par
 
 def read_reply(reply: dict) -> tuple[str, bool]:
     choice = reply["choices"][0]
-    text, reason = choice["message"]["content"], choice["finish_reason"]
-    if not isinstance(text, str) or reason not in ("stop", "length"):
-        raise ValueError(f"unexpected reply: finish_reason {reason!r}")
-    if reason == "stop" and text.endswith(END_OF_TURN):
-        text = text[: -len(END_OF_TURN)]
-    return text, reason == "length"
+    text, reason = choice["message"].get("content"), choice.get("finish_reason")
+    if reason == "length":
+        if text is None:
+            text = ""
+        elif not isinstance(text, str):
+            raise ValueError(f"unexpected reply: finish_reason {reason!r}")
+        return text, True
+    if reason == "stop":
+        if not isinstance(text, str):
+            raise ValueError(f"unexpected reply: finish_reason {reason!r}")
+        if text.endswith(END_OF_TURN):
+            text = text[: -len(END_OF_TURN)]
+        return text, False
+    raise ValueError(f"unexpected reply: finish_reason {reason!r}")
 
 
 def written_facts(written: Sequence[tuple[int, float]]) -> dict[str, Any]:

@@ -64,7 +64,9 @@ PART_BYTES = 4 * 1024**3  # the same limit as gpu/folder.py: one master part is 
 _PREFIX, _A, _B = "base_model.model.", ".lora_A.weight", ".lora_B.weight"
 _META = {"format": "pt"}
 _FLOATS = {"F32": (torch.float32, 4), "BF16": (torch.bfloat16, 2), "F16": (torch.float16, 2)}
-_BITS = {2: torch.int16, 4: torch.int32}
+_PASSTHROUGH = {"I64": (torch.int64, 8), "I32": (torch.int32, 4), "I16": (torch.int16, 2), "I8": (torch.int8, 1), "U8": (torch.uint8, 1), "BOOL": (torch.bool, 1)}
+_DTYPES = {**_FLOATS, **_PASSTHROUGH}
+_BITS = {1: torch.int8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
 _BLOCK = 64 * 1024**2  # bytes of fp32 that one read of an unchanged tensor holds
 # torch gives each of its threads at least this number of elements of one operation.
 # One piece of work has this number for each thread, so the numbers of one thread stay in its cache.
@@ -319,7 +321,7 @@ def _blocks(entry: Entry, block: int, spare: deque[bytearray] | None = None) -> 
     ``spare`` holds buffers of ``block`` bytes that the blocks use in turn, so the machine does not
     give new memory for each block. A block is then good until ``len(spare) - 1`` more blocks are taken.
     """
-    dtype, size = _FLOATS[entry.dtype]
+    dtype, size = _DTYPES[entry.dtype]
     if entry.nbytes % size:
         raise VerifyError(f"{entry.path.name} holds a part of a number")
     with open(entry.path, "rb", buffering=0) as file:
@@ -362,8 +364,8 @@ def _ahead(items: Iterator[_T]) -> Iterator[_T]:
 
 def header_bytes(entries: Sequence[tuple[str, str, tuple[int, ...], int]], metadata: dict[str, str] | None = _META) -> bytes:
     """The first bytes of a safetensors file that holds ``(name, dtype, shape, bytes)`` tensors of one dtype."""
-    if len({dtype for _, dtype, _, _ in entries}) > 1:
-        raise VerifyError("this writer puts tensors of one dtype in one file")
+    if len({dtype for _, dtype, _, _ in entries if dtype in _FLOATS}) > 1:
+        raise VerifyError("this writer puts floating tensors of one dtype in one file")
     table: dict[str, object] = {} if metadata is None else {"__metadata__": metadata}
     at = 0
     for name, dtype, shape, nbytes in sorted(entries):
@@ -397,7 +399,7 @@ def _parts(index: dict[str, Entry], part_bytes: int) -> list[list[str]]:
     parts: list[list[str]] = [[]]
     size = 0
     for name in sorted(index):
-        nbytes = 4 * (index[name].nbytes // _FLOATS[index[name].dtype][1])
+        nbytes = index[name].nbytes if index[name].dtype in _PASSTHROUGH else 4 * (index[name].nbytes // _FLOATS[index[name].dtype][1])
         if nbytes > part_bytes:
             raise VerifyError(f"{name} alone is larger than one upload")
         if parts[-1] and size + nbytes > part_bytes:
@@ -410,8 +412,8 @@ def _parts(index: dict[str, Entry], part_bytes: int) -> list[list[str]]:
 
 def _check_floats(index: dict[str, Entry], where: str) -> None:
     for name, entry in index.items():
-        if entry.dtype not in _FLOATS:
-            raise VerifyError(f"{where}: {name} is {entry.dtype}; this tool handles the floating dtypes {', '.join(_FLOATS)}")
+        if entry.dtype not in _DTYPES:
+            raise VerifyError(f"{where}: {name} is {entry.dtype}; this tool handles dtypes {', '.join(_DTYPES)}")
 
 
 @dataclass(frozen=True)
@@ -445,9 +447,9 @@ def upcast_master(base_dir: Path, out_master: Path | None, part_bytes: int = PAR
         _check_floats(index, shard.name)
         for number, names in enumerate(_parts(index, part_bytes)):
             out = _Out(out_master, f"{shard.stem}.part{number:02d}.safetensors")
-            out.write(header_bytes([(name, "F32", index[name].shape, 4 * (index[name].nbytes // _FLOATS[index[name].dtype][1])) for name in names]))
+            out.write(header_bytes([(name, index[name].dtype if index[name].dtype in _PASSTHROUGH else "F32", index[name].shape, index[name].nbytes if index[name].dtype in _PASSTHROUGH else 4 * (index[name].nbytes // _FLOATS[index[name].dtype][1])) for name in names]))
             for block in _ahead(block for name in names for block in _blocks(index[name], _BLOCK, spare)):
-                out.write(_raw(block.float()))
+                out.write(_raw(block if block.dtype not in (torch.float32, torch.bfloat16, torch.float16) else block.float()))
             files[out.name] = out.close()
     return files
 
@@ -526,7 +528,12 @@ def replay_fold(
             raise VerifyError(f"{shard.name}: the fp32 master and the base hold different tensors")
         _check_floats(base, shard.name)
         for name, entry in master.items():
-            if entry.dtype != "F32":
+            if base[name].dtype in _PASSTHROUGH:
+                if name in waiting:
+                    raise VerifyError(f"LoRA cannot target non-float tensor {name} ({base[name].dtype})")
+                if entry.dtype != base[name].dtype:
+                    raise VerifyError(f"{name} is {entry.dtype} in the master but {base[name].dtype} in the base")
+            elif entry.dtype != "F32":
                 raise VerifyError(f"{name} is {entry.dtype} in the master; a master is fp32 and is never upcast here")
             if entry.shape != base[name].shape:
                 raise VerifyError(f"{name} has one shape in the master and another in the base")
@@ -577,14 +584,16 @@ def replay_fold(
                 base_out.write(header_bytes([(name, entry.dtype, entry.shape, entry.nbytes) for name, entry in base.items()]))
                 for number, names in enumerate(_parts(master, part_bytes)):
                     master_out = _Out(out_master, f"{shard.stem}.part{number:02d}.safetensors")
-                    master_out.write(header_bytes([(name, "F32", master[name].shape, master[name].nbytes) for name in names]))
+                    master_out.write(header_bytes([(name, master[name].dtype, master[name].shape, master[name].nbytes) for name in names]))
                     for name in names:
+                        is_pt = base[name].dtype in _PASSTHROUGH
                         count = 1 if name in waiting else -(-master[name].nbytes // _BLOCK)
                         for weight in itertools.islice(coming, count):
                             weight = next(folded) if weight is None else weight
-                            if not bool(torch.isfinite(weight).all()):
+                            if not is_pt and not bool(torch.isfinite(weight).all()):
                                 raise VerifyError(f"{name} is not finite after the fold")
-                            base_done = second.submit(base_out.write, _raw(weight.to(_FLOATS[base[name].dtype][0])))
+                            base_bytes = _raw(weight) if is_pt else _raw(weight.to(_FLOATS[base[name].dtype][0]))
+                            base_done = second.submit(base_out.write, base_bytes)
                             master_out.write(_raw(weight))
                             base_done.result()
                     master_files[master_out.name] = master_out.close()

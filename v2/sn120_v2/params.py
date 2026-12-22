@@ -28,9 +28,9 @@ MINER_UPGRADE_COMMAND = "git fetch origin affine/king4-kltok && git checkout aff
 
 # Identity of the launch model. The base hash is the manifest digest of the
 # published checkpoint files (see canonical.manifest_digest).
-GENESIS_MODEL_REPO = "XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B"
-GENESIS_MODEL_REVISION = "2367e865d009c13ac81713a2878291d33ab28177"
-GENESIS_BASE_HASH = "87de8304e9d33dde39b81a41fdbbf306426ea6fd993b7d85332e6a48e8a4bbae"
+GENESIS_MODEL_REPO = "Qwen/Qwen4-35B-A3B"
+GENESIS_MODEL_REVISION = "c93e56b88723044caa5fb44d752795e41f7a0cc8"
+GENESIS_BASE_HASH = "f0d51e05016cc88c7374361e739c89cf87fd880749803b33e7e4646200468c3f"
 
 
 def _need(ok: bool, message: str) -> None:
@@ -232,7 +232,7 @@ class Recipe(Record):
     @property
     def pack_budget(self) -> int:
         """Prompt plus output tokens of one packed micro-batch, padding included."""
-        return self.pack_max_tokens or self.train_max_context_tokens
+        return self.pack_max_tokens or min(self.train_max_context_tokens, 32768)
 
     def bound(self, key: str) -> MinerBound | None:
         """The bound of a miner-settable field, or None when a miner may not set ``key``."""

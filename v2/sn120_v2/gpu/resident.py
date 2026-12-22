@@ -27,7 +27,13 @@ if TYPE_CHECKING:
 
 def hash_tree(path: Path) -> dict[str, str]:
     """``{file name: sha256}`` of every file below ``path``."""
-    return {file.relative_to(path).as_posix(): file_sha256(file) for file in sorted(path.rglob("*")) if file.is_file()}
+    files = [file for file in sorted(path.rglob("*")) if file.is_file()]
+    if len(files) <= 1:
+        return {file.relative_to(path).as_posix(): file_sha256(file) for file in files}
+    n = min(16, max(4, os.cpu_count() or 8), len(files))
+    with ThreadPoolExecutor(max_workers=n) as pool:
+        digests = list(pool.map(file_sha256, files))
+    return {file.relative_to(path).as_posix(): digest for file, digest in zip(files, digests)}
 
 
 def upload_tree(store: ObjectStore, path: Path, prefix: str, workers: int = 4) -> tuple[dict[str, str], dict[str, int]]:
