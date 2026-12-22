@@ -272,12 +272,16 @@ def view(snap: dict[str, Any], bench: dict[str, Any] | None, link: Callable[[str
     } for line, seat in enumerate(live.get("entries", []), 1)]
 
     waiting_rows, seen = [], set()
-    for seat in snap["queue"]["next"]:
+    _next = snap["queue"]["next"]
+    if _next and all(isinstance(x, dict) and x.get("private") for x in _next) and isinstance(snap["queue"].get("line"), list):
+        _next = snap["queue"]["line"]  # AFF-237 privacy: rows carry no hotkey to de-duplicate on, so list the whole line once
+    for _i, seat in enumerate(_next):
         flags = [flag for flag in FLAGS if seat[flag]]
-        hotkey = seat["hotkey"]
+        # AFF-237 privacy (Dec 22 2026): the served mining.json no longer names queued miners.
+        hotkey = seat.get("hotkey") or f"private-{_i}"
         verdict = file_verdict_of(hotkey, seat["file_valid"])
         waiting_rows.append({
-            "line": len(waiting_rows) + 1, "uid": seat["uid"], "hotkey": hotkey,
+            "line": len(waiting_rows) + 1, "uid": seat.get("uid"), "hotkey": hotkey,
             "registration_block": seat["registration_block"], "file_valid": verdict == "valid",
             "file_verdict": verdict, "flags": flags, "zone": zone_of(flags),
         })
@@ -286,7 +290,13 @@ def view(snap: dict[str, Any], bench: dict[str, Any] | None, link: Callable[[str
         if not isinstance(row, dict):
             continue
         hotkey = row.get("hotkey")
-        if not isinstance(hotkey, str) or hotkey in seen:
+        if row.get("private") and not isinstance(hotkey, str):
+            if _next is snap["queue"].get("line"):
+                continue  # the whole line is already listed above
+            hotkey = None
+        elif not isinstance(hotkey, str) or hotkey in seen:
+            continue
+        if hotkey is not None and hotkey in seen:
             continue
         verdict = file_verdict_of(hotkey, row.get("file_valid") if "file_valid" in row else None)
         waiting_rows.append({

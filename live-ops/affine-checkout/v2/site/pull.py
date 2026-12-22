@@ -883,6 +883,29 @@ def run(store: Any, site: Path, public_url: str, ttl_s: int, keep_rounds: int, m
     def site_data() -> None:
         ready()
         build.build_data(str(site), site, link, quiet_missing=True)
+        # AFF-237 privacy (Dec 22 2026): site-data.json queue rows as counts only.
+        try:
+            import sys as _sys
+            if "/home/operator/sn120-liquid-publish" not in _sys.path:
+                _sys.path.insert(0, "/home/operator/sn120-liquid-publish")
+            import privacy_filter as _pf
+            _sdp = Path(site) / "site-data.json"
+            _sd = json.loads(_sdp.read_bytes())
+            _before = json.dumps(_sd, sort_keys=True)
+            _pf.enforce_site_data(_sd)
+            if json.dumps(_sd, sort_keys=True) != _before:
+                build.write(_sdp, json.dumps(_sd, separators=(",", ":"), allow_nan=False).encode())
+        except Exception as _exc:
+            self.notes.append(f"site-data privacy filter failed: {type(_exc).__name__}")
+            try:
+                _sdp = Path(site) / "site-data.json"
+                _sd = json.loads(_sdp.read_bytes())
+                for _k in ("waiting", "rows"):
+                    if isinstance((_sd.get("queue") or {}).get(_k), list):
+                        _sd["queue"][_k] = []
+                build.write(_sdp, json.dumps(_sd, separators=(",", ":"), allow_nan=False).encode())
+            except Exception:
+                pass
 
     def v1_page_data() -> None:
         ready()

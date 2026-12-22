@@ -367,3 +367,46 @@ def enforce_api_live(doc):
         ev["finished"] = [e for e in ev.get("finished") or [] if not (isinstance(e, dict) and e.get("status") in FAILED and (str(e.get("head") or "").startswith(RUN2_HEAD8) or _is_run2_seat(e.get("seat"))) and not _scored(e))]
         summary["fallback"] = probs
     return summary
+
+
+def filter_site_data(doc):
+    """site-data.json queue rows: drop uid/hotkey/coldkey/batch hash of queued miners."""
+    q = doc.get("queue") if isinstance(doc, dict) else None
+    if not isinstance(q, dict):
+        return {}
+    n = 0
+    for key in ("waiting", "rows"):  # "round" holds seats in the current round, not queued ones
+        rows = q.get(key)
+        if isinstance(rows, list):
+            for r in rows:
+                if isinstance(r, dict):
+                    for f in QUEUE_ID_FIELDS:
+                        r.pop(f, None)
+                    r["private"] = True
+                    n += 1
+    if n:
+        q["privacy_note"] = NOTE
+    return {"queued_rows_hidden": n}
+
+
+def check_site_data(doc):
+    q = doc.get("queue") if isinstance(doc, dict) else None
+    if not isinstance(q, dict):
+        return []
+    for key in ("waiting", "rows"):
+        for r in q.get(key) or []:
+            if isinstance(r, dict) and any(r.get(k) not in (None, "") for k in QUEUE_ID_FIELDS):
+                return ["site-data queue row names a private identifier"]
+    return []
+
+
+def enforce_site_data(doc):
+    summary = filter_site_data(doc)
+    probs = check_site_data(doc)
+    if probs:
+        q = doc.get("queue") or {}
+        for key in ("waiting", "rows"):
+            if isinstance(q.get(key), list):
+                q[key] = []
+        summary["fallback"] = probs
+    return summary
