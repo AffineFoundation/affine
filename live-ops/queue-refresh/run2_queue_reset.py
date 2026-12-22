@@ -123,6 +123,17 @@ def decorate_mining(mining: bytes) -> bytes:
             "status": "35B test run starting; the queue starts from zero",
             "miner_emission": "10% miner emission for this test",
         }
+    # Run 2 IRT id (AFF-237, Dec 22 2026): between rounds the refresh names its own in-memory IRT table,
+    # which is never stored (irt-7a897871... was a 404). While no round is open, name the stored snapshot
+    # of the last closed round instead. Takes effect when the queue refresh next starts.
+    try:
+        history = doc.get("history") or []
+        if doc.get("round") is None and history and isinstance(history[-1], dict):
+            stored = history[-1].get("irt_snapshot_id")
+            if isinstance(stored, str) and stored.startswith("irt-") and doc.get("irt_snapshot_id") not in (None, stored):
+                doc["irt_snapshot_id"] = stored
+    except (AttributeError, IndexError, TypeError):
+        pass
     # Run 2 kings (AFF-237, Dec 21 2026): mining.json "kings"/"paid_kings" come from the Run 1 round journal.
     # Run 2 (genesis head 4894835e) pays only kings crowned in Run 2 epochs (epoch >= 4). Until the first Run 2
     # crown there is no paid king and UID 0 receives 1.0; after it, miner emission is capped at 10%.

@@ -317,9 +317,41 @@ class Pull:
                 time.sleep(PAIR_WAIT_S)  # the publisher writes one file after the other
         else:
             raise Refused(f"{layout.LLMS_TXT} and {layout.MINING_JSON} are not of the same snapshot; the last good pair stays")
+        mining = self.run2_irt_fix(mining)
         for name, data in (("mining.json", mining), ("llms.txt", llms)):
             self.put(ROOT_COPIES[name], data)
             build.write(self.site / name, data)
+
+    def run2_irt_fix(self, mining: bytes) -> bytes:
+        """AFF-237 (Dec 22 2026): name the stored task table of the last closed round.
+
+        Between rounds the queue refresh names its own in-memory IRT table in mining.json
+        irt_snapshot_id. That table is never stored, so the named object is missing. While no
+        round is open, serve the stored snapshot that the last closed round used, with its head
+        ability, when that object is in the public store. Any other case leaves mining.json as is.
+        """
+        try:
+            doc = json.loads(mining)
+            if doc.get("round") is not None:
+                return mining
+            named = doc.get("irt_snapshot_id")
+            if not isinstance(named, str) or not named or self.store.exists(layout.irt_snapshot(named)):
+                return mining
+            history = doc.get("history") or []
+            stored = history[-1].get("irt_snapshot_id") if history and isinstance(history[-1], dict) else None
+            if not isinstance(stored, str) or not stored or stored == named or not self.store.exists(layout.irt_snapshot(stored)):
+                return mining
+            table = json.loads(self.store.get(layout.irt_snapshot(stored)))
+            if table.get("snapshot_id") != stored:
+                return mining
+            doc["irt_snapshot_id"] = stored
+            if "head_ability" in table:
+                doc["irt_head_ability"] = table["head_ability"]
+            self.notes.append(f"mining.json named {named}, which is not stored; served {stored} from the last closed round")
+            return (json.dumps(doc, indent=1, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+        except Exception as exc:  # never hold back mining.json for this correction
+            self.notes.append(f"irt correction skipped: {type(exc).__name__}")
+            return mining
 
     def confirmation_stats(self) -> None:
         """Mirror only the exact confirmations object of the contract pair; no private journal is read."""
