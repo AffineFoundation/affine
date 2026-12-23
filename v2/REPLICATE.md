@@ -1,14 +1,8 @@
-> **SN120 now runs epochs.** The [live miner contract](https://affine.io/llms.txt) is authoritative; [live epoch state](https://affine.io/public/epoch-status.json) is public.
+> **SN120 runs continuously.** Read the [miner guide](https://affine.io/llms.txt) and [intake status](https://affine.io/public/epoch-status.json) before committing. Each worker evaluates a batch against its starting king. Only a strict win while that king is still current can promote a challenger.
 >
-> - An epoch opens at the first paid, eligible batch and closes when every evaluation finishes. There is no schedule.
-> - One crown per epoch: the highest final eligible score wins, even below the king; ties go to the earliest queue entry.
-> - Each batch pays its own 30-gamma eval fee per epoch, tied to its hotkey and batch sha256.
-> - Replacing a batch requires a new upload and fee, and returns it to the back of the queue.
-> - A batch is cut after 200 minutes or 30 minutes without progress; the epoch does not wait.
-> - Byte-identical duplicates apart from hotkey are ineligible except the earliest copy. There is no participant cap.
-> - The last 10 distinct winning UIDs share weight equally while registered. Miner batches use K=1 on 4000 tasks; the king bank uses K=8.
+> [Hotkey scoring](SCORING.md) uses the full active field. A local run can measure a batch’s gain, but cannot predict the payout score by itself. The highest positive estimate receives the training miner weight.
 >
-> Production code is on [`live/code-epoch-20261214`](https://github.com/AffineFoundation/affine/tree/live/code-epoch-20261214). The round, queue, v1, SPRT, z-gate and confirmation descriptions below are historical; this replication tool is not the live evaluation workflow.
+> The round-based evaluation, queue, gate and confirmation rules below describe the older replication tool. For current model downloads, follow [the live fetch instructions](https://affine.io/llms.txt).
 
 # Train and score your batch at home
 
