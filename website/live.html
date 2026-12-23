@@ -17,10 +17,10 @@ nav{margin-left:auto;font-size:13px;letter-spacing:0;color:#565d65;gap:18px}
 a:hover{color:#166647}
 header span{color:#166647}
 header span:before{content:"";display:inline-block;width:7px;height:7px;background:#16845e;border-radius:100%;vertical-align:middle;margin-right:7px}
-main{display:grid;grid-template:repeat(2,minmax(0,1fr))/repeat(2,minmax(0,1fr));gap:clamp(6px,1.5vh,20px);flex:1;min-height:0}
+main{display:grid;grid-template:repeat(2,minmax(0,1fr))/repeat(3,minmax(0,1fr));gap:clamp(6px,1.5vh,20px);flex:1;min-height:0}
 section{background:white;border:1px solid #dce1e6;border-radius:12px;padding:clamp(8px,1.6vh,22px) 1.25vw;display:flex;flex-direction:column;min-width:0}
 section>div:first-child{justify-content:space-between;min-height:30px}
-h2{margin:0;font-size:clamp(16px,1.55vw,28px);font-weight:500;letter-spacing:-.04em}
+h2{margin:0;font-size:clamp(16px,1.4vw,28px);font-weight:500;letter-spacing:-.04em}
 b,#kingLabel{font-weight:500;color:#166647;font-size:clamp(14px,1.4vw,24px)}
 #rateNow{color:#4864ae;margin-left:8px}
 #rateNow:after{content:" / hr";font-size:.75em}
@@ -30,8 +30,13 @@ select{max-width:46%;font:inherit;font-size:12px;color:#363d47;border:1px solid 
 .plot svg{display:block;width:100%;height:100%;fill:currentColor}
 output{position:absolute;z-index:2;pointer-events:none;max-width:100%;white-space:pre-line;background:#171b21;color:white;border-radius:6px;padding:8px;line-height:1.5}
 .empty,.quiet{position:absolute;inset:0;display:grid;place-items:center}
+@media(min-width:761px) and (max-width:1040px) and (min-height:530px){
+ main{grid-template:repeat(3,minmax(0,1fr))/repeat(2,minmax(0,1fr))}
+ section{padding:6px 10px}
+ small{margin:0}
+}
 @media(max-width:760px) and (orientation:portrait){
- main{grid-template:repeat(4,minmax(0,1fr))/1fr}
+ main{grid-template:repeat(6,minmax(0,1fr))/1fr}
  section{padding:4px 9px;border-radius:7px}
  header{height:38px;font-size:16px}
  nav{font-size:11px;gap:9px}
@@ -41,6 +46,18 @@ output{position:absolute;z-index:2;pointer-events:none;max-width:100%;white-spac
 }
 @media(max-height:520px),(max-height:710px) and (max-width:760px){
  small{display:none}header{height:32px}section{padding:2px 6px}section>div:first-child{min-height:20px}select{padding:1px;font-size:10px}h2,b,#kingLabel{font-size:13px}
+}
+@media(max-width:760px) and (orientation:portrait){
+ main{gap:5px}
+ small{display:none}
+}
+@media(max-height:530px) and (orientation:landscape){
+ main{grid-template:repeat(2,minmax(0,1fr))/repeat(3,minmax(0,1fr))}
+ section>div:first-child{gap:3px;flex-wrap:wrap}
+ select{max-width:100%}
+}
+@media(max-height:620px) and (orientation:portrait){
+ .plot{font-size:9px}
 }
 </style>
 </head>
@@ -58,12 +75,18 @@ output{position:absolute;z-index:2;pointer-events:none;max-width:100%;white-spac
 <section><div><h2>Commitments</h2><div><b id="feeNow">—</b><b id="rateNow">—</b></div></div>
 <small id="feeNote">Fee in TAO · Trailing 60 minutes</small>
 <div class="plot" id="commitPlot" aria-label="Commitment fee and trailing hourly volume"></div></section>
-<section><div><h2>Miner scores</h2><select id="scoreUID" aria-label="Filter scores by miner"></select></div>
-<small>Average gain over the king · percentage points</small>
-<div class="plot" id="scorePlot"></div></section>
-<section><div><h2>Miner incentive shares</h2><select id="rewardUID" aria-label="Filter shares by miner"></select></div>
+<section><div><h2>Incentive shares</h2><select id="rewardUID" aria-label="Filter shares by miner"></select></div>
 <small id="allocation">Training weights · normalized to 100%</small>
 <div class="plot" id="rewardPlot"></div></section>
+<section><div><h2>Mean gain (μ)</h2><select id="meanUID" aria-label="Filter miner charts by UID, mean gain"></select></div>
+<small>Average gain over the king · pp</small>
+<div class="plot" id="meanPlot"></div></section>
+<section><div><h2>Uncertainty (SE)</h2><select id="errorUID" aria-label="Filter miner charts by UID, standard error"></select></div>
+<small>Standard error of the mean · pp</small>
+<div class="plot" id="errorPlot"></div></section>
+<section><div><h2>Payout score</h2><select id="scoreUID" aria-label="Filter miner charts by UID, payout score"></select></div>
+<small>Mean gain minus SE, floored at zero · pp</small>
+<div class="plot" id="scorePlot"></div></section>
 </main>
 <script>
 (()=>{
@@ -78,7 +101,7 @@ function draw(){
  const y=p=>B-(B-T)*p[1]/p[2],pct=p=>(p[1]*100/p[2]).toFixed(1)+'%';
  const stamp=t=>new Date(t*1000).toISOString().slice(range>=86400?5:11,16).replace('T',' ');
  let s='<svg aria-hidden="true">';
- for(let v=0;v<=100;v+=25){let h=B-(B-T)*v/100;s+='<path stroke="#e3e3e3" d="M'+L+' '+h+'H'+R+'"/><text x="0" y="'+(h+4)+'">'+v+'%</text>'}
+ for(let v=0;v<=100;v+=(H<100?50:25)){let h=B-(B-T)*v/100;s+='<path stroke="#e3e3e3" d="M'+L+' '+h+'H'+R+'"/><text x="0" y="'+(h+4)+'">'+v+'%</text>'}
  if(last){
   label.textContent=pct(last);
   caption.textContent='All environments · 15 min averages'+(problem?' · Update delayed':'');
@@ -116,7 +139,7 @@ function draw(){
  $('feeNote').textContent=(data.partial?'Paid commitments since opening · First hour in progress':'Paid commitments in the trailing 60 minutes');
  let svg='<svg height="'+(B+24)+'">';
  const text=(a,b,str,color,align)=>'<text x="'+a+'" y="'+b+'" fill="'+color+'" text-anchor="'+align+'">'+str+'</text>';
- for(let i=0;i<=4;i++){const h=y(i,4);svg+='<path stroke="#e3e3e3" d="M'+L+' '+h+'H'+R+'"/>'+text(L-8,h+4,(i*top/4).toFixed(2),green,'end')+text(R+8,h+4,i*peak/4,blue,'start')}
+ for(let i=0;i<=4;i+=(B<75?2:1)){const h=y(i,4);svg+='<path stroke="#e3e3e3" d="M'+L+' '+h+'H'+R+'"/>'+text(L-8,h+4,(i*top/4).toFixed(2),green,'end')+text(R+8,h+4,i*peak/4,blue,'start')}
  const ticks=Math.min(Math.floor(span/60),Math.max(1,Math.floor((R-L)/86)));
  for(let i=0;i<=ticks;i++){const t=start+span*i/(ticks||1);svg+=text(x(t),B+20,stamp(t),'#666',i===0?'start':i===ticks?'end':'middle')}
  for(const [index,limit,color] of [[1,peak,blue],[2,top,green]]){
@@ -149,7 +172,13 @@ let data=null;
 const palette=['#166647','#4864ae','#b25c28','#8255ac','#027c90','#b04168','#767416','#654736'];
 const clock=t=>new Date(1000*t).toISOString().slice(5,16).replace('T',' ');
 const el=id=>document.getElementById(id);
-function plot(box,score){
+// Score feed rows contain timestamp, payout score, mean gain, SE and batch count.
+const metrics={mean:2,error:3,score:1};
+let minerKey='';
+function plot(metric){
+ const box=el(metric+'Plot'),pick=el(metric+'UID');
+ const score=metric!=='reward', signed=metric==='mean';
+ const selected=score?minerKey:pick.value;
  let series=data?.[score?'scores':'incentiveShares']||[],w=box.clientWidth;
  if(!w)return;
  series=series.filter(l=>Number.isInteger(l?.uid)&&Array.isArray(l.points)).map(l=>({...l,points:l.points.filter(p=>Array.isArray(p)&&p.length===(score?5:3)&&p.every(Number.isFinite))})).filter(l=>l.points.length);
@@ -166,39 +195,47 @@ function plot(box,score){
    }
  }
  if(!series.length){
+ pick.replaceChildren();
  box.innerHTML='<div class="quiet">'+(!data?'Waiting for data':score?'No completed batches yet':'Awaiting incentive weights')+'</div>';return}
- if(score)series=series.map(l=>({...l,points:l.points.map(([t,a,m,se,n])=>[t,m,a,se,n])}));
+ if(score)series=series.map(l=>({...l,points:l.points.map(p=>[p[0],p[metrics[metric]],p[1],p[3],p[4],p[2]])}));
  const rows=series.map(l=>({...l,last:l.points.at(-1)})).sort((a,b)=>b.last[1]-a.last[1]);
  const begin=Math.min(...rows.map(l=>l.points[0][0])),end=data.updated;
- const span=Math.max(1,end-begin),L=score?32:42,R=w-10,T=10,B=box.clientHeight-24;
+ const span=Math.max(1,end-begin),L=score?36:42,R=w-10,T=10,B=box.clientHeight-24;
  const max=Math.max(0.001,score?1:0,...rows.map(l=>Math.max(...l.points.map(p=>Math.abs(p[1])))));
- const unit=Math.pow(10,Math.floor(Math.log10(max/(score?2:4)))),step=score?Math.ceil(max/(2*unit))*unit:25;
- const x=t=>L+(R-L)*(t-begin)/span,y=v=>B-(B-T)*(v/(step*4)+(score?.5:0));
+ const divisions=signed?2:4,unit=10**Math.floor(Math.log10(max/divisions));
+ const step=score?Math.ceil(max/(divisions*unit))*unit:25;
+ const x=t=>L+(R-L)*(t-begin)/span,y=v=>B-(B-T)*(v/(step*4)+(signed?.5:0));
  const name=r=>!score&&r.uid===0?'Burn':'UID '+r.uid;
  const pct=v=>v>0&&v<.01?'&lt;0.01%':Number(v.toFixed(2))+'%';
  const keys=Array.from(new Set([...(data.incentiveShares||[]),...data.scores].map(l=>l?.key)));
- const colorOf=r=>r.key==='burn'?'#888':palette[keys.indexOf(r.key)%palette.length];
+ const colorOf=r=>{
+   const i=keys.indexOf(r.key);
+   return r.key==='burn'?'#888':i<palette.length?palette[i]:'hsl('+((i*137.508)%360)+' 65% 39%)';
+ };
  const fmt=v=>v!==0&&Math.abs(v)<.01?v.toPrecision(2):v.toFixed(2);
- let svg='<svg height="'+(B+24)+'" aria-label="'+(score?'Active miner scores':'Training incentive shares over time')+'">';
+ let svg='<svg height="'+(B+24)+'" aria-label="'+(box.parentElement.querySelector('h2').textContent+' over time')+'">';
  const line=(a,b,c,d,color)=>'<path d="M'+a+' '+b+' L'+c+' '+d+'" stroke="'+color+'" fill="none"/>';
  const text=(a,b,s,c='#686868',align='start')=>'<text x="'+a+'" y="'+b+'" fill="'+c+'" text-anchor="'+align+'">'+s+'</text>';
- for(let i=0;i<=4;i++){const k=(i-(score?2:0))*step;svg+=line(L,y(k),R,y(k),k===0?'#858585':'#e3e3e3')+text(L-7,y(k)+4,score?Number(k.toPrecision(3)):k+'%','#666','end')}
+ for(let i=0;i<=4;i+=(B<75?2:1)){const k=(i-(signed?2:0))*step;svg+=line(L,y(k),R,y(k),k===0?'#858585':'#e3e3e3')+text(L-7,y(k)+4,score?Number(k.toPrecision(3)):k+'%','#666','end')}
  const n=Math.min(Math.floor(span/60),Math.floor((R-L)/(span>=86400?148:92)));
  for(let i=0;i<=n;i++){let t=begin+i*span/(n||1);svg+=text(x(t),B+20,clock(t).slice(span>=86400?0:6),'#666',i&&i===n?'end':'start')}
- const flat=rows.filter(r=>!score&&r.points.every(p=>p[1]===0));
- const pick=el(score?'scoreUID':'rewardUID'), selected=pick.value;
+ const flat=rows.filter(r=>r.points.every(p=>p[1]===0));
+
  const opts=rows.map(r=>new Option(name(r)+'   '+(score?fmt(r.last[1])+' pp':pct(r.last[1]).replace('&lt;','<')),r.key));
- if(document.activeElement!==pick){
+ if(document.activeElement!==pick||pick.value!==selected||!pick.options.length||(selected&&!rows.some(r=>r.key===selected))){
    pick.replaceChildren(new Option('All miners ('+rows.length+')',''),...opts);
    if(rows.some(r=>r.key===selected))pick.value=selected;
  }
- pick.onchange=()=>plot(box,score);
+ pick.onchange=()=>{
+   if(score){minerKey=pick.value;drawMiners()}
+   else plot('reward');
+ };
  rows.forEach((r,j)=>{
  const color=colorOf(r),p=r.points; if(pick.value&&pick.value!==r.key)return;
  let path='M'+x(p[0][0])+','+y(p[0][1]);
  for(const [t,v] of p.slice(1))path+='H'+x(t)+'V'+y(v);
  path+='H'+R;
- const dash=flat.length>1&&flat.includes(r)?' stroke-dasharray="6 '+(6*(flat.length-1))+'" stroke-dashoffset="'+(x(p[0][0])-L-6*flat.indexOf(r))+'"':'';
+ const dash=!pick.value&&flat.length>1&&flat.includes(r)?' stroke-dasharray="6 '+(6*(flat.length-1))+'" stroke-dashoffset="'+(x(p[0][0])-L-6*flat.indexOf(r))+'"':'';
  svg+='<g data-id="'+j+'"><path fill="none" stroke="'+color+'" stroke-width="2.4" stroke-linejoin="round"'+dash+' d="'+path+'"/>';
  for(const [t,v] of p)svg+='<circle cx="'+x(t)+'" cy="'+y(v)+'" r="2.5" stroke="white" fill="'+color+'"/>';
  svg+='</g>';
@@ -223,7 +260,7 @@ function plot(box,score){
  if(!hit||u<L||u>R||vv>B+10){tip.hidden=true;return}
  const {r,p,value}=hit;
  if(score){
- tip.textContent=name(r)+' · '+clock(p[0])+' UTC\nMean '+(value>0?'+':'')+fmt(value)+' pp\nPayout score '+fmt(p[2])+' pp · SE '+fmt(p[3])+' pp\n'+p[4]+(p[4]===1?' batch':' batches');
+ tip.textContent=name(r)+' · '+clock(p[0])+' UTC\nMean '+(p[5]>0?'+':'')+fmt(p[5])+' pp\nPayout score '+fmt(p[2])+' pp · SE '+fmt(p[3])+' pp\n'+p[4]+(p[4]===1?' batch':' batches');
  }else{
  const active=rows.map(row=>[row,row.points.findLast(q=>q[0]<=t)?.[1]||0]).filter(([,v])=>v>0);
  tip.textContent=pick.value?name(r)+' · '+pct(value).replace('&lt;','<'):clock(t)+' UTC\n'+active.map(([row,v])=>name(row)+' · '+pct(v).replace('&lt;','<')).join('\n');
@@ -232,7 +269,11 @@ function plot(box,score){
  };
  box.onpointerleave=()=>tip.hidden=true
 }
-function draw(){plot(el('scorePlot'),true);plot(el('rewardPlot'),false)}
+function drawMiners(){
+ if(!data?.scores?.some(r=>r.key===minerKey))minerKey='';
+ for(const metric of Object.keys(metrics))plot(metric);
+}
+function draw(){drawMiners();plot('reward')}
 new ResizeObserver(draw).observe(el('live'));
 async function refresh(){try{const res=await fetch('/public/telemetry/miner-series.json',{cache:'no-store'});if(res.ok){const next=await res.json();if(Number.isFinite(next.updated))data=next}}catch{}finally{draw();setTimeout(refresh,15000)}}
 refresh()
