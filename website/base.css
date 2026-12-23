@@ -163,3 +163,15 @@ header .action[aria-current]{background:var(--pressed)}
   header.open nav>a,header.open summary,header.open details a{display:flex;align-items:center;min-height:44px}
   header.open details div{width:100%}
 }
+
+header .live-link{display:inline-flex;align-items:center;gap:6px;color:#166647;white-space:nowrap;min-height:44px;font:400 14px/22px HeaderRoboto,Roboto,sans-serif}
+header .live-link::before{content:"";width:6px;height:6px;border-radius:50%;background:#16845e}
+header .mobile-live{display:none}
+@media(max-width:767px){
+  header .mobile-live{display:inline-flex}
+  header nav .live-link,header.open nav>a.live-link{display:none}
+}
+@media(max-width:360px){
+  header:has(.mobile-live){gap:9px}
+  header .mobile-live{font-size:12px}
+}

@@ -3,7 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Live · Affine</title>
+<title>Affine Live</title>
+<script>if(location.search==='?dashboard=1')history.replaceState(null,'','/live')</script>
 <link rel="icon" href="/favicon.svg">
 <style>
 @font-face{font-family:Roboto;src:url(/roboto.woff2);font-display:swap}
@@ -49,7 +50,7 @@ output{position:absolute;z-index:2;pointer-events:none;max-width:100%;white-spac
   <path d="M14 1 25.258 20.5H2.742Z" stroke-width="1.15" style="stroke-linejoin:bevel"/>
   <path d="M8.5 20.5v-11h11v11" stroke-width="1.05" style="stroke-linejoin:miter;stroke-linecap:butt"/>
   <circle cx="14" cy="15" r="5.45" stroke-width="1.05"/>
-</svg> Affine</a><span>Live</span><nav><a href="/developers.html">Developers</a>UTC</nav></header>
+</svg> Affine</a><a href="/live" aria-current="page"><span>Live</span></a><nav><a href="/developers.html">Developers</a>UTC</nav></header>
 <main id="live">
 <section><div><h2>King accuracy</h2><span id="kingLabel"></span></div>
 <small id="kingCaption">All environments · 15 min averages</small>

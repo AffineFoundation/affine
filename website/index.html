@@ -16,12 +16,13 @@ addEventListener('hashchange',legacyMine)
   <circle cx="14" cy="15" r="5.45" stroke-width="1.05"/>
 </svg></a>
 <nav id="links" aria-label="Main navigation">
-<a href="#models">Models</a><a href="/live">Live</a><a href="#benchmarks">Benchmarks</a></nav>
+<a href="#models">Models</a><a class="live-link" href="/live">Affine Live</a><a href="#benchmarks">Benchmarks</a></nav>
+<a class="live-link mobile-live" href="/live">Affine Live</a>
 <a class="action" href="developers.html">Developers</a>
 <button class="toggle" aria-label="Menu" aria-controls="links" aria-expanded="false"><svg width="24" height="24" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path d="M4 5h16M4 12h16M4 19h16"/></svg></button></header>
 <script src="navigation.js"></script><script defer src="inference.js"></script>
 <main><section class="hero">
-<a class="release-link" href="developers.html">SN120 Run 2 is training Qwen/Qwen4-35B-A3B →</a>
+<a class="release-link" href="/live">SN120 Run 2 is training Qwen/Qwen4-35B-A3B →</a>
 <h1>Open Recursive Intelligence</h1>
 <p>Affine rewards anyone who improves our shared models.</p>
 <div class="actions"><a class="btn" href="developers.html">Start mining</a><button class="btn light" data-inference>Use models</button></div>
