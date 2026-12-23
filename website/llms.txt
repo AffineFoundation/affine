@@ -111,7 +111,9 @@ For example, 50 pairs followed by 200 pairs give N = 250. The second evaluation 
 The dashboard shows mean gain. Hover over a miner's line for the adjusted payout score.
 See https://affine.io/live for the charts.
 
-Each hotkey builds its own record. It resets after 16 consecutive scored batches by other hotkeys.
+Each hotkey keeps its scoring history until 64 consecutive batches from other hotkeys receive scores.
+A scored batch on your hotkey before the 64th keeps your history and restarts the counter.
+After expiry, your next scored batch starts a fresh record. Expiry does not change the reigning king.
 Queue time, outages, failed runs and retries do not advance that counter.
 The highest positive score receives the miner weight, even without a crown.
 Weights only pay when the on-chain miner allocation is positive. Check https://affine.io/public/telemetry/miner-series.json (minerShare, in percent).
