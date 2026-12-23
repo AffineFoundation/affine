@@ -82,11 +82,10 @@ One extra correct answer adds 100/N percentage points. A tie keeps the current h
 A crown changes the head. Payouts depend on the hotkey's full active record.
 
 Each hotkey's payout score is its mean signed gain minus one standard error, floored at zero.
-For batch i, let d be the N paired differences in correctness (+1, 0, or -1).
-The batch gain is mean(d) and its estimated variance is sample_variance(d) / N. Each batch has equal weight.
-For n batches, the standard error is the square root of the larger of
-sum(batch variances) / n² and sample_variance(batch gains) / n.
-For one batch, use the paired estimate alone.
+Each matched task in a completed evaluation contributes one difference d (+1, 0, or -1).
+Pool all N task pairs in the active record. The mean gain is sum(d) / N.
+The standard error is sample_standard_deviation(d) / sqrt(N). A 200-task evaluation
+contributes four times as many observations as a 50-task evaluation.
 Losses and ties count. The estimate resets after 16 consecutive scored batches by other miners.
 Queue time, outages, failed runs and retries do not advance that counter.
 The highest positive score receives the miner weight, even without a crown.
