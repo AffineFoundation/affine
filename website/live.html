@@ -78,14 +78,14 @@ output{position:absolute;z-index:2;pointer-events:none;max-width:100%;white-spac
 <section><div><h2>Incentive shares</h2><select id="rewardUID" aria-label="Filter shares by miner"></select></div>
 <small id="allocation">Training weights · normalized to 100%</small>
 <div class="plot" id="rewardPlot"></div></section>
-<section><div><h2>Mean gain (μ)</h2><select id="meanUID" aria-label="Filter miner charts by UID, mean gain"></select></div>
-<small>Average gain over the king · pp</small>
+<section><div><h2>Estimated gain</h2><select id="meanUID" aria-label="Filter miner charts by UID, estimated gain"></select></div>
+<small>Posterior mean vs. king · pp</small>
 <div class="plot" id="meanPlot"></div></section>
-<section><div><h2>Uncertainty (SE)</h2><select id="errorUID" aria-label="Filter miner charts by UID, standard error"></select></div>
-<small>Standard error of the mean · pp</small>
+<section><div><h2>Uncertainty</h2><select id="errorUID" aria-label="Filter miner charts by UID, posterior standard deviation"></select></div>
+<small>Posterior standard deviation · pp</small>
 <div class="plot" id="errorPlot"></div></section>
 <section><div><h2>Payout score</h2><select id="scoreUID" aria-label="Filter miner charts by UID, payout score"></select></div>
-<small>Mean gain minus SE, floored at zero · pp</small>
+<small>Estimated gain, floored at zero · pp</small>
 <div class="plot" id="scorePlot"></div></section>
 </main>
 <script>
@@ -172,7 +172,7 @@ let data=null;
 const palette=['#166647','#4864ae','#b25c28','#8255ac','#027c90','#b04168','#767416','#654736'];
 const clock=t=>new Date(1000*t).toISOString().slice(5,16).replace('T',' ');
 const el=id=>document.getElementById(id);
-// Score feed rows contain timestamp, payout score, mean gain, SE and batch count.
+// Score feed rows contain timestamp, payout score, estimated gain, posterior SD and batch count.
 const metrics={mean:2,error:3,score:1};
 let minerKey='';
 function plot(metric){
@@ -183,6 +183,7 @@ function plot(metric){
  if(!w)return;
  series=series.filter(l=>Number.isInteger(l?.uid)&&Array.isArray(l.points)).map(l=>({...l,points:l.points.filter(p=>Array.isArray(p)&&p.length===(score?5:3)&&p.every(Number.isFinite))})).filter(l=>l.points.length);
  box.onpointermove=box.onpointerleave=null;
+ if(score&&data?.scoring!=='empirical-bayes-reml-v1')series=[];
  if(!score&&data){
    el('allocation').title=Number.isFinite(data.minerShare)?'Miners receive '+Number(data.minerShare.toFixed(2))+'% of subnet emissions. The chart shows relative weights.':'';
    if(!series.length){box.innerHTML='<div class="quiet">Awaiting incentive weights</div>';return}
@@ -197,11 +198,12 @@ function plot(metric){
  if(!series.length){
  pick.replaceChildren();
  box.innerHTML='<div class="quiet">'+(!data?'Waiting for data':score?'No completed batches yet':'Awaiting incentive weights')+'</div>';return}
- if(score)series=series.map(l=>({...l,points:l.points.map(p=>[p[0],p[metrics[metric]],p[1],p[3],p[4],p[2]])}));
+ if(score)series=series.map(l=>({...l,points:l.points.map((p,i)=>[p[0],p[metrics[metric]],p[1],p[3],p[4],p[2],...(l.evidence?.[i]||[])])}));
  const rows=series.map(l=>({...l,last:l.points.at(-1)})).sort((a,b)=>b.last[1]-a.last[1]);
  const begin=Math.min(...rows.map(l=>l.points[0][0])),end=data.updated;
  const span=Math.max(1,end-begin),L=score?36:42,R=w-10,T=10,B=box.clientHeight-24;
- const max=Math.max(0.001,score?1:0,...rows.map(l=>Math.max(...l.points.map(p=>Math.abs(p[1])))));
+ const shown=rows.filter(r=>!selected||r.key===selected);
+ const max=Math.max(score?0.01:.001,...shown.map(l=>l.points.reduce((m,p)=>Math.max(m,Math.abs(p[1])),0)));
  const divisions=signed?2:4,unit=10**Math.floor(Math.log10(max/divisions));
  const step=score?Math.ceil(max/(divisions*unit))*unit:25;
  const x=t=>L+(R-L)*(t-begin)/span,y=v=>B-(B-T)*(v/(step*4)+(signed?.5:0));
@@ -212,7 +214,7 @@ function plot(metric){
    const i=keys.indexOf(r.key);
    return r.key==='burn'?'#888':i<palette.length?palette[i]:'hsl('+((i*137.508)%360)+' 65% 39%)';
  };
- const fmt=v=>v!==0&&Math.abs(v)<.01?v.toPrecision(2):v.toFixed(2);
+ const fmt=v=>v!==0&&Math.abs(v)<.001?v.toPrecision(2):v.toFixed(Math.abs(v)<1?3:2);
  let svg='<svg height="'+(B+24)+'" aria-label="'+(box.parentElement.querySelector('h2').textContent+' over time')+'">';
  const line=(a,b,c,d,color)=>'<path d="M'+a+' '+b+' L'+c+' '+d+'" stroke="'+color+'" fill="none"/>';
  const text=(a,b,s,c='#686868',align='start')=>'<text x="'+a+'" y="'+b+'" fill="'+c+'" text-anchor="'+align+'">'+s+'</text>';
@@ -237,7 +239,7 @@ function plot(metric){
  path+='H'+R;
  const dash=!pick.value&&flat.length>1&&flat.includes(r)?' stroke-dasharray="6 '+(6*(flat.length-1))+'" stroke-dashoffset="'+(x(p[0][0])-L-6*flat.indexOf(r))+'"':'';
  svg+='<g data-id="'+j+'"><path fill="none" stroke="'+color+'" stroke-width="2.4" stroke-linejoin="round"'+dash+' d="'+path+'"/>';
- for(const [t,v] of p)svg+='<circle cx="'+x(t)+'" cy="'+y(v)+'" r="2.5" stroke="white" fill="'+color+'"/>';
+ for(const [i,[t,v]] of p.entries())if(!score||!i||p[i-1][4]!==p[i][4])svg+='<circle cx="'+x(t)+'" cy="'+y(v)+'" r="2.5" stroke="white" fill="'+color+'"/>';
  svg+='</g>';
  });
  if(!score&&!pick.value){
@@ -260,7 +262,7 @@ function plot(metric){
  if(!hit||u<L||u>R||vv>B+10){tip.hidden=true;return}
  const {r,p,value}=hit;
  if(score){
- tip.textContent=name(r)+' · '+clock(p[0])+' UTC\nMean '+(p[5]>0?'+':'')+fmt(p[5])+' pp\nPayout score '+fmt(p[2])+' pp · SE '+fmt(p[3])+' pp\n'+p[4]+(p[4]===1?' batch':' batches');
+ tip.textContent=name(r)+' · '+clock(p[0])+' UTC\nEstimated gain '+fmt(p[5])+' pp · SD '+fmt(p[3])+' pp\nPayout score '+fmt(p[2])+' pp\nObserved gain '+fmt(p[7])+' pp\n'+p[6]+' pairs · '+p[4]+(p[4]===1?' batch':' batches');
  }else{
  const active=rows.map(row=>[row,row.points.findLast(q=>q[0]<=t)?.[1]||0]).filter(([,v])=>v>0);
  tip.textContent=pick.value?name(r)+' · '+pct(value).replace('&lt;','<'):clock(t)+' UTC\n'+active.map(([row,v])=>name(row)+' · '+pct(v).replace('&lt;','<')).join('\n');

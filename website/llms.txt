@@ -101,15 +101,24 @@ Use the same hotkey to build a track record. Each completed task pair counts onc
 The challenger alone correct gives +1, the king alone correct gives -1, and a tie gives 0.
 These signed differences include losses and results against superseded kings.
 
-Let N be the total number of task pairs across the hotkey's active completed evaluations.
-Mean gain = sum of signed differences / N.
-Standard error = sample standard deviation of those differences / sqrt(N).
-Payout score = max(0, mean gain - standard error). Multiply by 100 for percentage points.
+The validator estimates each hotkey's expected gain over its starting kings.
+It combines batch gains by inverse variance, including the estimated variation between
+batches from the same hotkey. Each batch's sampling variance is the sample variance
+of its paired differences divided by the number of pairs N, with a floor of 1/N².
 
-For example, 50 pairs followed by 200 pairs give N = 250. The second evaluation supplies
-80% of the observations. At equal variability, four times as many pairs halve the error margin.
-The dashboard shows mean gain. Hover over a miner's line for the adjusted payout score.
-See https://affine.io/live for the charts.
+Across active hotkeys, the validator fits a network mean and a between-miner variance.
+Both variance components use restricted maximum likelihood. The posterior mean is
+the network mean plus the hotkey's deviation from it multiplied by the ratio of
+between-miner variance to total variance (between-miner plus hotkey sampling variance).
+Precise estimates retain more of their observed gain. A lone active hotkey uses
+its own estimate. With zero between-miner variance, all active keys share the mean.
+
+Payout score = max(0, posterior mean). There is no additional uncertainty deduction.
+Ties favor more paired tasks, then the earlier last scored result. Every completed
+batch can change all active estimates. Affine Live replays this rule over past results.
+Estimated gain, posterior standard deviation and payout score are in percentage points.
+Hover for the raw paired mean and task count. Historical settlements stay unchanged.
+See https://affine.io/live and https://github.com/AffineFoundation/affine/blob/main/v2/sn120_v2/continuous_scoring.py.
 
 Each hotkey keeps its scoring history until 64 consecutive batches from other hotkeys receive scores.
 A scored batch on your hotkey before the 64th keeps your history and restarts the counter.
