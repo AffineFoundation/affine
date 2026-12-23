@@ -4,7 +4,11 @@
 
 ## How to read your score
 
-Select a UID on any miner chart to filter all three. The validator keeps history by hotkey. An estimate can change even when you have no new result, because the validator refits the network average and spread after every completed batch.
+The three miner charts open on the last hour and show the three highest current estimated gains. Select any UID to filter all three, or choose **All miners** for the full field. The time menu also offers six hours or full history. Incentive shares show the full history of recorded weights separately.
+
+The symmetric log view uses asinh(value / 0.01) for gains and payouts in percentage points. This expands small differences near zero and keeps negative gains visible. Uncertainty stays linear. The scale changes only the display. Identical scores overlap, including payouts tied at zero.
+
+The validator keeps history by hotkey. An estimate can change even when you have no new result, because the validator refits the network average and spread after every completed batch.
 
 | Chart | Meaning |
 | --- | --- |
