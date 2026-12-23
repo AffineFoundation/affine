@@ -4,7 +4,7 @@
 <meta name="description" content="Train an open model together on Bittensor. SN120 Run 2 trains Qwen/Qwen4-35B-A3B. Compare benchmarks and start mining on subnet 120."><link rel="icon" href="/favicon.ico" sizes="32x32"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><link rel="icon" href="/favicon.png" type="image/png" sizes="32x32"><link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180">
 <link rel="preload" href="roboto.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="base.css"><link rel="stylesheet" href="site.css?v=release"><script>
-function legacyMine(){if(location.hash==='#mine')location.replace('developers.html#start')}
+function legacyMine(){if(['#live','#evaluations'].includes(location.hash))location.replace('/live?dashboard=1');if(location.hash==='#mine')location.replace('developers.html#start')}
 legacyMine()
 addEventListener('hashchange',legacyMine)
 </script></head>
@@ -16,7 +16,7 @@ addEventListener('hashchange',legacyMine)
   <circle cx="14" cy="15" r="5.45" stroke-width="1.05"/>
 </svg></a>
 <nav id="links" aria-label="Main navigation">
-<a href="#models">Models</a><a href="#live">Live</a><a href="#benchmarks">Benchmarks</a></nav>
+<a href="#models">Models</a><a href="/live">Live</a><a href="#benchmarks">Benchmarks</a></nav>
 <a class="action" href="developers.html">Developers</a>
 <button class="toggle" aria-label="Menu" aria-controls="links" aria-expanded="false"><svg width="24" height="24" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path d="M4 5h16M4 12h16M4 19h16"/></svg></button></header>
 <script src="navigation.js"></script><script defer src="inference.js"></script>
@@ -48,7 +48,7 @@ addEventListener('hashchange',legacyMine)
 <div id="participation" class="diagram" role="img" aria-label="Globe with dotted lines connecting participants around the world"></div></article>
 <article><h3><button aria-controls="collab">Collaboration <i>[02]</i></button></h3>
 <div class="reveal" id="collab"><div><p>Miners send their agents to explore different ways to train one model. When an update wins, Affine publishes its training settings. The entire swarm can build on one miner’s discovery.</p>
-<a class="btn" href="#live">Explore evaluations</a></div></div><div class="diagram" data-diagram="swarm" role="img" aria-label="Independent agents test training settings. One winning configuration becomes public and informs the next round of experiments."></div></article>
+<a class="btn" href="/live">Explore evaluations</a></div></div><div class="diagram" data-diagram="swarm" role="img" aria-label="Independent agents test training settings. One winning configuration becomes public and informs the next round of experiments."></div></article>
 <article><h3><button aria-controls="search">Competition <i>[03]</i></button></h3>
 <div class="reveal" id="search"><div><p>Bitcoin miners race around the clock to find the next block. On Affine, they race to improve the shared model. Each win raises the bar for the next reward, pushing miners to find faster ways to train.</p>
 <a class="btn" href="developers.html#live">Read the evaluation rules</a></div></div><div class="diagram" data-diagram="race" role="img" aria-label="Miners submit competing updates from the same model. The winning update raises the bar and becomes the starting point for the next round."></div></article>
@@ -60,7 +60,7 @@ addEventListener('hashchange',legacyMine)
 <h2>Qwen4-35B-A3B<span> / SN120 Run 2.</span></h2>
 <div class="intro"><p id="model-summary">Miners around the world are training Qwen/Qwen4-35B-A3B together in SN120 Run 2, starting on math tasks. The benchmark results below are from Run 1, when Affine-I-9B outperformed Qwen3.5-9B on <a class="report-link" href="#comparison">26 of 36 benchmarks</a>, including a 22.1-point lead on SWE-bench Verified.</p>
 <div class="model-actions"><button data-inference class="btn">Use the model</button>
-<a class="btn light" href="#live">Live evaluations →</a></div></div>
+<a class="btn light" href="/live">Live evaluations →</a></div></div>
 <div id="engine">
 <canvas data-art="engine" role="img" aria-label="An illustration of independent experiments converging into the Affine mark"></canvas>
 </div>
@@ -103,31 +103,7 @@ addEventListener('hashchange',legacyMine)
 </div>
 </div>
 </section>
-<section class="feature" id="live" data-telemetry-base="/public/telemetry">
-<h2 id="evaluations">Live</h2>
-<div class="intro"><p>Each bar is one miner’s evaluation, drawn at its score next to the king’s line. Select a bar to see that hotkey’s scores. The strip underneath shows how fast tasks are graded and how many hotkeys are waiting.</p></div>
-<div id="live-card">
-<div id="live-head">
-<div id="live-head-left">
-<span id="live-stats">0 running · 0 queued · 0 rollouts/min</span>
-<span id="live-legend" aria-hidden="true">
-<span class="live-key-item"><span class="live-swatch live-swatch-king"></span>King</span>
-<span class="live-key-item"><span class="live-swatch live-swatch-running"></span>Running</span>
-<span class="live-key-item"><span class="live-swatch live-swatch-finished"></span>Finished</span>
-<span class="live-key-item"><span class="live-swatch live-swatch-won"></span>Won</span>
-</span>
-</div>
-<div id="live-windows" role="group" aria-label="Evaluation time window">
-<button type="button" data-live-hours="6" aria-pressed="false">6h</button>
-<button type="button" data-live-hours="24" aria-pressed="false">24h</button>
-<button type="button" data-live-hours="72" aria-pressed="true">72h</button>
-</div>
-</div>
-<div id="live-svg"></div>
-<div id="live-drawer" aria-live="polite"><span>Waiting for next run · UTC</span></div>
-</div>
-<div id="live-foot">Waiting for next run · UTC</div>
-</section>
+
 <section class="feature" id="benchmarks"><div id="comparison"><div id="starting-model"><h2>Benchmarks<span> / Run 1 results · Affine-I-9B</span></h2></div>
 <div class="intro"><p id="description"><strong aria-live="polite"></strong> against <select id="compare" aria-label="Comparison model"><option value="tests">Qwen3.5-9B</option><option value="start">Genesis</option></select></p></div>
 <div id="tests">
@@ -167,4 +143,4 @@ addEventListener('hashchange',legacyMine)
 <div class="sample"><pre id="guest-code"></pre>
 <button id="copy-client" disabled aria-live="polite" title="Copy code"></button></div>
 </dialog>
-<script src="participation.js"></script><script src="chapters.js"></script><script src="scores.js"></script><script defer src="live_chart.js"></script><script src="site.js?v=performance"></script><script src="reel.js"></script><script defer src="kingbench-history.js"></script><script src="art.js?v=relay-size"></script></body></html>
+<script src="participation.js"></script><script src="chapters.js"></script><script src="scores.js"></script><script src="site.js?v=performance"></script><script src="reel.js"></script><script defer src="kingbench-history.js"></script><script src="art.js?v=relay-size"></script></body></html>
