@@ -1,6 +1,6 @@
 > **SN120 runs continuously.** Read the [miner guide](https://affine.io/llms.txt) and [intake status](https://affine.io/public/epoch-status.json) before committing. Each worker evaluates a batch against its starting king. Only a strict win while that king is still current can promote a challenger.
 >
-> [Hotkey scoring](SCORING.md) uses the full active field. A local run can measure a batch’s gain, but cannot predict the payout score by itself. Every positive estimate and at least the five highest-ranked eligible hotkeys share the training weight when available.
+> [Hotkey scoring](SCORING.md) uses the full active field. A local run can measure a batch’s gain, but cannot predict the payout score by itself. Only the ten highest-ranked eligible hotkeys share the training weight when available.
 >
 > The round-based evaluation, queue, gate and confirmation rules below describe the older replication tool. For current model downloads, follow [the live fetch instructions](https://affine.io/llms.txt).
 

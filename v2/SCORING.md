@@ -22,13 +22,13 @@ Hover for the raw average across paired tasks, the number of pairs and the batch
 2. Every valid scored batch counts once, including ties, losses and comparisons that finish after another batch changes the king. Only a strict win against the still-current king can promote a model.
 3. A hotkey stays active through 63 consecutive scores from other hotkeys. The 64th expires its record. A new score before expiry keeps its history and resets the counter. After expiry the next score starts a new record. Queued work, failures, duplicate retries and downtime do not advance the counter.
 4. Before each scheduled weight update, the validator checks current registration and excludes the burn UID. Rank eligible hotkeys by estimated gain. Ties favor more paired tasks, then the earlier last scored result.
-5. Include every positive estimate and at least the first five ranks. If fewer than five are eligible, include all of them. If none are eligible, direct the weight to burn. Actual rewards depend on the on-chain miner allocation.
+5. Include only the first ten ranks. If fewer than ten are eligible, include all of them. If none are eligible, direct the weight to burn. Actual rewards depend on the on-chain miner allocation.
 
 ## Payout clipping
 
-When at least five estimates are positive the cutoff is zero. Otherwise lower it to the sixth-ranked estimate, or the lowest available estimate if fewer than six qualify, capped at zero. For each selected miner, subtract the cutoff from estimated gain. Let **S** be the sum of the squares of these differences in percentage points.
+When at least ten estimates are positive the cutoff is zero. Otherwise lower it to the eleventh-ranked estimate, or the lowest available estimate if fewer than eleven qualify, capped at zero. For each selected miner, subtract the cutoff from estimated gain. Let **S** be the sum of the squares of these differences in percentage points.
 
-Each selected score is at least the larger of 0.001 percentage points and 0.01 × √S. The floor keeps small weights visible at 16-bit precision. All other scores are zero. Normalize the squared payout scores to sum to 100% of the training miner weight. If every estimate is tied at zero or at the same negative value, the first five eligible miners each get 20%. This rule changes payouts only. It does not change estimated ability, uncertainty or promotion.
+Each selected score is at least the larger of 0.001 percentage points and 0.01 × √S. The floor keeps small weights visible at 16-bit precision. All other scores are zero. Normalize the squared payout scores to sum to 100% of the training miner weight. If every estimate is tied at zero or at the same negative value, the first ten eligible miners each get 10% when at least ten are active. This rule changes payouts only. It does not change estimated ability, uncertainty or promotion.
 
 ## Calculation
 
@@ -60,4 +60,4 @@ From the repository root, run the deterministic estimator tests with Python 3.
 PYTHONPATH=v2 python3 v2/tests/test_continuous_scoring.py
 ```
 
-The [live score feed](https://affine.io/public/telemetry/miner-series.json) identifies this model as `bayesian-spread-v3`. Each miner’s `points` rows contain Unix time, payout score, estimated gain, posterior standard deviation and batch count. The matching `evidence` rows contain paired task count and raw gain. All displayed gains and standard deviations in the feed use percentage points.
+The [live score feed](https://affine.io/public/telemetry/miner-series.json) identifies this model as `bayesian-spread-v4`. Each miner’s `points` rows contain Unix time, payout score, estimated gain, posterior standard deviation and batch count. The matching `evidence` rows contain paired task count and raw gain. All displayed gains and standard deviations in the feed use percentage points.

@@ -113,10 +113,10 @@ gain is the posterior mean. Uncertainty includes uncertainty in the network mean
 spread. A lone hotkey uses its own gain and sampling variance.
 Details and sensitivity analysis at https://github.com/AffineFoundation/affine/blob/main/v2/SCORING.md
 
-Rank registered active miners by estimated gain. Include every positive estimate and
-at least the top five eligible miners, or all if fewer are available. Ties favor more
-samples, then the earlier last result. If fewer than five gains are positive, lower
-the cutoff from zero to the sixth gain or the lowest available gain, capped at zero.
+Rank registered active miners by estimated gain. Include only the ten highest-ranked
+eligible miners, or all if fewer are available. Ties favor more
+samples, then the earlier last result. If fewer than ten gains are positive, lower
+the cutoff from zero to the eleventh gain or the lowest available gain, capped at zero.
 Selected miners score their gain above the cutoff with a small floor for rounding.
 A negative gain can earn a payout. Weights are proportional to squared payout scores.
 See https://github.com/AffineFoundation/affine/blob/main/v2/SCORING.md for the exact floor.

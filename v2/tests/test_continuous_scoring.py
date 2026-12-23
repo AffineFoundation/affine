@@ -52,27 +52,27 @@ class Clipping(unittest.TestCase):
             fitted = estimate(history)
             rows = [dict(hotkey=k, last=int(k), **v) for k,v in fitted.items()]
             ranked, weights = payout(rows)
-            self.assertEqual(len(weights), 5)
+            self.assertEqual(len(weights), 10)
             for weight in weights.values():
-                self.assertAlmostEqual(weight, .2)
+                self.assertAlmostEqual(weight, .1)
             self.assertEqual(len({r["mean"] for r in ranked}), 1)
 
     def test_ties_and_backfill(self):
         rows = self.rows([0]*8)
         rows[7]["samples"] = 500
-        self.assertEqual(list(payout(rows)[1]), ["7","0","1","2","3"])
-        self.assertEqual(list(payout(rows, set("123456"))[1]), list("12345"))
+        self.assertEqual(list(payout(rows)[1]), ["7","0","1","2","3","4","5","6"])
+        self.assertEqual(list(payout(rows, set("123456"))[1]), list("123456"))
         self.assertEqual(len(payout(rows, set("12"))[1]), 2)
         self.assertEqual(payout(rows, set())[1], {"burn":1.0})
 
     def test_clips_only_when_needed(self):
-        rows = self.rows([.04,.01,0,-.01,-.02,-.03,-.04])
+        rows = self.rows([.04,.01,0,-.01,-.02,-.03,-.04,-.05,-.06,-.07,-.08])
         ranked, weights = payout(rows)
-        self.assertAlmostEqual(ranked[0]["score"], .07)
-        self.assertAlmostEqual(ranked[4]["score"], .01)
-        self.assertEqual(ranked[5]["score"], 0)
-        self.assertAlmostEqual(weights["0"]/weights["4"], 49)
-        self.assertEqual(len(payout(self.rows([.01]*12))[1]),12)
+        self.assertAlmostEqual(ranked[0]["score"], .12)
+        self.assertAlmostEqual(ranked[9]["score"], .01)
+        self.assertEqual(ranked[10]["score"], 0)
+        self.assertAlmostEqual(weights["0"]/weights["9"], 144)
+        self.assertEqual(len(payout(self.rows([.01]*12))[1]),10)
 
     def test_extreme_weights_survive_rounding(self):
         for n in range(1,65):
@@ -80,7 +80,7 @@ class Clipping(unittest.TestCase):
                           [1-i*.25 for i in range(n)]):
                 _,w = payout(self.rows(gains))
                 self.assertAlmostEqual(sum(w.values()),1)
-                self.assertGreaterEqual(sum(int(x*65535)>0 for x in w.values()),min(n,5))
+                self.assertEqual(sum(int(x*65535)>0 for x in w.values()),min(n,10))
 
 
 if __name__ == "__main__":

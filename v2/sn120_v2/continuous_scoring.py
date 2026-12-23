@@ -1,7 +1,7 @@
 """Affine continuous miner estimates. Inputs and outputs are fractions, not percent."""
 import math
 
-MODEL = "bayesian-spread-v3"
+MODEL = "bayesian-spread-v4"
 PRIOR_SD = 0.02  # Half-normal scale for the between-hotkey SD, in gain units.
 
 
@@ -98,7 +98,7 @@ def estimate(histories):
     return out
 
 
-MIN_PAID = 5
+TOP_K = 10
 
 
 def payout(rows, eligible=None):
@@ -108,9 +108,9 @@ def payout(rows, eligible=None):
     if not keys:
         return [dict(r, score=0.0) for r in ordered], {"burn": 1.0}
     cutoff = 0.0
-    if len(keys) < MIN_PAID or keys[MIN_PAID-1]['mean'] <= 0:
-        cutoff = min(0.0, keys[min(MIN_PAID, len(keys)-1)]['mean'])
-    selected = [r for i, r in enumerate(keys) if i < MIN_PAID or r['mean'] > 0]
+    if len(keys) < TOP_K or keys[TOP_K-1]['mean'] <= 0:
+        cutoff = min(0.0, keys[min(TOP_K, len(keys)-1)]['mean'])
+    selected = keys[:TOP_K]
     raw = {r['hotkey']: max(0.0, r['mean'] - cutoff) for r in selected}
     # At least 0.001 pp and about one basis point of pre-floor weight.
     # This keeps tied recipients visible at 16-bit weight precision.

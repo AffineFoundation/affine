@@ -121,7 +121,7 @@ td.muted{color:#85909b}
 <small>Posterior standard deviation · pp</small>
 <div class="legend" id="errorLegend"></div><div class="plot" id="errorPlot"></div></section>
 <section><div><h2>Payout score</h2><select id="scoreUID" aria-label="Filter miner charts by UID, payout score"></select></div>
-<small>Adjusted gain · minimum 5 recipients · pp</small>
+<small>Adjusted gain · top 10 recipients · pp</small>
 <div class="legend" id="scoreLegend"></div><div class="plot" id="scorePlot"></div></section>
 </main>
 </div>
@@ -315,7 +315,7 @@ function chart(metric,start,end,leaders){
  const visible=all?miners:leaders;
  const rows=visible.map(r=>({...r,index:miners.indexOf(r),draw:interval(r,start,end)})).filter(r=>r.draw.length);
  const legend=el(metric+'Legend');
- if(metric==='score')legend.previousElementSibling.textContent=data.scoring==='bayesian-spread-v3'?'Adjusted gain · minimum 5 recipients · pp':'Estimated gain, floored at zero · pp';
+ if(metric==='score')legend.previousElementSibling.textContent=data.scoring==='bayesian-spread-v4'?'Adjusted gain · top 10 recipients · pp':'Adjusted gain · minimum 5 recipients · pp';
  legend.replaceChildren();
  leaders.forEach((r,i)=>{
   const button=document.createElement('button');
@@ -415,7 +415,7 @@ function renderTable(){
  });
  const paid=rows.filter(r=>r.weight>0).length;
  el('minerCount').textContent=rows.length+' active';
- el('summary').textContent=(data.minPaid?paid+' projected recipients · ':'')+'Block '+data.block.toLocaleString('en-US')+' · '+clock(data.updated)+' UTC';
+ el('summary').textContent=(data.topK||data.minPaid?paid+' projected recipients · ':'')+data.minerShare.toFixed(1)+'% miner allocation · Block '+data.block.toLocaleString('en-US')+' · '+clock(data.updated)+' UTC';
  cols.forEach(([k,t,u],i)=>{
   const th=el('columns').children[i];
   if(k===sortKey)th.setAttribute('aria-sort',direction>0?'ascending':'descending');
@@ -468,7 +468,7 @@ function draw(){
 el('window').onchange=e=>{hours=Number(e.target.value);draw()};
 el('scale').onchange=e=>{log=e.target.value==='log';draw()};
 new ResizeObserver(draw).observe(el('live'));
-async function refresh(){try{const res=await fetch('/public/telemetry/miner-series.json',{cache:'no-store'});if(res.ok){const next=await res.json();if(Number.isFinite(next.updated)&&['bayesian-spread-v2','bayesian-spread-v3'].includes(next.scoring))data=next}}catch{el('allocation').textContent='Waiting for fresh data'}finally{setTimeout(refresh,15000);draw()}}
+async function refresh(){try{const res=await fetch('/public/telemetry/miner-series.json',{cache:'no-store'});if(res.ok){const next=await res.json();if(Number.isFinite(next.updated)&&['bayesian-spread-v3','bayesian-spread-v4'].includes(next.scoring))data=next}}catch{el('allocation').textContent='Waiting for fresh data'}finally{setTimeout(refresh,15000);draw()}}
 refresh();
 })();
 </script>
