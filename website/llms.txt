@@ -71,22 +71,30 @@ A staging receipt confirms the batch upload only. Check that the LoRA upload als
 ### Evaluation and rewards
 
 Eight workers run independently. Each trains one LoRA and evaluates it and its starting king
-on the same N randomly drawn math tasks. The validator fixes N before training and keeps
-it through retries. Existing 50-task jobs finish unchanged. New jobs ramp from 75 toward
-1,000 as completed evaluations and queue capacity allow. The schedule can hold or
-step down when evaluations slow, jobs fail, or the queue grows. A gain is the challenger's accuracy minus the king's accuracy.
+on the same randomly drawn math tasks. Each job has 50 to 1,000 task pairs. The validator
+sets the count before training and keeps it fixed through retries. It adjusts the count for
+future jobs based on throughput, failures and queue size.
+Batch gain is the challenger's accuracy minus the starting king's accuracy.
 The first strictly positive result against the current head wins. If the head changes while a job
 runs, the comparison finishes and counts toward reputation, but it cannot replace the newer head.
 
-One extra correct answer adds 100/N percentage points. A tie keeps the current head.
-A crown changes the head. Payouts depend on the hotkey's full active record.
+### Hotkey scoring
 
-Each hotkey's payout score is its mean signed gain minus one standard error, floored at zero.
-Each matched task in a completed evaluation contributes one difference d (+1, 0, or -1).
-Pool all N task pairs in the active record. The mean gain is sum(d) / N.
-The standard error is sample_standard_deviation(d) / sqrt(N). A 200-task evaluation
-contributes four times as many observations as a 50-task evaluation.
-Losses and ties count. The estimate resets after 16 consecutive scored batches by other miners.
+Use the same hotkey to build a track record. Each completed task pair counts once.
+The challenger alone correct gives +1, the king alone correct gives -1, and a tie gives 0.
+These signed differences include losses and results against superseded kings.
+
+Let N be the total number of task pairs across the hotkey's active completed evaluations.
+Mean gain = sum of signed differences / N.
+Standard error = sample standard deviation of those differences / sqrt(N).
+Payout score = max(0, mean gain - standard error). Multiply by 100 for percentage points.
+
+For example, 50 pairs followed by 200 pairs give N = 250. The second evaluation supplies
+80% of the observations. At equal variability, four times as many pairs halve the error margin.
+The dashboard shows mean gain. Hover over a miner's line for the adjusted payout score.
+See https://affine.io/live for the charts.
+
+Each hotkey builds its own record. It resets after 16 consecutive scored batches by other hotkeys.
 Queue time, outages, failed runs and retries do not advance that counter.
 The highest positive score receives the miner weight, even without a crown.
 Weights only pay when the on-chain miner allocation is positive. Check https://affine.io/public/telemetry/miner-series.json (minerShare, in percent).
