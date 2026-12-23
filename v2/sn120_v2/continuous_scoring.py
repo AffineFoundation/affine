@@ -1,7 +1,7 @@
 """Affine continuous miner estimates. Inputs and outputs are fractions, not percent."""
 import math
 
-MODEL = "bayesian-spread-v2"
+MODEL = "bayesian-spread-v3"
 PRIOR_SD = 0.02  # Half-normal scale for the between-hotkey SD, in gain units.
 
 
@@ -92,7 +92,30 @@ def estimate(histories):
         samples = sum(n for _, _, n in rows)
         raw = math.fsum(x*n for x, _, n in rows) / samples
         out[key] = dict(n=len(rows), samples=samples, observed=raw,
-                        mean=mean, posterior_sd=sd, score=max(0.0, mean),
+                        mean=mean, posterior_sd=sd,
                         network_mean=center, network_sd=spread,
                         batch_sd=math.sqrt(within))
     return out
+
+
+MIN_PAID = 5
+
+
+def payout(rows, eligible=None):
+    """Rank by signed posterior mean before clipping. Return rows and normalized weights."""
+    ordered = sorted(rows, key=lambda r: (-r['mean'], -r['samples'], r['last']))
+    keys = [r for r in ordered if eligible is None or r['hotkey'] in eligible]
+    if not keys:
+        return [dict(r, score=0.0) for r in ordered], {"burn": 1.0}
+    cutoff = 0.0
+    if len(keys) < MIN_PAID or keys[MIN_PAID-1]['mean'] <= 0:
+        cutoff = min(0.0, keys[min(MIN_PAID, len(keys)-1)]['mean'])
+    selected = [r for i, r in enumerate(keys) if i < MIN_PAID or r['mean'] > 0]
+    raw = {r['hotkey']: max(0.0, r['mean'] - cutoff) for r in selected}
+    # At least 0.001 pp and about one basis point of pre-floor weight.
+    # This keeps tied recipients visible at 16-bit weight precision.
+    floor = max(1e-5, .01 * math.sqrt(math.fsum(x*x for x in raw.values())))
+    scores = {key: max(x, floor) for key, x in raw.items()}
+    total = math.fsum(x*x for x in scores.values())
+    weights = {key: x*x/total for key, x in scores.items()}
+    return [dict(r, score=scores.get(r['hotkey'], 0.0)) for r in ordered], weights

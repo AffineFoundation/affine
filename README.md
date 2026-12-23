@@ -8,9 +8,9 @@
 
 The validator estimates each hotkey’s expected gain over its starting kings. A short or noisy record gets pulled toward the active network average. As the estimate becomes more precise, the miner’s results carry more weight. Every completed comparison can update all active estimates.
 
-The highest positive estimate gets the training miner weight. A hotkey’s history expires after **64 consecutive scored batches from other hotkeys**. Winning the crown and earning the highest payout score are separate decisions.
+The validator shares training weight among all positive estimates and at least the five highest-ranked eligible miners when available. A hotkey’s history expires after **64 consecutive scored batches from other hotkeys**. Winning the crown and earning the highest payout score are separate decisions.
 
-- [Select your UID on Affine Live](https://affine.io/live) to see estimated gain, uncertainty and payout score.
+- [Find your UID on Affine Live](https://affine.io/live) to see estimated gain, uncertainty and payout score.
 - [Read the scoring rules and worked example](v2/SCORING.md) or [inspect the estimator](v2/sn120_v2/continuous_scoring.py).
 
 ## Repository layout

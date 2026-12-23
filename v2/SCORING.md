@@ -4,9 +4,7 @@
 
 ## How to read your score
 
-The three miner charts open on the last hour and show the three highest current estimated gains. Select any UID to filter all three, or choose **All miners** for the full field. The time menu also offers six hours or full history. Incentive shares show the full history of recorded weights separately.
-
-The symmetric log view uses asinh(value / 0.01) for gains and payouts in percentage points. This expands small differences near zero and keeps negative gains visible. Uncertainty stays linear. The scale changes only the display. Identical scores overlap, including payouts tied at zero.
+The three miner charts open with all active miners and full history. Select a UID to filter all three or choose a shorter time window. Estimated gains and payout scores use a symmetric log scale by default. The table below the charts shows the current estimate, outstanding eligibility, projected weights, on-chain shares and estimated cumulative alpha for each active hotkey. Choose a UID in the table to see its charts.
 
 The validator keeps history by hotkey. An estimate can change even when you have no new result, because the validator refits the network average and spread after every completed batch.
 
@@ -14,7 +12,7 @@ The validator keeps history by hotkey. An estimate can change even when you have
 | --- | --- |
 | Estimated gain | Expected improvement over the king, in percentage points. Negative values are possible. |
 | Uncertainty | Posterior standard deviation including uncertainty in the network mean and spread. Within-miner batch variance is held at its fitted value. |
-| Payout score | Estimated gain floored at zero. No additional uncertainty deduction applies. |
+| Payout score | Gain above the payout cutoff, with a minimum for selected miners. This can be positive even for a negative gain. |
 
 Hover for the raw average across paired tasks, the number of pairs and the batch count. The charts replay this estimator in completion order. The incentive shares chart records historical weights, which can differ from the replay. Past settlements stay unchanged.
 
@@ -23,7 +21,14 @@ Hover for the raw average across paired tasks, the number of pairs and the batch
 1. A worker compares the challenger and its starting king on the same tasks. Each pair contributes +1 when only the challenger is correct, −1 when only the king is correct, and 0 otherwise.
 2. Every valid scored batch counts once, including ties, losses and comparisons that finish after another batch changes the king. Only a strict win against the still-current king can promote a model.
 3. A hotkey stays active through 63 consecutive scores from other hotkeys. The 64th expires its record. A new score before expiry keeps its history and resets the counter. After expiry the next score starts a new record. Queued work, failures, duplicate retries and downtime do not advance the counter.
-4. At the scheduled weight update, the highest positive payout score gets the training miner weight. Ties favor more active paired tasks, then the earlier last score. If no score is positive, the weight goes to burn. Actual rewards depend on the on-chain allocation.
+4. Before each scheduled weight update, the validator checks current registration and excludes the burn UID. Rank eligible hotkeys by estimated gain. Ties favor more paired tasks, then the earlier last scored result.
+5. Include every positive estimate and at least the first five ranks. If fewer than five are eligible, include all of them. If none are eligible, direct the weight to burn. Actual rewards depend on the on-chain miner allocation.
+
+## Payout clipping
+
+When at least five estimates are positive the cutoff is zero. Otherwise lower it to the sixth-ranked estimate, or the lowest available estimate if fewer than six qualify, capped at zero. For each selected miner, subtract the cutoff from estimated gain. Let **S** be the sum of the squares of these differences in percentage points.
+
+Each selected score is at least the larger of 0.001 percentage points and 0.01 × √S. The floor keeps small weights visible at 16-bit precision. All other scores are zero. Normalize the squared payout scores to sum to 100% of the training miner weight. If every estimate is tied at zero or at the same negative value, the first five eligible miners each get 20%. This rule changes payouts only. It does not change estimated ability, uncertainty or promotion.
 
 ## Calculation
 
@@ -43,7 +48,7 @@ conditional variance = share × v + (1 − share)² × V
 
 The validator integrates over the common mean analytically and over spread by numerical quadrature. Each spread is weighted by its prior and marginal likelihood. The estimate is the posterior average of conditional gains. Uncertainty is the square root of the average conditional variance plus the variance of conditional gains, with both terms inside the square root.
 
-**Payout score = max(0, estimated gain).** Apply the floor after averaging. A single active hotkey uses its own gain and sampling variance. All scores can still be zero when every estimated gain is nonpositive.
+A single active hotkey uses its own gain and sampling variance. Payout clipping is applied after the estimates are computed.
 
 The prior scale is a policy choice. On the first 85 scored batches of the continuous run, scales of 1, 2 and 5 percentage points yielded zero, one and two positive estimates respectively. These results illustrate sensitivity on one snapshot. A positive estimate alone does not establish statistical significance.
 
@@ -55,4 +60,4 @@ From the repository root, run the deterministic estimator tests with Python 3.
 PYTHONPATH=v2 python3 v2/tests/test_continuous_scoring.py
 ```
 
-The [live score feed](https://affine.io/public/telemetry/miner-series.json) identifies this model as `bayesian-spread-v2`. Each miner’s `points` rows contain Unix time, payout score, estimated gain, posterior standard deviation and batch count. The matching `evidence` rows contain paired task count and raw gain. All displayed gains and standard deviations in the feed use percentage points.
+The [live score feed](https://affine.io/public/telemetry/miner-series.json) identifies this model as `bayesian-spread-v3`. Each miner’s `points` rows contain Unix time, payout score, estimated gain, posterior standard deviation and batch count. The matching `evidence` rows contain paired task count and raw gain. All displayed gains and standard deviations in the feed use percentage points.

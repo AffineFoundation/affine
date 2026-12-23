@@ -9,7 +9,8 @@
 <style>
 @font-face{font-family:Roboto;src:url(/roboto.woff2);font-display:swap}
 *{box-sizing:border-box}
-body{margin:0;background:#f4f6fa;color:#171b21;font:14px Roboto,system-ui,sans-serif;font-variant-numeric:tabular-nums;height:100vh;height:100dvh;display:flex;flex-direction:column;padding:0 1.6vw 1.6vh}
+body{margin:0;background:#f4f6fa;color:#171b21;font:14px Roboto,system-ui,sans-serif;font-variant-numeric:tabular-nums;padding:0 1.6vw 1.6vh}
+#overview{height:100vh;height:100dvh;display:flex;flex-direction:column;padding-bottom:1.6vh}
 header,section>div:first-child,a,nav{display:flex;align-items:center;gap:10px}
 header{height:clamp(42px,8vh,76px);flex:none;font-size:19px;letter-spacing:-.6px}
 a{color:inherit;text-decoration:none}
@@ -69,15 +70,40 @@ nav{margin-left:10px}
 @media(max-width:1050px){.legend{margin:1px 0;min-height:14px}.legend button{font-size:12px}}
 @media(max-width:760px){.controls span,nav{display:none}.controls{gap:3px}.legend button{font-size:10px}.legend{gap:2%}.legend button:before{width:5px;height:5px;margin-right:2px}.plot output{position:fixed;left:50%!important;top:40%!important;transform:translateX(-50%);font-size:12px}}
 @media(max-width:360px),(max-height:530px){.legend button{font-size:9px}.legend{min-height:11px}header{gap:4px}.controls select{padding:2px}}
+#miners{padding:0;overflow:hidden}
+#miners .head{padding:18px 20px;flex-wrap:wrap}
+#miners h2 em{font:400 14px Roboto;color:#646f7c;margin-left:8px}
+#miners p{font-size:12px;color:#566070;margin:6px 0 0;line-height:1.5}
+#miners input{font:inherit;padding:8px 10px;border:1px solid #dce1e6;border-radius:7px;width:142px}
+#miners .actions{display:flex;align-items:center;gap:15px;font-size:13px}
+.table-scroll{overflow:auto;max-height:80dvh}
+table{border-spacing:0;width:100%;white-space:nowrap;text-align:right;font-size:13px}
+th,td{padding:12px clamp(8px,1vw,18px);border-bottom:1px solid #e8ebef}
+th{position:sticky;top:0;background:#f6f8fa;color:#546171;z-index:2;vertical-align:top}
+th button,td button{background:none;padding:0;border:0;cursor:pointer;font:inherit;color:inherit}
+th button{font-weight:500;text-align:right}
+th span{display:block;margin-top:4px;font-size:11px;color:#737e8b;font-weight:400}
+th[aria-sort],td button{color:#12684e}
+th:first-child,td:first-child{position:sticky;left:0;text-align:left}
+td:first-child{background:white;z-index:1}
+th:first-child{z-index:3}
+td button{font-weight:500;text-decoration:underline;text-underline-offset:3px}
+tr.paid td{background:#f0faf6}
+tr:hover td,tr.selected td{background:#e8eff9}
+td.weight{color:#12684e;font-weight:500}
+td.muted{color:#85909b}
+#miners .foot{margin:0;padding:12px 20px}
+@media(max-width:760px){#miners .head{padding:12px}#miners .actions{width:100%;justify-content:space-between}td,th{padding:10px}table{font-size:12px}}
 </style>
 </head>
 <body>
+<div id="overview">
 <header><a href="/"><svg class="affine-mark" width="28" height="28" viewBox="0 0 28 28" fill="none" stroke="currentColor" aria-hidden="true">
   <circle cx="14" cy="14" r="13" stroke-width="1.3"/>
   <path d="M14 1 25.258 20.5H2.742Z" stroke-width="1.15" style="stroke-linejoin:bevel"/>
   <path d="M8.5 20.5v-11h11v11" stroke-width="1.05" style="stroke-linejoin:miter;stroke-linecap:butt"/>
   <circle cx="14" cy="15" r="5.45" stroke-width="1.05"/>
-</svg> Affine</a><a href="/live" aria-current="page"><span>Live</span></a><div class="controls"><span>Miner charts</span><select id="window" aria-label="Miner chart time window"><option value="1">Last hour</option><option value="6">Last 6h</option><option value="0">Full history</option></select><select id="scale" title="Scale for estimated gain and payout score. Symmetric log keeps zero and negative values." aria-label="Estimated gain and payout score scale"><option value="log">Symmetric log</option><option value="linear">Linear</option></select></div><nav><a href="/developers.html">Developers</a>UTC</nav></header>
+</svg> Affine</a><a href="/live" aria-current="page"><span>Live</span></a><div class="controls"><span>Miner charts</span><select id="window" aria-label="Miner chart time window"><option value="1">Last hour</option><option value="6">Last 6h</option><option value="0" selected>Full history</option></select><select id="scale" title="Scale for estimated gain and payout score. Symmetric log keeps zero and negative values." aria-label="Estimated gain and payout score scale"><option value="log">Symmetric log</option><option value="linear">Linear</option></select></div><nav><a href="#miners">Miner table ↓</a><a href="/developers.html">Developers</a>UTC</nav></header>
 <main id="live">
 <section><div><h2>King accuracy</h2><span id="kingLabel"></span></div>
 <small id="kingCaption">All environments · 15 min averages</small>
@@ -95,9 +121,21 @@ nav{margin-left:10px}
 <small>Posterior standard deviation · pp</small>
 <div class="legend" id="errorLegend"></div><div class="plot" id="errorPlot"></div></section>
 <section><div><h2>Payout score</h2><select id="scoreUID" aria-label="Filter miner charts by UID, payout score"></select></div>
-<small>Estimated gain, floored at zero · pp</small>
+<small>Adjusted gain · minimum 5 recipients · pp</small>
 <div class="legend" id="scoreLegend"></div><div class="plot" id="scorePlot"></div></section>
 </main>
+</div>
+<section id="miners" aria-label="Miner table">
+<div class="head">
+<div><h2>Miner standings<em id="minerCount"></em></h2>
+<p id="summary">Fetching active scores…</p></div>
+<div class="actions"><input id="searchUID" type="search" inputmode="numeric" placeholder="Find UID" aria-label="Find miner by UID"><a href="#overview">Charts ↑</a></div>
+</div>
+<div class="table-scroll" tabindex="0" role="region" aria-label="Sortable miner standings">
+<table><thead><tr id="columns"></tr></thead><tbody id="standings"></tbody></table>
+</div>
+<p class="foot">Select a UID to view its charts. Gains and uncertainty are in percentage points (pp). Expiry counts other scored batches remaining. Projected weights can change before settlement. Estimated α covers completed epochs since reopening.</p>
+</section>
 <script>
 (()=>{
 const el=document.getElementById('kingGraph'),label=document.getElementById('kingLabel'),caption=document.getElementById('kingCaption');
@@ -187,7 +225,7 @@ const chip=x=>x===0?'0.000':Math.abs(x)<.001?x.toPrecision(2):x.toFixed(3);
 const name=r=>r.uid===0?'Burn':'UID '+r.uid;
 const at=(r,t)=>r.points.findLast(p=>p[0]<=t);
 const text=(x,y,s,anchor='middle',color='#626d79')=>'<text x="'+x+'" y="'+y+'" fill="'+color+'" text-anchor="'+anchor+'">'+s+'</text>';
-let data,miners=[],filter='',hours=1,log=true;
+let data,miners=[],filter='all',hours=0,log=true;
 let panels=[];
 function options(pick,rows,first,value,metric){
  if(document.activeElement===pick&&pick.options.length&&pick.value===value)return;
@@ -277,14 +315,14 @@ function chart(metric,start,end,leaders){
  const visible=all?miners:leaders;
  const rows=visible.map(r=>({...r,index:miners.indexOf(r),draw:interval(r,start,end)})).filter(r=>r.draw.length);
  const legend=el(metric+'Legend');
- if(metric==='score')legend.previousElementSibling.textContent=miners.every(r=>r.points.at(-1)[1]===0)?'All payout scores are currently zero':'Estimated gain, floored at zero · pp';
+ if(metric==='score')legend.previousElementSibling.textContent=data.scoring==='bayesian-spread-v3'?'Adjusted gain · minimum 5 recipients · pp':'Estimated gain, floored at zero · pp';
  legend.replaceChildren();
  leaders.forEach((r,i)=>{
   const button=document.createElement('button');
   button.style.setProperty('--ink',palette[i]);
   button.textContent=name(r)+'  '+chip(r.points.at(-1)[idx]);
-  button.title=filter&&!all?'Back to top three':'Isolate '+name(r);
-  button.onclick=()=>{filter=filter&&!all?'':r.key;draw()};
+  button.title=filter&&!all?'Back to all miners':'Isolate '+name(r);
+  button.onclick=()=>{filter=filter&&!all?'all':r.key;draw()};
   legend.append(button);
  });
  const T=10,B=box.clientHeight-21,L=49,R=box.clientWidth-8;
@@ -341,13 +379,88 @@ function chart(metric,start,end,leaders){
   tip(box,u,v,details);
  };
 }
+const cols=[
+ ['uid','UID',''],['samples','Samples','paired tasks'],['count','Commitments','scored'],
+ ['raw','Observed','gain · pp'],['mean','Estimated','gain · pp'],['sd','Uncertainty','SD · pp'],
+ ['score','Payout score','pp'],['weight','Projected','weight · %'],['actual','On-chain','share · %'],
+ ['alpha','Est. emission','cumulative α'],['remain','Expiry','scores left']
+];
+let sortKey='weight',direction=-1,signature='';
+for(const [key,title,unit] of cols){
+ const th=document.createElement('th'),btn=document.createElement('button');
+ th.scope='col';btn.onclick=()=>{
+  direction=key===sortKey?-direction:key==='uid'?1:-1;
+  sortKey=key;renderTable();
+ };
+ th.append(btn);el('columns').append(th);
+}
+el('searchUID').oninput=renderTable;
+el('standings').onclick=e=>{
+ const button=e.target.closest('button');
+ if(!button)return;
+ filter=button.dataset.key;draw();location.hash='overview';
+};
+function renderTable(){
+ if(!data)return;
+ const query=el('searchUID').value.trim();
+ const sig=JSON.stringify([data.updated,query,sortKey,direction,filter]);
+ if(sig===signature)return;
+ signature=sig;
+ const latest=series=>new Map((series||[]).map(r=>[r.key,r.points.at(-1)?.[1]]));
+ const alpha=latest(data.payouts),shares=latest(data.incentiveShares);
+ const rows=miners.map(m=>{
+  const [,score,mean,sd,count]=m.points.at(-1),[samples,raw]=m.evidence.at(-1);
+  return {key:m.key,uid:m.uid,samples,count,raw,mean,sd,score,weight:100*m.projectedWeight,
+   actual:shares.get(m.key)??0,alpha:alpha.get(m.key)??0,remain:m.remaining};
+ });
+ const paid=rows.filter(r=>r.weight>0).length;
+ el('minerCount').textContent=rows.length+' active';
+ el('summary').textContent=(data.minPaid?paid+' projected recipients · ':'')+'Block '+data.block.toLocaleString('en-US')+' · '+clock(data.updated)+' UTC';
+ cols.forEach(([k,t,u],i)=>{
+  const th=el('columns').children[i];
+  if(k===sortKey)th.setAttribute('aria-sort',direction>0?'ascending':'descending');
+  else th.removeAttribute('aria-sort');
+  th.firstChild.innerHTML=t+(k===sortKey?(direction>0?' ↑':' ↓'):' ↕')+'<span>'+u+'</span>';
+ });
+ rows.sort((a,b)=>direction*(a[sortKey]-b[sortKey])||b.mean-a.mean||b.samples-a.samples||a.uid-b.uid);
+ const body=document.createDocumentFragment();
+ for(const r of rows){
+  if(!String(r.uid).includes(query))continue;
+  const tr=document.createElement('tr');
+  if(r.weight>0)tr.classList.add('paid');
+  if(r.key===filter)tr.classList.add('selected');
+  for(const [k] of cols){
+   const td=tr.insertCell(),v=r[k];
+   if(k==='uid'){
+    const btn=document.createElement('button');
+    btn.dataset.key=r.key;btn.textContent='UID '+v;td.append(btn);
+   }else if(!Number.isFinite(v))td.textContent='—';
+   else if(['samples','count','remain'].includes(k))td.textContent=v.toLocaleString('en-US');
+   else {
+    td.textContent=(v>0&&(k==='raw'||k==='mean')?'+':'')+chip(v);
+    td.title=String(v);
+    if(!v)td.className='muted';
+    else if(k==='weight')td.className='weight';
+   }
+  }
+  body.append(tr);
+ }
+ if(!body.childNodes.length){
+  const cell=document.createElement('tr').insertCell();
+  cell.colSpan=cols.length;cell.textContent=rows.length?'No matching UID':'No active miners';
+  body.append(cell.parentElement);
+ }
+ el('standings').replaceChildren(body);
+}
+
 function draw(){
  if(!data)return;
  panels=[];
  miners=data.scores.filter(r=>Number.isInteger(r.uid)&&r.points?.length&&r.evidence?.length===r.points.length&&r.points.every(p=>p.length===5&&p.every(Number.isFinite))).sort((a,b)=>b.points.at(-1)[2]-a.points.at(-1)[2]);
  incentives();
+ renderTable();
  if(!miners.length){for(const m of Object.keys(metrics)){el(m+'Plot').innerHTML='<div class="quiet">No scores</div>';el(m+'Legend').replaceChildren();el(m+'UID').replaceChildren()}return}
- if(filter!=='all'&&!miners.some(r=>r.key===filter))filter='';
+ if(filter!=='all'&&!miners.some(r=>r.key===filter))filter='all';
  const leaders=filter&&filter!=='all'?miners.filter(r=>r.key===filter):miners.slice(0,3);
  const start=hours?data.updated-hours*3600:Math.min(...miners.map(r=>r.points[0][0]));
  for(const metric of Object.keys(metrics))chart(metric,start,data.updated,leaders);
@@ -355,7 +468,7 @@ function draw(){
 el('window').onchange=e=>{hours=Number(e.target.value);draw()};
 el('scale').onchange=e=>{log=e.target.value==='log';draw()};
 new ResizeObserver(draw).observe(el('live'));
-async function refresh(){try{const res=await fetch('/public/telemetry/miner-series.json',{cache:'no-store'});if(res.ok){const next=await res.json();if(Number.isFinite(next.updated)&&['empirical-bayes-reml-v1','bayesian-spread-v2'].includes(next.scoring))data=next}}catch{el('allocation').textContent='Waiting for fresh data'}finally{setTimeout(refresh,15000);draw()}}
+async function refresh(){try{const res=await fetch('/public/telemetry/miner-series.json',{cache:'no-store'});if(res.ok){const next=await res.json();if(Number.isFinite(next.updated)&&['bayesian-spread-v2','bayesian-spread-v3'].includes(next.scoring))data=next}}catch{el('allocation').textContent='Waiting for fresh data'}finally{setTimeout(refresh,15000);draw()}}
 refresh();
 })();
 </script>
