@@ -78,7 +78,7 @@ nav{margin-left:10px}
 #miners .actions{display:flex;align-items:center;gap:15px;font-size:13px}
 .table-scroll{overflow:auto;max-height:80dvh}
 table{border-spacing:0;width:100%;white-space:nowrap;text-align:right;font-size:13px}
-th,td{padding:12px clamp(8px,1vw,18px);border-bottom:1px solid #e8ebef}
+th,td{padding:12px clamp(6px,.65vw,14px);border-bottom:1px solid #e8ebef}
 th{position:sticky;top:0;background:#f6f8fa;color:#546171;z-index:2;vertical-align:top}
 th button,td button{background:none;padding:0;border:0;cursor:pointer;font:inherit;color:inherit}
 th button{font-weight:500;text-align:right}
@@ -134,7 +134,7 @@ td.muted{color:#85909b}
 <div class="table-scroll" tabindex="0" role="region" aria-label="Sortable miner standings">
 <table><thead><tr id="columns"></tr></thead><tbody id="standings"></tbody></table>
 </div>
-<p class="foot">Select a UID to view its charts. Gains and uncertainty are in percentage points (pp). Expiry counts other scored batches remaining. Projected weights can change before settlement. Estimated α covers completed epochs since reopening.</p>
+<p class="foot">Select a UID to view its charts. Gains and uncertainty are in percentage points (pp). Expiry counts other scored batches remaining. Projected weights can change before settlement. Estimated α covers completed epochs since reopening. TAO and USD show its current value before fees or slippage. <span id="rates"></span></p>
 </section>
 <script>
 (()=>{
@@ -383,7 +383,7 @@ const cols=[
  ['uid','UID',''],['samples','Samples','paired tasks'],['count','Commitments','scored'],
  ['raw','Observed','gain · pp'],['mean','Estimated','gain · pp'],['sd','Uncertainty','SD · pp'],
  ['score','Payout score','pp'],['weight','Projected','weight · %'],['actual','On-chain','share · %'],
- ['alpha','Est. emission','cumulative α'],['remain','Expiry','scores left']
+ ['alpha','Est. emission','cumulative α'],['tao','TAO','est. value'],['usd','USD','est. value'],['remain','Expiry','scores left']
 ];
 let sortKey='weight',direction=-1,signature='';
 for(const [key,title,unit] of cols){
@@ -400,18 +400,37 @@ el('standings').onclick=e=>{
  if(!button)return;
  filter=button.dataset.key;draw();location.hash='overview';
 };
+let quotes={};
+async function refreshPrices(){
+ try{
+  const res=await fetch('/incentive-live.json',{cache:'no-store',signal:AbortSignal.timeout(8000)});
+  if(res.ok)quotes=(await res.json()).incentive_prices||{};
+ }catch{/* Keep the last quote until it expires. */}
+ setTimeout(refreshPrices,60000);
+ renderTable();
+}
 function renderTable(){
  if(!data)return;
  const query=el('searchUID').value.trim();
- const sig=JSON.stringify([data.updated,query,sortKey,direction,filter]);
+ const now=Date.now()/1000;
+ const fresh=(price,at)=>Number.isFinite(price)&&price>0&&Number.isFinite(at)&&now-at<900&&now-at>=-60?price:NaN;
+ const rate=fresh(quotes.alpha_tao,quotes.alpha_tao_at);
+ const dollars=fresh(quotes.tao_usd,quotes.tao_usd_at);
+ const sig=JSON.stringify([data.updated,rate,dollars,quotes.alpha_tao_at,quotes.tao_usd_at,query,sortKey,direction,filter]);
  if(sig===signature)return;
  signature=sig;
+ el('rates').textContent=[
+  Number.isFinite(rate)?'1 α ≈ '+rate.toFixed(6)+' TAO ('+clock(quotes.alpha_tao_at)+' UTC)':'α/TAO unavailable',
+  Number.isFinite(dollars)?'1 TAO ≈ $'+dollars.toFixed(2)+' ('+clock(quotes.tao_usd_at)+' UTC)':'TAO/USD unavailable'
+ ].join(' · ');
  const latest=series=>new Map((series||[]).map(r=>[r.key,r.points.at(-1)?.[1]]));
  const alpha=latest(data.payouts),shares=latest(data.incentiveShares);
  const rows=miners.map(m=>{
   const [,score,mean,sd,count]=m.points.at(-1),[samples,raw]=m.evidence.at(-1);
+  const amount=alpha.get(m.key)??0;
+  const tao=amount===0?0:amount*rate;
   return {key:m.key,uid:m.uid,samples,count,raw,mean,sd,score,weight:100*m.projectedWeight,
-   actual:shares.get(m.key)??0,alpha:alpha.get(m.key)??0,remain:m.remaining};
+   actual:shares.get(m.key)??0,alpha:amount,tao,usd:amount===0?0:tao*dollars,remain:m.remaining};
  });
  const paid=rows.filter(r=>r.weight>0).length;
  el('minerCount').textContent=rows.length+' active';
@@ -422,7 +441,7 @@ function renderTable(){
   else th.removeAttribute('aria-sort');
   th.firstChild.innerHTML=t+(k===sortKey?(direction>0?' ↑':' ↓'):' ↕')+'<span>'+u+'</span>';
  });
- rows.sort((a,b)=>direction*(a[sortKey]-b[sortKey])||b.mean-a.mean||b.samples-a.samples||a.uid-b.uid);
+ rows.sort((a,b)=>Number.isFinite(b[sortKey])-Number.isFinite(a[sortKey])||direction*(a[sortKey]-b[sortKey])||b.mean-a.mean||b.samples-a.samples||a.uid-b.uid);
  const body=document.createDocumentFragment();
  for(const r of rows){
   if(!String(r.uid).includes(query))continue;
@@ -437,7 +456,9 @@ function renderTable(){
    }else if(!Number.isFinite(v))td.textContent='—';
    else if(['samples','count','remain'].includes(k))td.textContent=v.toLocaleString('en-US');
    else {
-    td.textContent=(v>0&&(k==='raw'||k==='mean')?'+':'')+chip(v);
+    if(k==='usd')td.textContent=v>0&&v<0.01?'<$0.01':v.toLocaleString('en-US',{style:'currency',currency:'USD'});
+    else if(k==='tao')td.textContent=v>0&&v<0.0001?'<0.0001':v.toFixed(4);
+    else td.textContent=(v>0&&(k==='raw'||k==='mean')?'+':'')+chip(v);
     td.title=String(v);
     if(!v)td.className='muted';
     else if(k==='weight')td.className='weight';
@@ -469,6 +490,7 @@ el('window').onchange=e=>{hours=Number(e.target.value);draw()};
 el('scale').onchange=e=>{log=e.target.value==='log';draw()};
 new ResizeObserver(draw).observe(el('live'));
 async function refresh(){try{const res=await fetch('/public/telemetry/miner-series.json',{cache:'no-store'});if(res.ok){const next=await res.json();if(Number.isFinite(next.updated)&&['bayesian-spread-v3','bayesian-spread-v4'].includes(next.scoring))data=next}}catch{el('allocation').textContent='Waiting for fresh data'}finally{setTimeout(refresh,15000);draw()}}
+refreshPrices();
 refresh();
 })();
 </script>
