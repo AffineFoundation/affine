@@ -13,7 +13,7 @@ The validator keeps history by hotkey. An estimate can change even when you have
 | Chart | Meaning |
 | --- | --- |
 | Estimated gain | Expected improvement over the king, in percentage points. Negative values are possible. |
-| Uncertainty | Posterior standard deviation, conditional on the fitted network parameters. It excludes uncertainty in those fitted parameters. |
+| Uncertainty | Posterior standard deviation including uncertainty in the network mean and spread. Within-miner batch variance is held at its fitted value. |
 | Payout score | Estimated gain floored at zero. No additional uncertainty deduction applies. |
 
 Hover for the raw average across paired tasks, the number of pairs and the batch count. The charts replay this estimator in completion order. The incentive shares chart records historical weights, which can differ from the replay. Past settlements stay unchanged.
@@ -31,18 +31,21 @@ The [implementation](sn120_v2/continuous_scoring.py) accepts fractions and squar
 
 - For each batch of N pairs, compute the mean signed gain and the sample variance of the differences divided by N. Floor this variance of the mean at 1/N² to avoid treating a constant sample as infinitely precise.
 - Fit shared batch-to-batch variance within hotkeys by restricted maximum likelihood (REML). With no repeats this component is zero. Combine each hotkey’s batch gains using inverse variance weights that include this component. Call the resulting gain **g** and the reciprocal sum of weights **v**.
-- Fit between-hotkey variance **B** by REML. The network mean **m** weights each active hotkey by 1/(B + v).
+- Average over plausible values of the between-hotkey standard deviation **s**. The model uses a half-normal prior with a scale of 2 percentage points (0.02 in gain units) and a flat prior for the common mean.
+
+For each candidate spread, let **B = s²**, **m** be the network mean weighted by 1/(B + v), and **V** be the reciprocal sum of those weights. The conditional moments for each miner are
 
 ```text
-share          = B / (B + v)
-estimated gain = m + share × (g − m)
-uncertainty    = sqrt(share × v)
-payout score   = max(0, estimated gain)
+share                = B / (B + v)
+conditional gain     = m + share × (g − m)
+conditional variance = share × v + (1 − share)² × V
 ```
 
-A single active hotkey uses its own estimate. With multiple hotkeys and B fitted at zero, the estimates coincide at the network mean and the conditional standard deviation is zero. This does not establish that the miners have identical abilities.
+The validator integrates over the common mean analytically and over spread by numerical quadrature. Each spread is weighted by its prior and marginal likelihood. The estimate is the posterior average of conditional gains. Uncertainty is the square root of the average conditional variance plus the variance of conditional gains, with both terms inside the square root.
 
-**Example.** Suppose the network mean is 0 pp and its fitted standard deviation is 1 pp. Two miners each measure +4 pp. With a standard error of 3 pp, the first retains 1/(1 + 9) of that gain and scores 0.4 pp. With a standard error of 1 pp, the second retains half and scores 2 pp.
+**Payout score = max(0, estimated gain).** Apply the floor after averaging. A single active hotkey uses its own gain and sampling variance. All scores can still be zero when every estimated gain is nonpositive.
+
+The prior scale is a policy choice. On the first 85 scored batches of the continuous run, scales of 1, 2 and 5 percentage points yielded zero, one and two positive estimates respectively. These results illustrate sensitivity on one snapshot. A positive estimate alone does not establish statistical significance.
 
 ## Verify locally
 
@@ -52,4 +55,4 @@ From the repository root, run the deterministic estimator tests with Python 3.
 PYTHONPATH=v2 python3 v2/tests/test_continuous_scoring.py
 ```
 
-The [live score feed](https://affine.io/public/telemetry/miner-series.json) identifies this model as `empirical-bayes-reml-v1`. Each miner’s `points` rows contain Unix time, payout score, estimated gain, posterior standard deviation and batch count. The matching `evidence` rows contain paired task count and raw gain. All displayed gains and standard deviations in the feed use percentage points.
+The [live score feed](https://affine.io/public/telemetry/miner-series.json) identifies this model as `bayesian-spread-v2`. Each miner’s `points` rows contain Unix time, payout score, estimated gain, posterior standard deviation and batch count. The matching `evidence` rows contain paired task count and raw gain. All displayed gains and standard deviations in the feed use percentage points.

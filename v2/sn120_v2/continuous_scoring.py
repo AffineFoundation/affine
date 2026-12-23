@@ -1,7 +1,8 @@
 """Affine continuous miner estimates. Inputs and outputs are fractions, not percent."""
 import math
 
-MODEL = "empirical-bayes-reml-v1"
+MODEL = "bayesian-spread-v2"
+PRIOR_SD = 0.02  # Half-normal scale for the between-hotkey SD, in gain units.
 
 
 def _pool(rows, extra):
@@ -36,6 +37,35 @@ def _variance(groups):
     return min((0.0, grid[best], (lo+hi)/2), key=loss)
 
 
+def _posterior(population):
+    """Integrate the common mean analytically and the between-miner SD numerically."""
+    grid = []
+    # Midpoint quadrature in log(s) on [~7e-13, 2]. Include ds/dlog(s).
+    for j in range(720):
+        s = 2 * math.exp(-(j + .5) / 25)
+        center, center_var, loss = _pool(population, s*s)
+        log_mass = math.log(s) - .5 * (loss + (s/PRIOR_SD)**2)
+        grid.append((log_mass, s, center, center_var))
+    peak = max(row[0] for row in grid)
+    mass = math.fsum(math.exp(row[0] - peak) for row in grid)
+    return [(math.exp(log_mass - peak)/mass, s, center, center_var)
+            for log_mass, s, center, center_var in grid if log_mass >= peak - 45]
+
+
+def _moments(gain, variance, posterior):
+    if not posterior:
+        return gain, math.sqrt(variance)
+    conditional = []
+    for weight, s, center, center_var in posterior:
+        share = s*s / (s*s + variance)
+        mu = center + share * (gain - center)
+        var = share * variance + (1 - share)**2 * center_var
+        conditional.append((weight, mu, var))
+    mean = math.fsum(w * m for w, m, _ in conditional)
+    total = math.fsum(w * (v + (m - mean)**2) for w, m, v in conditional)
+    return mean, math.sqrt(total)
+
+
 def estimate(histories):
     """Map hotkey -> list of (gain, variance of gain, pairs) to active scores."""
     if not histories:
@@ -52,19 +82,17 @@ def estimate(histories):
     within = _variance(groups.values())
     pooled = {k: _pool(g, within)[:2] for k, g in groups.items()}
     population = list(pooled.values())
-    between = _variance([population])
-    center = _pool(population, between)[0]
+    posterior = _posterior(population) if len(population) > 1 else []
+    center = math.fsum(w*m for w, _, m, _ in posterior) if posterior else population[0][0]
+    spread = math.fsum(w*s for w, s, _, _ in posterior) if posterior else None
     out = {}
     for key, (gain, variance) in pooled.items():
-        # No cross-hotkey evidence is available for a singleton population.
-        share = between / (between + variance) if len(population) > 1 else 1.0
-        mean = center + share * (gain - center)
-        sd = math.sqrt(share * variance)
+        mean, sd = _moments(gain, variance, posterior)
         rows = histories[key]
         samples = sum(n for _, _, n in rows)
         raw = math.fsum(x*n for x, _, n in rows) / samples
         out[key] = dict(n=len(rows), samples=samples, observed=raw,
                         mean=mean, posterior_sd=sd, score=max(0.0, mean),
-                        network_mean=center, network_sd=math.sqrt(between),
+                        network_mean=center, network_sd=spread,
                         batch_sd=math.sqrt(within))
     return out

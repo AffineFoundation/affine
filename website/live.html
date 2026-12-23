@@ -355,7 +355,7 @@ function draw(){
 el('window').onchange=e=>{hours=Number(e.target.value);draw()};
 el('scale').onchange=e=>{log=e.target.value==='log';draw()};
 new ResizeObserver(draw).observe(el('live'));
-async function refresh(){try{const res=await fetch('/public/telemetry/miner-series.json',{cache:'no-store'});if(res.ok){const next=await res.json();if(Number.isFinite(next.updated)&&next.scoring==='empirical-bayes-reml-v1')data=next}}catch{el('allocation').textContent='Waiting for fresh data'}finally{setTimeout(refresh,15000);draw()}}
+async function refresh(){try{const res=await fetch('/public/telemetry/miner-series.json',{cache:'no-store'});if(res.ok){const next=await res.json();if(Number.isFinite(next.updated)&&['empirical-bayes-reml-v1','bayesian-spread-v2'].includes(next.scoring))data=next}}catch{el('allocation').textContent='Waiting for fresh data'}finally{setTimeout(refresh,15000);draw()}}
 refresh();
 })();
 </script>

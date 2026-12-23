@@ -106,12 +106,12 @@ It combines batch gains by inverse variance, including the estimated variation b
 batches from the same hotkey. Each batch's sampling variance is the sample variance
 of its paired differences divided by the number of pairs N, with a floor of 1/N².
 
-Across active hotkeys, the validator fits a network mean and a between-miner variance.
-Both variance components use restricted maximum likelihood. The posterior mean is
-the network mean plus the hotkey's deviation from it multiplied by the ratio of
-between-miner variance to total variance (between-miner plus hotkey sampling variance).
-Precise estimates retain more of their observed gain. A lone active hotkey uses
-its own estimate. With zero between-miner variance, all active keys share the mean.
+Within-hotkey batch variance uses restricted maximum likelihood. Across active hotkeys,
+the validator averages over possible spreads in miner ability using a half-normal prior
+with a scale of 2 percentage points. The network mean has a flat prior. The estimated
+gain is the posterior mean. Uncertainty includes uncertainty in the network mean and
+spread. A lone hotkey uses its own gain and sampling variance.
+Details and sensitivity analysis at https://github.com/AffineFoundation/affine/blob/main/v2/SCORING.md
 
 Payout score = max(0, posterior mean). There is no additional uncertainty deduction.
 Ties favor more paired tasks, then the earlier last scored result. Every completed

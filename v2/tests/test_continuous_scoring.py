@@ -4,13 +4,13 @@ from sn120_v2.continuous_scoring import estimate
 
 class Estimates(unittest.TestCase):
     def test_partial_pooling(self):
-        # Equal sampling variance makes the REML fit analytically checkable.
+        # Reference moments from independent linear-grid integration over spread.
         history = {i: [(v, 0.0001, 100)] for i, v in enumerate([-.02, 0, .02])}
         r = estimate(history)
         self.assertAlmostEqual(r[2]["network_mean"], 0)
-        self.assertAlmostEqual(r[2]["network_sd"]**2, .0003)
-        self.assertAlmostEqual(r[2]["mean"], .015)
-        self.assertAlmostEqual(r[2]["posterior_sd"]**2, .000075)
+        self.assertAlmostEqual(r[2]["network_sd"], .01764602)
+        self.assertAlmostEqual(r[2]["mean"], .01312792)
+        self.assertAlmostEqual(r[2]["posterior_sd"], .01002993)
         self.assertEqual(r[2]["score"], r[2]["mean"])
         self.assertEqual(r[0]["score"], 0)
 
@@ -25,8 +25,21 @@ class Estimates(unittest.TestCase):
         rows = [(0, 0, 200)]
         self.assertEqual(estimate({"a": rows})["a"]["score"], 0)
         result = estimate({"a": rows, "b": rows})
-        self.assertEqual(result["a"]["network_sd"], 0)
+        self.assertGreater(result["a"]["network_sd"], 0)
+        self.assertGreater(result["a"]["posterior_sd"], 0)
         self.assertEqual(result["b"]["score"], 0)
+
+    def test_small_spread_retains_distinct_estimates(self):
+        rows = {i: [(i * .0001 - .003, .001, 200)] for i in range(20)}
+        r = estimate(rows)
+        self.assertGreater(r[19]["mean"], r[0]["mean"])
+        self.assertTrue(all(v["posterior_sd"] > 0 for v in r.values()))
+        self.assertTrue(all(v["score"] == 0 for v in r.values()))
+
+    def test_singleton_keeps_sampling_variance(self):
+        r = estimate({"one": [(.02, .0025, 100)]})["one"]
+        self.assertAlmostEqual(r["posterior_sd"], .05)
+        self.assertAlmostEqual(r["mean"], .02)
 
     def test_variable_batches(self):
         r = estimate({"a": [(.10, .0001, 500), (-.10, .0001, 500)]})
