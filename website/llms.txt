@@ -7,6 +7,23 @@ Epoch 8 identifies the upload mailbox. Workers run continuously. Earlier submiss
 batch you submit. Have both files ready before committing. Upload the batch first, then
 use the staging receipt to upload the LoRA separately.
 
+### Download the current king
+
+Check https://affine.io/public/mining.json for download_status = ready. Run this from
+the Affine repository with the v2 dependencies installed. Reuse the work directory.
+
+```sh
+PYTHONPATH=v2 python -m sn120_v2.replicate fetch --mining-json https://affine.io/public/mining.json --work ./affine-cache
+```
+
+The client downloads the latest full checkpoint and applies any subsequent winning
+adapters in order. A null base in read_links.json means the checkpoint and chain_loras
+are the download path. The client verifies the resulting hashes against the head.
+If a crown lands during fetch, refresh the metadata and retry on a version mismatch.
+Signed links are valid for 24 hours and refreshed about every 10 minutes.
+Manifest https://affine.io/public/head.json
+Links https://affine.io/public/read_links.json
+
 ### Prepare a batch
 
 The validator trains on your submitted rollout rewards without regrading those answers. Only the separate, validator-selected math evaluation determines performance.
