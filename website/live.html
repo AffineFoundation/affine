@@ -10,7 +10,8 @@
 @font-face{font-family:Roboto;src:url(/roboto.woff2);font-display:swap}
 *{box-sizing:border-box}
 body{margin:0;background:#f4f6fa;color:#171b21;font:14px Roboto,system-ui,sans-serif;font-variant-numeric:tabular-nums;padding:0 1.6vw 1.6vh}
-#overview{height:100vh;height:100dvh;display:flex;flex-direction:column;padding-bottom:1.6vh}
+#overview{min-height:100vh;min-height:100dvh;display:flex;flex-direction:column;padding-bottom:1.6vh}
+#overview main{min-height:60vh}
 header,section>div:first-child,a,nav{display:flex;align-items:center;gap:10px}
 header{height:clamp(42px,8vh,76px);flex:none;font-size:19px;letter-spacing:-.6px}
 a{color:inherit;text-decoration:none}
@@ -104,6 +105,94 @@ td.muted{color:#85909b}
   <path d="M8.5 20.5v-11h11v11" stroke-width="1.05" style="stroke-linejoin:miter;stroke-linecap:butt"/>
   <circle cx="14" cy="15" r="5.45" stroke-width="1.05"/>
 </svg> Affine</a><a href="/live" aria-current="page"><span>Live</span></a><div class="controls"><span>Miner charts</span><select id="window" aria-label="Miner chart time window"><option value="1">Last hour</option><option value="6">Last 6h</option><option value="0" selected>Full history</option></select><select id="scale" title="Scale for estimated gain and payout score. Symmetric log keeps zero and negative values." aria-label="Estimated gain and payout score scale"><option value="log">Symmetric log</option><option value="linear">Linear</option></select></div><nav><a href="#miners">Miner table ↓</a><a href="/developers.html">Developers</a>UTC</nav></header>
+
+<section id="holdout" aria-label="Holdout benchmarks (never trained or evaluated on)">
+ <div class="ho-head"><h2>Holdout benchmarks <span class="ho-tag">never trained or evaluated on</span></h2><span id="hoMeta" class="ho-meta">Loading…</span></div>
+ <div class="ho-body">
+  <div class="ho-cards" id="hoCards"></div>
+  <div class="ho-chart"><div class="ho-legend" id="hoLegend"></div><div class="plot" id="hoPlot" role="img" aria-label="Holdout scores over time"></div></div>
+ </div>
+</section>
+<style>
+#holdout{margin:0 0 clamp(6px,1.2vh,14px);padding:clamp(6px,1vh,14px) 1.25vw;flex:none}
+.ho-head{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+.ho-head h2{font-size:clamp(15px,1.25vw,24px)}
+.ho-tag{display:inline-block;margin-left:8px;font-size:11px;font-weight:500;letter-spacing:.04em;color:#7a4a00;background:#fff3d6;border:1px solid #f0d59a;border-radius:999px;padding:2px 8px;vertical-align:middle}
+.ho-meta{font-size:12px;color:#656973}
+.ho-body{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:clamp(8px,1.2vw,20px);align-items:stretch;margin-top:6px}
+.ho-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px}
+.ho-card{border:1px solid #e3e7ec;border-radius:9px;padding:6px 10px;background:#fbfcfe}
+.ho-card .n{font-size:12px;color:#4c5560}
+.ho-card .v{font-size:clamp(18px,1.6vw,28px);font-weight:500;color:#171b21;line-height:1.15}
+.ho-card .v small{font-size:.55em;color:#656973;margin:0}
+.ho-card .b{font-size:12px;color:#656973}
+.ho-card .d{font-weight:500}
+.ho-card .d.up{color:#166647}.ho-card .d.down{color:#b23a3a}.ho-card .d.flat{color:#656973}
+.ho-chart{display:flex;flex-direction:column;min-height:96px;height:clamp(96px,15vh,170px)}
+.ho-legend{display:flex;gap:12px;flex-wrap:wrap;font-size:11px;color:#4c5560}
+.ho-legend span:before{content:"";display:inline-block;width:14px;height:3px;background:var(--c);margin-right:4px;vertical-align:middle}
+@media(max-width:760px){.ho-body{grid-template-columns:1fr}.ho-chart{height:130px}.ho-tag{margin-left:0}}
+</style>
+<script>
+(()=>{
+const B=[['aime2025','AIME 2025'],['hmmt_feb2025','HMMT Feb 2025'],['gpqa_diamond','GPQA-Diamond'],['sn120_private','SN120 private math']];
+const C={aime2025:'#166647',hmmt_feb2025:'#4864ae',gpqa_diamond:'#b5651d',sn120_private:'#7b4fa3'};
+const $=id=>document.getElementById(id);
+const f=(x,d=1)=>x==null?'—':x.toFixed(d);
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+let doc=null,bad=false;
+function delta(cur,base){
+ if(cur==null||base==null)return '<span class="d flat">—</span>';
+ const d=cur-base,cls=d>0.05?'up':d<-0.05?'down':'flat';
+ return '<span class="d '+cls+'">'+(d>0?'+':'')+d.toFixed(1)+' pp vs baseline</span>';
+}
+function cards(){
+ const base=(doc.baseline&&doc.baseline.benchmarks)||{}, cur=doc.current||{}, cb=cur.benchmarks||{};
+ const names=B.filter(([k])=>base[k]||cb[k]);
+ $('hoCards').innerHTML=names.map(([k,label])=>{
+  const c=cb[k],b=base[k];
+  const v=c&&c.score!=null?f(c.score)+'<small> ± '+f(c.se)+'</small>':'<small>not run yet</small>';
+  const bs=b&&b.score!=null?'baseline '+f(b.score)+' ± '+f(b.se):'baseline pending';
+  const n=b||c||{};
+  return '<div class="ho-card"><div class="n">'+esc(label)+' · '+(n.problems||'')+' problems × '+(n.k||'')+'</div><div class="v">'+v+'</div><div class="b">'+bs+' · '+delta(c&&c.score,b&&b.score)+'</div></div>';
+ }).join('')||'<div class="ho-card"><div class="n">No holdout results yet</div></div>';
+ const t=cur.finished_at||doc.generated_at;
+ $('hoMeta').textContent=(cur.head_version?'head '+cur.head_version.slice(0,8):'')+(t?' · run '+t.replace('T',' ').slice(0,16)+' UTC':'')+' · twice daily 00:00/12:00 UTC'+(bad?' · update delayed':'');
+}
+function chart(){
+ const el=$('hoPlot'),W=el.clientWidth,H=el.clientHeight;if(W<60||H<30)return;
+ const hist=(doc.history||[]).filter(h=>h.benchmarks);
+ const base=(doc.baseline&&doc.baseline.benchmarks)||{};
+ const keys=B.filter(([k])=>base[k]||hist.some(h=>h.benchmarks[k]));
+ $('hoLegend').innerHTML=keys.map(([k,l])=>'<span style="--c:'+C[k]+'">'+esc(l)+'</span>').join('')+'<span style="--c:#9aa3ad">dashed = baseline</span>';
+ const L=38,R=W-10,T=8,Bt=H-20;
+ const ts=hist.map(h=>Date.parse(h.finished_at||h.started_at)/1000).filter(Number.isFinite);
+ let t0=Math.min(...ts),t1=Math.max(...ts);
+ if(!ts.length){t0=0;t1=1}
+ if(t1-t0<3600){t0-=12*3600;t1+=12*3600}
+ const vals=[];keys.forEach(([k])=>{if(base[k]&&base[k].score!=null)vals.push(base[k].score);hist.forEach(h=>{const b=h.benchmarks[k];if(b&&b.score!=null)vals.push(b.score)})});
+ let lo=Math.max(0,Math.floor((Math.min(...vals,100)-5)/10)*10),hi=Math.min(100,Math.ceil((Math.max(...vals,0)+5)/10)*10);
+ if(!vals.length){lo=0;hi=100} if(hi-lo<10)hi=lo+10;
+ const x=t=>ts.length>1||true?L+(R-L)*(t-t0)/(t1-t0):(L+R)/2;
+ const y=v=>Bt-(Bt-T)*(v-lo)/(hi-lo);
+ let s='<svg aria-hidden="true">';
+ for(let i=0;i<=2;i++){const v=lo+(hi-lo)*i/2;s+='<path stroke="#e3e3e3" d="M'+L+' '+y(v).toFixed(1)+'H'+R+'"/><text x="0" y="'+(y(v)+4).toFixed(1)+'">'+Math.round(v)+'%</text>'}
+ const st=t=>new Date(t*1000).toISOString().slice(5,16).replace('T',' ');
+ s+='<text x="'+L+'" y="'+(H-5)+'" text-anchor="start">'+st(t0)+'</text><text x="'+R+'" y="'+(H-5)+'" text-anchor="end">'+st(t1)+' UTC</text>';
+ keys.forEach(([k])=>{
+  const c=C[k];
+  if(base[k]&&base[k].score!=null)s+='<path stroke="'+c+'" stroke-opacity=".45" stroke-dasharray="5 4" d="M'+L+' '+y(base[k].score).toFixed(1)+'H'+R+'"/>';
+  const pts=hist.map(h=>{const b=h.benchmarks[k];return b&&b.score!=null?[Date.parse(h.finished_at||h.started_at)/1000,b.score]:null}).filter(Boolean);
+  if(pts.length>1)s+='<path stroke="'+c+'" stroke-width="2.2" fill="none" d="M'+pts.map(p=>x(p[0]).toFixed(1)+','+y(p[1]).toFixed(1)).join(' L')+'"/>';
+  pts.forEach(p=>{s+='<circle cx="'+x(p[0]).toFixed(1)+'" cy="'+y(p[1]).toFixed(1)+'" r="3.5" fill="'+c+'"/>'});
+ });
+ el.innerHTML=s+'</svg>';
+}
+function draw(){if(!doc)return;cards();chart()}
+async function update(){try{const r=await fetch('/public/telemetry/holdout.json',{cache:'no-store'});if(!r.ok)throw Error();doc=await r.json();bad=false}catch{bad=true;if(!doc){$('hoMeta').textContent='Holdout results unavailable'}}draw();setTimeout(update,60000)}
+new ResizeObserver(()=>doc&&chart()).observe($('hoPlot'));update();
+})();
+</script>
 <main id="live">
 <section><div><h2>King accuracy</h2><span id="kingLabel"></span></div>
 <small id="kingCaption">All environments · 15 min averages</small>
