@@ -1,0 +1,203 @@
+{
+ "contract": {
+  "params": {
+   "recipe": {
+    "alpha": 32.0,
+    "code_digest": "acf517a2fcdd0ee5813855dbc717c19e42b916abf401e4936172454c64b2eb5d",
+    "derail_tail": 64,
+    "derail_threshold": -3.0,
+    "derail_window": 32,
+    "dropout": 0.0,
+    "dual_clip": 3.0,
+    "global_norm_cap": 1000000.0,
+    "group_size": 0,
+    "image_digests": [
+     "9a4b16ff282b21baf44350e54c852ed59586b9efb6fe09e5cd2f1e288f4c108a"
+    ],
+    "kl": 0.0,
+    "length_penalty": 0.0,
+    "lora_lr": 1e-05,
+    "lr_decay": "constant",
+    "max_grad_norm": 1.0,
+    "method": "grpo-lora",
+    "min_lr_ratio": 0.0,
+    "miner_bounds": [
+     {
+      "choices": [],
+      "decided": true,
+      "high": 10.0,
+      "integer": false,
+      "key": "lora_lr",
+      "low": 1e-12
+     },
+     {
+      "choices": [],
+      "decided": true,
+      "high": 10.0,
+      "integer": false,
+      "key": "adam_eps",
+      "low": 1e-12
+     },
+     {
+      "choices": [],
+      "decided": true,
+      "high": 1000000.0,
+      "integer": true,
+      "key": "steps",
+      "low": 1.0
+     },
+     {
+      "choices": [],
+      "decided": true,
+      "high": 1000000.0,
+      "integer": true,
+      "key": "minibatches",
+      "low": 1.0
+     },
+     {
+      "choices": [],
+      "decided": true,
+      "high": 1000000.0,
+      "integer": true,
+      "key": "group_size",
+      "low": 2.0
+     },
+     {
+      "choices": [],
+      "decided": true,
+      "high": 1000000.0,
+      "integer": false,
+      "key": "sample_temperature",
+      "low": 1e-06
+     },
+     {
+      "choices": [],
+      "decided": true,
+      "high": 64.0,
+      "integer": true,
+      "key": "rank",
+      "low": 1.0
+     },
+     {
+      "choices": [],
+      "decided": true,
+      "high": 1000000.0,
+      "integer": false,
+      "key": "alpha",
+      "low": 1e-06
+     },
+     {
+      "choices": [
+       "q_proj",
+       "k_proj",
+       "v_proj",
+       "o_proj",
+       "gate_proj",
+       "up_proj",
+       "down_proj",
+       "in_proj_qkv",
+       "in_proj_z",
+       "out_proj"
+      ],
+      "decided": true,
+      "high": 0.0,
+      "integer": false,
+      "key": "target_modules",
+      "low": 0.0
+     },
+     {
+      "choices": [],
+      "decided": true,
+      "high": 1000000.0,
+      "integer": false,
+      "key": "global_norm_cap",
+      "low": 1e-12
+     },
+     {
+      "choices": [],
+      "decided": true,
+      "high": 1000000.0,
+      "integer": false,
+      "key": "sft_weight",
+      "low": 0.0
+     },
+     {
+      "choices": [],
+      "decided": true,
+      "high": 10.0,
+      "integer": false,
+      "key": "length_penalty",
+      "low": 0.0
+     },
+     {
+      "choices": [],
+      "decided": true,
+      "high": 65536.0,
+      "integer": true,
+      "key": "target_len",
+      "low": 1.0
+     },
+     {
+      "choices": [],
+      "decided": true,
+      "high": 1000000.0,
+      "integer": true,
+      "key": "warmup_steps",
+      "low": 0.0
+     },
+     {
+      "choices": [
+       "constant",
+       "cosine",
+       "linear"
+      ],
+      "decided": true,
+      "high": 0.0,
+      "integer": false,
+      "key": "lr_decay",
+      "low": 0.0,
+      "scalar": true
+     },
+     {
+      "choices": [],
+      "decided": true,
+      "high": 1.0,
+      "integer": false,
+      "key": "min_lr_ratio",
+      "low": 0.0
+     },
+     {
+      "choices": [],
+      "decided": true,
+      "high": 1.0,
+      "integer": true,
+      "key": "pack",
+      "low": 0.0
+     }
+    ],
+    "pack": 0,
+    "pack_max_tokens": 32768,
+    "ppo_clip": 0.2,
+    "rank": 16,
+    "sample_temperature": 1.0,
+    "sft_weight": 1.0,
+    "steps": 1,
+    "support_top_k": 20,
+    "support_top_p": 0.95,
+    "target_len": 65536,
+    "target_modules": [
+     "q_proj",
+     "k_proj",
+     "v_proj",
+     "o_proj",
+     "gate_proj",
+     "up_proj",
+     "down_proj"
+    ],
+    "train_max_context_tokens": 69632,
+    "train_max_output_tokens": 65536,
+    "warmup_steps": 0
+   }
+  }
+ }
+}

@@ -1,4 +1,15 @@
-"""Per-batch training compute budget (Jacob's rule) at intake.
+"""NOT THE VALIDATOR'S ADMISSION CHECK. For the SN120 FLOP cap (qwen4-35b-a3b-v1,
+270,000,000,000,000,000 FLOPs) use the official checker, which vendors the
+validator's own flop_budget.py unchanged:
+
+  python -m sn120_flop_check check batch.json --tokenizer <qwen4 tokenizer dir>
+
+This older estimator undercounts Qwen4-35B-A3B batches (its MoE pass
+multipliers omit the 2 FLOPs per multiply-accumulate, and it counts attention
+differently), so a batch it reports under the cap can still be rejected by the
+validator with "rejected by FLOP check".
+
+Per-batch training compute budget (Jacob's rule) at intake.
 
 Computes exact analytical FLOPs for a staged seat batch from:
   - the base model's ``config.json`` (and ``*.safetensors`` headers if present),
