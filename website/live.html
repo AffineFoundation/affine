@@ -1,586 +1,77 @@
 <!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Affine Live</title>
-<script>if(location.search==='?dashboard=1')history.replaceState(null,'','/live')</script>
-<link rel="icon" href="/favicon.svg">
-<style>
-@font-face{font-family:Roboto;src:url(/roboto.woff2);font-display:swap}
-*{box-sizing:border-box}
-body{margin:0;background:#f4f6fa;color:#171b21;font:14px Roboto,system-ui,sans-serif;font-variant-numeric:tabular-nums;padding:0 1.6vw 1.6vh}
-#overview{min-height:100vh;min-height:100dvh;display:flex;flex-direction:column;padding-bottom:1.6vh}
-#overview main{min-height:60vh}
-header,section>div:first-child,a,nav{display:flex;align-items:center;gap:10px}
-header{height:clamp(42px,8vh,76px);flex:none;font-size:19px;letter-spacing:-.6px}
-a{color:inherit;text-decoration:none}
-nav{margin-left:auto;font-size:13px;letter-spacing:0;color:#565d65;gap:18px}
-a:hover{color:#166647}
-header span{color:#166647}
-header span:before{content:"";display:inline-block;width:7px;height:7px;background:#16845e;border-radius:100%;vertical-align:middle;margin-right:7px}
-main{display:grid;grid-template:repeat(2,minmax(0,1fr))/repeat(3,minmax(0,1fr));gap:clamp(6px,1.5vh,20px);flex:1;min-height:0}
-section{background:white;border:1px solid #dce1e6;border-radius:12px;padding:clamp(8px,1.6vh,22px) 1.25vw;display:flex;flex-direction:column;min-width:0}
-section>div:first-child{justify-content:space-between;min-height:30px}
-h2{margin:0;font-size:clamp(16px,1.4vw,28px);font-weight:500;letter-spacing:-.04em}
-b,#kingLabel{font-weight:500;color:#166647;font-size:clamp(14px,1.4vw,24px)}
-#rateNow{color:#4864ae;margin-left:8px}
-#rateNow:after{content:" / hr";font-size:.75em}
-small{color:#656973;font-size:12px;margin:3px 0 1vh}
-select{max-width:46%;font:inherit;font-size:12px;color:#363d47;border:1px solid #dce1e6;border-radius:6px;padding:5px;background:white}
-.plot{position:relative;flex:1;min-height:0;font:clamp(10px,.85vw,14px) ui-monospace,monospace;color:#646973}
-.plot svg{display:block;width:100%;height:100%;fill:currentColor}
-output{position:absolute;z-index:2;pointer-events:none;max-width:100%;white-space:pre-line;background:#171b21;color:white;border-radius:6px;padding:8px;line-height:1.5}
-.empty,.quiet{position:absolute;inset:0;display:grid;place-items:center}
-@media(min-width:761px) and (max-width:1040px) and (min-height:530px){
- main{grid-template:repeat(3,minmax(0,1fr))/repeat(2,minmax(0,1fr))}
- section{padding:6px 10px}
- small{margin:0}
-}
-@media(max-width:760px) and (orientation:portrait){
- main{grid-template:repeat(6,minmax(0,1fr))/1fr}
- section{padding:4px 9px;border-radius:7px}
- header{height:38px;font-size:16px}
- nav{font-size:11px;gap:9px}
- small{margin:0;font-size:10px}
- select{font-size:10px;padding:2px}
- section>div:first-child{min-height:22px}
-}
-@media(max-height:520px),(max-height:710px) and (max-width:760px){
- small{display:none}header{height:32px}section{padding:2px 6px}section>div:first-child{min-height:20px}select{padding:1px;font-size:10px}h2,b,#kingLabel{font-size:13px}
-}
-@media(max-width:760px) and (orientation:portrait){
- main{gap:5px}
- small{display:none}
-}
-@media(max-height:530px) and (orientation:landscape){
- main{grid-template:repeat(2,minmax(0,1fr))/repeat(3,minmax(0,1fr))}
- section>div:first-child{gap:3px;flex-wrap:wrap}
- select{max-width:100%}
-}
-@media(max-height:620px) and (orientation:portrait){
- .plot{font-size:9px}
-}
-.legend{display:flex;gap:3%;align-items:center;margin:1px 0 5px;min-height:16px}
-.legend button{font:500 clamp(10px,.89vw,14px) Roboto,system-ui;white-space:pre;color:var(--ink);border:0;background:none;cursor:pointer;padding:0}
-.legend button:hover{text-decoration:underline}
-.legend button:before{content:"";display:inline-block;height:8px;width:8px;border-radius:50%;background:currentColor;margin-right:4px}
-.controls span:before{display:none}.controls span{color:#52606e}.controls{display:flex;align-items:center;gap:6px;margin-left:auto;letter-spacing:0;font-size:12px;color:#52606e}
-.controls select{max-width:none;cursor:pointer}
-nav{margin-left:10px}
-@media(max-width:1050px){.legend{margin:1px 0;min-height:14px}.legend button{font-size:12px}}
-@media(max-width:760px){.controls span,nav{display:none}.controls{gap:3px}.legend button{font-size:10px}.legend{gap:2%}.legend button:before{width:5px;height:5px;margin-right:2px}.plot output{position:fixed;left:50%!important;top:40%!important;transform:translateX(-50%);font-size:12px}}
-@media(max-width:360px),(max-height:530px){.legend button{font-size:9px}.legend{min-height:11px}header{gap:4px}.controls select{padding:2px}}
-#miners{padding:0;overflow:hidden}
-#miners .head{padding:18px 20px;flex-wrap:wrap}
-#miners h2 em{font:400 14px Roboto;color:#646f7c;margin-left:8px}
-#miners p{font-size:12px;color:#566070;margin:6px 0 0;line-height:1.5}
-#miners input{font:inherit;padding:8px 10px;border:1px solid #dce1e6;border-radius:7px;width:142px}
-#miners .actions{display:flex;align-items:center;gap:15px;font-size:13px}
-.table-scroll{overflow:auto;max-height:80dvh}
-table{border-spacing:0;width:100%;white-space:nowrap;text-align:right;font-size:13px}
-th,td{padding:12px clamp(6px,.65vw,14px);border-bottom:1px solid #e8ebef}
-th{position:sticky;top:0;background:#f6f8fa;color:#546171;z-index:2;vertical-align:top}
-th button,td button{background:none;padding:0;border:0;cursor:pointer;font:inherit;color:inherit}
-th button{font-weight:500;text-align:right}
-th span{display:block;margin-top:4px;font-size:11px;color:#737e8b;font-weight:400}
-th[aria-sort],td button{color:#12684e}
-th:first-child,td:first-child{position:sticky;left:0;text-align:left}
-td:first-child{background:white;z-index:1}
-th:first-child{z-index:3}
-td button{font-weight:500;text-decoration:underline;text-underline-offset:3px}
-tr.paid td{background:#f0faf6}
-tr:hover td,tr.selected td{background:#e8eff9}
-td.weight{color:#12684e;font-weight:500}
-td.muted{color:#85909b}
-#miners .foot{margin:0;padding:12px 20px}
-@media(max-width:760px){#miners .head{padding:12px}#miners .actions{width:100%;justify-content:space-between}td,th{padding:10px}table{font-size:12px}}
-</style>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Affine Live · SN120</title>
+  <link rel="icon" href="/favicon.svg">
+  <link rel="preload" href="/roboto.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/live.css">
+  <script src="/live.js" defer></script>
 </head>
 <body>
-<div id="overview">
-<header><a href="/"><svg class="affine-mark" width="28" height="28" viewBox="0 0 28 28" fill="none" stroke="currentColor" aria-hidden="true">
-  <circle cx="14" cy="14" r="13" stroke-width="1.3"/>
-  <path d="M14 1 25.258 20.5H2.742Z" stroke-width="1.15" style="stroke-linejoin:bevel"/>
-  <path d="M8.5 20.5v-11h11v11" stroke-width="1.05" style="stroke-linejoin:miter;stroke-linecap:butt"/>
-  <circle cx="14" cy="15" r="5.45" stroke-width="1.05"/>
-</svg> Affine</a><a href="/live" aria-current="page"><span>Live</span></a><div class="controls"><span>Miner charts</span><select id="window" aria-label="Miner chart time window"><option value="1">Last hour</option><option value="6">Last 6h</option><option value="0" selected>Full history</option></select><select id="scale" title="Scale for estimated gain and payout score. Symmetric log keeps zero and negative values." aria-label="Estimated gain and payout score scale"><option value="log">Symmetric log</option><option value="linear">Linear</option></select></div><nav><a href="#miners">Miner table ↓</a><a href="/developers.html">Developers</a>UTC</nav></header>
-
-<section id="holdout" aria-label="Holdout benchmarks (never trained or evaluated on)">
- <div class="ho-head"><h2>Holdout benchmarks <span class="ho-tag">never trained or evaluated on</span></h2><span id="hoMeta" class="ho-meta">Loading…</span></div>
- <div class="ho-body">
-  <div class="ho-cards" id="hoCards"></div>
-  <div class="ho-chart"><div class="ho-legend" id="hoLegend"></div><div class="plot" id="hoPlot" role="img" aria-label="Holdout scores over time"></div></div>
- </div>
-</section>
-<style>
-#holdout{margin:0 0 clamp(6px,1.2vh,14px);padding:clamp(6px,1vh,14px) 1.25vw;flex:none}
-.ho-head{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
-.ho-head h2{font-size:clamp(15px,1.25vw,24px)}
-.ho-tag{display:inline-block;margin-left:8px;font-size:11px;font-weight:500;letter-spacing:.04em;color:#7a4a00;background:#fff3d6;border:1px solid #f0d59a;border-radius:999px;padding:2px 8px;vertical-align:middle}
-.ho-meta{font-size:12px;color:#656973}
-.ho-body{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:clamp(8px,1.2vw,20px);align-items:stretch;margin-top:6px}
-.ho-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px}
-.ho-card{border:1px solid #e3e7ec;border-radius:9px;padding:6px 10px;background:#fbfcfe}
-.ho-card .n{font-size:12px;color:#4c5560}
-.ho-card .v{font-size:clamp(18px,1.6vw,28px);font-weight:500;color:#171b21;line-height:1.15}
-.ho-card .v small{font-size:.55em;color:#656973;margin:0}
-.ho-card .b{font-size:12px;color:#656973}
-.ho-card .d{font-weight:500}
-.ho-card .d.up{color:#166647}.ho-card .d.down{color:#b23a3a}.ho-card .d.flat{color:#656973}
-.ho-chart{display:flex;flex-direction:column;min-height:96px;height:clamp(96px,15vh,170px)}
-.ho-legend{display:flex;gap:12px;flex-wrap:wrap;font-size:11px;color:#4c5560}
-.ho-legend span:before{content:"";display:inline-block;width:14px;height:3px;background:var(--c);margin-right:4px;vertical-align:middle}
-@media(max-width:760px){.ho-body{grid-template-columns:1fr}.ho-chart{height:130px}.ho-tag{margin-left:0}}
-</style>
-<script>
-(()=>{
-const B=[['aime2025','AIME 2025'],['hmmt_feb2025','HMMT Feb 2025'],['gpqa_diamond','GPQA-Diamond'],['sn120_private','SN120 private math']];
-const C={aime2025:'#166647',hmmt_feb2025:'#4864ae',gpqa_diamond:'#b5651d',sn120_private:'#7b4fa3'};
-const $=id=>document.getElementById(id);
-const f=(x,d=1)=>x==null?'—':x.toFixed(d);
-const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-let doc=null,bad=false;
-function delta(cur,base){
- if(cur==null||base==null)return '<span class="d flat">—</span>';
- const d=cur-base,cls=d>0.05?'up':d<-0.05?'down':'flat';
- return '<span class="d '+cls+'">'+(d>0?'+':'')+d.toFixed(1)+' pp vs baseline</span>';
-}
-function cards(){
- const base=(doc.baseline&&doc.baseline.benchmarks)||{}, cur=doc.current||{}, cb=cur.benchmarks||{};
- const names=B.filter(([k])=>base[k]||cb[k]);
- $('hoCards').innerHTML=names.map(([k,label])=>{
-  const c=cb[k],b=base[k];
-  const v=c&&c.score!=null?f(c.score)+'<small> ± '+f(c.se)+'</small>':'<small>not run yet</small>';
-  const bs=b&&b.score!=null?'baseline '+f(b.score)+' ± '+f(b.se):'baseline pending';
-  const n=b||c||{};
-  return '<div class="ho-card"><div class="n">'+esc(label)+' · '+(n.problems||'')+' problems × '+(n.k||'')+'</div><div class="v">'+v+'</div><div class="b">'+bs+' · '+delta(c&&c.score,b&&b.score)+'</div></div>';
- }).join('')||'<div class="ho-card"><div class="n">No holdout results yet</div></div>';
- const t=cur.finished_at||doc.generated_at;
- $('hoMeta').textContent=(cur.head_version?'head '+cur.head_version.slice(0,8):'')+(t?' · run '+t.replace('T',' ').slice(0,16)+' UTC':'')+' · twice daily 00:00/12:00 UTC'+(bad?' · update delayed':'');
-}
-function chart(){
- const el=$('hoPlot'),W=el.clientWidth,H=el.clientHeight;if(W<60||H<30)return;
- const hist=(doc.history||[]).filter(h=>h.benchmarks);
- const base=(doc.baseline&&doc.baseline.benchmarks)||{};
- const keys=B.filter(([k])=>base[k]||hist.some(h=>h.benchmarks[k]));
- $('hoLegend').innerHTML=keys.map(([k,l])=>'<span style="--c:'+C[k]+'">'+esc(l)+'</span>').join('')+'<span style="--c:#9aa3ad">dashed = baseline</span>';
- const L=38,R=W-10,T=8,Bt=H-20;
- const ts=hist.map(h=>Date.parse(h.finished_at||h.started_at)/1000).filter(Number.isFinite);
- let t0=Math.min(...ts),t1=Math.max(...ts);
- if(!ts.length){t0=0;t1=1}
- if(t1-t0<3600){t0-=12*3600;t1+=12*3600}
- const vals=[];keys.forEach(([k])=>{if(base[k]&&base[k].score!=null)vals.push(base[k].score);hist.forEach(h=>{const b=h.benchmarks[k];if(b&&b.score!=null)vals.push(b.score)})});
- let lo=Math.max(0,Math.floor((Math.min(...vals,100)-5)/10)*10),hi=Math.min(100,Math.ceil((Math.max(...vals,0)+5)/10)*10);
- if(!vals.length){lo=0;hi=100} if(hi-lo<10)hi=lo+10;
- const x=t=>ts.length>1||true?L+(R-L)*(t-t0)/(t1-t0):(L+R)/2;
- const y=v=>Bt-(Bt-T)*(v-lo)/(hi-lo);
- let s='<svg aria-hidden="true">';
- for(let i=0;i<=2;i++){const v=lo+(hi-lo)*i/2;s+='<path stroke="#e3e3e3" d="M'+L+' '+y(v).toFixed(1)+'H'+R+'"/><text x="0" y="'+(y(v)+4).toFixed(1)+'">'+Math.round(v)+'%</text>'}
- const st=t=>new Date(t*1000).toISOString().slice(5,16).replace('T',' ');
- s+='<text x="'+L+'" y="'+(H-5)+'" text-anchor="start">'+st(t0)+'</text><text x="'+R+'" y="'+(H-5)+'" text-anchor="end">'+st(t1)+' UTC</text>';
- keys.forEach(([k])=>{
-  const c=C[k];
-  if(base[k]&&base[k].score!=null)s+='<path stroke="'+c+'" stroke-opacity=".45" stroke-dasharray="5 4" d="M'+L+' '+y(base[k].score).toFixed(1)+'H'+R+'"/>';
-  const pts=hist.map(h=>{const b=h.benchmarks[k];return b&&b.score!=null?[Date.parse(h.finished_at||h.started_at)/1000,b.score]:null}).filter(Boolean);
-  if(pts.length>1)s+='<path stroke="'+c+'" stroke-width="2.2" fill="none" d="M'+pts.map(p=>x(p[0]).toFixed(1)+','+y(p[1]).toFixed(1)).join(' L')+'"/>';
-  pts.forEach(p=>{s+='<circle cx="'+x(p[0]).toFixed(1)+'" cy="'+y(p[1]).toFixed(1)+'" r="3.5" fill="'+c+'"/>'});
- });
- el.innerHTML=s+'</svg>';
-}
-function draw(){if(!doc)return;cards();chart()}
-async function update(){try{const r=await fetch('/public/telemetry/holdout.json',{cache:'no-store'});if(!r.ok)throw Error();doc=await r.json();bad=false}catch{bad=true;if(!doc){$('hoMeta').textContent='Holdout results unavailable'}}draw();setTimeout(update,60000)}
-new ResizeObserver(()=>doc&&chart()).observe($('hoPlot'));update();
-})();
-</script>
-<main id="live">
-<section><div><h2>King accuracy</h2><span id="kingLabel"></span></div>
-<small id="kingCaption">All environments · 15 min averages</small>
-<div class="plot" id="kingGraph" role="img" aria-label="King accuracy over time"></div></section>
-<section><div><h2>Commitments</h2><div><b id="feeNow">—</b><b id="rateNow">—</b></div></div>
-<small id="feeNote">Fee in TAO · Trailing 60 minutes</small>
-<div class="plot" id="commitPlot" aria-label="Commitment fee and trailing hourly volume"></div></section>
-<section><div><h2>Incentive shares</h2><select id="rewardUID" aria-label="Filter shares by miner"></select></div>
-<small id="allocation">Training weights · normalized to 100%</small>
-<div class="plot" id="rewardPlot"></div></section>
-<section><div><h2>Estimated gain</h2><select id="meanUID" aria-label="Filter miner charts by UID, estimated gain"></select></div>
-<small>Posterior mean vs. king · pp</small>
-<div class="legend" id="meanLegend"></div><div class="plot" id="meanPlot"></div></section>
-<section><div><h2>Uncertainty</h2><select id="errorUID" aria-label="Filter miner charts by UID, posterior standard deviation"></select></div>
-<small>Posterior standard deviation · pp</small>
-<div class="legend" id="errorLegend"></div><div class="plot" id="errorPlot"></div></section>
-<section><div><h2>Payout score</h2><select id="scoreUID" aria-label="Filter miner charts by UID, payout score"></select></div>
-<small>Adjusted gain · top 10 recipients · pp</small>
-<div class="legend" id="scoreLegend"></div><div class="plot" id="scorePlot"></div></section>
+<header>
+  <div class="wrap bar">
+    <a class="brand" href="/"><img src="/favicon.svg" width="32" height="32" alt="">Affine</a>
+    <span class="network">SN120</span>
+    <nav>
+      <a href="#overview" aria-current="location">Overview</a>
+      <a href="#miners">Miners</a>
+      <a href="/developers.html">Developers <span aria-hidden="true">↗</span></a>
+    </nav>
+    <div id="status"><span id="health">Connecting</span><span id="block"></span></div>
+  </div>
+</header>
+<main class="wrap">
+  <div id="overview">
+    <div class="toolbar">
+      <h1>Network overview</h1>
+      <div class="controls">
+        <select id="focus" aria-label="Miner to highlight"><option value="">All miners</option></select>
+        <select id="period" aria-label="Chart history"><option value="0">Full history</option><option value="24">Last 24 hours</option><option value="6">Last 6 hours</option><option value="1">Last hour</option></select>
+        <select id="scale" aria-label="Gain and payout score scale" title="Estimated gain and payout score"><option value="log">Symmetric log</option><option value="linear">Linear</option></select>
+      </div>
+    </div>
+    <div id="charts"></div>
+    <section class="panel" id="bench">
+      <button id="showBench" aria-haspopup="dialog"><strong>Holdout benchmarks</strong><span id="benchState">Loading…</span><span id="benchValues"></span><span class="arrow">↗</span></button>
+    </section>
+  </div>
+  <section id="miners">
+    <div class="toolbar">
+      <h1>Miner standings <span id="count"></span></h1>
+      <div class="controls">
+        <label class="search"><svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="8" cy="8" r="6"/><path d="m13 13 5 5"/></svg>
+          <input id="searchUID" type="search" placeholder="Search UID" aria-label="Search by UID" inputmode="numeric"></label>
+        <select id="group" aria-label="Standings filter"><option value="all">All miners</option><option value="active">Active miners</option><option value="projected">Projected recipients</option><option value="chain">On-chain recipients</option><option value="past">Past recipients</option></select>
+        <button class="outline" id="help" aria-haspopup="dialog" aria-label="How to read the table">?</button>
+      </div>
+    </div>
+    <div class="panel board">
+      <div class="stats">
+        <div>Projected recipients<b id="paid">—</b></div>
+        <div>Miner allocation<b id="split">—</b></div>
+        <div>SN120 price<b id="alphaPrice">—</b></div>
+        <div>TAO price<b id="taoPrice">—</b></div>
+      </div>
+      <div class="views" role="group" aria-label="Table columns">
+        <button data-view="summary" aria-pressed="true">Overview</button>
+        <button data-view="results" aria-pressed="false">Performance</button>
+        <button data-view="money" aria-pressed="false">Earnings</button>
+        <button data-view="full" aria-pressed="false">All columns</button>
+      </div>
+      <div class="scroll" tabindex="0" role="region" aria-label="Sortable miner standings">
+        <table data-view="summary"><thead><tr id="columns"></tr></thead><tbody id="standings"><tr><td>Loading standings…</td></tr></tbody></table>
+      </div>
+      <footer><span id="rowCount"></span><span id="rates"></span></footer>
+    </div>
+    <p class="caption">Select a UID to inspect its scores. Projected weights can change before the next update. On-chain shares reflect finalized incentives. Cumulative earnings are estimates since reopening, valued at current prices.</p>
+  </section>
 </main>
-</div>
-<section id="miners" aria-label="Miner table">
-<div class="head">
-<div><h2>Miner standings<em id="minerCount"></em></h2>
-<p id="summary">Fetching active scores…</p></div>
-<div class="actions"><input id="searchUID" type="search" inputmode="numeric" placeholder="Find UID" aria-label="Find miner by UID"><a href="#overview">Charts ↑</a></div>
-</div>
-<div class="table-scroll" tabindex="0" role="region" aria-label="Sortable miner standings">
-<table><thead><tr id="columns"></tr></thead><tbody id="standings"></tbody></table>
-</div>
-<p class="foot">Select a UID to view its charts. Gains and uncertainty are in percentage points (pp). Expiry counts other scored batches remaining. Projected weights can change before settlement. Estimated α covers completed epochs since reopening. TAO and USD show its current value before fees or slippage. <span id="rates"></span></p>
-</section>
-<script>
-(()=>{
-const el=document.getElementById('kingGraph'),label=document.getElementById('kingLabel'),caption=document.getElementById('kingCaption');
-let pts=[],problem=false;
-function draw(){
- const W=el.clientWidth,H=el.clientHeight,L=44,R=W-14,B=H-24,T=9;
- if(W<100)return;
- if(!pts.length){label.textContent='';el.onpointermove=el.onpointerleave=null}
- const last=pts.at(-1),first=pts[0],range=last?last[0]-first[0]:0;
- const x=t=>range?L+(R-L)*(t-first[0])/range:(L+R)/2;
- const y=p=>B-(B-T)*p[1]/p[2],pct=p=>(p[1]*100/p[2]).toFixed(1)+'%';
- const stamp=t=>new Date(t*1000).toISOString().slice(range>=86400?5:11,16).replace('T',' ');
- let s='<svg aria-hidden="true">';
- for(let v=0;v<=100;v+=(H<100?50:25)){let h=B-(B-T)*v/100;s+='<path stroke="#e3e3e3" d="M'+L+' '+h+'H'+R+'"/><text x="0" y="'+(h+4)+'">'+v+'%</text>'}
- if(last){
-  label.textContent=pct(last);
-  caption.textContent='All environments · 15 min averages'+(problem?' · Update delayed':'');
-  el.setAttribute('aria-label','King accuracy '+pct(last)+' over '+last[2]+' answers');
-  const n=range?Math.min(Math.floor((R-L)/(range>=86400?132:78)),Math.floor(range/60)):0;
-  for(let i=0;i<=n;i++){const t=first[0]+range*i/(n||1);s+='<text x="'+x(t)+'" y="'+(H-6)+'" text-anchor="'+(!n?'middle':i===0?'start':i===n?'end':'middle')+'">'+stamp(t)+'</text>'}
-  s+='<path stroke="#166647" stroke-width="2.5" stroke-linejoin="round" fill="none" d="M'+pts.map(p=>x(p[0])+','+y(p)).join(' L')+'"/><circle cx="'+x(last[0])+'" cy="'+y(last)+'" r="4" fill="#166647"/>';
- }
- el.innerHTML=s+'</svg>'+(last?'<output hidden></output>':'<div class="empty"><span>'+(problem?'Data unavailable':'Awaiting king results')+'</span></div>');
- if(last){
- const tip=el.querySelector('output');
- el.onpointermove=e=>{const u=e.clientX-el.getBoundingClientRect().left,p=pts.reduce((a,b)=>Math.abs(x(b[0])-u)<Math.abs(x(a[0])-u)?b:a);
- tip.textContent=stamp(p[0])+' · '+pct(p)+' ('+p[1]+'/'+p[2]+')';tip.hidden=false;tip.style.left=Math.max(0,Math.min(W-tip.offsetWidth,x(p[0])-tip.offsetWidth/2))+'px';tip.style.top=Math.max(0,y(p)-40)+'px'};
- el.onpointerleave=()=>tip.hidden=true;
- }
-}
-async function update(){try{const r=await fetch('/public/telemetry/king-accuracy.json',{cache:'no-store'});if(!r.ok)throw Error();const d=await r.json();if(!Array.isArray(d.points))throw Error();pts=d.points.filter(p=>Array.isArray(p)&&p.length===3&&p.every(Number.isFinite)&&p[2]>0&&p[1]>=0&&p[1]<=p[2]);problem=false}catch{problem=true}draw();setTimeout(update,15000)}
-new ResizeObserver(draw).observe(el);update()
-})();
-;
-
-(()=>{
-const $=id=>document.getElementById(id),box=$('commitPlot'),green='#166647',blue='#4864ae';
-let data;
-const stamp=t=>new Date(t*1000).toISOString().slice(11,16);
-function draw(){
- if(!data?.points.length||!box.clientWidth)return;
- const p=data.points,last=p.at(-1),W=box.clientWidth,L=46,R=W-36,T=14,B=box.clientHeight-24;
- const start=p[0][0],span=Math.max(1,last[0]-start),x=t=>L+(t-start)/span*(R-L);
- const top=Math.ceil(Math.max(.01,...p.map(r=>r[2]||0))*10/4)*4/10;
- const peak=Math.max(4,4*Math.ceil(Math.max(...p.map(r=>r[1]))/4));
- const y=(a,m)=>B-(B-T)*a/m;
- $('feeNow').textContent=last[2]==null?'Off':last[2].toFixed(4)+' τ';
- $('rateNow').textContent=last[1];
- $('feeNote').textContent=(data.partial?'Paid commitments since opening · First hour in progress':'Paid commitments in the trailing 60 minutes');
- let svg='<svg height="'+(B+24)+'">';
- const text=(a,b,str,color,align)=>'<text x="'+a+'" y="'+b+'" fill="'+color+'" text-anchor="'+align+'">'+str+'</text>';
- for(let i=0;i<=4;i+=(B<75?2:1)){const h=y(i,4);svg+='<path stroke="#e3e3e3" d="M'+L+' '+h+'H'+R+'"/>'+text(L-8,h+4,(i*top/4).toFixed(2),green,'end')+text(R+8,h+4,i*peak/4,blue,'start')}
- const ticks=Math.min(Math.floor(span/60),Math.max(1,Math.floor((R-L)/86)));
- for(let i=0;i<=ticks;i++){const t=start+span*i/(ticks||1);svg+=text(x(t),B+20,stamp(t),'#666',i===0?'start':i===ticks?'end':'middle')}
- for(const [index,limit,color] of [[1,peak,blue],[2,top,green]]){
- let path='',pen=false;
- for(const row of p){
- if(row[index]==null){pen=false;continue}
- const a=x(row[0]).toFixed(1),b=y(row[index],limit).toFixed(1);
- path+=!pen?'M'+a+' '+b:index===1?'H'+a+'V'+b:'L'+a+' '+b;pen=true
- }
- svg+='<path fill="none" stroke="'+color+'" stroke-width="2.3" stroke-linejoin="round" d="'+path+'"/>';
- if(pen)svg+='<circle cx="'+R+'" cy="'+y(last[index],limit)+'" r="4" fill="'+color+'"/>';
- }
- box.innerHTML=svg+'</svg><output hidden></output>';
- const tip=box.querySelector('output');
- box.onpointermove=e=>{
- const u=e.clientX-box.getBoundingClientRect().left;
- const q=p.reduce((a,b)=>Math.abs(x(b[0])-u)<Math.abs(x(a[0])-u)?b:a);
- tip.textContent=stamp(q[0])+' UTC\n'+(q[2]==null?'Fee off':q[2].toFixed(4)+' τ per commitment')+'\n'+q[1]+' in trailing hour';
- tip.hidden=false;tip.style.left=Math.max(0,Math.min(W-tip.offsetWidth,u+8))+'px';tip.style.top='0'
- };
- box.onpointerleave=()=>tip.hidden=true;
-}
-async function refresh(){try{const r=await fetch('/public/telemetry/commitments.json',{cache:'no-store'});if(!r.ok)throw Error();const next=await r.json();next.points=next.points.filter(p=>Array.isArray(p)&&p.length===3&&Number.isFinite(p[0])&&Number.isFinite(p[1])&&(p[2]===null||Number.isFinite(p[2])));if(!next.points.length)throw Error();data=next;draw()}catch{$('feeNote').textContent='Commitment data delayed'}finally{setTimeout(refresh,12000)}}
-new ResizeObserver(draw).observe(box);refresh()
-})();
-;
-
-(()=>{
-const el=id=>document.getElementById(id);
-const metrics={mean:2,error:3,score:1};
-const palette=['#00785e','#385ac4','#ba530d','#8950a6','#127992','#bc386a'];
-const clock=t=>new Date(t*1000).toISOString().slice(11,16);
-const fmt=x=>x===0?'0':Number(x.toPrecision(4)).toString();
-const chip=x=>x===0?'0.000':Math.abs(x)<.001?x.toPrecision(2):x.toFixed(3);
-const name=r=>r.uid===0?'Burn':'UID '+r.uid;
-const at=(r,t)=>r.points.findLast(p=>p[0]<=t);
-const text=(x,y,s,anchor='middle',color='#626d79')=>'<text x="'+x+'" y="'+y+'" fill="'+color+'" text-anchor="'+anchor+'">'+s+'</text>';
-let data,miners=[],filter='all',hours=0,log=true;
-let panels=[];
-function options(pick,rows,first,value,metric){
- if(document.activeElement===pick&&pick.options.length&&pick.value===value)return;
- const choices=[new Option(first,'')];
- if(metric)choices.push(new Option('All miners ('+rows.length+')','all'));
- for(const r of rows){
-  const v=r.points.at(-1)[metric||1];
-  choices.push(new Option(name(r)+'   '+(metric?chip(v)+' pp':fmt(v)+'%'),r.key));
- }
- pick.replaceChildren(...choices);
- pick.value=value;
-}
-function timeAxis(x,L,R,B,start,end){
- const n=Math.min(5,Math.max(1,Math.floor((R-L)/83)));
- let s='';
- for(let i=0;i<=n;i++){
-  const t=start+(end-start)*i/n;
-  s+=text(x(t),B+16,clock(t),!i?'start':i===n?'end':'middle');
- }
- return s;
-}
-function interval(row,start,end){
- const prev=at(row,start);
- return [...(prev?[[start,...prev.slice(1)]]:[]),...row.points.filter(p=>p[0]>start&&p[0]<=end)];
-}
-function tip(box,x,y,lines){
- const o=box.querySelector('output');
- o.textContent=lines.join('\n');o.hidden=false;
- o.style.left=Math.max(0,Math.min(box.clientWidth-o.offsetWidth,x+12+o.offsetWidth>box.clientWidth?x-o.offsetWidth-10:x+12))+'px';
- o.style.top=Math.max(0,Math.min(box.clientHeight-o.offsetHeight,y-o.offsetHeight/2))+'px';
-}
-function incentives(){
- const box=el('rewardPlot'),pick=el('rewardUID'),end=data.updated;
- const all=(data.incentiveShares||[]).filter(r=>r.points?.length&&Number.isInteger(r.uid));
- if(!all.length){box.innerHTML='<div class="quiet">Awaiting incentive weights</div>';return}
- const start=Math.min(...all.map(r=>r.points[0][0]));
- const choices=all.slice();
- for(const r of miners)if(!choices.some(s=>s.key===r.key))choices.push({...r,points:[[r.points[0][0],0]]});
- const key=choices.some(r=>r.key===pick.value)?pick.value:'';
- options(pick,choices,'Recipients',key);
- pick.onchange=incentives;
- const rows=key?choices.filter(r=>r.key===key):all.filter(r=>r.points.some(p=>p[1]>0));
- const L=60,R=box.clientWidth-6,B=box.clientHeight-20,T=4;
- const x=t=>L+(R-L)*(t-start)/Math.max(1,end-start);
- const active=all.filter(r=>r.points.at(-1)[1]>0);
- const shown=key?rows:active;
- const caption=el('allocation');
- caption.textContent='Latest weight · '+shown.map(r=>name(r)+'  '+fmt(r.points.at(-1)[1])+'%').join('  ·  ');
- caption.title='Normalized training incentives over the full history. Block weights can lag payout scores.';
- const h=(B-T)/Math.max(1,rows.length),compact=h<10;
- const leadColors=new Map(miners.slice(0,3).map((r,i)=>[r.key,palette[i]]));
- let svg='<svg height="'+box.clientHeight+'" aria-label="Incentive recipients over time">'+timeAxis(x,L,R,B,start,end);
- rows.forEach((r,i)=>{
-  const y=T+i*h,color=r.uid===0?'#87909a':leadColors.get(r.key)||palette[3+i%3];
-  const bar=Math.max(2,Math.min(23,h*.66));
-  if(!compact||key)svg+=text(L-8,y+h/2+3,name(r),'end');
-  else if(!i)svg+=text(L-8,(B+T)/2-2,'Latest','end')+text(L-8,(B+T)/2+9,name(active[0]||r),'end');
-  svg+='<rect x="'+L+'" y="'+(y+(h-bar)/2)+'" width="'+(R-L)+'" height="'+bar+'" rx="3" fill="#f1f4f7"/>';
-  r.points.forEach(([t,v],j)=>{
-   if(v<=0)return;
-   const width=x(r.points[j+1]?.[0]??end)-x(t);
-   svg+='<rect x="'+x(t)+'" y="'+(y+h/2+bar/2-bar*v/100)+'" width="'+Math.max(0,width)+'" height="'+(bar*v/100)+'" rx="2" fill="'+color+'"/>';
-   if(width>54&&bar>14&&v>85)svg+=text(x(t)+width/2,y+h/2+4,fmt(v)+'%','middle','white');
-  });
- });
- box.innerHTML=svg+'</svg><output hidden></output>';
- box.onpointermove=e=>{
-  const rect=box.getBoundingClientRect(),u=e.clientX-rect.left,t=start+(end-start)*(u-L)/(R-L);
-  if(u<L||u>R){box.querySelector('output').hidden=true;return}
-  const list=rows.map(r=>[name(r),at(r,t)?.[1]||0]).filter(([,v])=>v||key);
-  tip(box,u,e.clientY-rect.top,[clock(t)+' UTC',...list.map(([n,v])=>n+'   '+fmt(v)+'%')]);
- };
- box.onpointerleave=()=>box.querySelector('output').hidden=true;
-}
-function clearCursor(){
- for(const p of panels){
-  p.box.querySelector('output').hidden=true;
-  p.box.querySelector('.cursor').style.display='none';
-  for(const path of p.box.querySelectorAll('[data-key]'))path.style.opacity='';
- }
-}
-function chart(metric,start,end,leaders){
- const idx=metrics[metric],box=el(metric+'Plot'),pick=el(metric+'UID');
- options(pick,miners,'Top 3 by gain',filter,idx);
- pick.onchange=()=>{filter=pick.value;draw()};
- const all=filter==='all';
- const visible=all?miners:leaders;
- const rows=visible.map(r=>({...r,index:miners.indexOf(r),draw:interval(r,start,end)})).filter(r=>r.draw.length);
- const legend=el(metric+'Legend');
- if(metric==='score')legend.previousElementSibling.textContent=data.scoring==='bayesian-spread-v4'?'Adjusted gain · top 10 recipients · pp':'Adjusted gain · minimum 5 recipients · pp';
- legend.replaceChildren();
- leaders.forEach((r,i)=>{
-  const button=document.createElement('button');
-  button.style.setProperty('--ink',palette[i]);
-  button.textContent=name(r)+'  '+chip(r.points.at(-1)[idx]);
-  button.title=filter&&!all?'Back to all miners':'Isolate '+name(r);
-  button.onclick=()=>{filter=filter&&!all?'all':r.key;draw()};
-  legend.append(button);
- });
- const T=10,B=box.clientHeight-21,L=49,R=box.clientWidth-8;
- const x=t=>L+(R-L)*(t-start)/Math.max(1,end-start);
- const values=rows.flatMap(r=>r.draw.map(p=>p[idx]));
- let lo=Math.min(...values),hi=Math.max(...values);
- if(metric==='score')lo=0;
- const flat=lo===hi;
- if(flat){const pad=Math.max(.001,Math.abs(hi)*.05);lo-=pad;hi+=pad;if(metric!=='mean')lo=Math.max(0,lo)}
- const symlog=log&&metric!=='error';
- const transform=v=>symlog?Math.asinh(v/.01):v;
- const invert=v=>symlog ? .01*Math.sinh(v) : v;
- const digits=1-Math.floor(Math.log10(hi-lo));
- const factor=10**digits;
- lo=Math.floor(lo*factor)/factor;
- hi=Math.ceil(hi*factor)/factor;
- const a=transform(lo),b=transform(hi),y=v=>B-(B-T)*(transform(v)-a)/(b-a);
- let svg='<svg height="'+box.clientHeight+'" aria-label="'+pick.getAttribute('aria-label')+'">'+timeAxis(x,L,R,B,start,end);
- const count=Math.max(1,Math.min(4,Math.floor((B-T)/34)));
- const ticks=Array.from({length:count+1},(_,i)=>invert(a+i*(b-a)/count));
- if(lo<0&&hi>0){const nearest=ticks.reduce((p,t)=>Math.abs(y(t)-y(0))<Math.abs(y(p)-y(0))?t:p);ticks[ticks.indexOf(nearest)]=0}
- for(const v of ticks){
-  const label=Math.abs(v)<1e-10?'0':String(Number(v.toFixed(Math.min(8,Math.max(digits,1-Math.floor(Math.log10(Math.abs(v))),1)))));
-  const tickY=Math.max(T,Math.min(B,y(Number(label))));
-  svg+='<path stroke="'+(v===0?'#aab6c1':'#e5e9ee')+'" d="M'+L+' '+tickY+'H'+R+'"/>'+text(L-7,tickY+4,label,'end');
- }
- for(const r of rows.slice().reverse()){
-  const i=leaders.findIndex(z=>z.key===r.key),color=i<0?'#9aa9bf':palette[i],p=r.draw;
-  let path='M'+x(p[0][0])+' '+y(p[0][idx]);
-  for(const q of p.slice(1))path+='H'+x(q[0])+'V'+y(q[idx]);
-  svg+='<g data-key="'+r.index+'" opacity="'+(i<0 ? .45 : 1)+'"><path fill="none" stroke="'+color+'" stroke-width="'+(i<0?1.1:2.3)+'" stroke-linejoin="round" d="'+path+'H'+R+'"/>';
-  if(i>=0)svg+='<circle cx="'+R+'" cy="'+y(p.at(-1)[idx])+'" r="3.4" stroke="white" fill="'+color+'"/>';
-  svg+='</g>';
- }
- if(metric==='score'&&flat&&values[0]===0)svg+=text((L+R)/2,(T+B)/2,'No positive scores in this view');
- box.innerHTML=svg+'<path class="cursor" stroke="#687788" stroke-dasharray="3 3" style="display:none" d="M0 '+T+'V'+B+'"/></svg><output hidden></output>';
- panels.push({box,x});
- box.onpointerleave=clearCursor;
- box.onpointermove=e=>{
-  const rect=box.getBoundingClientRect(),u=e.clientX-rect.left,v=e.clientY-rect.top;
-  if(u<L||u>R+5)return clearCursor();
-  const t=u>=R-2?end:Math.min(end,start+(end-start)*(u-L)/(R-L));
-  const hits=rows.map(r=>[r,at(r,t)]).filter(([,p])=>p);
-  hits.sort(([,p],[,q])=>Math.abs(y(p[idx])-v)-Math.abs(y(q[idx])-v));
-  if(!hits.length)return clearCursor();
-  const [r,p]=hits[0],key=miners.findIndex(m=>m.key===r.key);
-  for(const panel of panels){
-   const cursor=panel.box.querySelector('.cursor');
-   cursor.style.display='';cursor.setAttribute('transform','translate('+panel.x(t)+' 0)');
-   for(const g of panel.box.querySelectorAll('[data-key]'))g.style.opacity=Number(g.dataset.key)===key?1:.23;
-  }
-  const evidence=r.evidence[r.points.indexOf(p)];
-  const details=[name(r)+' · '+clock(t)+' UTC','Estimated gain '+chip(p[2])+' pp','Uncertainty '+chip(p[3])+' pp','Payout score '+chip(p[1])+' pp','Observed gain '+chip(evidence[1])+' pp',evidence[0]+' pairs · '+p[4]+(p[4]===1?' batch':' batches')];
-  tip(box,u,v,details);
- };
-}
-const cols=[
- ['uid','UID',''],['samples','Samples','paired tasks'],['count','Commitments','scored'],
- ['raw','Observed','gain · pp'],['mean','Estimated','gain · pp'],['sd','Uncertainty','SD · pp'],
- ['score','Payout score','pp'],['weight','Projected','weight · %'],['actual','On-chain','share · %'],
- ['alpha','Est. emission','cumulative α'],['tao','TAO','est. value'],['usd','USD','est. value'],['remain','Expiry','scores left']
-];
-let sortKey='weight',direction=-1,signature='';
-for(const [key,title,unit] of cols){
- const th=document.createElement('th'),btn=document.createElement('button');
- th.scope='col';btn.onclick=()=>{
-  direction=key===sortKey?-direction:key==='uid'?1:-1;
-  sortKey=key;renderTable();
- };
- th.append(btn);el('columns').append(th);
-}
-el('searchUID').oninput=renderTable;
-el('standings').onclick=e=>{
- const button=e.target.closest('button');
- if(!button)return;
- filter=button.dataset.key;draw();location.hash='overview';
-};
-let quotes={};
-async function refreshPrices(){
- try{
-  const res=await fetch('/incentive-live.json',{cache:'no-store',signal:AbortSignal.timeout(8000)});
-  if(res.ok)quotes=(await res.json()).incentive_prices||{};
- }catch{/* Keep the last quote until it expires. */}
- setTimeout(refreshPrices,60000);
- renderTable();
-}
-function renderTable(){
- if(!data)return;
- const query=el('searchUID').value.trim();
- const now=Date.now()/1000;
- const fresh=(price,at)=>Number.isFinite(price)&&price>0&&Number.isFinite(at)&&now-at<900&&now-at>=-60?price:NaN;
- const rate=fresh(quotes.alpha_tao,quotes.alpha_tao_at);
- const dollars=fresh(quotes.tao_usd,quotes.tao_usd_at);
- const sig=JSON.stringify([data.updated,rate,dollars,quotes.alpha_tao_at,quotes.tao_usd_at,query,sortKey,direction,filter]);
- if(sig===signature)return;
- signature=sig;
- el('rates').textContent=[
-  Number.isFinite(rate)?'1 α ≈ '+rate.toFixed(6)+' TAO ('+clock(quotes.alpha_tao_at)+' UTC)':'α/TAO unavailable',
-  Number.isFinite(dollars)?'1 TAO ≈ $'+dollars.toFixed(2)+' ('+clock(quotes.tao_usd_at)+' UTC)':'TAO/USD unavailable'
- ].join(' · ');
- const latest=series=>new Map((series||[]).map(r=>[r.key,r.points.at(-1)?.[1]]));
- const alpha=latest(data.payouts),shares=latest(data.incentiveShares);
- const rows=miners.map(m=>{
-  const [,score,mean,sd,count]=m.points.at(-1),[samples,raw]=m.evidence.at(-1);
-  const amount=alpha.get(m.key)??0;
-  const tao=amount===0?0:amount*rate;
-  return {key:m.key,uid:m.uid,samples,count,raw,mean,sd,score,weight:100*m.projectedWeight,
-   actual:shares.get(m.key)??0,alpha:amount,tao,usd:amount===0?0:tao*dollars,remain:m.remaining};
- });
- const paid=rows.filter(r=>r.weight>0).length;
- el('minerCount').textContent=rows.length+' active';
- el('summary').textContent=(data.topK||data.minPaid?paid+' projected recipients · ':'')+data.minerShare.toFixed(1)+'% miner allocation · Block '+data.block.toLocaleString('en-US')+' · '+clock(data.updated)+' UTC';
- cols.forEach(([k,t,u],i)=>{
-  const th=el('columns').children[i];
-  if(k===sortKey)th.setAttribute('aria-sort',direction>0?'ascending':'descending');
-  else th.removeAttribute('aria-sort');
-  th.firstChild.innerHTML=t+(k===sortKey?(direction>0?' ↑':' ↓'):' ↕')+'<span>'+u+'</span>';
- });
- rows.sort((a,b)=>Number.isFinite(b[sortKey])-Number.isFinite(a[sortKey])||direction*(a[sortKey]-b[sortKey])||b.mean-a.mean||b.samples-a.samples||a.uid-b.uid);
- const body=document.createDocumentFragment();
- for(const r of rows){
-  if(!String(r.uid).includes(query))continue;
-  const tr=document.createElement('tr');
-  if(r.weight>0)tr.classList.add('paid');
-  if(r.key===filter)tr.classList.add('selected');
-  for(const [k] of cols){
-   const td=tr.insertCell(),v=r[k];
-   if(k==='uid'){
-    const btn=document.createElement('button');
-    btn.dataset.key=r.key;btn.textContent='UID '+v;td.append(btn);
-   }else if(!Number.isFinite(v))td.textContent='—';
-   else if(['samples','count','remain'].includes(k))td.textContent=v.toLocaleString('en-US');
-   else {
-    if(k==='usd')td.textContent=v>0&&v<0.01?'<$0.01':v.toLocaleString('en-US',{style:'currency',currency:'USD'});
-    else if(k==='tao')td.textContent=v>0&&v<0.0001?'<0.0001':v.toFixed(4);
-    else td.textContent=(v>0&&(k==='raw'||k==='mean')?'+':'')+chip(v);
-    td.title=String(v);
-    if(!v)td.className='muted';
-    else if(k==='weight')td.className='weight';
-   }
-  }
-  body.append(tr);
- }
- if(!body.childNodes.length){
-  const cell=document.createElement('tr').insertCell();
-  cell.colSpan=cols.length;cell.textContent=rows.length?'No matching UID':'No active miners';
-  body.append(cell.parentElement);
- }
- el('standings').replaceChildren(body);
-}
-
-function draw(){
- if(!data)return;
- panels=[];
- miners=data.scores.filter(r=>Number.isInteger(r.uid)&&r.points?.length&&r.evidence?.length===r.points.length&&r.points.every(p=>p.length===5&&p.every(Number.isFinite))).sort((a,b)=>b.points.at(-1)[2]-a.points.at(-1)[2]);
- incentives();
- renderTable();
- if(!miners.length){for(const m of Object.keys(metrics)){el(m+'Plot').innerHTML='<div class="quiet">No scores</div>';el(m+'Legend').replaceChildren();el(m+'UID').replaceChildren()}return}
- if(filter!=='all'&&!miners.some(r=>r.key===filter))filter='all';
- const leaders=filter&&filter!=='all'?miners.filter(r=>r.key===filter):miners.slice(0,3);
- const start=hours?data.updated-hours*3600:Math.min(...miners.map(r=>r.points[0][0]));
- for(const metric of Object.keys(metrics))chart(metric,start,data.updated,leaders);
-}
-el('window').onchange=e=>{hours=Number(e.target.value);draw()};
-el('scale').onchange=e=>{log=e.target.value==='log';draw()};
-new ResizeObserver(draw).observe(el('live'));
-async function refresh(){try{const res=await fetch('/public/telemetry/miner-series.json',{cache:'no-store'});if(res.ok){const next=await res.json();if(Number.isFinite(next.updated)&&['bayesian-spread-v3','bayesian-spread-v4'].includes(next.scoring))data=next}}catch{el('allocation').textContent='Waiting for fresh data'}finally{setTimeout(refresh,15000);draw()}}
-refreshPrices();
-refresh();
-})();
-</script>
-</body></html>
+<dialog aria-labelledby="dialogTitle">
+  <div class="dialogBar"><h2 id="dialogTitle"></h2><button id="close" aria-label="Close">×</button></div>
+  <div id="details"></div>
+</dialog>
+<noscript>Enable JavaScript to view live data.</noscript>
+</body>
+</html>
