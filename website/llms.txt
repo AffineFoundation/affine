@@ -110,7 +110,7 @@ It combines batch gains by inverse variance, including the estimated variation b
 batches from the same hotkey. Each batch's sampling variance is the sample variance
 of its paired differences divided by the number of pairs N, with a floor of 1/N².
 
-Within-hotkey batch variance uses restricted maximum likelihood. Across active hotkeys,
+Within-hotkey batch variance uses restricted maximum likelihood (scoring bayesian-spread-v5). A collapsed batch, one whose gain is more than 5 robust standard deviations (1.4826 x the median absolute deviation) below the center of all within-hotkey residuals, still counts toward its own hotkey's estimate but is left out of that shared variance fit, so one broken batch cannot make other miners' scores look unreliable. Across active hotkeys,
 the validator averages over possible spreads in miner ability using a half-normal prior
 with a scale of 2 percentage points. The network mean has a flat prior. The estimated
 gain is the posterior mean. Uncertainty includes uncertainty in the network mean and
