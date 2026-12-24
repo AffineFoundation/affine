@@ -126,7 +126,7 @@ Estimated gain, posterior standard deviation and payout score are in percentage 
 Hover for the raw paired mean and task count. Historical settlements stay unchanged.
 See https://affine.io/live and https://github.com/AffineFoundation/affine/blob/main/v2/sn120_v2/continuous_scoring.py.
 
-Each hotkey keeps its scoring history until 96 consecutive batches (temporarily raised from 64 while the requeue backlog clears) from other hotkeys receive scores.
+Each hotkey keeps its scoring history until 64 consecutive batches from other hotkeys receive scores.
 A scored batch on your hotkey before the 64th keeps your history and restarts the counter.
 After expiry, your next scored batch starts a fresh record. Expiry does not change the reigning king.
 Queue time, outages, failed runs and retries do not advance that counter.
