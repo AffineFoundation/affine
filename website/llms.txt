@@ -56,6 +56,7 @@ python v2/miner/affine_miner.py check --mining-json https://affine.io/mining.jso
    Use the SHA-256 of the uploaded file and the exact object key from the envelope.
    Check the live Channel 1 burn before signing. The fee curve has a 0.01 TAO minimum,
    10 TAO maximum, 1.15× increase and 300-block half-life. The burn applies even if validation fails.
+   Identical training content from any hotkey, including resubmits, is rejected at admission and its fee is burned.
 4. **Wait before reusing the mailbox.** Look up https://affine.io/presigned/epoch_0008/receipts/<block>/<hotkey>.json
    using your finalized commitment block. Check epoch 8, the matching block and status `staged`.
    Until then, leave the upload untouched and do not commit another batch on that hotkey.
