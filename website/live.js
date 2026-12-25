@@ -445,12 +445,18 @@ function benchmarks(){
   const d=feeds.bench;
   if(!d){text('benchState','Unavailable · retrying');return}
   const isCurrent=Object.values(d.current?.benchmarks||{}).some(r=>finite(r.score));
-  text('benchState',faults.has('bench')?'Update delayed':isCurrent?'Current head':'Baseline · current head pending');
+  const hv=d.current?.head_version;
+  text('benchState',faults.has('bench')?'Update delayed':isCurrent?'King '+(hv?hv.slice(0,8)+' ':'')+'vs baseline · never trained or evaluated on':'Baseline · king pending');
   const values=$('benchValues');values.replaceChildren();
+  const pct=(x,p=1)=>finite(x)?fmt(x,p)+'%':'—';
+  const pm=x=>finite(x)?' ± '+fmt(x,1):'';
   for(const [key,b] of Object.entries(d.benchmarks)){
-    const n=node('span','',b.label);
-    const result=(isCurrent?d.current:d.baseline)?.benchmarks?.[key];
-    n.append(node('b','',finite(result?.score)?fmt(result.score,1)+'%':'—'));values.append(n);
+    const n=node('span','ho-item'), cur=d.current?.benchmarks?.[key], base=d.baseline?.benchmarks?.[key];
+    n.append(node('span','ho-name',b.label));
+    const k=node('span','ho-king','king ');k.append(node('b','',pct(cur?.score)));k.append(node('small','',pm(cur?.se)));n.append(k);
+    const bl=node('span','ho-base','baseline '+pct(base?.score)+pm(base?.se));n.append(bl);
+    if(finite(cur?.score)&&finite(base?.score)){const dd=cur.score-base.score;n.append(node('span','ho-delta '+(dd>0.05?'up':dd<-0.05?'down':''),(dd>0?'+':'')+fmt(dd,1)+' pp'))}
+    values.append(n);
   }
 }
 function benchmarkDetails(el){
@@ -460,7 +466,7 @@ function benchmarkDetails(el){
   const heading=head.finished_at?'Head '+(head.head_version||'').slice(0,8)+' · '+stamp(Date.parse(head.finished_at)/1000)+' UTC':'Current head pending';
   el.append(node('p','',heading+' · '+d.schedule));
   const scroller=node('div','scroll'),t=node('table'),tr=t.createTHead().insertRow();
-  for(const name of ['Benchmark','Tasks × samples','Baseline','Current','Change'])tr.append(node('th','',name));
+  for(const name of ['Benchmark','Tasks × samples','Baseline','King','Change'])tr.append(node('th','',name));
   const body=t.createTBody();
   const summary=b=>finite(b?.score)?fmt(b.score)+'%'+(finite(b.se)?' ± '+fmt(b.se):''):'—';
   for(const [k,b] of Object.entries(d.benchmarks)){
