@@ -218,3 +218,33 @@ dt{font-size:12px;color:var(--sub)}dd{margin:4px 0 0;font-size:17px}
 #benchValues .ho-delta.up{color:var(--green)}
 #benchValues .ho-delta.down{color:#b23a3a}
 @media(max-width:760px){#benchValues .ho-item{flex-wrap:wrap}}
+
+/* King accuracy: raw results and count-weighted rolling trend */
+.legend.kingLegend{display:flex;flex-direction:column;align-items:stretch;justify-content:center;gap:3px;height:auto;min-height:46px;flex:none}
+.kingTop,.kingHeadline,.kingKeys,.kingWindows{display:flex;align-items:center}
+.kingTop{justify-content:space-between;gap:8px;flex-wrap:wrap}
+.kingHeadline{gap:10px;min-width:0}
+.kingHeadline .note{margin:0}
+.kingWindows{gap:2px;margin-left:auto;flex:none}
+.kingWindowLabel{font-size:11px;color:var(--sub);margin-right:4px}
+.legend .kingWindows button{display:inline-flex;justify-content:center;align-items:center;min-width:30px;height:24px;padding:0 6px;border:1px solid var(--rule);border-radius:5px;background:white;color:var(--sub);font-size:11px}
+.legend .kingWindows button:hover{color:var(--green);border-color:#92a4ad;text-decoration:none}
+.legend .kingWindows button[aria-pressed=true]{background:var(--mint);border-color:#b5dfcf;color:var(--green);font-weight:550}
+.kingKeys{gap:4px 14px;flex-wrap:wrap;white-space:normal;font-size:11px;line-height:1.3;color:var(--sub)}
+.kingKey{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
+.kingKey i{display:inline-block;width:16px;height:0;border-top:1px solid rgba(0,132,101,.6)}
+.kingKey .kingTrendKey{border-top:3px solid #005f49;border-radius:2px}
+.kingKey .kingBandKey{height:9px;border:0;border-radius:2px;background:rgba(0,95,73,.22)}
+#details .kingLegend{margin-top:8px;gap:6px}
+#details .kingKeys{font-size:12px}
+#details .kingWindows button{height:28px;min-width:36px;font-size:12px}
+@media(max-height:760px) and (min-width:1051px){
+ #charts .legend.kingLegend{min-height:38px;gap:3px}
+ #charts .kingHeadline b{font-size:22px}
+ #charts .legend .kingWindows button{height:20px}
+}
+@media(max-width:760px){
+ .kingHeadline{gap:7px}
+ .kingHeadline .note{font-size:11px}
+ .kingWindowLabel{display:none}
+}

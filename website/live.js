@@ -259,10 +259,29 @@ function legendItem(legend,r,color,value){
   b.append(dot(color),focusName(r),node('b','',value));
   legend.append(b);
 }
+let kingWindow=6;
+// Trailing, count-weighted accuracy. Use the full history so a shorter displayed period
+// still includes the preceding results in each window.
+function kingTrend(points,hours){
+ const correct=[0],total=[0];
+ for(const [,n,count] of points){
+   correct.push(correct.at(-1)+n);
+   total.push(total.at(-1)+count);
+ }
+ let left=0,right=0;
+ return points.map(([t])=>{
+   while(left<points.length&&points[left][0]<=t-hours*3600)left++;
+   while(right<points.length&&points[right][0]<=t)right++;
+   const n=correct[right]-correct[left],count=total[right]-total[left];
+   const p=n/count;
+   return [t,100*p,n,count,100*Math.sqrt(p*(1-p)/count)];
+ });
+}
 function chart(id,{plot,legend,note}){
   plot.replaceChildren();legend.replaceChildren();
+  legend.classList.remove('kingLegend');
   plot.onpointermove=plot.onpointerleave=plot.onpointerdown=null;
-  const w=plot.clientWidth,h=plot.clientHeight;
+  let w=plot.clientWidth,h=plot.clientHeight;
   const [title,description,index]=panels[id];
   const source=id==='king'||id==='commits'?id:'miner';
   const d=feeds[source];
@@ -293,12 +312,51 @@ function chart(id,{plot,legend,note}){
     const pts=windowed(d.points,start,end,false).map(([t,n,total])=>[t,100*n/total,n,total]);
     if(!pts.length)return empty('No graded answers in this period');
     const last=pts.at(-1);
-    metric(legend,fmt(last[1],1)+'%',palette[0]);
-    legend.append(node('span','note',fmt(last[2],0)+' / '+fmt(last[3],0)+' correct'));
-    series=[{pts,color:palette[0],area:true}];
+    const trend=windowed(kingTrend(d.points,kingWindow),start,end,false);
+    const current=trend.at(-1);
+    legend.classList.add('kingLegend');
+    const headline=node('div','kingHeadline');
+    metric(headline,fmt(last[1],1)+'%',palette[0]);
+    headline.append(node('span','note',fmt(last[2],0)+' / '+fmt(last[3],0)+' correct'));
+    const controls=node('div','kingWindows');
+    controls.setAttribute('role','group');
+    controls.setAttribute('aria-label','Smoothing window');
+    controls.append(node('span','kingWindowLabel','Smoothing'));
+    for(const windowHours of [1,6,24]){
+      const b=button(windowHours+'h',()=>{
+        const inDialog=!!plot.closest('dialog');
+        kingWindow=windowHours;
+        draw();
+        (inDialog?dialog:$('charts')).querySelector('[data-king-window="'+windowHours+'"]')?.focus({preventScroll:true});
+      });
+      b.type='button';
+      b.dataset.kingWindow=String(windowHours);
+      b.setAttribute('aria-pressed',String(windowHours===kingWindow));
+      b.setAttribute('aria-label',windowHours+' hour smoothing');
+      controls.append(b);
+    }
+    const top=node('div','kingTop'),keys=node('div','kingKeys');
+    top.append(headline,controls);
+    const key=(cls,label,titleText='')=>{
+      const item=node('span','kingKey'),swatch=node('i',cls);
+      swatch.setAttribute('aria-hidden','true');
+      item.append(swatch,label);
+      if(titleText)item.title=titleText;
+      keys.append(item);
+    };
+    key('kingRawKey','15 min accuracy');
+    key('kingTrendKey',kingWindow+'h rolling accuracy '+fmt(current[1],1)+'%',
+      'Total correct / total graded answers in the trailing '+kingWindow+' hour'+(kingWindow===1?'':'s')+'. At the start, all available results are used.');
+    key('kingBandKey','±1 SE','Binomial standard error: sqrt(p × (1 − p) / total graded answers)');
+    legend.append(top,keys);
+    w=plot.clientWidth;h=plot.clientHeight;
+    series=[{pts,color:palette[0],faint:true},{pts:trend,color:'#005f49',trend:true}];
     tipAt=t=>{
       const [ts,v,n,total]=nearest(pts,t);
-      return [ts,fmt(v,2)+'% · '+fmt(n,0)+' of '+fmt(total,0)+' correct'];
+      const sm=at(trend,ts);
+      return [ts,'15 min: '+fmt(v,2)+'% · '+fmt(n,0)+' of '+fmt(total,0)+' correct\n'+
+        kingWindow+'h rolling: '+fmt(sm[1],2)+'% ± '+fmt(sm[4],2)+' pp\n'+
+        fmt(sm[2],0)+' of '+fmt(sm[3],0)+' correct in trailing '+kingWindow+'h'];
     };
   }else if(id==='commits'){
     const pts=windowed(d.points,start,end,true);
@@ -409,21 +467,31 @@ function chart(id,{plot,legend,note}){
     svg+=label(x(t),h-3,end-start>=86400?stamp(t):clock(t),i===0?'start':i===nt-1?'end':'middle');
   }
   const round=v=>Math.round(v*10)/10;
-  for(const {pts,color,dim,area,step,stack,thin} of series){
+  for(const {pts,color,dim,area,step,stack,thin,faint,trend} of series){
     let path='';
     const last=pts.at(-1);
     pts.forEach(([t,v],i)=>{
       const a=round(x(t)),b=round(y(v));
       path+=!i?'M'+a+' '+b:step?'H'+a+'V'+b:'L'+a+' '+b;
     });
+    if(trend){
+      let band='';
+      pts.forEach(([t,v,,,se],i)=>{band+=(i?'L':'M')+round(x(t))+' '+round(y(Math.min(100,v+se)));});
+      for(let i=pts.length-1;i>=0;i--){
+        const [t,v,,,se]=pts[i];
+        band+='L'+round(x(t))+' '+round(y(Math.max(0,v-se)));
+      }
+      svg+='<path class="king-band" d="'+band+'Z" fill="'+color+'" fill-opacity=".2"/>';
+    }
     if(stack||area){
       const key=id+(plot.closest('dialog')?'Large':'Small');
       if(area)svg+='<defs><linearGradient id="'+key+'" x2="0" y2="1"><stop stop-color="'+color+'" stop-opacity=".19"/><stop offset="1" stop-color="'+color+'" stop-opacity=".015"/></linearGradient></defs>';
       svg+='<path d="'+path+'V'+B+'H'+x(pts[0][0])+'Z" fill="'+(stack?color:'url(#'+key+')')+'"/>';
     }
     if(stack)continue;
-    svg+='<path d="'+path+'" fill="none" stroke="'+color+'" stroke-opacity="'+(dim ? .46 : 1)+'" stroke-width="'+(dim?1:thin?1.6:2.2)+'" stroke-linejoin="round"/>';
-    if(!dim)svg+='<circle cx="'+x(last[0])+'" cy="'+y(last[1])+'" r="3.6" fill="'+color+'" stroke="white" stroke-width="1.5"/>';
+    svg+='<path'+(faint?' class="king-raw"':trend?' class="king-trend"':'')+' d="'+path+'" fill="none" stroke="'+color+'" stroke-opacity="'+(faint ? .3 : dim ? .46 : 1)+'" stroke-width="'+(faint?1:trend?(plot.closest('dialog')?3.5:2.8):dim?1:thin?1.6:2.2)+'" stroke-linejoin="round"'+(trend?' stroke-linecap="round"':'')+'/>';
+    if(faint&&pts.length===1)svg+='<circle cx="'+x(last[0])+'" cy="'+y(last[1])+'" r="2" fill="'+color+'" fill-opacity=".4"/>';
+    if(!dim&&!faint)svg+='<circle cx="'+x(last[0])+'" cy="'+y(last[1])+'" r="3.6" fill="'+color+'" stroke="white" stroke-width="1.5"/>';
   }
   plot.innerHTML='<svg aria-hidden="true">'+svg+'<path stroke="#55667a" stroke-dasharray="3 3"/></svg>';
   plot.setAttribute('role','img');
