@@ -112,7 +112,7 @@ class HeadTokens:
                 if file_sha256(path) != sha:
                     path.unlink()
                     raise VerifyError(f"{name} of base {base_hash[:16]} does not match the head manifest")
-            self._tokens = HFTokens(AutoTokenizer.from_pretrained(str(directory), local_files_only=True))
+            self._tokens = HFTokens(AutoTokenizer.from_pretrained(str(directory), local_files_only=True, trust_remote_code=True))
         return self._tokens
 
     def prompt_tokens(self, prompt: str) -> int:

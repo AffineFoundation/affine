@@ -601,7 +601,7 @@ def sprt_step(params: Params, score: Any) -> dict[str, Any] | None:
 
 def head_tokens(directory: Path) -> Tokens:
     """Token counts with the tokenizer files of the head, as the validator's file check counts them."""
-    return HFTokens(AutoTokenizer.from_pretrained(str(directory), local_files_only=True))
+    return HFTokens(AutoTokenizer.from_pretrained(str(directory), local_files_only=True, trust_remote_code=True))
 
 
 def compare(contract: Contract, gpus: int | None, round_clock: bool = False) -> dict[str, Any]:

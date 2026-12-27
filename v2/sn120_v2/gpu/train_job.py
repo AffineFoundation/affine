@@ -374,8 +374,8 @@ def run(job: dict, out_dir: Path, devices: Sequence[str] | None = None, release_
     from . import packing  # it builds on this module
     recipe, started = Recipe.from_dict(job["recipe"]), time.monotonic()
     torch.manual_seed(job["seed"])
-    rows, dropped = (encode(transformers.AutoTokenizer.from_pretrained(job["base_dir"], local_files_only=True), job["rows"], recipe, release_text=True)
-                     if release_text else encode(transformers.AutoTokenizer.from_pretrained(job["base_dir"], local_files_only=True), job["rows"], recipe))
+    rows, dropped = (encode(transformers.AutoTokenizer.from_pretrained(job["base_dir"], local_files_only=True, trust_remote_code=True), job["rows"], recipe, release_text=True)
+                     if release_text else encode(transformers.AutoTokenizer.from_pretrained(job["base_dir"], local_files_only=True, trust_remote_code=True), job["rows"], recipe))
     active = sorted((row for row in rows if row["advantage"] != 0), key=lambda row: -len(row["tokens"]))
     if not active:
         raise BatchRejected("no rollout is left with an advantage other than zero: the batch gives no gradient")
@@ -430,8 +430,8 @@ def run_minibatches(job: dict, out_dir: Path, devices: Sequence[str] | None = No
     from . import packing
     recipe, started = Recipe.from_dict(job["recipe"]), time.monotonic()
     torch.manual_seed(job["seed"])
-    rows, dropped = (encode(transformers.AutoTokenizer.from_pretrained(job["base_dir"], local_files_only=True), job["rows"], recipe, release_text=True)
-                     if release_text else encode(transformers.AutoTokenizer.from_pretrained(job["base_dir"], local_files_only=True), job["rows"], recipe))
+    rows, dropped = (encode(transformers.AutoTokenizer.from_pretrained(job["base_dir"], local_files_only=True, trust_remote_code=True), job["rows"], recipe, release_text=True)
+                     if release_text else encode(transformers.AutoTokenizer.from_pretrained(job["base_dir"], local_files_only=True, trust_remote_code=True), job["rows"], recipe))
     active = sorted((row for row in rows if row["advantage"] != 0), key=lambda row: -len(row["tokens"]))
     if not active:
         raise BatchRejected("no rollout is left with an advantage other than zero: the batch gives no gradient")

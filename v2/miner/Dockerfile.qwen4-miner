@@ -1,0 +1,18 @@
+# SN120 Qwen4-35B-A3B miner image.
+#
+# Base: the exact vLLM image the SN120 eval pods serve Qwen4 with
+# (vllm/vllm-openai:qwen4, index digest sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286,
+# vLLM 0.1.dev26393+gf247de72b, torch 2.14.0+cu132, transformers 5.24.1, tiktoken 0.14.0, xgrammar 0.2.9).
+#
+# Build from the repository root:
+#   docker build -f v2/miner/Dockerfile.qwen4-miner -t sn120-qwen4-miner .
+FROM vllm/vllm-openai@sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286
+
+# Training kernels used by the live trainer: flash-linear-attention 0.6.0 (pulls fla-core 0.6.0).
+# --no-deps keeps the image's own torch, transformers and triton unchanged.
+RUN python3 -m pip install --no-cache-dir --no-deps flash-linear-attention==0.6.0 fla-core==0.6.0
+
+COPY v2 /opt/affine/v2
+COPY sn120_flop_check /opt/affine/sn120_flop_check
+ENV PYTHONPATH=/opt/affine/v2
+WORKDIR /opt/affine

@@ -146,7 +146,7 @@ def run_gpu(gpu: int, base_dir: Path, work_dir: Path, params: Params, target_len
     import transformers
     from sn120_v2.gpu.train_job import encode
 
-    tokenizer = transformers.AutoTokenizer.from_pretrained(base_dir, local_files_only=True)
+    tokenizer = transformers.AutoTokenizer.from_pretrained(base_dir, local_files_only=True, trust_remote_code=True)
     # Build one group at a time so peak temporary Python memory stays bounded.
     root = work_dir / "warmup"
     started = time.monotonic()

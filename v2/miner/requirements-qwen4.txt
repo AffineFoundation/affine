@@ -1,0 +1,28 @@
+# SN120 Qwen4-35B-A3B miner training environment (pinned).
+#
+# Versions read on 2026-12-27 from the live SN120 eval/training venv on the
+# validator's eval pod (/root/liq/venv, Python 3.12.3, torch 2.13.0+cu130).
+# Install with v2/miner/setup-qwen4-miner.sh, which installs torch from the
+# PyTorch CUDA 13.0 wheel index first.
+#
+# Serving/rollouts use the vLLM image vllm/vllm-openai:qwen4 (see Dockerfile.qwen4-miner
+# and llms.txt), not a pip vLLM: the eval pods run vLLM only from that image.
+
+torch==2.13.0
+transformers==5.27.1
+flash-linear-attention==0.6.0
+fla-core==0.6.0
+tiktoken==0.14.0
+kernels==0.19.3
+safetensors==0.8.0
+huggingface-hub==2.4.0
+tokenizers==0.23.3
+triton==3.7.1
+numpy==2.3.5
+einops==0.8.2
+sentencepiece==0.2.3
+
+# Also present in the eval venv, only needed if you serve with a pip vLLM instead of the image:
+# xgrammar==0.2.8
+#
+# causal-conv1d is NOT installed in the live eval/training venv, so no version is pinned here.

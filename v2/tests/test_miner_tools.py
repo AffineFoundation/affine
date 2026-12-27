@@ -230,7 +230,7 @@ def test_tokenizer_cache_parent_resolves_only_the_contract_head(tmp_path, capsys
     missing.mkdir()
     assert tool.resolve_tokenizer(str(missing), head_hash) == str(missing)
     seen = []
-    monkeypatch.setitem(sys.modules, "transformers", types.SimpleNamespace(AutoTokenizer=types.SimpleNamespace(from_pretrained=lambda path: seen.append(path) or object())))
+    monkeypatch.setitem(sys.modules, "transformers", types.SimpleNamespace(AutoTokenizer=types.SimpleNamespace(from_pretrained=lambda path, **options: seen.append(path) or object())))
     assert tool.load_tokens(str(cache), head_hash) is not None
     assert seen == [str(head.resolve())]
 

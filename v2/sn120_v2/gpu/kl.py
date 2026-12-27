@@ -168,7 +168,7 @@ def run_worker(job_dir: Path) -> None:
         out = job_dir / f"result-{item['shard']}.json"
         candidate = encoded = None
         try:
-            tokenizer = transformers.AutoTokenizer.from_pretrained(head_path, local_files_only=True)
+            tokenizer = transformers.AutoTokenizer.from_pretrained(head_path, local_files_only=True, trust_remote_code=True)
             encoded = tokenize_rows(tokenizer, item["rows"], item.get("max_tokens", 0))
             if head is None:
                 head = _load_model(head_path, job["dtype"])

@@ -46,6 +46,30 @@ The duplicate-content rule is checked by the validator at admission and cannot b
 The validator checks the batch and its training settings before training.
 The base architecture is Qwen/Qwen4-35B-A3B. Each worker trains against the head it takes at job start.
 
+### Qwen4 miner environment
+
+Qwen/Qwen4-35B-A3B ships its tokenizer as remote code (`tokenizer_config.json` has `auto_map` pointing to `tokenization_qwen4.Qwen4Tokenizer`).
+Load it with `trust_remote_code=True`, for example `AutoTokenizer.from_pretrained(head_dir, trust_remote_code=True)`, and keep
+`tokenization_qwen4.py`, `encoding_qwen4.py` and `tiktoken.model` next to the tokenizer files. The published trainer, staged trainer
+and miner `check` now pass `trust_remote_code=True`. The model config has no `auto_map`; its class `Qwen4MoeForConditionalGeneration` is built into transformers.
+
+Pinned training environment, matching the live SN120 eval/training venv (Python 3.12):
+`torch==2.13.0` (CUDA 13.0 build, `2.13.0+cu130`), `transformers==5.27.1`, `flash-linear-attention==0.6.0`, `fla-core==0.6.0`,
+`tiktoken==0.14.0`, `kernels==0.19.3`, `safetensors==0.8.0`. Install it with:
+
+```sh
+bash v2/miner/setup-qwen4-miner.sh .venv-qwen4
+```
+
+The script creates a new virtualenv, installs torch from the PyTorch CUDA 13.0 wheel index, then installs `v2/miner/requirements-qwen4.txt`.
+Install `flash-linear-attention`: without it the gated delta-net layers fall back to the plain torch path, which is much slower.
+
+Rollouts and serving use vLLM from the image `vllm/vllm-openai:qwen4`, pinned by digest
+`vllm/vllm-openai@sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286` (vLLM `0.1.dev26393+gf247de72b`,
+torch `2.14.0+cu132`, transformers `5.24.1`, tiktoken `0.14.0`, xgrammar `0.2.9`). Pass `--trust-remote-code`.
+`v2/miner/Dockerfile.qwen4-miner` builds on that image and adds `flash-linear-attention==0.6.0`.
+The live training venv does not install `causal-conv1d`; its causal conv uses the torch path.
+
 Miner CLI source: https://github.com/AffineFoundation/affine/tree/live/code-epoch-20261214/v2/miner
 Check out the live/code-epoch-20261214 branch. From the repository root, check your batch with the current model tokenizer.
 

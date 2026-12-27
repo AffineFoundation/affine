@@ -127,7 +127,7 @@ def run_stages(job: dict, out_dir: Path, devices: Sequence[str] | None = None) -
     torch.manual_seed(seed)
     replicas = [StageReplica(job["base_dir"], device, job["dtype"], top, seed) for device in devices]
     check_names(job["base_dir"], list(replicas[0].layers))
-    tokenizer = transformers.AutoTokenizer.from_pretrained(job["base_dir"], local_files_only=True)
+    tokenizer = transformers.AutoTokenizer.from_pretrained(job["base_dir"], local_files_only=True, trust_remote_code=True)
     losses, grad_norms, stage_reports = [], [], []
     all_rows = dropped = truncated = forward_tokens = 0
     packed = {"pack": 0, "micro_batches": 0, "padding_tokens": 0}  # summed over stages, for report.json only
