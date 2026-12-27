@@ -1,0 +1,462 @@
+"""Single-pass winner-take-all convex scoring, exponential decay, and variance analysis.
+
+Scoring rule:
+- Per-task score for model ``i`` on task ``j``:
+  ``score_ij = mean_{s=0..k-1} (1.0 if code_{ijs} == 'P' else 0.0)``
+  (for k=1, P=1.0, F/C/E=0.0).
+- Paired per-task difference: ``d_ij = score_ij - score_king_j``.
+- Paired gain: ``Delta_i = mean_j(d_ij)``.
+- Paired standard error: ``SE_i = std(d_ij, ddof=1) / sqrt(M)``.
+- Winner: ``i* = argmax_i Delta_i`` with tie-break: earliest ``commit_time`` (asc),
+  then ``hotkey`` (lexicographically asc).
+- Convex credit: ``credit = max(0.0, Delta_{i*} - z * SE_{i*}) ** p``
+  (defaults: ``z = 1.5``, ``p = 1.5``).
+- Only ``i*`` receives credit; all other models receive ``0.0``.
+- Promotion: if ``credit > 0``, ``i*`` is promoted to the new king.
+- Exponential decay across rounds:
+  ``S_hk = sum_r credit_r * 2 ** (-dt_hours / H)`` with ``H = 12.0`` hours.
+- Weights: ``w_hk = S_hk / sum(S)``; if ``sum(S) <= 0``, 100% to burn UID 0.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Any, Mapping, Sequence
+
+from ..types import NULL_MODEL, PASS
+from .config import ScoringConfig
+
+
+@dataclass(frozen=True)
+class CandidateMeta:
+    """Minimal candidate metadata needed for scoring and tie-breaking."""
+
+    model_id: str
+    hotkey: str
+    uid: int
+    commit_time: float
+
+
+@dataclass(frozen=True)
+class ModelStats:
+    """Paired evaluation statistics for one model (king or challenger)."""
+
+    model_id: str
+    hotkey: str
+    uid: int
+    commit_time: float
+    n_tasks: int
+    samples_per_task: int
+    total_rollouts: int
+    passes: int
+    pass_rate: float
+    delta: float
+    se: float
+    unpaired_se: float
+    paired_corr_r: float | None
+    z_score: float | None
+    credit: float
+    is_winner: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "model_id": self.model_id,
+            "hotkey": self.hotkey,
+            "uid": self.uid,
+            "commit_time": self.commit_time,
+            "n_tasks": self.n_tasks,
+            "samples_per_task": self.samples_per_task,
+            "total_rollouts": self.total_rollouts,
+            "passes": self.passes,
+            "pass_rate": self.pass_rate,
+            "delta": self.delta,
+            "se": self.se if math.isfinite(self.se) else None,
+            "unpaired_se": self.unpaired_se if math.isfinite(self.unpaired_se) else None,
+            "paired_corr_r": self.paired_corr_r,
+            "z_score": self.z_score,
+            "credit": self.credit,
+            "is_winner": self.is_winner,
+        }
+
+
+@dataclass(frozen=True)
+class RoundScoreResult:
+    """Complete scoring output for one synchronous round."""
+
+    n_paired_tasks: int
+    samples_per_task: int
+    king_pass_rate: float
+    king_stats: ModelStats
+    models: tuple[ModelStats, ...]
+    winner: ModelStats | None
+    credit: float
+    promoted: bool
+    config: ScoringConfig
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "n_paired_tasks": self.n_paired_tasks,
+            "samples_per_task": self.samples_per_task,
+            "king_pass_rate": self.king_pass_rate,
+            "king": self.king_stats.to_dict(),
+            "models": [m.to_dict() for m in self.models],
+            "winner": self.winner.to_dict() if self.winner is not None else None,
+            "credit": self.credit,
+            "promoted": self.promoted,
+            "z": self.config.z,
+            "p": self.config.p,
+        }
+
+
+@dataclass(frozen=True)
+class CreditEntry:
+    """Historical credit awarded to a hotkey in a completed round."""
+
+    round_id: str
+    hotkey: str
+    uid: int
+    credit: float
+    awarded_at: float
+
+
+@dataclass(frozen=True)
+class WeightsResult:
+    """Decayed scores and normalized subnet weights."""
+
+    now_ts: float
+    half_life_hours: float
+    burn_uid: int
+    decayed_scores: dict[str, float]  # hotkey -> decayed score S_hk
+    weights_by_hotkey: dict[str, float]  # hotkey -> weight (or "burn" when sum <= 0)
+    weights_by_uid: dict[int, float]  # uid -> weight (includes burn_uid=0 fallback)
+    total_decayed_score: float
+    is_burn_fallback: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "now_ts": self.now_ts,
+            "half_life_hours": self.half_life_hours,
+            "burn_uid": self.burn_uid,
+            "decayed_scores": dict(self.decayed_scores),
+            "weights_by_hotkey": dict(self.weights_by_hotkey),
+            "weights_by_uid": {str(k): v for k, v in sorted(self.weights_by_uid.items())},
+            "total_decayed_score": self.total_decayed_score,
+            "is_burn_fallback": self.is_burn_fallback,
+        }
+
+
+def _mean(xs: Sequence[float]) -> float:
+    return sum(xs) / len(xs) if xs else 0.0
+
+
+def _sample_var(xs: Sequence[float], mean: float) -> float:
+    n = len(xs)
+    if n < 2:
+        return 0.0
+    return sum((x - mean) ** 2 for x in xs) / (n - 1)
+
+
+def _pearson_r(xs: Sequence[float], ys: Sequence[float]) -> float | None:
+    n = len(xs)
+    if n < 2:
+        return None
+    mx, my = _mean(xs), _mean(ys)
+    sxx = sum((x - mx) ** 2 for x in xs)
+    syy = sum((y - my) ** 2 for y in ys)
+    if sxx <= 0.0 or syy <= 0.0:
+        return None
+    sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    return max(-1.0, min(1.0, sxy / math.sqrt(sxx * syy)))
+
+
+def _task_scores_from_codes(
+    codes_by_task: Sequence[Sequence[str]],
+) -> tuple[list[float], int, int]:
+    """Convert per-task sequences of outcome codes into per-task mean pass scores."""
+    scores: list[float] = []
+    passes = 0
+    total = 0
+    for task_codes in codes_by_task:
+        if not task_codes:
+            scores.append(0.0)
+            continue
+        p = sum(1 for c in task_codes if c == PASS)
+        passes += p
+        total += len(task_codes)
+        scores.append(p / len(task_codes))
+    return scores, passes, total
+
+
+def score_round(
+    *,
+    king_codes: Sequence[Sequence[str]],
+    candidate_metas: Sequence[CandidateMeta],
+    candidate_codes: Mapping[str, Sequence[Sequence[str]]],
+    config: ScoringConfig = ScoringConfig(),
+) -> RoundScoreResult:
+    """Score all challengers against the king using the single-pass winner-take-all convex rule.
+
+    ``king_codes`` and each ``candidate_codes[model_id]`` are sequences of length ``M``
+    (one element per paired task), where each element is a sequence of ``k`` outcome
+    codes (``'P'``, ``'F'``, ``'C'``, ``'E'``).
+    """
+    m = len(king_codes)
+    k = len(king_codes[0]) if m > 0 else 0
+    king_scores, king_passes, king_total = _task_scores_from_codes(king_codes)
+    king_mean = _mean(king_scores)
+    king_var = _sample_var(king_scores, king_mean)
+    king_se = math.sqrt(king_var / m) if m >= 2 else math.inf
+
+    king_stats = ModelStats(
+        model_id=NULL_MODEL,
+        hotkey="king",
+        uid=-1,
+        commit_time=0.0,
+        n_tasks=m,
+        samples_per_task=k,
+        total_rollouts=king_total,
+        passes=king_passes,
+        pass_rate=king_mean,
+        delta=0.0,
+        se=0.0,
+        unpaired_se=king_se,
+        paired_corr_r=1.0 if m >= 2 else None,
+        z_score=None,
+        credit=0.0,
+        is_winner=False,
+    )
+
+    prelim: list[dict[str, Any]] = []
+    for meta in candidate_metas:
+        codes = candidate_codes.get(meta.model_id)
+        if codes is None:
+            continue
+        if len(codes) != m:
+            raise ValueError(
+                f"model {meta.model_id} has {len(codes)} tasks, expected {m} paired tasks"
+            )
+        cand_scores, cand_passes, cand_total = _task_scores_from_codes(codes)
+        cand_mean = _mean(cand_scores)
+        cand_var = _sample_var(cand_scores, cand_mean)
+
+        diffs = [c - b for c, b in zip(cand_scores, king_scores)]
+        delta = _mean(diffs)
+        if m >= config.min_paired_tasks:
+            diff_var = _sample_var(diffs, delta)
+            se = math.sqrt(diff_var / m)
+            unpaired_se = math.sqrt((cand_var + king_var) / m)
+        else:
+            se = math.inf
+            unpaired_se = math.inf
+
+        corr_r = _pearson_r(cand_scores, king_scores)
+        z_score = (delta / se) if (math.isfinite(se) and se > 0.0) else (
+            math.inf if (delta > 0.0 and se == 0.0) else None
+        )
+        prelim.append(
+            {
+                "meta": meta,
+                "passes": cand_passes,
+                "total": cand_total,
+                "pass_rate": cand_mean,
+                "delta": delta,
+                "se": se,
+                "unpaired_se": unpaired_se,
+                "corr_r": corr_r,
+                "z_score": z_score,
+            }
+        )
+
+    if not prelim:
+        return RoundScoreResult(
+            n_paired_tasks=m,
+            samples_per_task=k,
+            king_pass_rate=king_mean,
+            king_stats=king_stats,
+            models=(),
+            winner=None,
+            credit=0.0,
+            promoted=False,
+            config=config,
+        )
+
+    # Winner i* = argmax_i Delta_i; tie-break: earliest commit_time (asc), then hotkey (asc).
+    winner_rec = min(
+        prelim,
+        key=lambda rec: (-rec["delta"], rec["meta"].commit_time, rec["meta"].hotkey),
+    )
+    winner_id = winner_rec["meta"].model_id
+    if math.isfinite(winner_rec["se"]):
+        margin = max(0.0, winner_rec["delta"] - config.z * winner_rec["se"])
+        winner_credit = margin ** config.p if margin > 0.0 else 0.0
+    else:
+        winner_credit = 0.0
+
+    promoted = winner_credit > 0.0
+    model_stats: list[ModelStats] = []
+    winner_stats: ModelStats | None = None
+    for rec in prelim:
+        meta = rec["meta"]
+        is_w = meta.model_id == winner_id
+        ms = ModelStats(
+            model_id=meta.model_id,
+            hotkey=meta.hotkey,
+            uid=meta.uid,
+            commit_time=meta.commit_time,
+            n_tasks=m,
+            samples_per_task=k,
+            total_rollouts=rec["total"],
+            passes=rec["passes"],
+            pass_rate=rec["pass_rate"],
+            delta=rec["delta"],
+            se=rec["se"],
+            unpaired_se=rec["unpaired_se"],
+            paired_corr_r=rec["corr_r"],
+            z_score=rec["z_score"],
+            credit=winner_credit if is_w else 0.0,
+            is_winner=is_w,
+        )
+        model_stats.append(ms)
+        if is_w:
+            winner_stats = ms
+
+    return RoundScoreResult(
+        n_paired_tasks=m,
+        samples_per_task=k,
+        king_pass_rate=king_mean,
+        king_stats=king_stats,
+        models=tuple(model_stats),
+        winner=winner_stats,
+        credit=winner_credit,
+        promoted=promoted,
+        config=config,
+    )
+
+
+def compute_decayed_weights(
+    credits: Sequence[CreditEntry],
+    *,
+    now_ts: float,
+    half_life_hours: float = 12.0,
+    burn_uid: int = 0,
+    uid_by_hotkey: Mapping[str, int] | None = None,
+) -> WeightsResult:
+    """Compute exponentially decayed scores ``S_hk = sum_r credit_r * 2^(-dt_hours / H)``
+    and normalized weights ``w = S / sum(S)``. If ``sum(S) <= 0``, assign 100% to ``burn_uid``.
+    """
+    if half_life_hours <= 0:
+        raise ValueError("half_life_hours must be > 0")
+
+    scores: dict[str, float] = {}
+    latest_uid: dict[str, int] = dict(uid_by_hotkey or {})
+
+    for entry in credits:
+        if entry.credit <= 0.0:
+            continue
+        dt_hours = max(0.0, (now_ts - entry.awarded_at) / 3600.0)
+        decayed = entry.credit * (2.0 ** (-dt_hours / half_life_hours))
+        scores[entry.hotkey] = scores.get(entry.hotkey, 0.0) + decayed
+        if entry.hotkey not in latest_uid and entry.uid >= 0:
+            latest_uid[entry.hotkey] = entry.uid
+
+    total = sum(scores.values())
+    if total <= 0.0:
+        return WeightsResult(
+            now_ts=now_ts,
+            half_life_hours=half_life_hours,
+            burn_uid=burn_uid,
+            decayed_scores={},
+            weights_by_hotkey={"burn": 1.0},
+            weights_by_uid={burn_uid: 1.0},
+            total_decayed_score=0.0,
+            is_burn_fallback=True,
+        )
+
+    weights_by_hotkey = {hk: val / total for hk, val in sorted(scores.items())}
+    weights_by_uid: dict[int, float] = {}
+    for hk, w in weights_by_hotkey.items():
+        uid = latest_uid.get(hk, burn_uid)
+        weights_by_uid[uid] = weights_by_uid.get(uid, 0.0) + w
+
+    return WeightsResult(
+        now_ts=now_ts,
+        half_life_hours=half_life_hours,
+        burn_uid=burn_uid,
+        decayed_scores=dict(sorted(scores.items())),
+        weights_by_hotkey=weights_by_hotkey,
+        weights_by_uid=weights_by_uid,
+        total_decayed_score=total,
+        is_burn_fallback=False,
+    )
+
+
+def analyze_variance(
+    king_codes: Sequence[Sequence[str]],
+    cand_codes: Sequence[Sequence[str]],
+    *,
+    budget_rollouts_per_model: int | None = None,
+) -> dict[str, Any]:
+    """Empirical variance decomposition for comparing ``k > 1`` rollouts per task
+    versus more unique tasks ``M`` under a fixed rollout budget ``B = M * k``.
+
+    For each task ``j`` with ``k`` samples, total paired difference variance decomposes into:
+        Var(d_bar_j) = sigma_between^2 + sigma_within^2 / k
+    so under a fixed budget ``B = M * k`` rollouts per model:
+        Var(Delta_hat) = (sigma_between^2 + sigma_within^2 / k) / (B / k)
+                       = (k * sigma_between^2 + sigma_within^2) / B.
+    Whenever ``sigma_between^2 > 0``, ``k = 1`` (maximizing unique tasks ``M = B``)
+    minimizes SE per rollout; when ``k > 1`` samples are observed, this function
+    estimates both components directly from the data.
+    """
+    m = min(len(king_codes), len(cand_codes))
+    if m < 2:
+        return {"n_tasks": m, "error": "need at least 2 tasks"}
+    k = min(len(king_codes[0]), len(cand_codes[0]))
+    king_means = [sum(1.0 for c in row[:k] if c == PASS) / k for row in king_codes[:m]]
+    cand_means = [sum(1.0 for c in row[:k] if c == PASS) / k for row in cand_codes[:m]]
+    diffs = [c - b for c, b in zip(cand_means, king_means)]
+
+    delta = _mean(diffs)
+    var_task_diff = _sample_var(diffs, delta)
+    se_paired = math.sqrt(var_task_diff / m)
+    var_king = _sample_var(king_means, _mean(king_means))
+    var_cand = _sample_var(cand_means, _mean(cand_means))
+    se_unpaired = math.sqrt((var_king + var_cand) / m)
+    corr_r = _pearson_r(cand_means, king_means)
+
+    budget = budget_rollouts_per_model or (m * k)
+    result: dict[str, Any] = {
+        "n_tasks": m,
+        "k_observed": k,
+        "delta": delta,
+        "se_paired": se_paired,
+        "se_unpaired": se_unpaired,
+        "variance_reduction_ratio": (se_unpaired / se_paired) ** 2 if se_paired > 0 else None,
+        "paired_corr_r": corr_r,
+    }
+
+    if k >= 2:
+        # Within-task variance of paired sample differences d_{j,s} = y_{j,s} - x_{j,s}
+        within_vars: list[float] = []
+        for j in range(m):
+            sample_diffs = [
+                (1.0 if cand_codes[j][s] == PASS else 0.0) - (1.0 if king_codes[j][s] == PASS else 0.0)
+                for s in range(k)
+            ]
+            within_vars.append(_sample_var(sample_diffs, _mean(sample_diffs)))
+        sigma_within_sq = _mean(within_vars)
+        sigma_between_sq = max(0.0, var_task_diff - sigma_within_sq / k)
+        projections: dict[str, dict[str, float]] = {}
+        for k_proj in (1, 2, 4, 8):
+            m_proj = max(2, budget // k_proj)
+            se_proj = math.sqrt((sigma_between_sq + sigma_within_sq / k_proj) / m_proj)
+            projections[f"k={k_proj}"] = {
+                "m_tasks": float(m_proj),
+                "k_samples": float(k_proj),
+                "projected_se": se_proj,
+            }
+        result["sigma_between_sq"] = sigma_between_sq
+        result["sigma_within_sq"] = sigma_within_sq
+        result["budget_projections"] = projections
+    return result
