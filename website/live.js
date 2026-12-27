@@ -46,9 +46,9 @@ const panels = {
   king:['King accuracy','15 min accuracy · all environments'],
   commits:['Commitments','Commitment fee, hourly count, burn and miner emissions'],
   shares:['Incentive shares','On-chain distribution · 100% of training incentives'],
-  mean:['Decayed gain','Sum of gains · half-life of 32 scored batches · pp',2],
-  sd:['Standard error','Uncertainty of the decayed sum · pp',3],
-  score:['Payout score','Decayed gain minus 1.5 × SE, floored at zero · pp',1]
+  mean:['Decayed gain','Sum of gains · half-life of 64 scored batches · pp',2],
+  sd:['Standard error','Uncertainty of the decayed sum, including a 1.0 pp baseline · pp',3],
+  score:['Payout score','Decayed gain minus 1.5 × SE (with 1.0 pp baseline), floored at zero · pp',1]
 };
 // The brief card titles stay compact. Explain the plotted quantity in the expanded view.
 function explanation(id){
@@ -65,7 +65,7 @@ function explanation(id){
         : 'Each band shows one miner’s share of the training incentives recorded on chain. A thicker band means a larger share. Together the bands fill 100%, including any share sent to burn, shown with dots. The amount paid also depends on how much the subnet issues.';
     case 'mean':
       return sumModel()
-        ? 'Each line adds up one miner’s gains and losses against the king it trained from. Getting one more answer right per 100 tasks adds one percentage point. Every 32 batches scored across the network, earlier results count half as much.'
+        ? 'Each line adds up one miner’s gains and losses against the king it trained from. Getting one more answer right per 100 tasks adds one percentage point. Every 64 batches scored across the network, earlier results count half as much.'
         : 'Each line shows the gain the validator estimates for one miner, in percentage points. Positive values mean the miner improved on the king. Negative values mean it did worse.';
     case 'sd':
       return sumModel()
