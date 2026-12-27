@@ -1,6 +1,22 @@
 'use strict';
 (() => {
 const $ = id => document.getElementById(id);
+const themeSwitch=$('theme');
+const deviceTheme=matchMedia('(prefers-color-scheme: dark)');
+function setTheme(theme){
+  document.documentElement.dataset.theme=theme;
+  themeSwitch.setAttribute('aria-pressed',String(theme==='dark'));
+  themeSwitch.title=theme==='dark'?'Switch to light mode':'Switch to night mode';
+}
+setTheme(document.documentElement.dataset.theme);
+themeSwitch.onclick=()=>{
+  savedTheme=document.documentElement.dataset.theme==='dark'?'light':'dark';
+  setTheme(savedTheme);
+  try{localStorage.setItem('affine-live-theme',savedTheme)}catch{}
+};
+deviceTheme.addEventListener('change',event=>{
+  if(!savedTheme)setTheme(event.matches?'dark':'light');
+});
 const finite = Number.isFinite;
 const text = (id,value) => { $(id).textContent=value };
 const fmt = (x,n=2) => finite(x) ? x.toLocaleString('en-US',{maximumFractionDigits:n,minimumFractionDigits:n}) : '—';
@@ -25,7 +41,7 @@ const button = (label,fn,cls='') => {
   n.onclick=fn;
   return n;
 };
-const palette=['#007c53','#1f2826','#7488af'];
+const palette=['var(--primary)','var(--contrast)','var(--third)'];
 const panels = {
   king:['King accuracy','15 min accuracy · all environments'],
   commits:['Commitments','Entry fee and trailing hourly volume'],
@@ -34,6 +50,31 @@ const panels = {
   sd:['Standard error','Uncertainty of the decayed sum · pp',3],
   score:['Payout score','Decayed gain minus 1.5 × SE, floored at zero · pp',1]
 };
+// The brief card titles stay compact. Explain the plotted quantity in the expanded view.
+function explanation(id){
+  switch(id){
+    case 'king':
+      return 'The king is the model each challenger tries to beat. The thin line shows how often the king answered correctly in each 15-minute interval. The bold line averages all answers over the last '+kingWindow+(kingWindow===1?' hour':' hours')+'. A wider shaded band means more uncertainty in that average.';
+    case 'commits':
+      return 'The green line shows what a miner would pay in TAO to submit a batch. The right axis counts paid submissions in the previous hour, including batches that later failed validation.';
+    case 'shares':
+      return selected
+        ? 'This line shows the percentage of training incentives assigned to this miner at each finalized update. A larger share earns a larger fraction of the available rewards. The amount paid also depends on how much the subnet issues.'
+        : 'Each band shows one miner’s share of the training incentives recorded on chain. A thicker band means a larger share. Together the bands fill 100%, including any share sent to burn, shown with dots. The amount paid also depends on how much the subnet issues.';
+    case 'mean':
+      return sumModel()
+        ? 'Each line adds up one miner’s gains and losses against the king it trained from. Getting one more answer right per 100 tasks adds one percentage point. Every 32 batches scored across the network, earlier results count half as much.'
+        : 'Each line shows the gain the validator estimates for one miner, in percentage points. Positive values mean the miner improved on the king. Negative values mean it did worse.';
+    case 'sd':
+      return sumModel()
+        ? 'Each line estimates how much a miner’s total gain could vary if we asked a different set of questions. A new batch can push the line up. As older results count less, their uncertainty fades too. A low value alone doesn’t mean the miner improved the king.'
+        : 'Each line shows how uncertain the validator is about a miner’s gain. A higher line means the estimate is less precise. A low value alone doesn’t mean the miner improved the king.';
+    case 'score':
+      return sumModel()
+        ? 'The validator subtracts '+deduction+' times the standard error from each miner’s decayed gain. If the result is negative, the score is zero. Eligible miners split the training rewards in proportion to their positive scores.'
+        : 'Each line shows the score the validator uses to divide training rewards. Higher scores can earn a larger share. The on-chain share updates separately.';
+  }
+}
 const feeds={}, faults=new Set(), cards={};
 let rows=[], active=[], selected='', sort='weight', order=-1, modal='', modalKey='';
 const dialog=document.querySelector('dialog');
@@ -323,7 +364,7 @@ function chart(id,{plot,legend,note}){
   const source=id==='king'||id==='commits'?id:'miner';
   const d=feeds[source];
   const expanded=plot.closest('dialog');
-  note.textContent=expanded?description:'';
+  note.textContent=expanded?explanation(id):'';
   plot.title='';
   if(!expanded)plot.parentNode.querySelector('h2').title=description;
   const empty=msg=>plot.append(node('div','empty',msg));
@@ -372,8 +413,7 @@ function chart(id,{plot,legend,note}){
       controls.append(b);
     }
     legend.append(headline,controls);
-    if(expanded)note.textContent='15 min accuracy · count-weighted rolling mean ±1 SE';
-    series=[{pts,color:'#6c968b',faint:true},{pts:trend,color:palette[0],trend:true}];
+    series=[{pts,color:'var(--raw)',faint:true},{pts:trend,color:palette[0],trend:true}];
     tipAt=t=>{
       const [ts,v,n,total]=nearest(pts,t);
       const sm=at(trend,ts);
@@ -422,7 +462,7 @@ function chart(id,{plot,legend,note}){
       const times=[...new Set([start,end,...lines.flatMap(r=>r.points.map(p=>p[0])).filter(t=>t>=start&&t<=end)])].sort((a,b)=>a-b);
       const leaders=lines.filter(r=>latest(r)>0&&r.key!=='burn').slice(0,3);
       const others=lines.filter(r=>!leaders.includes(r)&&r.key!=='burn').sort((a,b)=>a.points[0][0]-b.points[0][0]);
-      const tones=['#bac7c3','#dfe5e3','#93a6a0','#ccd5d1','#a6b6b0','#e9eeec'];
+      const tones=['var(--band1)','var(--band2)','var(--band3)','var(--band4)','var(--band5)','var(--band6)'];
       const layers=[...leaders,...others,...lines.filter(r=>r.key==='burn')];
       for(const [j,r] of layers.entries()){
         const color=r.key==='burn'?null:j<leaders.length?palette[j]:tones[(j-leaders.length)%tones.length];
@@ -451,7 +491,7 @@ function chart(id,{plot,legend,note}){
   }else{
     series=group.map(r=>({
       r,pts:windowed(r.points,start,end,true).map(p=>[p[0],p[index]]),
-      color:colors.get(r.key)||(selected?palette[0]:'#a8b2ba'),dim:!selected&&!colors.has(r.key),step:true
+      color:colors.get(r.key)||(selected?palette[0]:'var(--peer)'),dim:!selected&&!colors.has(r.key),step:true
     })).filter(s=>s.pts.length).reverse();
     // History never expires. Avoid spreading a growing result log into function arguments.
     low=Infinity;high=-Infinity;
@@ -485,25 +525,25 @@ function chart(id,{plot,legend,note}){
   const y=v=>B-(B-T)*(trans(v)-trans(low))/(trans(high)-trans(low));
   const round=v=>Math.round(v*10)/10;
   let svg='';
-  const label=(left,top,str,anchor='end',fill='#707473')=>'<text x="'+left+'" y="'+top+'" text-anchor="'+anchor+'" fill="'+fill+'">'+str+'</text>';
+  const label=(left,top,str,anchor='end',fill='var(--tick)')=>'<text x="'+left+'" y="'+top+'" text-anchor="'+anchor+'" fill="'+fill+'">'+str+'</text>';
   const steps=h<160?2:4;
   const ticks=index?valueTicks(low,high,log,B-T):Array.from({length:steps+1},(_,i)=>i*high/steps);
   for(const v of ticks){
     const pos=round(y(v));
     const axis=v===0;
-    svg+='<path d="M'+L+' '+pos+'H'+R+'" stroke="'+(axis?'#bfc4c2':'#d5d9d7')+'" stroke-width=".8"'+(axis?'':' stroke-dasharray="1.5 3"')+'/>';
+    svg+='<path d="M'+L+' '+pos+'H'+R+'" stroke="'+(axis?'var(--axis)':'var(--grid)')+'" stroke-width=".8"'+(axis?'':' stroke-dasharray="1.5 3"')+'/>';
     const tick=other?fmt(v,high<.1?3:2):Number(v.toPrecision(3))+(id==='king'||id==='shares'?'%':'');
     svg+=label(L-8,pos+3.5,tick,'end',other?palette[0]:undefined);
     if(other)svg+=label(R+7,pos+3.5,fmt(v*other/high,0),'start');
   }
   for(const [t,str] of timeTicks(start,end,R-L)){
     const a=round(x(t));
-    svg+='<path d="M'+a+' '+B+'v4" stroke="#bfc4c2"/>';
+    svg+='<path d="M'+a+' '+B+'v4" stroke="var(--axis)"/>';
     svg+=label(Math.min(w-21,Math.max(21,a)),h-5,str,'middle');
   }
   if(bands){
     const hatch=expanded?'burnLarge':'burnSmall';
-    svg+='<defs><pattern id="'+hatch+'" width="4" height="4" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r=".8" fill="#949b98"/></pattern></defs>';
+    svg+='<defs><pattern id="'+hatch+'" width="4" height="4" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r=".8" fill="var(--hatch)"/></pattern></defs>';
     // One path per hotkey. Adjacent intervals meet exactly at their settlement time.
     for(const [t,next,parts] of bands){
       if(t===next)continue;
@@ -542,7 +582,7 @@ function chart(id,{plot,legend,note}){
     svg+='<path class="'+kind+'" data-series="'+i+'" d="'+path+'" fill="none" stroke="'+color+'" stroke-opacity="'+(faint ? .3 : dim ? .26 : 1)+'" stroke-width="'+stroke+'" stroke-linejoin="round" stroke-linecap="round"/>';
     if((!dim&&!faint&&!volume)||pts.length===1)svg+='<circle cx="'+x(last[0])+'" cy="'+y(last[1])+'" r="3" fill="'+color+'" stroke="var(--paper)" stroke-width="1.25"/>';
   }
-  plot.innerHTML='<svg aria-hidden="true">'+svg+'<g class="cursor" visibility="hidden"><path stroke="#767c79" stroke-width=".9"/><circle r="3.5" fill="#007c53" stroke="var(--paper)" stroke-width="1.5"/></g></svg>';
+  plot.innerHTML='<svg aria-hidden="true">'+svg+'<g class="cursor" visibility="hidden"><path stroke="var(--crosshair)" stroke-width=".9"/><circle r="3.5" fill="var(--primary)" stroke="var(--paper)" stroke-width="1.5"/></g></svg>';
   plot.setAttribute('role','img');
   const descriptionText=id==='king'?kingWindow+'h rolling mean '+legend.querySelector('.kingHeadline').textContent:legend.innerText.replaceAll('\n',' ');
   plot.setAttribute('aria-label',[title,descriptionText,stamp(start)+' to '+stamp(end)+' UTC'].filter(Boolean).join(' · '));
