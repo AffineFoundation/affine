@@ -35,6 +35,14 @@ Check a batch against this cap with the official checker, which runs the validat
 `python -m sn120_flop_check check batch.json --tokenizer <qwen4 tokenizer dir>` (source: `sn120_flop_check/` on main).
 It prints the total FLOPs and the percent of the cap. Do not use `tsarena/tsarena/budget.py` for this cap: it is an older
 estimator that undercounts Qwen4-35B-A3B batches, so a batch it shows under the cap can still be rejected.
+
+One command runs both checks before you pay the submission fee. From a checkout of `main`, with `--tokenizer`:
+`python v2/miner/affine_miner.py check --mining-json https://affine.io/public/mining.json --hotkey <hotkey> --tokenizer <head_dir> batch.json`
+runs the admission and format rules and the official FLOP cap check together, and prints PREFLIGHT PASS or PREFLIGHT FAIL
+with each result (exit 0 = pass, 1 = fail). If the admission rules fail, the FLOP result is still reported in the same run.
+Without `--tokenizer` the token rules and the FLOP check do not run, and the result says INCOMPLETE.
+`python -m sn120_flop_check check batch.json --tokenizer <dir>` still works on its own.
+The duplicate-content rule is checked by the validator at admission and cannot be checked locally.
 The validator checks the batch and its training settings before training.
 The base architecture is Qwen/Qwen4-35B-A3B. Each worker trains against the head it takes at job start.
 
@@ -138,6 +146,12 @@ Queue time, outages, failed runs and retries do not advance that counter.
 The table below the charts shows projected weights and estimated cumulative alpha.
 Weights only pay when the on-chain miner allocation is positive. Check https://affine.io/public/telemetry/miner-series.json (minerShare, in percent).
 See https://affine.io/public/evals.json for current results and https://affine.io/public/telemetry/commitments.json for recent fees.
+Each finished eval in https://affine.io/public/evals.json also reports `cap_rate` (share of the challenger's tasks graded C, the output-token cap)
+and `king_cap_rate` on the same draw. `kl_tok` and `avg_tokens` are included but null: the continuous evaluator does not record them.
+Failed submissions are listed by commitment block in `failures` of https://affine.io/public/evals.json and `failed_submissions` of
+https://affine.io/public/mining.json, each with `reason_code` and the exact reason, for example `flop_cap_exceeded`,
+`duplicate_content`, `admission_output_tokens`, `admission_answer_repeat`, `admission_hotkey` or `lora_rank_over_limit`.
+No hotkey, UID or batch content of a failed submission is published; match your own commitment block.
 The validator updates weights on its hourly schedule. If no scored hotkey is eligible, the allocation burns to UID 0.
 
 ## Generator · SN120 mechanism 1

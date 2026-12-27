@@ -209,7 +209,7 @@ def load_tokens(path: str | None, base_hash: str | None = None) -> Tokens | None
     """The head's tokenizer, or None. ``transformers`` is needed only when a tokenizer is given."""
     if path and base_hash:
         path = resolve_tokenizer(path, base_hash)
-    return HFTokens(importlib.import_module("transformers").AutoTokenizer.from_pretrained(path)) if path else None
+    return HFTokens(importlib.import_module("transformers").AutoTokenizer.from_pretrained(path, trust_remote_code=True)) if path else None
 
 
 def official_grader(params: Params) -> Grader:
@@ -225,12 +225,79 @@ def load_backend(spec: str, workdir: str) -> tuple[ObjectStore, Trainer, Evaluat
     return getattr(importlib.import_module(module), name)(workdir)
 
 
+
+# Unified pre-flight (Jacob approved c0prhd #3, Dec 27 2026): `check` runs the admission/format
+# rules and the validator's FLOP cap check in one command. The FLOP check runs in a subprocess of
+# `python -m sn120_flop_check`, which loads its own vendored copy of the validator's flop_budget.
+FLOP_CAP = 270_000_000_000_000_000
+DUPLICATE_NOTE = ("duplicate content is checked by the validator at admission against every previously admitted batch "
+                  "(identical training content from any hotkey, including resubmits, is rejected); it cannot be checked locally.")
+
+
+def flop_preflight(batch: str, tokenizer: str | None) -> dict[str, Any]:
+    """Run the official FLOP checker on ``batch``. Never raises; returns a status dict."""
+    import subprocess
+    if not tokenizer:
+        return {"status": "NOT_RUN", "reason": "pass --tokenizer <qwen4 tokenizer dir> to run the FLOP cap check", "cap": FLOP_CAP}
+    root = Path(__file__).resolve().parents[2]
+    if not (root / "sn120_flop_check" / "__main__.py").is_file():
+        return {"status": "ERROR", "reason": f"sn120_flop_check not found next to the repository root ({root})", "cap": FLOP_CAP}
+    proc = subprocess.run([sys.executable, "-m", "sn120_flop_check", "check", str(batch), "--tokenizer", str(tokenizer), "--json"],
+                          cwd=root, capture_output=True, text=True)
+    try:
+        res = json.loads(proc.stdout)
+    except ValueError:
+        res = None
+    if proc.returncode not in (0, 1) or not isinstance(res, dict) or "flops" not in res:
+        detail = (res or {}).get("error") if isinstance(res, dict) else (proc.stderr.strip().splitlines() or ["no output"])[-1]
+        return {"status": "ERROR", "reason": f"the FLOP check could not run: {detail}", "cap": FLOP_CAP}
+    budget = float(res.get("budget") or FLOP_CAP)
+    return {"status": "PASS" if res["ok"] else "FAIL",
+            "flops": res["flops"], "cap": int(budget), "percent_of_cap": round(100.0 * res["flops"] / budget, 2),
+            "formula": res.get("formula_version"),
+            "reason": None if res["ok"] else "rejected by FLOP check: training cost over the cap"}
+
+
+def preflight_summary(report: dict[str, Any], flop: dict[str, Any], admission_failure: dict[str, Any] | None = None) -> tuple[dict[str, Any], bool]:
+    """Combine admission/format and FLOP results. Returns (preflight block, overall pass)."""
+    admission = "FAIL" if admission_failure else "PASS"
+    flop_status = flop["status"]
+    ok = admission == "PASS" and flop_status in ("PASS", "NOT_RUN")
+    block = {
+        "overall": "PASS" if ok else "FAIL",
+        "admission_and_format": admission,
+        "flop_cap": flop_status,
+        "complete": flop_status != "NOT_RUN",
+        "duplicate_content": DUPLICATE_NOTE,
+    }
+    if admission_failure:
+        block["admission_rule"] = admission_failure.get("rule")
+        block["admission_reason"] = admission_failure.get("reason")
+    if flop_status == "NOT_RUN":
+        block["overall"] = "PASS (INCOMPLETE: FLOP check not run)" if ok else "FAIL"
+    return block, ok
+
+
+def print_preflight(block: dict[str, Any], flop: dict[str, Any]) -> None:
+    lines = [f"PREFLIGHT {block['overall']}", f"  admission/format: {block['admission_and_format']}"]
+    if block.get("admission_reason"):
+        lines.append(f"    rule {block.get('admission_rule')}: {block['admission_reason']}")
+    flop_line = f"  FLOP cap: {flop['status']}"
+    if "flops" in flop:
+        flop_line += f" ({flop['flops']:,} FLOPs, {flop['percent_of_cap']:.2f}% of {flop['cap']:,})"
+    elif flop.get("reason"):
+        flop_line += f" ({flop['reason']})"
+    lines += [flop_line, f"  note: {DUPLICATE_NOTE}"]
+    print("\n".join(lines), file=sys.stderr)
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("bounds", "check", "upload", "reproduce"):
         command = commands.add_parser(name)
         if name == "check":
+            command.description = ("Unified pre-flight: runs the validator's admission and format rules and the official FLOP cap check "
+                                   "(python -m sn120_flop_check) in one command. Exit 0 = PASS, 1 = FAIL. Pass --tokenizer so the token rules and the FLOP check run.")
             command.epilog = "WARNING: this does NOT train or measure kl_seq; a passing file check is NOT a passing KL gate. The floor comes from params.min_kl_seq. Measure it with `python -m sn120_v2.replicate run`. max_train_token_steps = steps × sum(prompt + output + eos over kept training rows); minibatches do NOT multiply it. Live worked example: cap 22,130,000 / steps=16 = 1,383,125 tokens; official check --tokenizer rejects a mixed batch above that budget."
         command.add_argument("--mining-json", required=True, help="mining.json: a file or an http(s) URL")
         if name == "bounds":
@@ -259,7 +326,26 @@ def main(argv: list[str] | None = None) -> int:
         raw, tokens = Path(args.batch).read_bytes(), load_tokens(args.tokenizer, head.base_hash)
         grader = official_grader(params) if args.grade else None
         if args.command in ("check", "upload"):
-            report = check(raw, args.hotkey, params, tokens, grader)
+            flop = None
+            admission_failure = None
+            try:
+                report = check(raw, args.hotkey, params, tokens, grader)
+            except Invalid as exc:
+                if args.command != "check":
+                    raise
+                # Unified pre-flight: still run the FLOP check so one run reports every failure.
+                admission_failure = {"rule": exc.rule, "reason": str(exc)}
+                report = {"valid": False, "rule": exc.rule, "reason": str(exc)}
+            if args.command == "check":
+                tok_dir = resolve_tokenizer(args.tokenizer, head.base_hash) if args.tokenizer else None
+                flop = flop_preflight(args.batch, tok_dir)
+                block, ok = preflight_summary(report, flop, admission_failure)
+                report["flop_check"] = flop
+                report["preflight"] = block
+                report["valid"] = ok
+                print_preflight(block, flop)
+                print(json.dumps(report, indent=1))
+                return 0 if ok else 1
             if args.command == "upload":  # an invalid file is never sent
                 upload(raw, os.environ[PUT_URL_ENV])
                 report["uploaded"] = True
