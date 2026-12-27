@@ -129,27 +129,37 @@ class CreditEntry:
 
 @dataclass(frozen=True)
 class WeightsResult:
-    """Decayed scores and normalized subnet weights."""
+    """Decayed scores, normalized subnet weights, and explicit drought burn telemetry."""
 
     now_ts: float
     half_life_hours: float
+    drought_half_lives: float
+    burn_credit_floor: float
     burn_uid: int
     decayed_scores: dict[str, float]  # hotkey -> decayed score S_hk
-    weights_by_hotkey: dict[str, float]  # hotkey -> weight (or "burn" when sum <= 0)
+    weights_by_hotkey: dict[str, float]  # hotkey -> weight (or "burn" when burned)
     weights_by_uid: dict[int, float]  # uid -> weight (includes burn_uid=0 fallback)
     total_decayed_score: float
     is_burn_fallback: bool
+    burn_reason: str = ""
+    active_credits_count: int = 0
+    expired_credits_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "now_ts": self.now_ts,
             "half_life_hours": self.half_life_hours,
+            "drought_half_lives": self.drought_half_lives,
+            "burn_credit_floor": self.burn_credit_floor,
             "burn_uid": self.burn_uid,
             "decayed_scores": dict(self.decayed_scores),
             "weights_by_hotkey": dict(self.weights_by_hotkey),
             "weights_by_uid": {str(k): v for k, v in sorted(self.weights_by_uid.items())},
             "total_decayed_score": self.total_decayed_score,
             "is_burn_fallback": self.is_burn_fallback,
+            "burn_reason": self.burn_reason,
+            "active_credits_count": self.active_credits_count,
+            "expired_credits_count": self.expired_credits_count,
         }
 
 
@@ -407,39 +417,68 @@ def compute_decayed_weights(
     credits: Sequence[CreditEntry],
     *,
     now_ts: float,
-    half_life_hours: float = 12.0,
+    half_life_hours: float = 6.0,
+    drought_half_lives: float = 5.0,
+    burn_credit_floor: float = 1e-9,
     burn_uid: int = 0,
     uid_by_hotkey: Mapping[str, int] | None = None,
 ) -> WeightsResult:
     """Compute exponentially decayed scores ``S_hk = sum_r credit_r * 2^(-dt_hours / H)``
-    and normalized weights ``w = S / sum(S)``. If ``sum(S) <= 0``, assign 100% to ``burn_uid``.
+    with explicit drought burn cutoff:
+    (a) Ignore credit events older than ``drought_half_lives`` half-lives
+        (``dt_hours > drought_half_lives * half_life_hours``).
+    (b) Burn 100% to ``burn_uid`` (UID 0) when total decayed credit ``<= burn_credit_floor``.
     """
     if half_life_hours <= 0:
         raise ValueError("half_life_hours must be > 0")
+    if drought_half_lives <= 0:
+        raise ValueError("drought_half_lives must be > 0")
+    if burn_credit_floor < 0:
+        raise ValueError("burn_credit_floor must be >= 0")
 
+    max_age_hours = drought_half_lives * half_life_hours
     scores: dict[str, float] = {}
     latest_uid: dict[str, int] = dict(uid_by_hotkey or {})
+    positive_credits = 0
+    active_count = 0
+    expired_count = 0
 
     for entry in credits:
         if entry.credit <= 0.0:
             continue
+        positive_credits += 1
         dt_hours = max(0.0, (now_ts - entry.awarded_at) / 3600.0)
+        if dt_hours > max_age_hours:
+            expired_count += 1
+            continue
+        active_count += 1
         decayed = entry.credit * (2.0 ** (-dt_hours / half_life_hours))
         scores[entry.hotkey] = scores.get(entry.hotkey, 0.0) + decayed
         if entry.hotkey not in latest_uid and entry.uid >= 0:
             latest_uid[entry.hotkey] = entry.uid
 
     total = sum(scores.values())
-    if total <= 0.0:
+    if total <= burn_credit_floor:
+        if positive_credits == 0:
+            reason = "no_credits"
+        elif active_count == 0 and expired_count > 0:
+            reason = f"drought_cutoff_exceeded_{drought_half_lives:g}_half_lives"
+        else:
+            reason = f"total_decayed_credit_below_floor_{burn_credit_floor:g}"
         return WeightsResult(
             now_ts=now_ts,
             half_life_hours=half_life_hours,
+            drought_half_lives=drought_half_lives,
+            burn_credit_floor=burn_credit_floor,
             burn_uid=burn_uid,
             decayed_scores={},
             weights_by_hotkey={"burn": 1.0},
             weights_by_uid={burn_uid: 1.0},
-            total_decayed_score=0.0,
+            total_decayed_score=total,
             is_burn_fallback=True,
+            burn_reason=reason,
+            active_credits_count=active_count,
+            expired_credits_count=expired_count,
         )
 
     weights_by_hotkey = {hk: val / total for hk, val in sorted(scores.items())}
@@ -451,12 +490,17 @@ def compute_decayed_weights(
     return WeightsResult(
         now_ts=now_ts,
         half_life_hours=half_life_hours,
+        drought_half_lives=drought_half_lives,
+        burn_credit_floor=burn_credit_floor,
         burn_uid=burn_uid,
         decayed_scores=dict(sorted(scores.items())),
         weights_by_hotkey=weights_by_hotkey,
         weights_by_uid=weights_by_uid,
         total_decayed_score=total,
         is_burn_fallback=False,
+        burn_reason="",
+        active_credits_count=active_count,
+        expired_credits_count=expired_count,
     )
 
 

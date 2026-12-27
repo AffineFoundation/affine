@@ -38,9 +38,11 @@ VALID_QUEUE_ORDERS = (QUEUE_TASK_MAJOR, QUEUE_MODEL_MAJOR, QUEUE_INTERLEAVED)
 class ScoringConfig:
     """Single-pass winner-take-all convex scoring & exponential decay parameters."""
 
-    z: float = 1.5
+    z: float = 2.0
     p: float = 1.5
-    half_life_hours: float = 12.0
+    half_life_hours: float = 6.0
+    drought_half_lives: float = 5.0  # ignore credit events older than L half-lives (configurable 4-6)
+    burn_credit_floor: float = 1e-9  # burn 100% to UID 0 when total decayed credit <= floor
     burn_uid: int = 0
     min_paired_tasks: int = 2
     max_ungradable_fraction: float = 0.005  # <=0.5% ungradable (E) tasks symmetrically scored F for all models
@@ -52,6 +54,10 @@ class ScoringConfig:
             raise ValueError("p must be > 0")
         if self.half_life_hours <= 0:
             raise ValueError("half_life_hours must be > 0")
+        if self.drought_half_lives <= 0:
+            raise ValueError("drought_half_lives must be > 0")
+        if self.burn_credit_floor < 0:
+            raise ValueError("burn_credit_floor must be >= 0")
         if self.min_paired_tasks < 2:
             raise ValueError("min_paired_tasks must be >= 2")
         if not 0.0 <= self.max_ungradable_fraction <= 1.0:
@@ -110,7 +116,8 @@ class SyncConfig:
     # Round shape
     n_gpus: int = 8
     max_candidates: int = 7
-    n_tasks: int = 1000
+    n_tasks: int = 2000
+    target_paired_tasks: int = 2000  # critical noise threshold (SE <= ~1.10pp at M=2000)
     samples_per_task: int = 1
     eval_budget_s: float | None = None  # None = run all n_tasks; >0 = wall-clock cap (e.g. 5400s)
     train_timeout_s: float = 1800.0
@@ -141,6 +148,10 @@ class SyncConfig:
             raise ValueError("max_candidates must be >= 1")
         if self.n_tasks < 1:
             raise ValueError("n_tasks must be >= 1")
+        if self.target_paired_tasks < 1:
+            raise ValueError("target_paired_tasks must be >= 1")
+        if self.base_hash == self.fp32_master_digest:
+            raise ValueError("base_hash must be the bf16 serving base, never the fp32 master digest")
         if self.samples_per_task < 1:
             raise ValueError("samples_per_task must be >= 1")
         if self.layout not in VALID_LAYOUTS:

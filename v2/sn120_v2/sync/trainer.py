@@ -157,18 +157,93 @@ def stage_train_workdir(candidate: Candidate, work_dir: Path) -> Path:
     return work_dir
 
 
-# Exact live pod training script mirroring gpu_worker.train (no silent kwargs filtering).
+def _checked_task_stop(raw: Any) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        raise ValueError(f"invalid task_stop in job.json: {raw!r}")
+    return raw
+
+
+def rewrite_job_for_workdir(work_dir: Path) -> bytes:
+    """Rewrite stored AV paths in ``job.json`` to local ``work_dir`` paths and verify ``batch.json`` SHA-256.
+
+    Mirrors ``gpu_worker.run``:
+    - Verifies ``file_sha256(work_dir / "batch.json")`` matches ``batch_sha256`` in ``job.json``.
+    - Rewrites ``batch_path``, ``irt_snapshot_path``, ``head_links_path=""``,
+      ``irt_snapshot=None``, ``task_start=0``, ``task_stop=checked(data["task_stop"])``.
+    Returns UTF-8 JSON bytes ready for ``Job.from_json(...)``.
+    """
+    job_file = work_dir / "job.json"
+    batch_file = work_dir / "batch.json"
+    if not job_file.is_file():
+        raise FileNotFoundError(f"missing job.json in {work_dir}")
+    if not batch_file.is_file():
+        raise FileNotFoundError(f"missing batch.json in {work_dir}")
+
+    data = json.loads(job_file.read_bytes())
+    if not isinstance(data, dict):
+        raise ValueError("job.json must contain a JSON object")
+
+    actual_sha = file_sha256(batch_file)
+    expected_sha = str(data.get("batch_sha256") or "").strip().lower()
+    if expected_sha and actual_sha != expected_sha:
+        raise ValueError(
+            f"batch.json sha256 mismatch in train workdir: expected={expected_sha[:12]} actual={actual_sha[:12]}"
+        )
+
+    task_stop = _checked_task_stop(data["task_stop"]) if "task_stop" in data else 0
+    data.update(
+        batch_path=str(batch_file),
+        irt_snapshot_path=str(work_dir / "irt.json"),
+        head_links_path="",
+        irt_snapshot=None,
+        task_start=0,
+        task_stop=task_stop,
+    )
+    return json.dumps(data).encode("utf-8")
+
+
+# Exact live pod training script mirroring gpu_worker.run + gpu_worker.train.
 _LIQUID_TRAIN_CHILD_SCRIPT = r"""
+import hashlib
 import json
 import sys
 from pathlib import Path
 
 work = Path(sys.argv[1])
-job = json.loads((work / "job.json").read_text(encoding="utf-8"))
+batch_file = work / "batch.json"
+data = json.loads((work / "job.json").read_bytes())
+
+# Verify batch.json sha256 before handing to LiquidRunner (mirrors gpu_worker.run).
+h = hashlib.sha256()
+with batch_file.open("rb") as fh:
+    for chunk in iter(lambda: fh.read(1 << 20), b""):
+        h.update(chunk)
+actual_sha = h.hexdigest()
+expected_sha = str(data.get("batch_sha256") or "").strip().lower()
+if expected_sha and actual_sha != expected_sha:
+    raise ValueError(f"batch.json sha256 mismatch: expected={expected_sha} actual={actual_sha}")
+
+raw_stop = data.get("task_stop", 0)
+if isinstance(raw_stop, bool) or not isinstance(raw_stop, int) or raw_stop < 0:
+    raise ValueError(f"invalid task_stop: {raw_stop!r}")
+
+data.update(
+    batch_path=str(batch_file),
+    irt_snapshot_path=str(work / "irt.json"),
+    head_links_path="",
+    irt_snapshot=None,
+    task_start=0,
+    task_stop=raw_stop,
+)
 
 from sn120_v2.liquid.runner import LiquidRunner, fetch_head
+try:
+    from sn120_v2.liquid.runner import Job
+except ImportError:
+    from sn120_v2.liquid.job import Job
 from sn120_v2.worker import TrainRequest, layout, train_seed
 
+job = Job.from_json(json.dumps(data).encode("utf-8"))
 fetch_head(job, work)
 runner = LiquidRunner(job, work)
 runner.prepare(use_submitted_rewards=True)

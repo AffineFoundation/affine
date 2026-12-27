@@ -56,7 +56,8 @@ def _add_common_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--fp32-master-digest", default=DEFAULT_FP32_MASTER_DIGEST)
     p.add_argument("--n-gpus", type=int, default=8)
     p.add_argument("--max-candidates", type=int, default=7)
-    p.add_argument("--n-tasks", type=int, default=1000)
+    p.add_argument("--n-tasks", type=int, default=2000)
+    p.add_argument("--target-paired-tasks", type=int, default=2000, help="Critical paired-task threshold (flags report if M < target)")
     p.add_argument("--samples-per-task", type=int, default=1)
     p.add_argument("--eval-budget-s", type=float, default=None, help="Optional wall-clock eval budget in seconds")
     p.add_argument("--layout", choices=VALID_LAYOUTS, default=LAYOUT_SHARED)
@@ -74,9 +75,11 @@ def _add_common_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--no-runtime-lora-updating", action="store_true", help="Disable /v1/load_lora_adapter and always restart with --lora-modules")
     p.add_argument("--skip-train", action="store_true", help="Reuse prebuilt adapters from job dirs if present")
     p.add_argument("--promotion-mode", choices=("plan_only", "fold"), default="plan_only")
-    p.add_argument("--z", type=float, default=1.5)
+    p.add_argument("--z", type=float, default=2.0)
     p.add_argument("--p", type=float, default=1.5)
-    p.add_argument("--half-life-hours", type=float, default=12.0)
+    p.add_argument("--half-life-hours", type=float, default=6.0)
+    p.add_argument("--drought-half-lives", type=float, default=5.0, help="Ignore credit events older than L half-lives (e.g. 4-6)")
+    p.add_argument("--burn-credit-floor", type=float, default=1e-9, help="Burn 100% to UID 0 when total decayed credit <= floor")
     p.add_argument("--tasks-jsonl", type=Path, default=None, help="Optional JSONL task file instead of LiveCatalog")
     p.add_argument("--fake", action="store_true", help="Run with CPU-only fake trainer/vLLM/grader for dry-run testing")
 
@@ -94,6 +97,8 @@ def _build_config(args: argparse.Namespace) -> SyncConfig:
         z=args.z,
         p=args.p,
         half_life_hours=args.half_life_hours,
+        drought_half_lives=args.drought_half_lives,
+        burn_credit_floor=args.burn_credit_floor,
     )
     return SyncConfig(
         work_dir=args.work_dir,
@@ -107,6 +112,7 @@ def _build_config(args: argparse.Namespace) -> SyncConfig:
         n_gpus=args.n_gpus,
         max_candidates=args.max_candidates,
         n_tasks=args.n_tasks,
+        target_paired_tasks=args.target_paired_tasks,
         samples_per_task=args.samples_per_task,
         eval_budget_s=args.eval_budget_s,
         layout=args.layout,
@@ -251,6 +257,8 @@ def _cmd_status(args: argparse.Namespace) -> int:
             credits,
             now_ts=time.time(),
             half_life_hours=args.half_life_hours,
+            drought_half_lives=args.drought_half_lives,
+            burn_credit_floor=args.burn_credit_floor,
         )
         out = {
             "latest_head": store.latest_head(),
@@ -335,12 +343,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_status = sub.add_parser("status", help="Show persisted rounds, king head, and decayed weights")
     p_status.add_argument("--work-dir", type=Path, required=True)
-    p_status.add_argument("--half-life-hours", type=float, default=12.0)
+    p_status.add_argument("--half-life-hours", type=float, default=6.0)
+    p_status.add_argument("--drought-half-lives", type=float, default=5.0)
+    p_status.add_argument("--burn-credit-floor", type=float, default=1e-9)
     p_status.set_defaults(func=_cmd_status)
 
     p_score = sub.add_parser("score", help="Offline score & variance analysis on rollouts.jsonl")
     p_score.add_argument("--rollouts", type=Path, required=True)
-    p_score.add_argument("--z", type=float, default=1.5)
+    p_score.add_argument("--z", type=float, default=2.0)
     p_score.add_argument("--p", type=float, default=1.5)
     p_score.set_defaults(func=_cmd_score)
 

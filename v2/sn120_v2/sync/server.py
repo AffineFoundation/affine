@@ -333,6 +333,8 @@ class SyncEvalServer:
             all_credits,
             now_ts=finished_ts,
             half_life_hours=self.config.scoring.half_life_hours,
+            drought_half_lives=self.config.scoring.drought_half_lives,
+            burn_credit_floor=self.config.scoring.burn_credit_floor,
             burn_uid=self.config.scoring.burn_uid,
         )
 
@@ -340,10 +342,25 @@ class SyncEvalServer:
         n_models = len(all_models)
         samples_per_model = m_paired * k
         samples_per_model_per_hour = (samples_per_model / total_s) * 3600.0 if total_s > 0 else 0.0
+        target_m = self.config.target_paired_tasks
+        below_target_m = m_paired < target_m
+        paired_tasks_per_model = {m: m_paired for m in all_models}
+        paired_tasks_warning = (
+            f"paired tasks M={m_paired} is below target_paired_tasks={target_m} "
+            f"(backtest critical noise threshold: SE <= ~1.10pp at M=2000)"
+            if below_target_m
+            else ""
+        )
+
+        scoring_dict = score_res.to_dict()
+        scoring_dict["target_paired_tasks"] = target_m
+        scoring_dict["below_target_paired_tasks"] = below_target_m
+        scoring_dict["paired_tasks_warning"] = paired_tasks_warning
 
         report: dict[str, Any] = {
             "round_id": round_id,
             "head_version_id": active_head,
+            "base_model_dir": str(self.config.base_model_dir),
             "round_seed": draw.round_seed,
             "entropy": draw.entropy,
             "snapshot_id": draw.snapshot_id,
@@ -356,10 +373,20 @@ class SyncEvalServer:
                 "wall_s": train_s,
                 "jobs": [r.to_dict() for r in train_results],
             },
-            "scoring": score_res.to_dict(),
+            "scoring": scoring_dict,
             "variance_analysis": variance_diag,
             "promotion": promotion.to_dict() if promotion is not None else None,
             "weights": weights_res.to_dict(),
+            "burn": {
+                "triggered": weights_res.is_burn_fallback,
+                "reason": weights_res.burn_reason,
+                "burn_uid": weights_res.burn_uid,
+                "drought_half_lives": weights_res.drought_half_lives,
+                "burn_credit_floor": weights_res.burn_credit_floor,
+                "total_decayed_score": weights_res.total_decayed_score,
+                "active_credits_count": weights_res.active_credits_count,
+                "expired_credits_count": weights_res.expired_credits_count,
+            },
             "timings": {
                 "intake_s": intake_s,
                 "train_s": train_s,
@@ -382,6 +409,10 @@ class SyncEvalServer:
                 "n_models": n_models,
                 "n_gpus": self.config.n_gpus,
                 "paired_tasks": m_paired,
+                "paired_tasks_per_model": paired_tasks_per_model,
+                "target_paired_tasks": target_m,
+                "below_target_paired_tasks": below_target_m,
+                "paired_tasks_warning": paired_tasks_warning,
                 "samples_per_task": k,
                 "samples_per_model": samples_per_model,
                 "total_rollouts_executed": eval_res.total_rollouts_executed,

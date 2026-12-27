@@ -29,12 +29,13 @@ Shadow-only R&D implementation of synchronous evaluation rounds ("blocks") on a 
    - **Layout Hybrid (`hybrid`)**: Partitions 8 GPUs into `G` groups (default `G=2`, 4 GPUs/group), each loading half the LoRAs + king.
    - **Concurrency & Telemetry**: Supports pushing client concurrency past 384 (`--concurrency 512` or `--adaptive-concurrency --max-concurrency 640`), polling `/metrics` for KV cache usage, waiting requests, and preemptions.
    - **Main-Thread Grading**: Worker threads stream raw replies into a queue drained exclusively by the main thread so `sn120_v2.envs.math_grader` (`signal.alarm`) always executes safely on the main thread while overlapping with GPU decode.
-6. **Scoring, Decay, Weights & Persistence (`scoring.py`, `state.py`, `promotion.py`)**:
-   - Paired gain `Delta_i = mean_j(score_ij - score_king_j)`, `SE_i = std(d_ij, ddof=1)/sqrt(M)` (`P=1`, `F/C/E=0`).
+6. **Scoring, Decay, Drought Burn & Persistence (`scoring.py`, `state.py`, `promotion.py`)**:
+   - Paired gain `Delta_i = mean_j(score_ij - score_king_j)`, `SE_i = std(d_ij, ddof=1)/sqrt(M)` (`P=1`, `F/C/E=0`). Flags reports when `M < target_paired_tasks` (default `2000`, backtest critical noise threshold `SE <= ~1.10pp`).
    - Winner `i* = argmax_i Delta_i` (tie-break: earliest `commit_time`, then `hotkey`).
-   - Convex credit `max(0, Delta_{i*} - z * SE_{i*})^p` (defaults `z=1.5`, `p=1.5`); winner-take-all; promote iff `credit > 0`.
-   - Exponential decay `S_hk = sum_r credit_r * 2^(-dt_hours / 12)`; weights `w = S / sum(S)`, or 100% burn UID 0 if `sum(S) <= 0`.
+   - Convex credit `max(0, Delta_{i*} - z * SE_{i*})^p` (defaults `z=2.0`, `p=1.5`); winner-take-all; promote iff `credit > 0`.
+   - Exponential decay `S_hk = sum_r credit_r * 2^(-dt_hours / H)` with `H=6h` and explicit drought burn cutoff: ignores credit events older than `L=5` half-lives (`--drought-half-lives`, configurable 4-6) and burns 100% to UID 0 when total decayed credit `<= 1e-9` (`--burn-credit-floor`), recording burn trigger and reason in the round report.
    - Persists rounds, candidates, completed rollouts, credits, and head lineage in SQLite (`sync_state.db`) so restarts resume mid-round without re-running completed rollouts.
+   - Serving always uses the bf16 base checkpoint (`/root/liq/fleet/shared/cache/788e24b506cf6abb7dacb892b331fcb3c22b60294a32f721a2d356c70614b8ac`), refusing to serve the fp32 master (`3195f6ea...`).
 
 ---
 

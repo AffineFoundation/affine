@@ -45,6 +45,8 @@ from sn120_v2.sync import (
     compute_decayed_weights,
     final_answer,
     parse_prometheus_metrics,
+    promote_winner,
+    rewrite_job_for_workdir,
     run_benchmark_suite,
     scan_intake_dir,
     score_round,
@@ -255,26 +257,93 @@ def test_scoring_k_greater_than_1_and_variance_decomposition() -> None:
     assert "k=2" in var["budget_projections"]
 
 
-def test_exponential_decay_and_burn_fallback() -> None:
+def test_backtest_scoring_defaults_and_drought_burn_cutoff() -> None:
+    cfg = ScoringConfig()
+    assert cfg.z == 2.0
+    assert cfg.p == 1.5
+    assert cfg.half_life_hours == 6.0
+    assert cfg.drought_half_lives == 5.0
+    assert cfg.burn_credit_floor == 1e-9
+
     now = 1_000_000.0
-    # Empty credits -> 100% burn UID 0
-    w_empty = compute_decayed_weights([], now_ts=now, half_life_hours=12.0, burn_uid=0)
+    # 1. Empty credits -> 100% burn UID 0 (reason: no_credits)
+    w_empty = compute_decayed_weights([], now_ts=now, half_life_hours=6.0, drought_half_lives=5.0, burn_credit_floor=1e-9)
     assert w_empty.is_burn_fallback is True
+    assert w_empty.burn_reason == "no_credits"
     assert w_empty.weights_by_uid == {0: 1.0}
 
-    # Two rounds: hk_1 got 1.0 exactly 12h ago (decays to 0.5); hk_2 got 1.0 now (stays 1.0)
+    # 2. Credit older than L=5 half-lives (30.1h > 5 * 6h) -> ignored, 100% burn UID 0
+    old_only = [CreditEntry("r_old", "hk_1", 11, 1.0, now - 30.1 * 3600.0)]
+    w_drought = compute_decayed_weights(old_only, now_ts=now, half_life_hours=6.0, drought_half_lives=5.0)
+    assert w_drought.is_burn_fallback is True
+    assert "drought_cutoff" in w_drought.burn_reason
+    assert w_drought.expired_credits_count == 1
+    assert w_drought.active_credits_count == 0
+    assert w_drought.weights_by_uid == {0: 1.0}
+
+    # 3. Credit within window but decayed total <= burn_credit_floor -> 100% burn UID 0
+    tiny = [CreditEntry("r_tiny", "hk_1", 11, 1e-12, now - 1.0 * 3600.0)]
+    w_floor = compute_decayed_weights(tiny, now_ts=now, half_life_hours=6.0, drought_half_lives=5.0, burn_credit_floor=1e-9)
+    assert w_floor.is_burn_fallback is True
+    assert "below_floor" in w_floor.burn_reason
+    assert w_floor.weights_by_uid == {0: 1.0}
+
+    # 4. Normal decay with H=6h: hk_1 got 1.0 exactly 6h ago (decays to 0.5); hk_2 got 1.0 now (stays 1.0)
     entries = [
-        CreditEntry("r1", "hk_1", 11, 1.0, now - 12.0 * 3600.0),
+        CreditEntry("r1", "hk_1", 11, 1.0, now - 6.0 * 3600.0),
         CreditEntry("r2", "hk_2", 22, 1.0, now),
     ]
-    w = compute_decayed_weights(entries, now_ts=now, half_life_hours=12.0, burn_uid=0)
+    w = compute_decayed_weights(entries, now_ts=now, half_life_hours=6.0, drought_half_lives=5.0)
     assert w.is_burn_fallback is False
+    assert w.burn_reason == ""
     assert math.isclose(w.decayed_scores["hk_1"], 0.5, rel_tol=1e-9)
     assert math.isclose(w.decayed_scores["hk_2"], 1.0, rel_tol=1e-9)
-    assert math.isclose(w.weights_by_hotkey["hk_1"], 1.0 / 3.0, rel_tol=1e-9)
-    assert math.isclose(w.weights_by_hotkey["hk_2"], 2.0 / 3.0, rel_tol=1e-9)
     assert math.isclose(w.weights_by_uid[11], 1.0 / 3.0, rel_tol=1e-9)
     assert math.isclose(w.weights_by_uid[22], 2.0 / 3.0, rel_tol=1e-9)
+
+
+def test_rewrite_job_for_workdir_and_bf16_base_guard(tmp_path: Path) -> None:
+    work = tmp_path / "train_work"
+    work.mkdir()
+    batch_bytes = b'{"rows": [1, 2, 3]}'
+    (work / "batch.json").write_bytes(batch_bytes)
+    (work / "irt.json").write_text("{}", encoding="utf-8")
+    good_sha = hashlib.sha256(batch_bytes).hexdigest()
+
+    stored_job = {
+        "job_id": "j_av",
+        "hotkey": "hk_1",
+        "batch_sha256": good_sha,
+        "batch_path": "/home/const/subnet120/old_batch.json",
+        "irt_snapshot_path": "/home/const/subnet120/old_irt.json",
+        "head_links_path": "/home/const/subnet120/links.json",
+        "irt_snapshot": {"stale": True},
+        "task_start": 50,
+        "task_stop": 2000,
+    }
+    (work / "job.json").write_text(json.dumps(stored_job), encoding="utf-8")
+
+    rewritten = json.loads(rewrite_job_for_workdir(work).decode("utf-8"))
+    assert rewritten["batch_path"] == str(work / "batch.json")
+    assert rewritten["irt_snapshot_path"] == str(work / "irt.json")
+    assert rewritten["head_links_path"] == ""
+    assert rewritten["irt_snapshot"] is None
+    assert rewritten["task_start"] == 0
+    assert rewritten["task_stop"] == 2000
+
+    # Tampered batch.json fails SHA check
+    (work / "batch.json").write_bytes(b'{"rows": [999]}')
+    with pytest.raises(ValueError, match="sha256 mismatch"):
+        rewrite_job_for_workdir(work)
+
+    # Serving bf16 base vs fp32 master guard
+    cfg = SyncConfig(work_dir=tmp_path / "w")
+    assert cfg.base_hash == "788e24b506cf6abb7dacb892b331fcb3c22b60294a32f721a2d356c70614b8ac"
+    assert cfg.base_model_dir.name == cfg.base_hash
+    assert cfg.target_paired_tasks == 2000
+    assert cfg.max_candidates == 7
+    with pytest.raises(ValueError, match="bf16 serving base"):
+        SyncConfig(work_dir=tmp_path / "w2", base_hash=cfg.fp32_master_digest)
 
 
 # ---------------------------------------------------------------------------
@@ -792,6 +861,13 @@ def test_end_to_end_round_resume_and_warm_loop(tmp_path: Path) -> None:
         assert r1["promotion"]["mode"] == "shadow_plan_only"
         assert Path(r1["promotion"]["plan_path"]).is_file()
         assert r1["weights"]["weights_by_uid"]["10"] == 1.0
+        assert r1["burn"]["triggered"] is False
+        assert r1["burn"]["reason"] == ""
+        assert r1["throughput"]["paired_tasks"] == 20
+        assert r1["throughput"]["target_paired_tasks"] == 2000
+        assert r1["throughput"]["below_target_paired_tasks"] is True
+        assert r1["scoring"]["below_target_paired_tasks"] is True
+        assert "below target_paired_tasks=2000" in r1["scoring"]["paired_tasks_warning"]
         assert pool.cold_starts == 1
         assert pool.warm_reuses == 0
 

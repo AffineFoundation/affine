@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from ..types import NULL_MODEL
-from .config import VllmServeConfig
+from .config import DEFAULT_FP32_MASTER_DIGEST, VllmServeConfig
 
 
 def _http_json(url: str, body: dict[str, Any] | None, timeout_s: float) -> dict[str, Any]:
@@ -321,6 +321,11 @@ class VllmPool:
         gpu_loras: Mapping[int, Mapping[str, Path]],
         max_loras_per_gpu: int,
     ) -> dict[str, float]:
+        if base_model_dir.name == DEFAULT_FP32_MASTER_DIGEST or "fp32" in base_model_dir.name.lower():
+            raise ValueError(
+                f"refusing to serve fp32 master directory {base_model_dir}; "
+                "serving must use the bf16 base checkpoint"
+            )
         stage_root = Path(self.cfg.stage_dir)
         t0 = time.monotonic()
         staged_base = stage_directory(base_model_dir, stage_root / "base" / head_version_id)
