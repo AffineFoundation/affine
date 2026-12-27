@@ -6,58 +6,63 @@
   <title>Affine Live · SN120</title>
   <link rel="icon" href="/favicon.svg">
   <link rel="preload" href="/roboto.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/mono.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/base.css">
   <link rel="stylesheet" href="/live.css">
   <script src="/live.js" defer></script>
 </head>
 <body>
 <header>
-  <div class="wrap bar">
-    <a class="brand" href="/"><img src="/favicon.svg" width="32" height="32" alt="">Affine</a>
-    <span class="network">SN120</span>
-    <nav>
-      <a href="#overview" aria-current="location">Overview</a>
-      <a href="#miners">Miners</a>
-      <a href="/developers.html">Developers <span aria-hidden="true">↗</span></a>
-    </nav>
-    <div id="status"><span id="health">Connecting</span><span id="block"></span></div>
-  </div>
+  <a href="/" aria-label="Affine home"><svg class="affine-mark" width="28" height="28" viewBox="0 0 28 28" fill="none" stroke="currentColor" aria-hidden="true">
+  <circle cx="14" cy="14" r="13" stroke-width="1.3"/>
+  <path d="M14 1 25.258 20.5H2.742Z" stroke-width="1.15" style="stroke-linejoin:bevel"/>
+  <path d="M8.5 20.5v-11h11v11" stroke-width="1.05" style="stroke-linejoin:miter;stroke-linecap:butt"/>
+  <circle cx="14" cy="15" r="5.45" stroke-width="1.05"/>
+</svg></a>
+  <nav id="links" aria-label="Live">
+    <a class="live-link" href="#overview">Affine Live</a>
+    <a href="#miners">Miners</a>
+    <button class="benchLink" aria-haspopup="dialog">Benchmarks</button>
+  </nav>
+  <a class="action" href="/developers.html">Developers</a>
+  <div id="status"><span id="health">Connecting</span><span id="block"></span></div>
 </header>
-<main class="wrap">
+<main>
   <div id="overview">
-    <section class="panel" id="bench">
-      <button id="showBench" aria-haspopup="dialog"><strong>Holdout benchmarks</strong><span id="benchState">Loading…</span><span id="benchValues"></span><span class="arrow">↗</span></button>
-    </section>
     <div class="toolbar">
-      <h1>Network overview</h1>
+      <div>
+        <h1>Run 2 <span>Qwen4-35B-A3B</span></h1>
+        <div class="activity" id="activity"></div>
+      </div>
       <div class="controls">
         <select id="focus" aria-label="Miner to highlight"><option value="">All miners</option></select>
-        <select id="period" aria-label="Chart history"><option value="0">Full history</option><option value="24">Last 24 hours</option><option value="6">Last 6 hours</option><option value="1">Last hour</option></select>
-        <select id="scale" aria-label="Gain and payout score scale" title="Estimated gain and payout score"><option value="log">Symmetric log</option><option value="linear">Linear</option></select>
+        <select id="period" aria-label="Chart history"><option value="0">Full history</option><option value="24">Last 24h</option><option value="6">Last 6h</option><option value="1">Last 1h</option></select>
+        <select id="scale" aria-label="Gain and payout score scale" title="Decayed gain and payout score"><option value="log">Symmetric log</option><option value="linear">Linear</option></select>
       </div>
     </div>
+    <button id="showBench" aria-haspopup="dialog">
+      <span class="benchTitle">Holdouts <span aria-hidden="true">↗</span></span>
+      <span id="benchState">Loading…</span>
+      <span id="benchValues"></span>
+    </button>
     <div id="charts"></div>
   </div>
   <section id="miners">
     <div class="toolbar">
-      <h1>Miner standings <span id="count"></span></h1>
+      <h1>Miners <span id="count"></span></h1>
       <div class="controls">
         <label class="search"><svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="8" cy="8" r="6"/><path d="m13 13 5 5"/></svg>
-          <input id="searchUID" type="search" placeholder="Search UID" aria-label="Search by UID" inputmode="numeric"></label>
-        <select id="group" aria-label="Standings filter"><option value="all">All miners</option><option value="active">Scored hotkeys</option><option value="projected">Projected recipients</option><option value="chain">On-chain recipients</option><option value="past">Past recipients</option></select>
-        <button class="outline" id="help" aria-haspopup="dialog" aria-label="How to read the table">?</button>
+          <input id="searchUID" type="search" placeholder="Find UID" aria-label="Search by UID" inputmode="numeric"></label>
+        <select id="group" aria-label="Standings filter"><option value="all">All miners</option><option value="active">Scored</option><option value="projected">Projected</option><option value="chain">On-chain</option><option value="past">Past payouts</option></select>
+        <button id="help" aria-haspopup="dialog">Scoring <span aria-hidden="true">↗</span></button>
       </div>
     </div>
-    <div class="panel board">
+    <div class="board">
       <div class="stats">
-        <div>Projected recipients<b id="paid">—</b></div>
-        <div>Subnet miner allocation<b id="split">—</b></div>
-        <div>SN120 price<b id="alphaPrice">—</b></div>
-        <div>TAO price<b id="taoPrice">—</b></div>
-      </div>
-      <div class="rule" id="modelRules" hidden>
-        <strong>Training payouts</strong>
-        <span id="ruleText"></span>
-        <a href="/developers.html#payout">Scoring rules ↗</a>
+        <span id="paid"></span>
+        <span>Miner allocation <b id="split">—</b></span>
+        <span>SN120 <b id="alphaPrice">—</b></span>
+        <span>TAO <b id="taoPrice">—</b></span>
       </div>
       <div class="views" role="group" aria-label="Table columns">
         <button data-view="summary" aria-pressed="true">Overview</button>
@@ -66,11 +71,10 @@
         <button data-view="full" aria-pressed="false">All columns</button>
       </div>
       <div class="scroll" tabindex="0" role="region" aria-label="Sortable miner standings">
-        <table data-view="summary"><thead><tr id="columns"></tr></thead><tbody id="standings"><tr><td>Loading standings…</td></tr></tbody></table>
+        <table data-view="summary"><thead><tr id="groups"></tr><tr id="columns"></tr></thead><tbody id="standings"><tr><td>Loading standings…</td></tr></tbody></table>
       </div>
       <footer><span id="rowCount"></span><span id="rates"></span></footer>
     </div>
-    <p class="caption">Select a UID to see the calculation for that hotkey. Projected weights can change before the hourly update. On-chain shares reflect finalized incentives. Score history uses the current rule. Estimated earnings use completed epochs and current prices.</p>
   </section>
 </main>
 <dialog aria-labelledby="dialogTitle">

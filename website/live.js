@@ -25,7 +25,7 @@ const button = (label,fn,cls='') => {
   n.onclick=fn;
   return n;
 };
-const palette=['#008465','#415fcd','#c7641f','#9144b7','#cc405d','#087c99','#788a1e','#7767db','#995132','#137d89'];
+const palette=['#166647','#405f92','#b15b2d'];
 const dot = color => {
   const n=node('i','dot');
   n.style.setProperty('--c',color);
@@ -52,9 +52,32 @@ const liveStamp=()=>Math.max(feeds.miner?.updated||0,feeds.commits?.points.at(-1
 function status(){
   const d=feeds.miner;
   const delayed=faults.has('miner') || (d&&now()-d.updated>150);
-  text('health',delayed?'Delayed':d?'Live':'Connecting');
+  text('health',delayed?'Feed delayed':d?'':'Connecting');
   $('health').classList.toggle('fresh',!!d&&!delayed);
-  text('block', d?'Block '+fmt(d.block,0)+' · '+clock(d.updated)+' UTC':'');
+  text('block',d?'SN120  /  '+fmt(d.block,0)+'  /  '+clock(d.updated)+' UTC':'');
+}
+function activity(){
+  const d=feeds.activity,el=$('activity');
+  el.replaceChildren();
+  if(!d||faults.has('activity')||now()-d.generated_at>180){
+    el.append(node('span','delayed','Worker status unavailable'));
+    return;
+  }
+  const counts=d.counts;
+  const stat=(name,v)=>{
+    const item=node('span');
+    item.append(node('b','',v),' '+name);
+    el.append(item);
+  };
+  stat('running',counts.in_flight);
+  stat('queued',counts.waiting);
+  stat('scored',fmt(counts.finished,0));
+  const id=d.head?.head?.version_id?.slice(0,8);
+  if(id){
+    const item=node('span','headId','King ');
+    item.append(node('b','',id));el.append(item);
+  }
+  if(!d.submissions_open)el.append(node('span','delayed','Intake closed'));
 }
 function prices(){
   const q=feeds.prices||{};
@@ -95,35 +118,37 @@ function standings(){
   }
   active=rows.filter(r=>r.active);
   const paid=active.filter(r=>r.weight>0).length;
-  text('count',active.length+' scored hotkeys');
-  $('modelRules').hidden=false;
-  const rule=paid===0?'No eligible positive scores. Projected training weight goes to burn (UID 0).':
-    'Every registered hotkey with a positive score shares the weight in proportion to its score.';
-  text('ruleText',sumModel()?rule+' Each batch loses half its weight every 32 completed evaluations across the network.':'See the validator rules for the current model.');
-  text('paid',paid+' of '+active.length);
+  text('count',fmt(rows.length,0));
+  $('count').title='Hotkeys with scores or past earnings';
+  const paidLabel=paid?(' projected recipient'+(paid===1?'':'s')):' eligible · burn to UID 0';
+  $('paid').replaceChildren(node('b','',String(paid)),paidLabel);
   text('split',fmt(d.minerShare,d.minerShare%1?2:0)+'%');
   const options=active.slice().sort((a,b)=>a.uid-b.uid);
   if(!active.some(r=>r.key===selected))selected='';
   if($('focus').dataset.keys!==JSON.stringify(options.map(r=>[r.uid,r.key]))){
     $('focus').dataset.keys=JSON.stringify(options.map(r=>[r.uid,r.key]));
-    $('focus').replaceChildren(new Option('All miners',''),...options.map(r=>new Option(focusName(r),r.key)));
+    $('focus').replaceChildren(new Option('All miners',''),...options.map(r=>{
+      const option=new Option(focusName(r),r.key);
+      if(reused.has(r.uid))option.className='reused';
+      return option;
+    }));
   }
   $('focus').value=selected;
 }
 const trainingCols=[
-  ['uid','Miner','UID','',v=>'UID '+v],
-  ['samples','Samples','paired','stat wide',v=>fmt(v,0)],
-  ['count','Batches','scored','stat detail',v=>fmt(v,0)],
-  ['raw','Observed','avg · pp','stat detail',signed],
-  ['mean','Decayed','gain · pp','stat secondary',signed],
-  ['sd','Std. error','SE · pp','stat detail',pp],
+  ['uid','UID','','',v=>String(v)],
+  ['count','Batches','Scored submissions','stat detail',v=>fmt(v,0)],
+  ['samples','Samples','Paired tasks','stat wide',v=>fmt(v,0)],
+  ['raw','Avg. gain','Observed average · pp','stat detail start',signed],
+  ['mean','Decayed gain','Weighted sum · pp','stat secondary',signed],
+  ['sd','SE','Standard error · pp','stat detail',pp],
   ['penalty','Deduction','1.5 × SE · pp','stat detail',pp],
-  ['score','Score','payout · pp','stat medium',pp],
-  ['weight','Projected','weight','financial',pct],
-  ['actual','On-chain','share','financial',pct],
-  ['alpha','Est. α','cumulative','financial wide',v=>units(v,3)],
-  ['tao','TAO','est. value','financial secondary',v=>units(v,4)],
-  ['usd','USD','est. value','financial',usd]
+  ['score','Score','Payout score · pp','stat medium score',pp],
+  ['weight','Projected','Next training weight','financial start',pct],
+  ['actual','On-chain','Finalized incentive share','financial',pct],
+  ['alpha','Alpha','Cumulative α','financial wide start',v=>units(v,3)],
+  ['tao','TAO','Current value','financial secondary',v=>units(v,4)],
+  ['usd','USD','Current value','financial',usd]
 ];
 // Continue displaying the publisher's scores if its scoring model changes.
 // Only show calculated deductions and the v10 explanation for a v10 snapshot.
@@ -146,8 +171,13 @@ function setScoringLabels(){
   });
   for(const id of ['mean','sd','score']){
     const title=cards[id].plot.parentNode.querySelector('.title');
-    title.firstChild.textContent=panels[id][0];
+    title.firstChild.replaceChildren(panels[id][0],node('small','','pp'));
     title.lastChild.setAttribute('aria-label','Expand '+panels[id][0]);
+  }
+  $('groups').replaceChildren();
+  for(const [label,span] of [['Miner',3],['Performance · pp',v10?5:4],['Weight',2],['Est. earnings',3]]){
+    const th=node('th','',label);
+    th.colSpan=span;th.scope='colgroup';$('groups').append(th);
   }
   $('columns').replaceChildren();
   for(const [k,title,unit,cls] of cols){
@@ -158,26 +188,9 @@ function setScoringLabels(){
       sort=k;
       renderRows();
     });
-    b.append(node('small','',unit)); th.append(b);
+    b.title=unit;th.append(b);
     $('columns').append(th);
   }
-}
-function avatar(r){
-  const n=document.createElementNS('http://www.w3.org/2000/svg','svg');
-  n.setAttribute('viewBox','0 0 7 7');
-  n.setAttribute('aria-hidden','true');
-  const bits=parseInt(r.key.slice(0,7),16)||r.uid;
-  const color=palette[bits%palette.length];
-  let path='';
-  for(let i=0;i<15;i++){
-    if((bits>>i)&1){
-      const x=i%3+1,y=Math.floor(i/3)+1;
-      path+='M'+x+' '+y+'h1v1h-1z';
-      if(x!==3)path+='M'+(6-x)+' '+y+'h1v1h-1z';
-    }
-  }
-  n.innerHTML='<rect width="7" height="7" fill="'+color+'" opacity=".1"/><path fill="'+color+'" d="'+path+'"/>';
-  return n;
 }
 function renderRows(){
   if(!feeds.miner)return;
@@ -202,8 +215,8 @@ function renderRows(){
         const b=button('',()=>openDialog('miner',r.key),'uid');
         b.dataset.key=r.key;
         const name=node('span','',format(v));
-        if(reused.has(v))name.append(node('small','keyId',r.key.slice(0,5)));
-        b.append(avatar(r),name);
+        if(reused.has(v))name.append(node('small','keyId',' · '+r.key.slice(0,5)));
+        b.append(name);
         b.title='Hotkey ID '+r.key;
         cell.append(b);
       }else if(!finite(v)){
@@ -230,7 +243,7 @@ function renderRows(){
   const current=document.activeElement?.dataset.key;
   $('standings').replaceChildren(body);
   if(current)Array.from($('standings').querySelectorAll('button')).find(b=>b.dataset.key===current)?.focus({preventScroll:true});
-  text('rowCount',list.length+' of '+rows.length+' miners · '+(rows.length-active.length)+' past recipients');
+  text('rowCount',list.length===rows.length?fmt(rows.length,0)+' hotkeys':list.length+' of '+rows.length+' hotkeys');
 }
 for(const id of ['searchUID','group'])$(id).oninput=()=>{renderRows();table.parentNode.scrollTop=0};
 document.querySelectorAll('.views button').forEach(b=>b.onclick=()=>{
@@ -272,11 +285,13 @@ function nearest(points,t){
   return i&&t-points[i-1][0]<points[i][0]-t?points[i-1]:points[i];
 }
 function card(id){
-  const section=node('article','panel'),head=node('div','title');
+  const section=node('article',id),head=node('div','title');
   const expand=button('',()=>openDialog(id),'expand');
   expand.setAttribute('aria-label','Expand '+panels[id][0]);
   expand.innerHTML='<svg width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M4 8V4h4m4 0h4v4m0 4v4h-4m-4 0H4v-4"/></svg>';
-  head.append(node('h2','',panels[id][0]),expand);
+  const heading=node('h2','',panels[id][0]);
+  if(panels[id][2])heading.append(node('small','','pp'));
+  head.append(heading,expand);
   section.append(head);
   $('charts').append(section);
   return parts(section);
@@ -329,7 +344,10 @@ function chart(id,{plot,legend,note}){
   const [title,description,index]=panels[id];
   const source=id==='king'||id==='commits'?id:'miner';
   const d=feeds[source];
-  note.textContent=description;
+  const expanded=plot.closest('dialog');
+  note.textContent=expanded?description:'';
+  plot.title='';
+  if(!expanded)plot.parentNode.querySelector('h2').title=description;
   const empty=msg=>plot.append(node('div','empty',msg));
   if(!d)return empty(faults.has(source)?'Feed unavailable · retrying':'Loading…');
   if(w<100||h<40)return;
@@ -338,7 +356,7 @@ function chart(id,{plot,legend,note}){
   if(!input.length||!input[0].points.length)return empty('No results yet');
   const end=source==='miner'?d.updated:d.points.at(-1)[0];
   if(faults.has(source)||(now()-end>(id==='king'?1800:150))){
-    note.textContent+=' · Latest '+clock(end)+' UTC';
+    note.textContent+=(expanded?' · ':'')+'Last '+clock(end)+' UTC';
   }
   const hours=Number($('period').value);
   const first=Math.min(...input.map(r=>r.points[0][0]));
@@ -360,12 +378,12 @@ function chart(id,{plot,legend,note}){
     const current=trend.at(-1);
     legend.classList.add('kingLegend');
     const headline=node('div','kingHeadline');
-    metric(headline,fmt(last[1],1)+'%',palette[0]);
-    headline.append(node('span','note',fmt(last[2],0)+' / '+fmt(last[3],0)+' correct'));
+    metric(headline,fmt(last[1],1)+'%','#575757','15 min');
+    metric(headline,fmt(current[1],1)+'%',palette[0],kingWindow+'h rolling');
+    headline.title=fmt(last[2],0)+' of '+fmt(last[3],0)+' correct · shading shows ±1 SE';
     const controls=node('div','kingWindows');
     controls.setAttribute('role','group');
     controls.setAttribute('aria-label','Smoothing window');
-    controls.append(node('span','kingWindowLabel','Smoothing'));
     for(const windowHours of [1,6,24]){
       const b=button(windowHours+'h',()=>{
         const inDialog=!!plot.closest('dialog');
@@ -379,20 +397,10 @@ function chart(id,{plot,legend,note}){
       b.setAttribute('aria-label',windowHours+' hour smoothing');
       controls.append(b);
     }
-    const top=node('div','kingTop'),keys=node('div','kingKeys');
+    const top=node('div','kingTop');
     top.append(headline,controls);
-    const key=(cls,label,titleText='')=>{
-      const item=node('span','kingKey'),swatch=node('i',cls);
-      swatch.setAttribute('aria-hidden','true');
-      item.append(swatch,label);
-      if(titleText)item.title=titleText;
-      keys.append(item);
-    };
-    key('kingRawKey','15 min accuracy');
-    key('kingTrendKey',kingWindow+'h rolling accuracy '+fmt(current[1],1)+'%',
-      'Total correct / total graded answers in the trailing '+kingWindow+' hour'+(kingWindow===1?'':'s')+'. At the start, all available results are used.');
-    key('kingBandKey','±1 SE','Binomial standard error: sqrt(p × (1 − p) / total graded answers)');
-    legend.append(top,keys);
+    legend.append(top);
+    if(expanded)note.textContent='15 min accuracy · count-weighted rolling mean ±1 SE';
     w=plot.clientWidth;h=plot.clientHeight;
     series=[{pts,color:palette[0],faint:true},{pts:trend,color:'#005f49',trend:true}];
     tipAt=t=>{
@@ -405,9 +413,9 @@ function chart(id,{plot,legend,note}){
   }else if(id==='commits'){
     const pts=windowed(d.points,start,end,true);
     const [,rate,fee]=pts.at(-1);
-    metric(legend,fmt(fee,4),'#008465','τ');
+    metric(legend,fmt(fee,4),palette[0],'τ');
     metric(legend,fmt(rate,0),palette[1],'/ hr');
-    if(d.partial)note.textContent+=' · Partial hour';
+    if(d.partial)note.textContent+=(expanded?' · ':'')+'Partial hour';
     high=Math.max(.01,Math.ceil(Math.max(...pts.map(p=>p[2]))*10)/10);
     other=Math.max(1,Math.ceil(Math.max(...pts.map(p=>p[1]))/4)*4);
     // Retain each change in hourly volume, and the fee extrema per horizontal pixel.
@@ -440,13 +448,16 @@ function chart(id,{plot,legend,note}){
       high=Math.max(1,Math.ceil(Math.max(...pts.map(p=>p[1]))));
       series=[{pts,color:palette[0],step:true,area:true}];
     }else{
-      const color=r=>r.key==='burn'?'#c4cbd4':palette[top.indexOf(r)];
+      const color=r=>r.key==='burn'?'#dbdbdb':palette[top.indexOf(r)];
       const names=top.slice();
       const burn=lines.find(r=>r.key==='burn');
       if(burn&&latest(burn)&&names.length<3)names.push(burn);
       for(const r of names){
         if(active.some(a=>a.key===r.key))legendItem(legend,r,color(r),fmt(latest(r),2)+'%');
-        else legend.append(node('span','key',focusName(r)+' '+fmt(latest(r),1)+'%'));
+        else{
+          const item=node('span','key');
+          item.append(dot(color(r)),focusName(r),node('b','',fmt(latest(r),1)+'%'));legend.append(item);
+        }
       }
       const times=[...new Set([start,end,...lines.flatMap(r=>r.points.map(p=>p[0])).filter(t=>t>=start&&t<=end)])].sort((a,b)=>a-b);
       const layers=[...top,null,...(burn?[burn]:[])];
@@ -458,9 +469,9 @@ function chart(id,{plot,legend,note}){
           totals[i]+=v;
           return [t,totals[i]];
         });
-        series.unshift({pts,color:line?color(line):'#93abd0',stack:true,step:true});
+        series.unshift({pts,color:line?color(line):'#b4c3d6',stack:true,step:true});
       }
-      note.textContent='Top 3 by current share · others in blue-grey · burn in grey';
+      if(expanded)note.textContent='Top three by current on-chain share · others in blue-grey · burn in grey';
     }
     tipAt=t=>{
       const list=lines.filter(r=>!selected||selected===r.key).map(r=>[focusName(r),at(r.points,t)?.[1]||0]).filter(r=>r[1]>0).sort((a,b)=>b[1]-a[1]);
@@ -471,7 +482,7 @@ function chart(id,{plot,legend,note}){
     for(const r of leaders)legendItem(legend,r,colors.get(r.key)||palette[0],pp(r.points.at(-1)[index]));
     series=group.map(r=>({
       r,pts:windowed(r.points,start,end,true).map(p=>[p[0],p[index]]),
-      color:colors.get(r.key)||(selected?palette[0]:'#aebccb'),dim:!selected&&!colors.has(r.key),step:true
+      color:colors.get(r.key)||(selected?palette[0]:'#a8b2ba'),dim:!selected&&!colors.has(r.key),step:true
     })).filter(s=>s.pts.length).reverse();
     // History never expires. Avoid spreading a growing result log into function arguments.
     low=Infinity;high=-Infinity;
@@ -496,7 +507,7 @@ function chart(id,{plot,legend,note}){
   const y=v=>B-(B-T)*(trans(v)-trans(low))/(trans(high)-trans(low));
   const grid=h<160?2:4;
   let svg='';
-  const label=(left,top,str,anchor='end',fill='#637283')=>'<text x="'+left+'" y="'+top+'" text-anchor="'+anchor+'" fill="'+fill+'">'+str+'</text>';
+  const label=(left,top,str,anchor='end',fill='#696969')=>'<text x="'+left+'" y="'+top+'" text-anchor="'+anchor+'" fill="'+fill+'">'+str+'</text>';
   const ticks=Array.from({length:grid+1},(_,i)=>inv(trans(low)+(trans(high)-trans(low))*i/grid));
   if(low<0&&high>0){
     const i=ticks.findIndex(v=>Math.abs(y(v)-y(0))<19);
@@ -504,7 +515,7 @@ function chart(id,{plot,legend,note}){
   }
   for(const v of ticks){
     const pos=y(v);
-    svg+='<path d="M'+L+' '+pos+'H'+R+'" stroke="'+(v===0?'#bbc6ce':'#e6ebef')+'"/>';
+    svg+='<path d="M'+L+' '+pos+'H'+R+'" stroke="'+(v===0?'#b6b6b6':'#e4e4e4')+'"/>';
     const tick=id==='commits'?fmt(v,high<.1?3:2):labelValue(v,true)+(id==='king'||id==='shares'?'%':'');
     svg+=label(L-7,pos+4,tick,'end',other?palette[0]:undefined);
     if(other)svg+=label(R+6,pos+4,fmt(v*other/high,0),'start',palette[1]);
@@ -540,7 +551,7 @@ function chart(id,{plot,legend,note}){
       svg+='<path d="'+path+'V'+B+'H'+x(pts[0][0])+'Z" fill="'+(stack?color:'url(#'+key+')')+'"/>';
     }
     if(stack)continue;
-    svg+='<path'+(faint?' class="king-raw"':trend?' class="king-trend"':'')+' d="'+path+'" fill="none" stroke="'+color+'" stroke-opacity="'+(faint ? .3 : dim ? .46 : 1)+'" stroke-width="'+(faint?1:trend?(plot.closest('dialog')?3.5:2.8):dim?1:thin?1.6:2.2)+'" stroke-linejoin="round"'+(trend?' stroke-linecap="round"':'')+'/>';
+    svg+='<path'+(faint?' class="king-raw"':trend?' class="king-trend"':'')+' d="'+path+'" fill="none" stroke="'+color+'" stroke-opacity="'+(faint ? .3 : dim ? .32 : 1)+'" stroke-width="'+(faint?1:trend?(plot.closest('dialog')?3.5:2.8):dim ? .85 : thin?1.4:1.9)+'" stroke-linejoin="round"'+(trend?' stroke-linecap="round"':'')+'/>';
     if(faint&&pts.length===1)svg+='<circle cx="'+x(last[0])+'" cy="'+y(last[1])+'" r="2" fill="'+color+'" fill-opacity=".4"/>';
     if(!dim&&!faint)svg+='<circle cx="'+x(last[0])+'" cy="'+y(last[1])+'" r="3.6" fill="'+color+'" stroke="white" stroke-width="1.5"/>';
   }
@@ -565,15 +576,15 @@ function benchmarks(){
   if(!d){text('benchState','Unavailable · retrying');return}
   const isCurrent=Object.values(d.current?.benchmarks||{}).some(r=>finite(r.score));
   const hv=d.current?.head_version;
-  text('benchState',faults.has('bench')?'Update delayed':isCurrent?'King '+(hv?hv.slice(0,8)+' ':'')+'vs baseline · never trained or evaluated on':'Baseline · king pending');
+  text('benchState',faults.has('bench')?'Delayed':isCurrent?(hv?hv.slice(0,8)+' vs. baseline':'vs. baseline'):'King pending');
   const values=$('benchValues');values.replaceChildren();
   const pct=(x,p=1)=>finite(x)?fmt(x,p)+'%':'—';
   const pm=x=>finite(x)?' ± '+fmt(x,1):'';
   for(const [key,b] of Object.entries(d.benchmarks)){
     const n=node('span','ho-item'), cur=d.current?.benchmarks?.[key], base=d.baseline?.benchmarks?.[key];
     n.append(node('span','ho-name',b.label));
-    const k=node('span','ho-king','king ');k.append(node('b','',pct(cur?.score)));k.append(node('small','',pm(cur?.se)));n.append(k);
-    const bl=node('span','ho-base','baseline '+pct(base?.score)+pm(base?.se));n.append(bl);
+    n.append(node('b','',pct(cur?.score)));
+    n.title='King '+pct(cur?.score)+pm(cur?.se)+' · baseline '+pct(base?.score)+pm(base?.se);
     if(finite(cur?.score)&&finite(base?.score)){const dd=cur.score-base.score;n.append(node('span','ho-delta '+(dd>0.05?'up':dd<-0.05?'down':''),(dd>0?'+':'')+fmt(dd,1)+' pp'))}
     values.append(n);
   }
@@ -621,7 +632,7 @@ function detail(){
     const r=rows.find(r=>r.key===modalKey);
     text('dialogTitle',r?focusName(r):'No longer active');
     if(!r)return;
-    el.append(node('p','',(r.active?'Scored hotkey':'Past recipient')+' · Hotkey ID '+r.key));
+    el.append(node('p','','Hotkey ID '+r.key));
     if(r.active&&sumModel()){
       const formula=node('div','calculation');
       formula.append(node('strong','','Payout score · percentage points'),
@@ -637,29 +648,32 @@ function detail(){
     const dl=node('dl');
     for(const [k,title,unit,,format] of cols.slice(1)){
       const div=node('div');
-      div.append(node('dt','',title+' · '+unit),node('dd','',finite(r[k])?format(r[k]):'—'));
+      div.append(node('dt','',unit.includes(' · pp')&&['mean','sd','penalty','score'].includes(k)?title+' · pp':title),node('dd','',finite(r[k])?format(r[k]):'—'));
       dl.append(div);
     }
     el.append(dl);
     if(r.active)el.append(button('View miner charts ↑',()=>{dialog.close();choose(r.key);location.hash='overview'},'outline'));
   }else if(modal==='help'){
-    text('dialogTitle','Reading the standings');
-    const lines=sumModel()?[
-      ['Observed average','For each paired task, subtract the king’s result from the challenger’s. The average over all pairs is shown in percentage points (pp).'],
-      ['Decayed gain','Each batch contributes its change in accuracy against its starting king, including losses. Add those gains after halving each contribution every 32 completed network evaluations. There is no hard expiry. Time in the queue, outages and failed runs do not advance the count.'],
-      ['Standard error','The validator sums the sampling variances of the batch gains, each multiplied by the square of its decay weight. The square root of that total is the standard error (SE).'],
-      ['Training payout','Subtract 1.5 × SE from decayed gain and floor the result at zero. Every registered hotkey with a positive score receives its fraction of the total score. There is no cap on recipients. If none qualify, the training weight goes to UID 0 for burn.'],
-      ['On-chain share','The validator updates training weights hourly. The latest finalized incentives can differ from the projection. The subnet miner allocation includes both training and generator rewards.'],
-      ['History','The charts replay completed scores under the current rule. Earnings use historical settlements. A short hotkey ID distinguishes records when a UID has changed hands.'],
-      ['Earnings','Estimated cumulative α covers completed epochs since reopening. TAO and USD use recent market prices before fees or slippage. A dash means the value is unavailable.']
-    ]:[['Training weights','The validator publishes projected weights for the next update. On-chain shares show finalized incentives. Consult the latest miner guide for the current score calculation.']];
-    for(const [title,copy] of lines)el.append(node('h3','',title),node('p','',copy));
+    text('dialogTitle','Training payouts');
+    if(sumModel()){
+      el.append(node('p','','Score = max(0, decayed gain − 1.5 × standard error)'));
+      const lines=[
+        ['Gain','Average gain compares the challenger with its starting king across paired tasks. Decayed gain sums batch gains, including losses. Each contribution halves every 32 completed evaluations across the network.'],
+        ['Deduction','The standard error measures uncertainty in the decayed sum. The deduction is 1.5 times that error. Gains, deductions and scores are in percentage points (pp).'],
+        ['Weight','Registered hotkeys share training weight in proportion to positive scores. If none qualify, the weight burns to UID 0. Projections update with each evaluation. Finalized shares can lag the hourly weight update.']
+      ];
+      for(const [title,copy] of lines)el.append(node('h3','',title),node('p','',copy));
+    }
+    el.append(node('h3','','Earnings'),node('p','','Estimates use completed epochs and current prices. Scores and earnings follow the hotkey. A short ID distinguishes hotkeys that used the same UID.'));
+    const link=node('a','','Full scoring rules ↗');
+    link.href='/developers.html#payout';
+    el.append(link);
   }else if(modal==='bench'){
     text('dialogTitle','Holdout benchmarks');benchmarkDetails(el);
   }else{
     text('dialogTitle',panels[modal][0]);
     chart(modal,parts(el));
-    el.append(node('p','','Times in UTC · '+(selected?'Filtered by '+focusName(active.find(r=>r.key===selected)):'All miners')));
+    if(selected&&modal!=='king'&&modal!=='commits')el.append(node('p','',focusName(active.find(r=>r.key===selected))));
   }
 }
 $('close').onclick=()=>dialog.close();
@@ -667,7 +681,7 @@ dialog.onclick=e=>{if(e.target===dialog) {
   const b=dialog.getBoundingClientRect();
   if(e.clientX<b.left||e.clientX>b.right||e.clientY<b.top||e.clientY>b.bottom)dialog.close();
 }};
-$('showBench').onclick=()=>openDialog('bench');
+$('showBench').onclick=document.querySelector('.benchLink').onclick=()=>openDialog('bench');
 $('help').onclick=()=>openDialog('help');
 function draw(){
   for(const [id,card] of Object.entries(cards))chart(id,card);
@@ -681,8 +695,8 @@ new ResizeObserver(resize).observe($('charts'));
 window.addEventListener('resize',resize);
 function nav(){
   const inTable=$('miners').getBoundingClientRect().top<=innerHeight*.38;
-  document.querySelectorAll('nav a[href^="#"]').forEach((link,i)=>{
-    if(i===Number(inTable))link.setAttribute('aria-current','location');
+  document.querySelectorAll('header a[href^="#"]').forEach(link=>{
+    if(link.hash===(inTable?'#miners':'#overview'))link.setAttribute('aria-current','location');
     else link.removeAttribute('aria-current');
   });
 }
@@ -692,6 +706,10 @@ nav();
 // Fail independently. A malformed or delayed feed cannot reset other panels or turn missing data into zero.
 const validPoints=(arr,size,unordered=false)=>Array.isArray(arr)&&arr.every((p,i)=>Array.isArray(p)&&p.length>=size&&p.slice(0,size).every(finite)&&(unordered||!i||arr[i-1][0]<=p[0]));
 function parse(id,d){
+  if(id==='activity'){
+    if(!finite(d.generated_at)||!['in_flight','waiting','finished'].every(k=>finite(d.counts?.[k])))throw Error('Missing counts');
+    return d;
+  }
   if(id==='prices'){
     if(!d.incentive_prices)throw Error('Missing prices');
     return d.incentive_prices;
@@ -719,6 +737,7 @@ async function poll(id,file,interval){
   }
   setTimeout(()=>poll(id,file,interval),interval);
   status();
+  if(id==='activity'){activity();return}
   if(id==='bench'){benchmarks();if(modal==='bench')detail();return}
   if(id==='miner'&&feeds.miner)standings();
   if(id==='miner'||id==='prices'){
@@ -729,6 +748,7 @@ async function poll(id,file,interval){
   if(id!=='prices')resize();
 }
 const root='/public/telemetry/';
+poll('activity','/public/mining.json',30000);
 poll('miner',root+'miner-series.json',15000);
 poll('commits',root+'commitments.json',30000);
 poll('king',root+'king-accuracy.json',30000);
