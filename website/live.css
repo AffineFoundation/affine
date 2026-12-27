@@ -12,6 +12,7 @@
   --mono:400 12px/16px Mono,monospace;
   --line:#dedede;--secondary:#686868;
   --green:#166647;--red:#b83a31;
+  --holdout-height:56px;
   --space:clamp(18px,2.15vw,44px);
 }
 [data-theme=dark]{
@@ -50,22 +51,13 @@ header nav a.live-link[aria-current]{color:var(--green)}
 #health{color:var(--red)}
 #health.fresh{display:none}
 header:has(#health:not(.fresh)) .live-link::before{background:var(--muted)}
-#overview{height:calc(100dvh - var(--bar));min-height:600px;display:grid;grid-template-rows:auto auto 1fr;grid-template-columns:minmax(0,1fr);padding-top:clamp(16px,2.4vh,30px)}
-.run,.toolbar,footer,.title,.legend,.dialogBar,.stats,#showBench,#benchValues{display:flex;align-items:center}
-.run{justify-content:space-between;flex-wrap:wrap;gap:8px}
+#overview{height:calc(100dvh - var(--bar) - var(--holdout-height));min-height:544px;display:grid;grid-template-rows:auto 1fr;grid-template-columns:minmax(0,1fr);padding-top:clamp(16px,2.4vh,30px)}
+.run,.toolbar,footer,.title,.legend,.dialogBar,.stats,#showBench{display:flex;align-items:center}
+.run{justify-content:space-between;flex-wrap:wrap;gap:8px;border-bottom:1px solid var(--line);padding-bottom:clamp(15px,2.3vh,30px)}
 #clearMiner{font:var(--mono);color:var(--green)}
 .toolbar,footer,.dialogBar{justify-content:space-between;gap:12px}
 .stats{gap:6px 26px;flex-wrap:wrap;font-size:13px;color:var(--secondary);line-height:20px}
 .stats b{font:var(--mono);font-size:13px;color:var(--ink)}
-#showBench{width:100%;margin-top:clamp(15px,2.3vh,30px);border-block:1px solid var(--line);padding:clamp(9px,1.5vh,20px) 0;text-align:left;gap:14px;line-height:1.2}
-.benchTitle{font-size:16px;letter-spacing:-.02em}
-.benchTitle span{color:var(--secondary)}
-#benchState{color:var(--secondary);font:var(--mono)}
-#benchValues{margin-left:auto;gap:clamp(16px,3.4vw,66px)}
-.ho-item{display:flex;align-items:baseline;gap:10px;white-space:nowrap;font:var(--mono)}
-.ho-name{font:400 15px/20px var(--type);letter-spacing:-.02em}
-.ho-item b{font:500 14px/20px Mono,monospace}
-.ho-delta{color:var(--secondary)}
 .pos,.up{color:var(--green)}.neg,.down{color:var(--red)}
 /* Six plots share a single canvas, with space between independent axes. */
 #charts{display:grid;grid-template:repeat(2,minmax(0,1fr))/repeat(3,minmax(0,1fr));column-gap:var(--space);min-height:0}
@@ -104,7 +96,13 @@ article>.note{position:absolute;top:2px;right:0;font:10px/12px Mono,monospace;co
 .tip div:first-of-type{font-weight:500}
 .tip div:nth-of-type(2){color:var(--secondary);margin-bottom:4px}
 /* Holdouts */
-#benchmarks{border-block:1px solid var(--line);padding:clamp(20px,3vh,36px) 0 30px}
+#benchmarks{border-block:1px solid var(--line)}
+#showBench{width:100%;height:calc(var(--holdout-height) - 2px);justify-content:space-between;letter-spacing:inherit;text-align:left}
+#showBench svg{color:var(--secondary)}
+#showBench:hover svg{color:inherit}
+#showBench[aria-expanded=true] svg{transform:rotate(180deg)}
+#benchPanel{padding-bottom:clamp(18px,3vh,30px)}
+#benchRun{margin:0 0 12px}
 #benchRun,#benchSchedule{font:var(--mono);color:var(--secondary)}
 #benchNote{font:var(--action);color:var(--secondary);margin:10px 0 0}
 #benchHistory{margin-top:28px}
@@ -119,10 +117,7 @@ article>.note{position:absolute;top:2px;right:0;font:10px/12px Mono,monospace;co
 #benchmarks tbody tr:hover th{background:var(--row-hover)}
 #benchmarks th span,.se,.compactTasks{color:var(--secondary)}
 .compactTasks{display:none}
-#showBench:hover .benchTitle{color:var(--green)}
 @media(max-width:720px){
-  #benchmarks{padding-block:18px}
-  #benchmarks h1{font-size:28px}
   #benchmarks .tasks{display:none}
   #benchmarks .se,.compactTasks{display:block;font:11px/16px Mono,monospace}
   #benchmarks td{height:48px}
@@ -188,15 +183,13 @@ dd{margin:0;font:400 14px/24px Mono,monospace}
 .calculation{border-block:1px solid var(--line);padding-block:14px;margin-top:18px}
 #details .calculation p{font:400 18px/1.4 Mono,monospace;color:var(--ink);margin-bottom:6px}
 @media(min-width:961px) and (max-height:790px){
-  #overview{padding-top:8px;min-height:568px}
-  #showBench{padding-block:8px;margin-top:12px}
+  #overview{padding-top:8px;min-height:512px}
+  .run{padding-bottom:12px}
   article{padding-block:14px}
   h1{font-size:32px}
 }
 @media(max-width:1320px){
   th,td{padding:0 6px}
-  #benchValues{gap:24px}
-  .ho-item{gap:8px}
   #groups th+th,#columns .start,td.start{padding-left:8px}
   .legend{gap:12px}
 }
@@ -210,8 +203,6 @@ dd{margin:0;font:400 14px/24px Mono,monospace}
   .board .scroll{overflow:auto;max-height:calc(100dvh - var(--bar) - 154px);min-height:230px}
   .board thead{top:0}
   td:first-child,th:first-child{position:sticky;left:0;background:var(--paper);z-index:1}
-  #benchState{display:none}
-  #benchValues{gap:3vw}
   .kingWindows button{min-width:25px;padding:3px}
 }
 @media(min-width:961px) and (max-width:1100px){
@@ -221,13 +212,9 @@ dd{margin:0;font:400 14px/24px Mono,monospace}
 }
 @media(max-width:960px){
   #charts{grid-template:repeat(3,minmax(0,1fr))/repeat(2,minmax(0,1fr))}
-  #overview{min-height:896px}
+  #overview{min-height:840px}
   article:nth-child(3){border-top:1px solid var(--line)}
   article{padding-block:15px}
-  .ho-name{font-size:13px}
-  .ho-item{gap:4px}
-  #benchValues{gap:14px}
-  .ho-delta{font-size:11px}
   table[data-view=summary] .secondary{display:none}
 }
 @media(max-width:767px){
@@ -241,12 +228,7 @@ dd{margin:0;font:400 14px/24px Mono,monospace}
   header:has(#health:not(.fresh)) #theme{margin-left:-8px}
   header:has(#health:not(.fresh)) .live-link{color:var(--secondary)}
   #overview{height:auto;min-height:0;display:flex;flex-direction:column;padding-top:18px}
-  #showBench{padding:12px 0;margin:6px 0 0;display:grid;grid-template-columns:1fr auto;gap:9px}
-  .benchTitle{font-size:14px}
-  #benchState{display:block;font-size:11px}
-  #benchValues{grid-column:1/-1;justify-content:space-between;gap:0;width:100%}
-  .ho-item{flex-direction:column;align-items:flex-start;gap:3px}
-  .ho-name{font-size:12px}
+  .run{padding-bottom:14px}
   #charts{grid-template:repeat(6,300px)/minmax(0,1fr)}
   article{padding:18px 0}
   article+article{border-top:1px solid var(--line)}
@@ -289,7 +271,6 @@ dd{margin:0;font:400 14px/24px Mono,monospace}
   .kingWindows button{min-width:24px;padding:5px 1px}
   .stats,.stats b,.views button{font-size:11px}
   .weight{display:block}.weight:before{display:none}
-  .ho-name{font-size:11px}
   th,td{font-size:11px;padding:0 3px}
 }
 

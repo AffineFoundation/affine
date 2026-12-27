@@ -754,31 +754,38 @@ function chart(id,{plot,legend,note}){
   };
   plot.onpointerleave=()=>{tip.hidden=true;sync()};
 }
+// Keep the disclosure independent of the periodic holdout refresh.
+function setHoldouts(open){
+  $('showBench').setAttribute('aria-expanded',String(open));
+  $('benchPanel').hidden=!open;
+  nav();
+}
+$('showBench').onclick=()=>{
+  const open=$('benchPanel').hidden;
+  setHoldouts(open);
+  if(open&&$('benchmarks').getBoundingClientRect().top>innerHeight/2){
+    $('benchmarks').scrollIntoView();
+  }else if(!open&&location.hash==='#benchmarks'){
+    history.replaceState(history.state,'',location.pathname+location.search);
+  }
+};
+function revealHoldouts(){
+  if(location.hash==='#benchmarks')setHoldouts(true);
+}
+window.addEventListener('hashchange',revealHoldouts);
+revealHoldouts();
+
 function benchmarks(){
   const d=feeds.bench;
   if(!d){
-    text('benchState','Unavailable · retrying');
     text('benchRun','Benchmarks unavailable · retrying');
     return;
   }
   const miners=$('miners');
   const atMiners=location.hash==='#miners'&&Math.abs(miners.getBoundingClientRect().top-document.querySelector('header').offsetHeight)<2;
-  const isCurrent=Object.values(d.current?.benchmarks||{}).some(r=>finite(r.score));
-  const hv=d.current?.head_version;
-  text('benchState',faults.has('bench')?'Delayed':isCurrent?(hv?hv.slice(0,8)+' vs. baseline':'vs. baseline'):'King pending');
-  const values=$('benchValues');values.replaceChildren();
   const pct=(x,p=1)=>finite(x)?fmt(x,p)+'%':'—';
-  const pm=x=>finite(x)?' ± '+fmt(x,1):'';
-  for(const [key,b] of Object.entries(d.benchmarks)){
-    const n=node('span','ho-item'), cur=d.current?.benchmarks?.[key], base=d.baseline?.benchmarks?.[key];
-    n.append(node('span','ho-name',b.label));
-    n.append(node('b','',pct(cur?.score)));
-    n.title='King '+pct(cur?.score)+pm(cur?.se)+' · baseline '+pct(base?.score)+pm(base?.se);
-    if(finite(cur?.score)&&finite(base?.score)){const dd=cur.score-base.score;n.append(node('span','ho-delta '+(dd>0.05?'up':dd<-0.05?'down':''),(dd>0?'+':'')+fmt(dd,1)+' pp'))}
-    values.append(n);
-  }
   const head=d.current||{},base=d.baseline;
-  const when=Date.parse(head.finished_at);
+  const when=Date.parse(head.finished_at),hv=head.head_version;
   const heading=finite(when)?[hv&&'Head '+hv.slice(0,8),stamp(when/1000)+' UTC'].filter(Boolean).join(' · '):'Current head pending';
   text('benchRun',(faults.has('bench')?'Delayed · ':'')+heading);
   const results=document.createDocumentFragment();

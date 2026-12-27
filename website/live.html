@@ -49,42 +49,44 @@
       <h1>Run 2 <span>Qwen4-35B-A3B</span></h1>
       <button id="clearMiner" aria-label="Show all miners" hidden></button>
     </div>
-    <a id="showBench" href="#benchmarks">
-      <span class="benchTitle">Holdouts <span aria-hidden="true">↓</span></span>
-      <span id="benchState">Loading…</span>
-      <span id="benchValues"></span>
-    </a>
     <div id="charts"></div>
   </div>
   <section id="benchmarks" aria-labelledby="benchTitle">
-    <div class="toolbar">
-      <h1 id="benchTitle">Holdout benchmarks</h1>
-      <span id="benchRun" role="status">Loading…</span>
-    </div>
-    <div id="benchTables" hidden>
-      <div class="benchScroll">
-        <table aria-labelledby="benchTitle" aria-describedby="benchNote">
-          <thead><tr>
-            <th scope="col">Benchmark</th>
-            <th scope="col" class="tasks">Tasks × samples</th>
-            <th scope="col">Baseline</th>
-            <th scope="col">King</th>
-            <th scope="col">Change <span>· pp</span></th>
-          </tr></thead>
-          <tbody id="benchResults"></tbody>
-        </table>
-      </div>
-      <p id="benchNote"></p>
-      <div id="benchHistory" hidden>
-        <div class="toolbar">
-          <h2 id="historyTitle">History</h2>
-          <span id="benchSchedule"></span>
-        </div>
-        <div class="benchScroll" tabindex="0" role="region" aria-label="Benchmark runs">
-          <table aria-labelledby="historyTitle">
-            <thead><tr id="historyLabels"></tr></thead>
-            <tbody id="historyRuns"></tbody>
+    <h2>
+      <button type="button" id="showBench" aria-expanded="false" aria-controls="benchPanel">
+        <span id="benchTitle">Holdout benchmarks</span>
+        <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+          <path d="M3.5 6.5 9 12l5.5-5.5"/>
+        </svg>
+      </button>
+    </h2>
+    <div id="benchPanel" hidden>
+      <p id="benchRun" role="status">Loading…</p>
+      <div id="benchTables" hidden>
+        <div class="benchScroll">
+          <table aria-labelledby="benchTitle" aria-describedby="benchNote">
+            <thead><tr>
+              <th scope="col">Benchmark</th>
+              <th scope="col" class="tasks">Tasks × samples</th>
+              <th scope="col">Baseline</th>
+              <th scope="col">King</th>
+              <th scope="col">Change <span>· pp</span></th>
+            </tr></thead>
+            <tbody id="benchResults"></tbody>
           </table>
+        </div>
+        <p id="benchNote"></p>
+        <div id="benchHistory" hidden>
+          <div class="toolbar">
+            <h2 id="historyTitle">History</h2>
+            <span id="benchSchedule"></span>
+          </div>
+          <div class="benchScroll" tabindex="0" role="region" aria-label="Benchmark runs">
+            <table aria-labelledby="historyTitle">
+              <thead><tr id="historyLabels"></tr></thead>
+              <tbody id="historyRuns"></tbody>
+            </table>
+          </div>
         </div>
       </div>
     </div>
