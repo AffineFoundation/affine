@@ -72,6 +72,42 @@ article>.note{position:absolute;top:2px;right:0;font:10px/12px Mono,monospace;co
 .tip div{display:flex;gap:16px;justify-content:space-between;align-items:baseline}
 .tip div:first-of-type{font-weight:500}
 .tip div:nth-of-type(2){color:var(--secondary);margin-bottom:4px}
+/* Holdouts */
+#benchmarks{border-block:1px solid var(--line);padding:clamp(20px,3vh,36px) 0 30px}
+#benchRun,#benchSchedule{font:var(--mono);color:var(--secondary)}
+#benchNote{font:var(--action);color:var(--secondary);margin:10px 0 0}
+#benchHistory{margin-top:28px}
+#benchHistory .toolbar{margin-bottom:8px}
+#benchSchedule::first-letter{text-transform:uppercase}
+.benchScroll{overflow-x:auto}
+#benchHistory .benchScroll{max-height:260px}
+#benchmarks thead{top:0}
+#benchmarks thead th{border-block:1px solid var(--line);border-bottom-color:var(--ink);height:38px}
+#benchmarks tbody th{font:inherit;border-bottom:1px solid #e9e9e9}
+#benchmarks #benchResults th{font:400 14px/1.3 var(--type)}
+#benchmarks tbody tr:hover th{background:#f2f3f2}
+#benchmarks th span,.se,.compactTasks{color:var(--secondary)}
+.compactTasks{display:none}
+#showBench:hover .benchTitle{color:var(--green)}
+@media(max-width:720px){
+  #benchmarks{padding-block:18px}
+  #benchmarks h1{font-size:28px}
+  #benchmarks .tasks{display:none}
+  #benchmarks .se,.compactTasks{display:block;font:11px/16px Mono,monospace}
+  #benchmarks td{height:48px}
+  #benchmarks .benchScroll table{min-width:280px}
+  #benchmarks thead th{font-size:12px;line-height:1.2;white-space:normal;height:40px}
+  #benchmarks th,#benchmarks td{padding-inline:4px}
+  #benchmarks :is(th,td):first-child{padding-left:0}
+  #benchmarks :is(th,td):last-child{padding-right:0}
+  #benchmarks tbody th{white-space:normal}
+  #benchmarks #benchResults th{font-size:13px}
+  #historyRuns th{max-width:7ch}
+  #benchNote{font-size:12px;line-height:17px}
+  #benchRun,#benchSchedule{font-size:11px}
+  #benchHistory{margin-top:18px}
+  #benchHistory .benchScroll{max-height:300px}
+}
 /* Standings */
 #miners{padding:clamp(16px,3vh,36px) 0 32px;min-height:calc(100dvh - var(--bar))}
 .toolbar{margin-bottom:18px;align-items:baseline;flex-wrap:wrap}
@@ -115,9 +151,6 @@ dialog::backdrop{background:#1116}
 #details dl div{border-top:1px solid var(--line);display:flex;gap:8px;justify-content:space-between;padding:11px 0}
 dt,.calculation span{color:var(--secondary);font-size:14px}
 dd{margin:0;font:400 14px/24px Mono,monospace}
-#details .scroll{overflow:auto;max-height:36vh}
-#details th{border-bottom:1px solid var(--ink);height:36px}
-#details thead{top:0}
 .calculation{border-block:1px solid var(--line);padding-block:14px;margin-top:18px}
 #details .calculation p{font:400 18px/1.4 Mono,monospace;color:var(--ink);margin-bottom:6px}
 @media(min-width:961px) and (max-height:790px){
@@ -167,7 +200,6 @@ dd{margin:0;font:400 14px/24px Mono,monospace}
   :root{--bar:54px}
   #links{display:flex;gap:16px}
   #links .live-link{display:inline-flex}
-  .benchLink{display:none}
   #status{display:none}
   header:has(#health:not(.fresh)) #status{display:block}
   header:has(#health:not(.fresh)) .action{display:none}
@@ -204,10 +236,14 @@ dd{margin:0;font:400 14px/24px Mono,monospace}
   .weight{gap:4px}
   .weight:before{width:19px}
 }
+@media(max-width:425px){
+  #links,header{gap:10px}
+  #links,#links .live-link{font-size:13px}
+}
+@media(max-width:359px){.benchLink{display:none}}
 @media(max-width:375px){
   h1{font-size:28px}
   #links,#links .live-link{font-size:12px}
-  #links,header{gap:10px}
   .legend{gap:6px}
   .kingWindows{gap:0}
   .kingWindows button{min-width:24px;padding:5px 1px}

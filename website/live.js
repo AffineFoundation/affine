@@ -37,7 +37,7 @@ const panels = {
 const feeds={}, faults=new Set(), cards={};
 let rows=[], active=[], selected='', sort='weight', order=-1, modal='', modalKey='';
 const dialog=document.querySelector('dialog');
-const table=document.querySelector('.scroll table');
+const table=document.querySelector('#miners table');
 const reused=new Set();
 const focusName = r => r.key==='burn'?'Burn':'UID '+r.uid+(reused.has(r.uid)?' · '+r.key.slice(0,5):'');
 const latest = s => s.points.at(-1)[1];
@@ -600,7 +600,13 @@ function chart(id,{plot,legend,note}){
 }
 function benchmarks(){
   const d=feeds.bench;
-  if(!d){text('benchState','Unavailable · retrying');return}
+  if(!d){
+    text('benchState','Unavailable · retrying');
+    text('benchRun','Benchmarks unavailable · retrying');
+    return;
+  }
+  const miners=$('miners');
+  const atMiners=location.hash==='#miners'&&Math.abs(miners.getBoundingClientRect().top-document.querySelector('header').offsetHeight)<2;
   const isCurrent=Object.values(d.current?.benchmarks||{}).some(r=>finite(r.score));
   const hv=d.current?.head_version;
   text('benchState',faults.has('bench')?'Delayed':isCurrent?(hv?hv.slice(0,8)+' vs. baseline':'vs. baseline'):'King pending');
@@ -615,36 +621,59 @@ function benchmarks(){
     if(finite(cur?.score)&&finite(base?.score)){const dd=cur.score-base.score;n.append(node('span','ho-delta '+(dd>0.05?'up':dd<-0.05?'down':''),(dd>0?'+':'')+fmt(dd,1)+' pp'))}
     values.append(n);
   }
-}
-function benchmarkDetails(el){
-  const d=feeds.bench;
-  if(!d){el.append(node('p','','Waiting for benchmark data.'));return}
-  const head=d.current||{},base=d.baseline||{};
-  const heading=head.finished_at?'Head '+(head.head_version||'').slice(0,8)+' · '+stamp(Date.parse(head.finished_at)/1000)+' UTC':'Current head pending';
-  el.append(node('p','',heading+' · '+d.schedule));
-  const scroller=node('div','scroll'),t=node('table'),tr=t.createTHead().insertRow();
-  for(const name of ['Benchmark','Tasks × samples','Baseline','King','Change'])tr.append(node('th','',name));
-  const body=t.createTBody();
-  const summary=b=>finite(b?.score)?fmt(b.score)+'%'+(finite(b.se)?' ± '+fmt(b.se):''):'—';
+  const head=d.current||{},base=d.baseline;
+  const when=Date.parse(head.finished_at);
+  const heading=finite(when)?[hv&&'Head '+hv.slice(0,8),stamp(when/1000)+' UTC'].filter(Boolean).join(' · '):'Current head pending';
+  text('benchRun',(faults.has('bench')?'Delayed · ':'')+heading);
+  const results=document.createDocumentFragment();
+  const labels=document.createDocumentFragment();
+  const header=(value,scope)=>{
+    const th=node('th','',value);
+    th.scope=scope;
+    return th;
+  };
+  const addScore=(row,result)=>{
+    const cell=row.insertCell();
+    cell.textContent=pct(result?.score,2);
+    if(finite(result?.score)&&finite(result.se))cell.append(node('span','se',' ± '+fmt(result.se)));
+  };
+  labels.append(header('Run · UTC','col'));
   for(const [k,b] of Object.entries(d.benchmarks)){
-    const old=base.benchmarks?.[k],cur=head.benchmarks?.[k],row=body.insertRow();
-    const delta=finite(cur?.score)&&finite(old?.score)?signed(cur.score-old.score)+' pp':'—';
-    for(const value of [b.label,b.problems+' × '+b.samples_per_problem,summary(old),summary(cur),delta])row.insertCell().textContent=value;
+    const cur=head.benchmarks?.[k],old=base.benchmarks?.[k];
+    const row=node('tr'),name=header(b.label,'row');
+    const count=b.problems+' × '+b.samples_per_problem;
+    name.append(node('span','compactTasks',count));
+    row.append(name,node('td','tasks',count));
+    addScore(row,old);
+    addScore(row,cur);
+    const change=row.insertCell();
+    if(finite(cur?.score)&&finite(old?.score)){
+      const delta=cur.score-old.score;
+      change.textContent=signed(delta);
+      change.className=delta>0?'up':delta<0?'down':'';
+    }else change.textContent='—';
+    results.append(row);
+    labels.append(header(b.label,'col'));
   }
-  scroller.append(t);el.append(scroller,node('p','','Scores show mean accuracy ± standard error across problems. Baseline model · '+(base.model||'—')));
-  const history=(d.history||[]).filter(r=>r.benchmarks&&r.finished_at);
-  if(!history.length)return;
-  el.append(node('h2','','History'));
-  const list=node('div','scroll'),table=node('table'),h=table.createTHead().insertRow();
-  h.append(node('th','','Run · UTC'));
-  for(const b of Object.values(d.benchmarks))h.append(node('th','',b.label));
-  const tbody=table.createTBody();
-  for(const item of history.slice().reverse()){
-    const row=tbody.insertRow();
-    row.insertCell().textContent=stamp(Date.parse(item.finished_at)/1000);
-    for(const k of Object.keys(d.benchmarks))row.insertCell().textContent=summary(item.benchmarks[k]);
+  $('benchResults').replaceChildren(results);
+  text('benchNote','Accuracy ± standard error across problems.'+(base.model?' Baseline · '+base.model:''));
+  const history=(d.history||[]).filter(r=>r.benchmarks&&finite(Date.parse(r.finished_at)))
+    .sort((a,b)=>Date.parse(b.finished_at)-Date.parse(a.finished_at));
+  const runs=document.createDocumentFragment();
+  for(const item of history){
+    const row=node('tr');
+    row.append(header(stamp(Date.parse(item.finished_at)/1000),'row'));
+    for(const key of Object.keys(d.benchmarks))addScore(row,item.benchmarks[key]);
+    runs.append(row);
   }
-  list.append(table);el.append(list);
+  $('historyLabels').replaceChildren(labels);
+  $('historyRuns').replaceChildren(runs);
+  text('benchSchedule',d.schedule||'');
+  $('benchHistory').hidden=!history.length;
+  $('benchTables').hidden=false;
+  // A late benchmark response can move the target of a direct #miners link.
+  if(atMiners)miners.scrollIntoView();
+  nav();
 }
 function openDialog(id,key=''){
   modal=id;modalKey=key;
@@ -680,8 +709,6 @@ function detail(){
     }
     el.append(dl);
     if(r.active)el.append(button('View miner charts ↑',()=>{dialog.close();choose(r.key);location.hash='overview'},'outline'));
-  }else if(modal==='bench'){
-    text('dialogTitle','Holdout benchmarks');benchmarkDetails(el);
   }else{
     text('dialogTitle',panels[modal][0]);
     chart(modal,parts(el));
@@ -693,7 +720,6 @@ dialog.onclick=e=>{if(e.target===dialog) {
   const b=dialog.getBoundingClientRect();
   if(e.clientX<b.left||e.clientX>b.right||e.clientY<b.top||e.clientY>b.bottom)dialog.close();
 }};
-$('showBench').onclick=document.querySelector('.benchLink').onclick=()=>openDialog('bench');
 $('clearMiner').onclick=()=>choose('');
 function draw(){
   const miner=selected&&active.find(r=>r.key===selected);
@@ -709,9 +735,9 @@ function resize(){
 new ResizeObserver(resize).observe($('charts'));
 window.addEventListener('resize',resize);
 function nav(){
-  const inTable=$('miners').getBoundingClientRect().top<=innerHeight*.38;
+  const section=['miners','benchmarks'].find(id=>$(id).getBoundingClientRect().top<=innerHeight*.3)||'overview';
   document.querySelectorAll('header a[href^="#"]').forEach(link=>{
-    if(link.hash===(inTable?'#miners':'#overview'))link.setAttribute('aria-current','location');
+    if(link.hash==='#'+section)link.setAttribute('aria-current','location');
     else link.removeAttribute('aria-current');
   });
 }
@@ -748,7 +774,7 @@ async function poll(id,file,interval){
   }
   setTimeout(()=>poll(id,file,interval),interval);
   status();
-  if(id==='bench'){benchmarks();if(modal==='bench')detail();return}
+  if(id==='bench'){benchmarks();return}
   if(id==='miner'&&feeds.miner)standings();
   if(id==='miner'||id==='prices'){
     prices();renderRows();

@@ -21,8 +21,8 @@
 </svg></a>
   <nav id="links" aria-label="Live">
     <a class="live-link" href="#overview">Affine Live</a>
+    <a class="benchLink" href="#benchmarks">Benchmarks</a>
     <a href="#miners">Miners</a>
-    <button class="benchLink" aria-haspopup="dialog">Benchmarks</button>
   </nav>
   <a class="action" href="/developers.html">Developers</a>
   <div id="status"><span id="health">Connecting</span></div>
@@ -33,13 +33,46 @@
       <h1>Run 2 <span>Qwen4-35B-A3B</span></h1>
       <button id="clearMiner" aria-label="Show all miners" hidden></button>
     </div>
-    <button id="showBench" aria-haspopup="dialog">
-      <span class="benchTitle">Holdouts <span aria-hidden="true">↗</span></span>
+    <a id="showBench" href="#benchmarks">
+      <span class="benchTitle">Holdouts <span aria-hidden="true">↓</span></span>
       <span id="benchState">Loading…</span>
       <span id="benchValues"></span>
-    </button>
+    </a>
     <div id="charts"></div>
   </div>
+  <section id="benchmarks" aria-labelledby="benchTitle">
+    <div class="toolbar">
+      <h1 id="benchTitle">Holdout benchmarks</h1>
+      <span id="benchRun" role="status">Loading…</span>
+    </div>
+    <div id="benchTables" hidden>
+      <div class="benchScroll">
+        <table aria-labelledby="benchTitle" aria-describedby="benchNote">
+          <thead><tr>
+            <th scope="col">Benchmark</th>
+            <th scope="col" class="tasks">Tasks × samples</th>
+            <th scope="col">Baseline</th>
+            <th scope="col">King</th>
+            <th scope="col">Change <span>· pp</span></th>
+          </tr></thead>
+          <tbody id="benchResults"></tbody>
+        </table>
+      </div>
+      <p id="benchNote"></p>
+      <div id="benchHistory" hidden>
+        <div class="toolbar">
+          <h2 id="historyTitle">History</h2>
+          <span id="benchSchedule"></span>
+        </div>
+        <div class="benchScroll" tabindex="0" role="region" aria-label="Benchmark runs">
+          <table aria-labelledby="historyTitle">
+            <thead><tr id="historyLabels"></tr></thead>
+            <tbody id="historyRuns"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
   <section id="miners">
     <div class="toolbar">
       <h1>Miners</h1>
