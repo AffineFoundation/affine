@@ -194,16 +194,17 @@ def recent(db):
 
 
 def series(rows, observations):
-    """Keep the fee/count tuples compatible. Attach only complete one-hour windows.
+    """Keep hourly windows separate from the instantaneous block observations.
 
     flows = [unix time, blocks, TAO burned, miner TAO equivalent, training subset].
+    emissions = [unix time, miner alpha issued on this block, TAO per alpha].
     Convert each block's issued alpha at that block's pool price before summing.
     The quoted next fee in history is never used as a proxy for the amount paid.
     """
     if len(rows) < 2:
         return None
     times = [r[1] for r in rows]
-    points, flows = [], []
+    points, flows, emissions = [], [], []
     missing = -1
     totals = [(0, 0., 0.)]
     for i, (h, t, n, cost) in enumerate(rows):
@@ -211,9 +212,13 @@ def series(rows, observations):
         obs = observations.get(h)
         if obs is None or (i and h != rows[i-1][0] + 1):
             missing = i
-        else:
+        if obs is not None:
             amount, tao, alpha, issuance, share, split = obs
-            block_value = issuance / RAO * (int(share) / U64_MAX) * (tao / alpha)
+            miner_alpha = issuance / RAO * (int(share) / U64_MAX)
+            spot = tao / alpha
+            if i and t >= times[-1] - DAY:
+                emissions.append([t, miner_alpha, spot])
+            block_value = miner_alpha * spot
             paid += amount
             miner += block_value
             training += block_value * split / 65535
@@ -229,7 +234,8 @@ def series(rows, observations):
         before_paid, before_miner, before_training = totals[left]
         flows.append([t, i + 1 - left, (paid - before_paid) / RAO,
                       round(miner - before_miner, 12), round(training - before_training, 12)])
-    return dict(block=rows[-1][0], points=points, flows=flows, partial=times[-1]-times[0] < HOUR)
+    return dict(block=rows[-1][0], points=points, flows=flows,
+                emissions=emissions, partial=times[-1]-times[0] < HOUR)
 
 
 def publish(rows, db, out):

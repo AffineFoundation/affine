@@ -272,6 +272,9 @@ dd{margin:0;font:400 14px/24px Mono,monospace}
   .weight:before{width:19px}
 }
 @media(max-width:470px){
+  #details[data-panel=commits] .note{font-size:14px;line-height:1.45;margin-bottom:12px}
+  #details[data-panel=commits] .plot{height:clamp(170px,90dvh - 360px,44dvh);margin-top:14px}
+  #details .flowUnits{margin-inline:0 auto}
   #links,header{gap:10px}
   header .action{padding:5px 6px;font-size:12px}
   #health{font-size:10px;white-space:normal;line-height:12px}
