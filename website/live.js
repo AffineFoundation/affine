@@ -44,7 +44,7 @@ const button = (label,fn,cls='') => {
 const palette=['var(--primary)','var(--contrast)','var(--third)'];
 const panels = {
   king:['King accuracy','15 min accuracy · all environments'],
-  commits:['Commitments','Entry fee and trailing hourly volume'],
+  commits:['Commitments','Commitment fee, hourly count, burn and miner emissions'],
   shares:['Incentive shares','On-chain distribution · 100% of training incentives'],
   mean:['Decayed gain','Sum of gains · half-life of 32 scored batches · pp',2],
   sd:['Standard error','Uncertainty of the decayed sum · pp',3],
@@ -56,7 +56,7 @@ function explanation(id){
     case 'king':
       return 'The king is the model each challenger tries to beat. The thin line shows how often the king answered correctly in each 15-minute interval. The bold line averages all answers over the last '+kingWindow+(kingWindow===1?' hour':' hours')+'. A wider shaded band means more uncertainty in that average.';
     case 'commits':
-      return 'The green line shows what a miner would pay in TAO to submit a batch. The right axis counts paid submissions in the previous hour, including batches that later failed validation.';
+      return 'The green line shows the cost to submit a batch in TAO. The gray line counts paid submissions in the past hour. Below, compare the TAO burned on training fees with the value of all miner rewards on SN120. We convert each block’s miner alpha to TAO at that block’s price. Choose the average per block or the total for the past hour.';
     case 'shares':
       return selected
         ? 'This line shows the percentage of training incentives assigned to this miner at each finalized update. A larger share earns a larger fraction of the available rewards. The amount paid also depends on how much the subnet issues.'
@@ -338,7 +338,7 @@ function metric(legend,value,color,unit=''){
   if(unit)b.append(node('small','',' '+unit));
   legend.append(b);
 }
-let kingWindow=6;
+let kingWindow=6,flowHourly=false;
 // Trailing accuracy weighted by the number of graded answers.
 function kingTrend(points,hours){
  const correct=[0],total=[0];
@@ -354,6 +354,32 @@ function kingTrend(points,hours){
    const p=n/count;
    return [t,100*p,n,count,100*Math.sqrt(p*(1-p)/count)];
  });
+}
+// Fees and counts use separate axes. Both flows share a linear TAO/block scale
+// below them, so their heights are comparable even when the fee is much larger.
+function flowTrack(pts,flows,top,bottom,hourly){
+  if(!flows?.size)return null;
+  const burn=[],miner=[];
+  let peak=0;
+  for(const [t] of pts){
+    const p=flows.get(t);
+    if(!p){
+      if(burn.length&&burn.at(-1)[1]!==null){
+        burn.push([t,null]);miner.push([t,null]);
+      }
+      continue;
+    }
+    const [,blocks,paid,issued]=p;
+    const divisor=hourly?1:blocks;
+    peak=Math.max(peak,paid/divisor,issued/divisor);
+    burn.push([t,paid/divisor]);
+    miner.push([t,issued/divisor]);
+  }
+  if(!burn.length)return null;
+  const step=hourly ? .5 : .005;
+  const limit=Math.max(step,Math.ceil(peak/step)*step);
+  const y=value=>bottom-value/limit*(bottom-top);
+  return {top,limit,y,burn,miner,hourly};
 }
 function chart(id,{plot,legend,note}){
   plot.replaceChildren();legend.replaceChildren();
@@ -384,7 +410,7 @@ function chart(id,{plot,legend,note}){
   const x=t=>L+(R-L)*(t-start)/(end-start);
   const log=id==='mean'||id==='score';
   const trans=v=>log?Math.asinh(v/.1):v;
-  let low=0,high=100,other=0,series=[],tipAt,bands;
+  let low=0,high=100,other=0,series=[],tipAt,bands,flow,mainB=B;
   const recipients=[];
   const colors=new Map(active.slice(0,3).map((r,i)=>[r.key,palette[i]]));
   if(id==='king'){
@@ -425,7 +451,7 @@ function chart(id,{plot,legend,note}){
     const pts=windowed(d.points,start,end,true);
     const [,rate,fee]=pts.at(-1);
     metric(legend,fmt(fee,4),palette[0],'τ');
-    metric(legend,fmt(rate,0),palette[1],'/h');
+    metric(legend,fmt(rate,0),'var(--rate)','/h');
     if(d.partial)note.textContent+=(expanded?' · ':'')+'Partial hour';
     high=Math.max(.01,Math.ceil(Math.max(...pts.map(p=>p[2]))*10)/10);
     other=Math.max(1,Math.ceil(Math.max(...pts.map(p=>p[1]))/4)*4);
@@ -443,10 +469,42 @@ function chart(id,{plot,legend,note}){
       for(const k of [...new Set([i,min,max,j-1])].sort((a,b)=>a-b))price.push([pts[k][0],pts[k][2]]);
       i=j;
     }
-    series=[{pts:volume,color:'#aab6b7',volume:true,step:true},{pts:price,color:palette[0]}];
+    const gap=h<200?30:38;
+    const divider=T+Math.round((B-T-gap)*.61);
+    flow=flowTrack(pts,d.flows,divider+gap,B,!!expanded&&flowHourly);
+    if(flow){
+      if(expanded){
+        const controls=node('div','kingWindows flowUnits');
+        controls.setAttribute('role','group');
+        controls.setAttribute('aria-label','Burn and miner emission units');
+        for(const hourly of [false,true]){
+          const b=button(hourly?'Per hour':'Per block',()=>{
+            flowHourly=hourly;
+            detail();
+            dialog.querySelector('.flowUnits [aria-pressed=true]')?.focus({preventScroll:true});
+          });
+          b.setAttribute('aria-pressed',String(hourly===flowHourly));
+          controls.append(b);
+        }
+        legend.append(controls);
+      }
+      mainB=divider;
+      series.push({pts:flow.burn,color:'var(--burn)',axisY:flow.y,step:true,kind:'burn'},
+                  {pts:flow.miner,color:'var(--emission)',axisY:flow.y,kind:'emission'});
+    }
+    series.push({pts:volume,color:'var(--rate)',step:true,kind:'rate'},
+                {pts:price,color:palette[0],kind:'fee'});
     tipAt=t=>{
       const [ts,n,fee]=at(pts,t)||pts[0];
-      return [ts,fmt(fee,5)+' τ per commitment\n'+n+' in the preceding hour'];
+      const lines=['Entry fee   '+fmt(fee,5)+' τ','Commitments, 1h   '+n];
+      const p=d.flows?.get(ts);
+      if(p){
+        const [,blocks,paid,issued,training]=p;
+        lines.push('Burn / block   '+fmt(paid/blocks,6)+' τ','Miners / block   '+fmt(issued/blocks,6)+' τ',
+                   'Burn, 1h   '+fmt(paid,4)+' τ','Miners, 1h   '+fmt(issued,4)+' τ');
+        if(expanded)lines.push('Training miners, 1h   '+fmt(training,4)+' τ', 'Blocks, 1h   '+fmt(blocks,0));
+      }else if(flow)lines.push('Block data unavailable');
+      return [ts,lines.join('\n')];
     };
   }else if(id==='shares'){
     const lines=d.incentiveShares.slice().sort((a,b)=>latest(b)-latest(a));
@@ -522,11 +580,11 @@ function chart(id,{plot,legend,note}){
       return [t,values.join('\n'),hit.key];
     };
   }
-  const y=v=>B-(B-T)*(trans(v)-trans(low))/(trans(high)-trans(low));
+  const y=v=>mainB-(mainB-T)*(trans(v)-trans(low))/(trans(high)-trans(low));
   const round=v=>Math.round(v*10)/10;
   let svg='';
   const label=(left,top,str,anchor='end',fill='var(--tick)')=>'<text x="'+left+'" y="'+top+'" text-anchor="'+anchor+'" fill="'+fill+'">'+str+'</text>';
-  const steps=h<160?2:4;
+  const steps=mainB-T<124?2:4;
   const ticks=index?valueTicks(low,high,log,B-T):Array.from({length:steps+1},(_,i)=>i*high/steps);
   for(const v of ticks){
     const pos=round(y(v));
@@ -534,7 +592,21 @@ function chart(id,{plot,legend,note}){
     svg+='<path d="M'+L+' '+pos+'H'+R+'" stroke="'+(axis?'var(--axis)':'var(--grid)')+'" stroke-width=".8"'+(axis?'':' stroke-dasharray="1.5 3"')+'/>';
     const tick=other?fmt(v,high<.1?3:2):Number(v.toPrecision(3))+(id==='king'||id==='shares'?'%':'');
     svg+=label(L-8,pos+3.5,tick,'end',other?palette[0]:undefined);
-    if(other)svg+=label(R+7,pos+3.5,fmt(v*other/high,0),'start');
+    if(other)svg+=label(R+7,pos+3.5,fmt(v*other/high,0),'start','var(--rate)');
+  }
+  if(flow){
+    const row=round((mainB+flow.top)/2)+3;
+    const compact=R-L<255;
+    const burn=flow.burn.at(-1)[1],miner=flow.miner.at(-1)[1];
+    const digits=flow.hourly?3:4;
+    svg+=label(L,row,'Burn '+units(burn,digits),'start','var(--burn)');
+    svg+=label(L+(R-L)*.52,row,'Miners '+units(miner,digits),'middle','var(--emission)');
+    svg+=label(R,row,flow.hourly?'τ/h':compact?'τ/blk':'τ/block');
+    for(const v of [0,flow.limit]){
+      const pos=round(flow.y(v));
+      svg+='<path d="M'+L+' '+pos+'H'+R+'" stroke="'+(v?'var(--grid)':'var(--axis)')+'" stroke-width=".8"'+(v?' stroke-dasharray="1.5 3"':'')+'/>';
+      svg+=label(L-6,pos+3.5,Number(v.toPrecision(3)));
+    }
   }
   for(const [t,str] of timeTicks(start,end,R-L)){
     const a=round(x(t));
@@ -555,14 +627,15 @@ function chart(id,{plot,legend,note}){
       svg+='<path class="share" data-series="'+i+'" d="'+path+'" fill="'+(color||'url(#'+hatch+')')+'"/>';
     }
   }
-  for(const [i,{pts,color,dim,area,step,volume,faint,trend}] of series.entries()){
+  for(const [i,{pts,color,dim,area,step,faint,trend,axisY=y,kind}] of series.entries()){
     let path='';
     const last=pts.at(-1);
     let prevY;
     pts.forEach(([t,v],i)=>{
-      const a=round(x(t)),b=round(y(v));
-      if(step&&b===prevY&&i<pts.length-1)return;
-      path+=!i?'M'+a+' '+b:step?'H'+a+'V'+b:'L'+a+' '+b;
+      if(!finite(v)){prevY=undefined;return}
+      const a=round(x(t)),b=round(axisY(v));
+      if(step&&b===prevY&&finite(pts[i+1]?.[1]))return;
+      path+=prevY===undefined?'M'+a+' '+b:step?'H'+a+'V'+b:'L'+a+' '+b;
       prevY=b;
     });
     if(trend){
@@ -574,18 +647,19 @@ function chart(id,{plot,legend,note}){
       }
       svg+='<path class="king-band" d="'+band+'Z" fill="'+color+'" fill-opacity=".16"/>';
     }
-    if(volume||area){
-      svg+='<path d="'+path+'V'+B+'H'+x(pts[0][0])+'Z" fill="'+color+'" fill-opacity="'+(volume ? .42 : .12)+'"/>';
+    if(area){
+      svg+='<path d="'+path+'V'+B+'H'+x(pts[0][0])+'Z" fill="'+color+'" fill-opacity=".12"/>';
     }
-    const stroke=faint?1:trend?(expanded?2.4:1.95):dim ? .85 : volume ? .8 : 1.55;
-    const kind=faint?'king-raw':trend?'king-trend':dim?'peer':'leader';
-    svg+='<path class="'+kind+'" data-series="'+i+'" d="'+path+'" fill="none" stroke="'+color+'" stroke-opacity="'+(faint ? .3 : dim ? .26 : 1)+'" stroke-width="'+stroke+'" stroke-linejoin="round" stroke-linecap="round"/>';
-    if((!dim&&!faint&&!volume)||pts.length===1)svg+='<circle cx="'+x(last[0])+'" cy="'+y(last[1])+'" r="3" fill="'+color+'" stroke="var(--paper)" stroke-width="1.25"/>';
+    const stroke=faint?1:trend?(expanded?2.4:1.95):dim ? .85 : kind==='rate'?1.15:1.55;
+    const lineClass=kind||(faint?'king-raw':trend?'king-trend':dim?'peer':'leader');
+    svg+='<path class="'+lineClass+'" data-series="'+i+'" d="'+path+'" fill="none" stroke="'+color+'" stroke-opacity="'+(faint ? .3 : dim ? .26 : 1)+'" stroke-width="'+stroke+'" stroke-linejoin="round" stroke-linecap="round"/>';
+    if(finite(last[1])&&((!dim&&!faint)||pts.length===1))svg+='<circle cx="'+x(last[0])+'" cy="'+axisY(last[1])+'" r="3" fill="'+color+'" stroke="var(--paper)" stroke-width="1.25"/>';
   }
   plot.innerHTML='<svg aria-hidden="true">'+svg+'<g class="cursor" visibility="hidden"><path stroke="var(--crosshair)" stroke-width=".9"/><circle r="3.5" fill="var(--primary)" stroke="var(--paper)" stroke-width="1.5"/></g></svg>';
   plot.setAttribute('role','img');
   const descriptionText=id==='king'?kingWindow+'h rolling mean '+legend.querySelector('.kingHeadline').textContent:legend.innerText.replaceAll('\n',' ');
-  plot.setAttribute('aria-label',[title,descriptionText,stamp(start)+' to '+stamp(end)+' UTC'].filter(Boolean).join(' · '));
+  const flowLabel=flow?(flow.hourly?'Total TAO':'Average TAO per block')+' in the past hour, burn '+units(flow.burn.at(-1)[1],6)+', miner emissions '+units(flow.miner.at(-1)[1],6):'';
+  plot.setAttribute('aria-label',[title,descriptionText,flowLabel,stamp(start)+' to '+stamp(end)+' UTC'].filter(Boolean).join(' · '));
   const root=plot.firstChild,cursor=root.lastChild,tip=node('div','tip');
   const paths=root.querySelectorAll('path[data-series]');
   tip.hidden=true;plot.append(tip);
@@ -604,7 +678,7 @@ function chart(id,{plot,legend,note}){
     if(!visible)return;
     cursor.firstChild.setAttribute('d','M'+x(t)+' '+T+'V'+B);
     const sourceLine=index?series[match]:series.at(-1);
-    const value=at(sourceLine?.pts||[],t)?.[1];
+    const value=id==='commits'?at(d.points,t)?.[2]:at(sourceLine?.pts||[],t)?.[1];
     const spot=cursor.lastChild;
     spot.setAttribute('visibility',finite(value)?'inherit':'hidden');
     if(finite(value)){
@@ -626,7 +700,8 @@ function chart(id,{plot,legend,note}){
     tip.replaceChildren(node('time','',stamp(ts)+' UTC'));
     for(const line of lines){
       const [name,value]=line.split('   ');
-      const item=node('div','',name);
+      const tone=id==='commits'?(name.startsWith('Burn')?'burn':name.startsWith('Miners')?'emission':''):'';
+      const item=node('div',tone,name);
       if(value)item.append(node('b','',value));
       tip.append(item);
     }
@@ -800,6 +875,15 @@ function parse(id,d){
       ||!d.incentiveShares?.every(validLine)||!d.payouts?.every(validLine))throw Error('Incomplete miner snapshot');
     if(feeds.miner?.block>d.block)throw Error('Outdated miner snapshot');
   }else if(!validPoints(d.points,3)||d.points.some(p=>p[1]<0||p[2]<0||id==='king'&&(p[2]===0||p[1]>p[2])))throw Error('Invalid time series');
+  if(id==='commits'){
+    // Extra fields are optional so the original fee and rate survive an older feed.
+    const flows=new Map();
+    if(Array.isArray(d.flows))for(const p of d.flows){
+      if(Array.isArray(p)&&p.length===5&&p.every(finite)&&Number.isInteger(p[1])&&p[1]>0&&
+        p[2]>=0&&p[3]>=0&&p[4]>=0&&p[4]<=p[3])flows.set(p[0],p);
+    }
+    return {...d,flows};
+  }
   return d;
 }
 async function poll(id,file,interval){

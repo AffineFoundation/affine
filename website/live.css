@@ -1,6 +1,7 @@
 @font-face{font-family:Mono;src:url(/mono.woff2);font-weight:400 600;font-display:swap}
 :root{
   color-scheme:light;
+  --burn:#a45225;--emission:#45649c;--rate:#505c5e;
   --divider:#e9e9e9;--row-hover:#f2f3f2;--row-active:#ecf4ee;
   --zero:#727272;--track:#e5ebe7;--warning:#8f4d27;--backdrop:#1116;
   --primary:#007c53;--contrast:#1f2826;--third:#7488af;--peer:#a8b2ba;
@@ -15,16 +16,17 @@
 }
 [data-theme=dark]{
   color-scheme:dark;
-  --paper:#101415;--ink:#edf1ef;--muted:#a3acab;--secondary:#a8b1af;
-  --line:#333b3a;--divider:#272e2e;--row-hover:#1b2323;--row-active:#17312a;
-  --zero:#95a09d;--track:#2c3936;--warning:#efb891;--backdrop:#000a;
-  --rest:#ffffff10;--hover:#ffffff19;--pressed:#ffffff26;
-  --green:#6ddab0;--red:#ff9486;
-  --primary:#59d7a6;--contrast:#f0f1e7;--third:#8daff1;--peer:#75858c;
-  --axis:#53605d;--grid:#394442;--tick:#9ba9a6;--hatch:#72837f;
-  --raw:#8fcbba;--crosshair:#abb7b5;
-  --band1:#435550;--band2:#293735;--band3:#637974;
-  --band4:#374642;--band5:#536863;--band6:#222d2b;
+  --burn:#c3a48c;--emission:#9caec6;--rate:#a7a7a4;
+  --paper:#151617;--ink:#e2e1dd;--muted:#999d9c;--secondary:#a5a8a7;
+  --line:#343638;--divider:#2b2d2e;--row-hover:#202223;--row-active:#242e29;
+  --zero:#929694;--track:#323a37;--warning:#c6aa93;--backdrop:#0009;
+  --rest:#ffffff0e;--hover:#ffffff18;--pressed:#ffffff24;
+  --green:#9ab8a5;--red:#c8968e;
+  --primary:#87ae99;--contrast:#d6d2c9;--third:#889db9;--peer:#757d81;
+  --axis:#545958;--grid:#393d3d;--tick:#9a9e9d;--hatch:#707977;
+  --raw:#8ea297;--crosshair:#a6aaa9;
+  --band1:#495051;--band2:#343839;--band3:#606967;
+  --band4:#414646;--band5:#555d5c;--band6:#2c3031;
 }
 header nav{color:var(--secondary)}
 header .live-link{color:var(--green)}
@@ -97,6 +99,8 @@ article>.note{position:absolute;top:2px;right:0;font:10px/12px Mono,monospace;co
 .tip time,.tip b{font:var(--mono);letter-spacing:-.03em}
 .tip time{display:block;font-size:11px;color:var(--secondary);margin-bottom:4px}
 .tip div{display:flex;gap:16px;justify-content:space-between;align-items:baseline}
+.tip .burn{color:var(--burn)}
+.tip .emission{color:var(--emission)}
 .tip div:first-of-type{font-weight:500}
 .tip div:nth-of-type(2){color:var(--secondary);margin-bottom:4px}
 /* Holdouts */
@@ -173,6 +177,8 @@ dialog::backdrop{background:var(--backdrop)}
 #details .note{color:var(--ink);max-width:76ch;text-wrap:pretty}
 #details .plot{height:clamp(210px,47dvh,450px);margin-block:20px 0}
 #details .legend{flex-wrap:wrap;height:auto;min-height:42px}
+#details .flowUnits{margin-left:auto;gap:12px}
+#details .flowUnits button{font-size:12px}
 #details .outline{background:var(--ink);color:var(--paper);border-radius:2px;padding:6px 10px;font:var(--action)}
 #details .outline:hover{background:var(--green)}
 #details dl{display:grid;grid-template-columns:1fr 1fr;gap:0 28px;margin:24px 0}
