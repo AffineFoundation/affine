@@ -25,12 +25,7 @@ const button = (label,fn,cls='') => {
   n.onclick=fn;
   return n;
 };
-const palette=['#166647','#405f92','#b15b2d'];
-const dot = color => {
-  const n=node('i','dot');
-  n.style.setProperty('--c',color);
-  return n;
-};
+const palette=['#007c53','#1f2826','#7488af'];
 const panels = {
   king:['King accuracy','15 min accuracy · all environments'],
   commits:['Commitments','Entry fee and trailing hourly volume'],
@@ -46,38 +41,12 @@ const table=document.querySelector('.scroll table');
 const reused=new Set();
 const focusName = r => r.key==='burn'?'Burn':'UID '+r.uid+(reused.has(r.uid)?' · '+r.key.slice(0,5):'');
 const latest = s => s.points.at(-1)[1];
-const inputs=['focus','period','scale'];
 const now=()=>Math.floor(Date.now()/1000);
-const liveStamp=()=>Math.max(feeds.miner?.updated||0,feeds.commits?.points.at(-1)?.[0]||0);
 function status(){
   const d=feeds.miner;
   const delayed=faults.has('miner') || (d&&now()-d.updated>150);
   text('health',delayed?'Feed delayed':d?'':'Connecting');
   $('health').classList.toggle('fresh',!!d&&!delayed);
-  text('block',d?'SN120  /  '+fmt(d.block,0)+'  /  '+clock(d.updated)+' UTC':'');
-}
-function activity(){
-  const d=feeds.activity,el=$('activity');
-  el.replaceChildren();
-  if(!d||faults.has('activity')||now()-d.generated_at>180){
-    el.append(node('span','delayed','Worker status unavailable'));
-    return;
-  }
-  const counts=d.counts;
-  const stat=(name,v)=>{
-    const item=node('span');
-    item.append(node('b','',v),' '+name);
-    el.append(item);
-  };
-  stat('running',counts.in_flight);
-  stat('queued',counts.waiting);
-  stat('scored',fmt(counts.finished,0));
-  const id=d.head?.head?.version_id?.slice(0,8);
-  if(id){
-    const item=node('span','headId','King ');
-    item.append(node('b','',id));el.append(item);
-  }
-  if(!d.submissions_open)el.append(node('span','delayed','Intake closed'));
 }
 function prices(){
   const q=feeds.prices||{};
@@ -117,23 +86,7 @@ function standings(){
     seen.add(uid);
   }
   active=rows.filter(r=>r.active);
-  const paid=active.filter(r=>r.weight>0).length;
-  text('count',fmt(rows.length,0));
-  $('count').title='Hotkeys with scores or past earnings';
-  const paidLabel=paid?(' projected recipient'+(paid===1?'':'s')):' eligible · burn to UID 0';
-  $('paid').replaceChildren(node('b','',String(paid)),paidLabel);
-  text('split',fmt(d.minerShare,d.minerShare%1?2:0)+'%');
-  const options=active.slice().sort((a,b)=>a.uid-b.uid);
   if(!active.some(r=>r.key===selected))selected='';
-  if($('focus').dataset.keys!==JSON.stringify(options.map(r=>[r.uid,r.key]))){
-    $('focus').dataset.keys=JSON.stringify(options.map(r=>[r.uid,r.key]));
-    $('focus').replaceChildren(new Option('All miners',''),...options.map(r=>{
-      const option=new Option(focusName(r),r.key);
-      if(reused.has(r.uid))option.className='reused';
-      return option;
-    }));
-  }
-  $('focus').value=selected;
 }
 const trainingCols=[
   ['uid','UID','','',v=>String(v)],
@@ -171,8 +124,8 @@ function setScoringLabels(){
   });
   for(const id of ['mean','sd','score']){
     const title=cards[id].plot.parentNode.querySelector('.title');
-    title.firstChild.replaceChildren(panels[id][0],node('small','','pp'));
-    title.lastChild.setAttribute('aria-label','Expand '+panels[id][0]);
+    title.querySelector('h2').replaceChildren(panels[id][0],node('small','','pp'));
+    title.querySelector('.expand').setAttribute('aria-label','Expand '+panels[id][0]);
   }
   $('groups').replaceChildren();
   for(const [label,span] of [['Miner',3],['Performance · pp',v10?5:4],['Weight',2],['Est. earnings',3]]){
@@ -194,10 +147,7 @@ function setScoringLabels(){
 }
 function renderRows(){
   if(!feeds.miner)return;
-  const query=$('searchUID').value.trim().replace(/^uid\s*/i,'');
-  const mode=$('group').value;
-  const list=rows.filter(r=>String(r.uid).includes(query)&&
-    ({all:true,active:r.active,chain:r.actual>0,projected:r.weight>0,past:!r.active})[mode]);
+  const list=rows.slice();
   const by=(a,b)=>Number(finite(b[sort]))-Number(finite(a[sort]))||
     order*(a[sort]-b[sort])||Number(b.active)-Number(a.active)||b.mean-a.mean||a.uid-b.uid;
   list.sort(by);
@@ -237,15 +187,14 @@ function renderRows(){
   if(!list.length){
     const tr=node('tr'),cell=tr.insertCell();
     cell.colSpan=cols.length;
-    cell.textContent=rows.length?'No miners match the filters':'No miner results yet';
+    cell.textContent='No miner results yet';
     body.append(tr);
   }
   const current=document.activeElement?.dataset.key;
   $('standings').replaceChildren(body);
   if(current)Array.from($('standings').querySelectorAll('button')).find(b=>b.dataset.key===current)?.focus({preventScroll:true});
-  text('rowCount',list.length===rows.length?fmt(rows.length,0)+' hotkeys':list.length+' of '+rows.length+' hotkeys');
+  text('rowCount',fmt(rows.length,0)+' hotkeys');
 }
-for(const id of ['searchUID','group'])$(id).oninput=()=>{renderRows();table.parentNode.scrollTop=0};
 document.querySelectorAll('.views button').forEach(b=>b.onclick=()=>{
   table.dataset.view=b.dataset.view;
   for(const item of b.parentNode.children)item.setAttribute('aria-pressed',String(item===b));
@@ -256,10 +205,8 @@ document.querySelectorAll('.views button').forEach(b=>b.onclick=()=>{
 });
 function choose(key){
   selected=key;
-  $('focus').value=key;
   renderRows();draw();
 }
-for(const id of inputs)$(id).onchange=()=>choose($('focus').value);
 
 // Shared time axis. Step series carry their last known value into a shorter time window.
 function windowed(points,start,end,step){
@@ -288,39 +235,70 @@ function card(id){
   const section=node('article',id),head=node('div','title');
   const expand=button('',()=>openDialog(id),'expand');
   expand.setAttribute('aria-label','Expand '+panels[id][0]);
-  expand.innerHTML='<svg width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M4 8V4h4m4 0h4v4m0 4v4h-4m-4 0H4v-4"/></svg>';
+  expand.innerHTML='<svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M3 11l8-8M3 3h8v8"/></svg>';
   const heading=node('h2','',panels[id][0]);
   if(panels[id][2])heading.append(node('small','','pp'));
   head.append(heading,expand);
   section.append(head);
   $('charts').append(section);
-  return parts(section);
+  return parts(section,head);
 }
-function parts(section){
+function parts(section,head=section){
   const note=node('p','note'),legend=node('div','legend'),plot=node('div','plot');
-  section.append(note,legend,plot);
+  section.append(note);
+  head.append(legend);
+  section.append(plot);
   return {note,legend,plot};
 }
 for(const id in panels)cards[id]=card(id);
-const labelValue=(x,axis=false)=>{
-  if(!x)return '0';
-  if(axis&&Math.abs(x)<.001)return x.toExponential(0);
-  return Number(x.toPrecision(axis?2:3)).toString();
-};
+// Keep grid labels on round values in the original units, including on the asinh scale.
+function valueTicks(low,high,log,room){
+  if(!log){
+    const size=(high-low)/Math.max(2,Math.min(5,Math.floor(room/38)));
+    const base=10**Math.floor(Math.log10(size));
+    const step=base*[1,2,2.5,5,10].find(m=>m*base>=size);
+    const ticks=[];
+    for(let i=Math.ceil(low/step);i<=Math.floor(high/step);i++)ticks.push(i*step);
+    return ticks;
+  }
+  const ticks=[0],span=Math.asinh(high/.1)-Math.asinh(low/.1);
+  for(const [sign,limit] of [[-1,-low],[1,high]]){
+    if(limit<=0)continue;
+    const enoughSpace=(a,b)=>room*(Math.asinh(b/.1)-Math.asinh(a/.1))/span>=24;
+    let last=0;
+    for(let p=Math.floor(Math.log10(limit))-3;p<=Math.floor(Math.log10(limit));p++){
+      const value=10**p;
+      if(enoughSpace(last,value)){
+        ticks.push(sign*value);last=value;
+      }
+    }
+    const edge=[5,2,1].map(m=>m*10**Math.floor(Math.log10(limit))).find(v=>v<=limit);
+    if(enoughSpace(last,edge))ticks.push(sign*edge);
+  }
+  return ticks;
+}
+const monthDay=new Intl.DateTimeFormat('en-US',{month:'short',day:'numeric',timeZone:'UTC'});
+function timeTicks(start,end,width){
+  const days=end-start>=36*3600;
+  const limit=Math.max(2,Math.floor(width/63));
+  const target=(end-start)/limit;
+  const step=[60,300,600,900,1800,3600,7200,10800,14400,21600,28800,43200,86400,172800,259200,604800]
+    .find(t=>t>=target&&(!days||t>=86400))||Math.ceil(target/86400)*86400;
+  const ticks=[];
+  for(let t=Math.ceil(start/step)*step;t<=end;t+=step)
+    ticks.push([t,days?monthDay.format(t*1000):clock(t)]);
+  const format=days?t=>monthDay.format(t*1000):clock;
+  return ticks.length>1?ticks:[[start,format(start)],[end,format(end)]];
+}
+// A pointer on any performance chart traces one hotkey across the three metrics.
+const linked=new Map();
 function metric(legend,value,color,unit=''){
   const b=node('b','',value);b.style.color=color;
   if(unit)b.append(node('small','',' '+unit));
   legend.append(b);
 }
-function legendItem(legend,r,color,value){
-  const b=button('',()=>choose(selected===r.key?'':r.key),'series');
-  b.title=selected===r.key?'Show all miners':'Focus '+focusName(r);
-  b.append(dot(color),focusName(r),node('b','',value));
-  legend.append(b);
-}
 let kingWindow=6;
-// Trailing, count-weighted accuracy. Use the full history so a shorter displayed period
-// still includes the preceding results in each window.
+// Trailing accuracy weighted by the number of graded answers.
 function kingTrend(points,hours){
  const correct=[0],total=[0];
  for(const [,n,count] of points){
@@ -338,9 +316,9 @@ function kingTrend(points,hours){
 }
 function chart(id,{plot,legend,note}){
   plot.replaceChildren();legend.replaceChildren();
-  legend.classList.remove('kingLegend');
+  if(!plot.closest('dialog'))linked.delete(id);
   plot.onpointermove=plot.onpointerleave=plot.onpointerdown=null;
-  let w=plot.clientWidth,h=plot.clientHeight;
+  const w=plot.clientWidth,h=plot.clientHeight;
   const [title,description,index]=panels[id];
   const source=id==='king'||id==='commits'?id:'miner';
   const d=feeds[source];
@@ -358,17 +336,15 @@ function chart(id,{plot,legend,note}){
   if(faults.has(source)||(now()-end>(id==='king'?1800:150))){
     note.textContent+=(expanded?' · ':'')+'Last '+clock(end)+' UTC';
   }
-  const hours=Number($('period').value);
-  const first=Math.min(...input.map(r=>r.points[0][0]));
-  let start=hours?Math.max(first,(liveStamp()||end)-hours*3600):first;
+  let start=Math.min(...input.map(r=>r.points[0][0]));
   if(start>end)return empty('No samples in this period');
   if(start===end)start-=900;
-  const L=42,R=w-(id==='commits'?26:9),T=9,B=h-22;
+  const L=35,R=w-(id==='commits'?23:6),T=8,B=h-25;
   const x=t=>L+(R-L)*(t-start)/(end-start);
-  const log=$('scale').value==='log'&&(id==='mean'||id==='score');
+  const log=id==='mean'||id==='score';
   const trans=v=>log?Math.asinh(v/.1):v;
-  const inv=v=>log ? .1*Math.sinh(v):v;
-  let low=0,high=100,other=0,series=[],tipAt;
+  let low=0,high=100,other=0,series=[],tipAt,bands;
+  const recipients=[];
   const colors=new Map(active.slice(0,3).map((r,i)=>[r.key,palette[i]]));
   if(id==='king'){
     const pts=windowed(d.points,start,end,false).map(([t,n,total])=>[t,100*n/total,n,total]);
@@ -376,11 +352,9 @@ function chart(id,{plot,legend,note}){
     const last=pts.at(-1);
     const trend=windowed(kingTrend(d.points,kingWindow),start,end,false);
     const current=trend.at(-1);
-    legend.classList.add('kingLegend');
     const headline=node('div','kingHeadline');
-    metric(headline,fmt(last[1],1)+'%','#575757','15 min');
-    metric(headline,fmt(current[1],1)+'%',palette[0],kingWindow+'h rolling');
-    headline.title=fmt(last[2],0)+' of '+fmt(last[3],0)+' correct · shading shows ±1 SE';
+    metric(headline,fmt(current[1],1)+'%',palette[0]);
+    headline.title=kingWindow+'h rolling mean · Last 15 min '+fmt(last[1],1)+'% ('+fmt(last[2],0)+' of '+fmt(last[3],0)+')';
     const controls=node('div','kingWindows');
     controls.setAttribute('role','group');
     controls.setAttribute('aria-label','Smoothing window');
@@ -397,12 +371,9 @@ function chart(id,{plot,legend,note}){
       b.setAttribute('aria-label',windowHours+' hour smoothing');
       controls.append(b);
     }
-    const top=node('div','kingTop');
-    top.append(headline,controls);
-    legend.append(top);
+    legend.append(headline,controls);
     if(expanded)note.textContent='15 min accuracy · count-weighted rolling mean ±1 SE';
-    w=plot.clientWidth;h=plot.clientHeight;
-    series=[{pts,color:palette[0],faint:true},{pts:trend,color:'#005f49',trend:true}];
+    series=[{pts,color:'#6c968b',faint:true},{pts:trend,color:palette[0],trend:true}];
     tipAt=t=>{
       const [ts,v,n,total]=nearest(pts,t);
       const sm=at(trend,ts);
@@ -414,7 +385,7 @@ function chart(id,{plot,legend,note}){
     const pts=windowed(d.points,start,end,true);
     const [,rate,fee]=pts.at(-1);
     metric(legend,fmt(fee,4),palette[0],'τ');
-    metric(legend,fmt(rate,0),palette[1],'/ hr');
+    metric(legend,fmt(rate,0),palette[1],'/h');
     if(d.partial)note.textContent+=(expanded?' · ':'')+'Partial hour';
     high=Math.max(.01,Math.ceil(Math.max(...pts.map(p=>p[2]))*10)/10);
     other=Math.max(1,Math.ceil(Math.max(...pts.map(p=>p[1]))/4)*4);
@@ -432,54 +403,52 @@ function chart(id,{plot,legend,note}){
       for(const k of [...new Set([i,min,max,j-1])].sort((a,b)=>a-b))price.push([pts[k][0],pts[k][2]]);
       i=j;
     }
-    series=[{pts:volume,color:palette[1],area:true,step:true,thin:true},{pts:price,color:palette[0]}];
+    series=[{pts:volume,color:'#aab6b7',volume:true,step:true},{pts:price,color:palette[0]}];
     tipAt=t=>{
       const [ts,n,fee]=at(pts,t)||pts[0];
       return [ts,fmt(fee,5)+' τ per commitment\n'+n+' in the preceding hour'];
     };
   }else if(id==='shares'){
     const lines=d.incentiveShares.slice().sort((a,b)=>latest(b)-latest(a));
-    const top=lines.filter(r=>latest(r)>0&&r.key!=='burn').slice(0,3);
-    const focus=selected&&lines.find(r=>r.key===selected);
     if(selected){
-      metric(legend,pct(focus?latest(focus):0),palette[0],focusName(group[0]));
+      const focus=lines.find(r=>r.key===selected);
       const pts=windowed(focus?.points||[],start,end,true);
-      if(!pts.length||!pts.some(p=>p[1]))return empty('No on-chain share in this period');
+      if(!pts.some(p=>p[1]))return empty('No on-chain share in this period');
       high=Math.max(1,Math.ceil(Math.max(...pts.map(p=>p[1]))));
       series=[{pts,color:palette[0],step:true,area:true}];
+      tipAt=t=>[t,focusName(focus)+'   '+pct(at(pts,t)?.[1]||0)];
     }else{
-      const color=r=>r.key==='burn'?'#dbdbdb':palette[top.indexOf(r)];
-      const names=top.slice();
-      const burn=lines.find(r=>r.key==='burn');
-      if(burn&&latest(burn)&&names.length<3)names.push(burn);
-      for(const r of names){
-        if(active.some(a=>a.key===r.key))legendItem(legend,r,color(r),fmt(latest(r),2)+'%');
-        else{
-          const item=node('span','key');
-          item.append(dot(color(r)),focusName(r),node('b','',fmt(latest(r),1)+'%'));legend.append(item);
-        }
-      }
+      // Keep each historical recipient visible, including miners who have since left.
       const times=[...new Set([start,end,...lines.flatMap(r=>r.points.map(p=>p[0])).filter(t=>t>=start&&t<=end)])].sort((a,b)=>a-b);
-      const layers=[...top,null,...(burn?[burn]:[])];
-      const totals=times.map(()=>0);
-      for(const line of layers){
-        const sources=line?[line]:lines.filter(r=>!top.includes(r)&&r!==burn);
-        const pts=times.map((t,i)=>{
-          const v=sources.reduce((sum,r)=>sum+(at(r.points,t)?.[1]||0),0);
-          totals[i]+=v;
-          return [t,totals[i]];
-        });
-        series.unshift({pts,color:line?color(line):'#b4c3d6',stack:true,step:true});
+      const leaders=lines.filter(r=>latest(r)>0&&r.key!=='burn').slice(0,3);
+      const others=lines.filter(r=>!leaders.includes(r)&&r.key!=='burn').sort((a,b)=>a.points[0][0]-b.points[0][0]);
+      const tones=['#bac7c3','#dfe5e3','#93a6a0','#ccd5d1','#a6b6b0','#e9eeec'];
+      const layers=[...leaders,...others,...lines.filter(r=>r.key==='burn')];
+      for(const [j,r] of layers.entries()){
+        const color=r.key==='burn'?null:j<leaders.length?palette[j]:tones[(j-leaders.length)%tones.length];
+        recipients.push({r,color,path:''});
       }
-      if(expanded)note.textContent='Top three by current on-chain share · others in blue-grey · burn in grey';
+      bands=times.map((t,i)=>{
+        const parts=[];
+        let total=0;
+        for(const layer of recipients){
+          const {r}=layer;
+          const value=at(r.points,t)?.[1]||0;
+          if(value<=0)continue;
+          parts.push({layer,base:total,value});
+          total+=value;
+        }
+        return [t,times[i+1]??end,parts];
+      });
+      tipAt=(t, py)=>{
+        const [ts,,parts]=at(bands,t);
+        const part=parts.find(p=>py>=y(p.base+p.value))||parts.at(-1);
+        if(!part)return [t,'No share'];
+        const {r}=part.layer;
+        return [ts,focusName(r)+'   '+pct(part.value),r.key];
+      };
     }
-    tipAt=t=>{
-      const list=lines.filter(r=>!selected||selected===r.key).map(r=>[focusName(r),at(r.points,t)?.[1]||0]).filter(r=>r[1]>0).sort((a,b)=>b[1]-a[1]);
-      return [t,list.map(([name,n])=>name+'   '+pct(n)).join('\n')||'No share'];
-    };
   }else{
-    const leaders=group.slice(0,3);
-    for(const r of leaders)legendItem(legend,r,colors.get(r.key)||palette[0],pp(r.points.at(-1)[index]));
     series=group.map(r=>({
       r,pts:windowed(r.points,start,end,true).map(p=>[p[0],p[index]]),
       color:colors.get(r.key)||(selected?palette[0]:'#a8b2ba'),dim:!selected&&!colors.has(r.key),step:true
@@ -489,44 +458,64 @@ function chart(id,{plot,legend,note}){
     for(const line of series)for(const [,v] of line.pts){
       low=Math.min(low,v);high=Math.max(high,v);
     }
-    if(id==='mean')low=Math.min(low,0);
+    if(id==='mean'||id==='sd')low=Math.min(low,0);
     if(id!=='sd')high=Math.max(high,0);
     if(id==='score')low=0;
     if(high===low){high+=.1;low=id==='mean'?low-.1:Math.max(0,low-.1)}
+    if(!series.length)return empty('No scores yet');
     tipAt=(t,py)=>{
-      const hits=series.map(s=>({s,point:at(s.pts,t)})).filter(m=>m.point);
-      const closest=hits.reverse().sort((a,b)=>Math.abs(y(a.point[1])-py)-Math.abs(y(b.point[1])-py))[0];
-      if(!closest)return [t,'No scores yet'];
-      const r=closest.s.r,i=r.points.findLastIndex(p=>p[0]<=t);
-      const [,score,mean,sd,n]=r.points[i];
-      const [samples,raw]=r.evidence[i];
-      if(!sumModel())return [t,focusName(r)+' · '+fmt(samples,0)+' tasks\nGain '+signed(mean)+' pp\nUncertainty '+pp(sd)+' pp\nPayout score '+pp(score)+' pp'];
-      return [t,focusName(r)+' · '+fmt(samples,0)+' tasks · '+n+' batches\nObserved average '+signed(raw)+' pp\nDecayed gain '+signed(mean)+' pp\nStandard error '+pp(sd)+' pp\nDeduction '+pp(deduction*sd)+' pp\nPayout score '+pp(score)+' pp'];
+      let hit=null,distance=Infinity;
+      for(let i=series.length-1;i>=0;i--){
+        const line=series[i],p=at(line.pts,t);
+        if(!p)continue;
+        const diff=Math.abs(y(p[1])-py);
+        if(diff<distance){hit=line.r;distance=diff}
+      }
+      if(!hit)return [t,'No scores yet'];
+      const i=hit.points.findLastIndex(p=>p[0]<=t);
+      const [,score,mean,sd,n]=hit.points[i], [samples,raw]=hit.evidence[i];
+      const values=[focusName(hit),fmt(samples,0)+' tasks · '+n+(n===1?' batch':' batches'),
+        'Avg. gain   '+signed(raw),'Decayed gain   '+signed(mean),'SE   '+pp(sd)];
+      if(sumModel())values.push('Deduction   '+pp(deduction*sd));
+      else values[3]='Gain   '+signed(mean);
+      values.push('Payout score   '+pp(score));
+      return [t,values.join('\n'),hit.key];
     };
   }
   const y=v=>B-(B-T)*(trans(v)-trans(low))/(trans(high)-trans(low));
-  const grid=h<160?2:4;
-  let svg='';
-  const label=(left,top,str,anchor='end',fill='#696969')=>'<text x="'+left+'" y="'+top+'" text-anchor="'+anchor+'" fill="'+fill+'">'+str+'</text>';
-  const ticks=Array.from({length:grid+1},(_,i)=>inv(trans(low)+(trans(high)-trans(low))*i/grid));
-  if(low<0&&high>0){
-    const i=ticks.findIndex(v=>Math.abs(y(v)-y(0))<19);
-    if(i<0)ticks.push(0);else ticks[i]=0;
-  }
-  for(const v of ticks){
-    const pos=y(v);
-    svg+='<path d="M'+L+' '+pos+'H'+R+'" stroke="'+(v===0?'#b6b6b6':'#e4e4e4')+'"/>';
-    const tick=id==='commits'?fmt(v,high<.1?3:2):labelValue(v,true)+(id==='king'||id==='shares'?'%':'');
-    svg+=label(L-7,pos+4,tick,'end',other?palette[0]:undefined);
-    if(other)svg+=label(R+6,pos+4,fmt(v*other/high,0),'start',palette[1]);
-  }
-  const nt=Math.max(2,Math.min(7,1+Math.floor((R-L)/(end-start>=86400?121:77))));
-  for(let i=0;i<nt;i++){
-    const t=start+(end-start)*i/(nt-1);
-    svg+=label(x(t),h-3,end-start>=86400?stamp(t):clock(t),i===0?'start':i===nt-1?'end':'middle');
-  }
   const round=v=>Math.round(v*10)/10;
-  for(const {pts,color,dim,area,step,stack,thin,faint,trend} of series){
+  let svg='';
+  const label=(left,top,str,anchor='end',fill='#707473')=>'<text x="'+left+'" y="'+top+'" text-anchor="'+anchor+'" fill="'+fill+'">'+str+'</text>';
+  const steps=h<160?2:4;
+  const ticks=index?valueTicks(low,high,log,B-T):Array.from({length:steps+1},(_,i)=>i*high/steps);
+  for(const v of ticks){
+    const pos=round(y(v));
+    const axis=v===0;
+    svg+='<path d="M'+L+' '+pos+'H'+R+'" stroke="'+(axis?'#bfc4c2':'#d5d9d7')+'" stroke-width=".8"'+(axis?'':' stroke-dasharray="1.5 3"')+'/>';
+    const tick=other?fmt(v,high<.1?3:2):Number(v.toPrecision(3))+(id==='king'||id==='shares'?'%':'');
+    svg+=label(L-8,pos+3.5,tick,'end',other?palette[0]:undefined);
+    if(other)svg+=label(R+7,pos+3.5,fmt(v*other/high,0),'start');
+  }
+  for(const [t,str] of timeTicks(start,end,R-L)){
+    const a=round(x(t));
+    svg+='<path d="M'+a+' '+B+'v4" stroke="#bfc4c2"/>';
+    svg+=label(Math.min(w-21,Math.max(21,a)),h-5,str,'middle');
+  }
+  if(bands){
+    const hatch=expanded?'burnLarge':'burnSmall';
+    svg+='<defs><pattern id="'+hatch+'" width="4" height="4" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r=".8" fill="#949b98"/></pattern></defs>';
+    // One path per hotkey. Adjacent intervals meet exactly at their settlement time.
+    for(const [t,next,parts] of bands){
+      if(t===next)continue;
+      for(const {layer,base,value} of parts){
+        layer.path+='M'+round(x(t))+' '+round(y(base+value))+'H'+round(x(next))+'V'+round(y(base))+'H'+round(x(t))+'Z';
+      }
+    }
+    for(const [i,{path,color}] of recipients.entries()){
+      svg+='<path class="share" data-series="'+i+'" d="'+path+'" fill="'+(color||'url(#'+hatch+')')+'"/>';
+    }
+  }
+  for(const [i,{pts,color,dim,area,step,volume,faint,trend}] of series.entries()){
     let path='';
     const last=pts.at(-1);
     let prevY;
@@ -543,33 +532,71 @@ function chart(id,{plot,legend,note}){
         const [t,v,,,se]=pts[i];
         band+='L'+round(x(t))+' '+round(y(Math.max(0,v-se)));
       }
-      svg+='<path class="king-band" d="'+band+'Z" fill="'+color+'" fill-opacity=".2"/>';
+      svg+='<path class="king-band" d="'+band+'Z" fill="'+color+'" fill-opacity=".16"/>';
     }
-    if(stack||area){
-      const key=id+(plot.closest('dialog')?'Large':'Small');
-      if(area)svg+='<defs><linearGradient id="'+key+'" x2="0" y2="1"><stop stop-color="'+color+'" stop-opacity=".19"/><stop offset="1" stop-color="'+color+'" stop-opacity=".015"/></linearGradient></defs>';
-      svg+='<path d="'+path+'V'+B+'H'+x(pts[0][0])+'Z" fill="'+(stack?color:'url(#'+key+')')+'"/>';
+    if(volume||area){
+      svg+='<path d="'+path+'V'+B+'H'+x(pts[0][0])+'Z" fill="'+color+'" fill-opacity="'+(volume ? .42 : .12)+'"/>';
     }
-    if(stack)continue;
-    svg+='<path'+(faint?' class="king-raw"':trend?' class="king-trend"':'')+' d="'+path+'" fill="none" stroke="'+color+'" stroke-opacity="'+(faint ? .3 : dim ? .32 : 1)+'" stroke-width="'+(faint?1:trend?(plot.closest('dialog')?3.5:2.8):dim ? .85 : thin?1.4:1.9)+'" stroke-linejoin="round"'+(trend?' stroke-linecap="round"':'')+'/>';
-    if(faint&&pts.length===1)svg+='<circle cx="'+x(last[0])+'" cy="'+y(last[1])+'" r="2" fill="'+color+'" fill-opacity=".4"/>';
-    if(!dim&&!faint)svg+='<circle cx="'+x(last[0])+'" cy="'+y(last[1])+'" r="3.6" fill="'+color+'" stroke="white" stroke-width="1.5"/>';
+    const stroke=faint?1:trend?(expanded?2.4:1.95):dim ? .85 : volume ? .8 : 1.55;
+    const kind=faint?'king-raw':trend?'king-trend':dim?'peer':'leader';
+    svg+='<path class="'+kind+'" data-series="'+i+'" d="'+path+'" fill="none" stroke="'+color+'" stroke-opacity="'+(faint ? .3 : dim ? .26 : 1)+'" stroke-width="'+stroke+'" stroke-linejoin="round" stroke-linecap="round"/>';
+    if((!dim&&!faint&&!volume)||pts.length===1)svg+='<circle cx="'+x(last[0])+'" cy="'+y(last[1])+'" r="3" fill="'+color+'" stroke="var(--paper)" stroke-width="1.25"/>';
   }
-  plot.innerHTML='<svg aria-hidden="true">'+svg+'<path stroke="#55667a" stroke-dasharray="3 3"/></svg>';
+  plot.innerHTML='<svg aria-hidden="true">'+svg+'<g class="cursor" visibility="hidden"><path stroke="#767c79" stroke-width=".9"/><circle r="3.5" fill="#007c53" stroke="var(--paper)" stroke-width="1.5"/></g></svg>';
   plot.setAttribute('role','img');
-  plot.setAttribute('aria-label',title+' · '+legend.innerText.replaceAll('\n',' ')+' · '+stamp(start)+' to '+stamp(end)+' UTC');
-  const guide=plot.firstChild.lastChild,tip=node('div','tip');
+  const descriptionText=id==='king'?kingWindow+'h rolling mean '+legend.querySelector('.kingHeadline').textContent:legend.innerText.replaceAll('\n',' ');
+  plot.setAttribute('aria-label',[title,descriptionText,stamp(start)+' to '+stamp(end)+' UTC'].filter(Boolean).join(' · '));
+  const root=plot.firstChild,cursor=root.lastChild,tip=node('div','tip');
+  const paths=root.querySelectorAll('path[data-series]');
   tip.hidden=true;plot.append(tip);
+  let current;
+  function trace(t,key){
+    const match=key&&(bands?recipients:series).findIndex(s=>s.r?.key===key);
+    const line=paths[match];
+    if(line!==current){
+      current?.classList.remove('traced');
+      line?.classList.add('traced');
+      current=line;
+      root.classList.toggle('tracking',!!line);
+    }
+    const visible=finite(t)&&t>=start&&t<=end;
+    cursor.setAttribute('visibility',visible?'visible':'hidden');
+    if(!visible)return;
+    cursor.firstChild.setAttribute('d','M'+x(t)+' '+T+'V'+B);
+    const sourceLine=index?series[match]:series.at(-1);
+    const value=at(sourceLine?.pts||[],t)?.[1];
+    const spot=cursor.lastChild;
+    spot.setAttribute('visibility',finite(value)?'inherit':'hidden');
+    if(finite(value)){
+      spot.setAttribute('cx',x(t));
+      spot.setAttribute('cy',y(value));
+    }
+  }
+  if(index&&!expanded)linked.set(id,trace);
+  const sync=(t,key)=>{
+    if(index&&!expanded)linked.forEach(fn=>fn(t,key));
+    else trace(t,key);
+  };
   plot.onpointermove=plot.onpointerdown=e=>{
     const rect=plot.getBoundingClientRect();
     const t=start+(end-start)*Math.max(0,Math.min(1,(e.clientX-rect.left-L)/(R-L)));
-    const [ts,info]=tipAt(t,e.clientY-rect.top);
-    guide.setAttribute('d','M'+x(ts)+' '+T+'V'+B);
-    tip.hidden=false;tip.textContent=stamp(ts)+' UTC\n'+info;
-    tip.style.left=Math.max(0,x(ts)+tip.offsetWidth+12>w?x(ts)-tip.offsetWidth-10:x(ts)+10)+'px';
-    tip.style.top=Math.min(0,h-tip.offsetHeight)+'px';
+    const [ts,info,key]=tipAt(t,e.clientY-rect.top);
+    sync(bands?t:ts,key);
+    const lines=info.split('\n');
+    tip.replaceChildren(node('time','',stamp(ts)+' UTC'));
+    for(const line of lines){
+      const [name,value]=line.split('   ');
+      const item=node('div','',name);
+      if(value)item.append(node('b','',value));
+      tip.append(item);
+    }
+    tip.hidden=false;
+    const offset=x(bands?t:ts);
+    const left=offset+14+tip.offsetWidth>w?offset-tip.offsetWidth-14:offset+14;
+    tip.style.left=Math.max(0,Math.min(w-tip.offsetWidth,left))+'px';
+    tip.style.top=Math.min(h-tip.offsetHeight,Math.max(0,e.clientY-rect.top-tip.offsetHeight/2))+'px';
   };
-  plot.onpointerleave=()=>{tip.hidden=true;guide.removeAttribute('d')};
+  plot.onpointerleave=()=>{tip.hidden=true;sync()};
 }
 function benchmarks(){
   const d=feeds.bench;
@@ -653,21 +680,6 @@ function detail(){
     }
     el.append(dl);
     if(r.active)el.append(button('View miner charts ↑',()=>{dialog.close();choose(r.key);location.hash='overview'},'outline'));
-  }else if(modal==='help'){
-    text('dialogTitle','Training payouts');
-    if(sumModel()){
-      el.append(node('p','','Score = max(0, decayed gain − 1.5 × standard error)'));
-      const lines=[
-        ['Gain','Average gain compares the challenger with its starting king across paired tasks. Decayed gain sums batch gains, including losses. Each contribution halves every 32 completed evaluations across the network.'],
-        ['Deduction','The standard error measures uncertainty in the decayed sum. The deduction is 1.5 times that error. Gains, deductions and scores are in percentage points (pp).'],
-        ['Weight','Registered hotkeys share training weight in proportion to positive scores. If none qualify, the weight burns to UID 0. Projections update with each evaluation. Finalized shares can lag the hourly weight update.']
-      ];
-      for(const [title,copy] of lines)el.append(node('h3','',title),node('p','',copy));
-    }
-    el.append(node('h3','','Earnings'),node('p','','Estimates use completed epochs and current prices. Scores and earnings follow the hotkey. A short ID distinguishes hotkeys that used the same UID.'));
-    const link=node('a','','Full scoring rules ↗');
-    link.href='/developers.html#payout';
-    el.append(link);
   }else if(modal==='bench'){
     text('dialogTitle','Holdout benchmarks');benchmarkDetails(el);
   }else{
@@ -682,8 +694,11 @@ dialog.onclick=e=>{if(e.target===dialog) {
   if(e.clientX<b.left||e.clientX>b.right||e.clientY<b.top||e.clientY>b.bottom)dialog.close();
 }};
 $('showBench').onclick=document.querySelector('.benchLink').onclick=()=>openDialog('bench');
-$('help').onclick=()=>openDialog('help');
+$('clearMiner').onclick=()=>choose('');
 function draw(){
+  const miner=selected&&active.find(r=>r.key===selected);
+  $('clearMiner').hidden=!miner;
+  if(miner)text('clearMiner',focusName(miner)+' ×');
   for(const [id,card] of Object.entries(cards))chart(id,card);
   if(dialog.open&&panels[modal])detail();
 }
@@ -706,10 +721,6 @@ nav();
 // Fail independently. A malformed or delayed feed cannot reset other panels or turn missing data into zero.
 const validPoints=(arr,size,unordered=false)=>Array.isArray(arr)&&arr.every((p,i)=>Array.isArray(p)&&p.length>=size&&p.slice(0,size).every(finite)&&(unordered||!i||arr[i-1][0]<=p[0]));
 function parse(id,d){
-  if(id==='activity'){
-    if(!finite(d.generated_at)||!['in_flight','waiting','finished'].every(k=>finite(d.counts?.[k])))throw Error('Missing counts');
-    return d;
-  }
   if(id==='prices'){
     if(!d.incentive_prices)throw Error('Missing prices');
     return d.incentive_prices;
@@ -718,7 +729,7 @@ function parse(id,d){
     if(!d.benchmarks||!d.baseline)throw Error('Missing benchmarks');
   }else if(id==='miner'){
     const validLine=r=>Number.isInteger(r.uid)&&typeof r.key==='string'&&r.points?.length&&validPoints(r.points,2);
-    if(!finite(d.updated)||!finite(d.block)||!finite(d.minerShare)||!Array.isArray(d.scores)
+    if(!finite(d.updated)||!finite(d.block)||!Array.isArray(d.scores)
       ||!d.scores.every(r=>validLine(r)&&validPoints(r.points,5)&&validPoints(r.evidence,2,true)&&r.points.length===r.evidence.length&&finite(r.projectedWeight))
       ||!d.incentiveShares?.every(validLine)||!d.payouts?.every(validLine))throw Error('Incomplete miner snapshot');
     if(feeds.miner?.block>d.block)throw Error('Outdated miner snapshot');
@@ -737,18 +748,16 @@ async function poll(id,file,interval){
   }
   setTimeout(()=>poll(id,file,interval),interval);
   status();
-  if(id==='activity'){activity();return}
   if(id==='bench'){benchmarks();if(modal==='bench')detail();return}
   if(id==='miner'&&feeds.miner)standings();
   if(id==='miner'||id==='prices'){
     prices();renderRows();
-    if(modal==='miner'||modal==='help')detail();
+    if(modal==='miner')detail();
     if(!feeds.miner&&faults.has('miner'))$('standings').rows[0].cells[0].textContent='Standings unavailable · retrying';
   }
   if(id!=='prices')resize();
 }
 const root='/public/telemetry/';
-poll('activity','/public/mining.json',30000);
 poll('miner',root+'miner-series.json',15000);
 poll('commits',root+'commitments.json',30000);
 poll('king',root+'king-accuracy.json',30000);
