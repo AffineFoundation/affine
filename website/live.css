@@ -137,7 +137,10 @@ article>.note{position:absolute;top:2px;right:0;font:10px/12px Mono,monospace;co
 /* Standings */
 #miners{padding:clamp(16px,3vh,36px) 0 32px;min-height:calc(100dvh - var(--bar))}
 .toolbar{margin-bottom:18px;align-items:baseline;flex-wrap:wrap}
-.views{display:none}
+#miners .toolbar{margin-bottom:8px}
+#rewardNote{margin-bottom:16px;color:var(--secondary);font:400 13px/1.5 var(--type);text-wrap:pretty}
+#rewardStatus{color:var(--warning)}
+.views,.compactLabel{display:none}
 table{border-spacing:0;text-align:right;white-space:nowrap;width:100%;font:400 clamp(12px,.9vw,15px)/1.35 Mono,monospace;letter-spacing:-.025em}
 thead{position:sticky;top:var(--bar);background:var(--paper);z-index:3}
 th,td{padding:0 clamp(6px,.66vw,14px)}
@@ -194,13 +197,16 @@ dd{margin:0;font:400 14px/24px Mono,monospace}
   .legend{gap:12px}
 }
 @media(max-width:1199px){
+  #rewardNote{font-size:12px;margin-bottom:8px}
+  .compactLabel{display:inline}
+  .fullLabel{display:none}
   .views{display:flex;gap:18px}
   .views button{font-size:13px;color:var(--secondary);padding:8px 0;border-bottom:1px solid transparent}
   .views button[aria-pressed=true]{color:var(--ink);border-color:var(--ink)}
   #groups{display:none}
   #columns th{border-top:1px solid var(--line)}
   table[data-view=summary] .detail,table[data-view=results] .financial,table[data-view=money] .stat{display:none}
-  .board .scroll{overflow:auto;max-height:calc(100dvh - var(--bar) - 154px);min-height:230px}
+  .board .scroll{overflow:auto;max-height:calc(100dvh - var(--bar) - 202px);min-height:230px}
   .board thead{top:0}
   td:first-child,th:first-child{position:sticky;left:0;background:var(--paper);z-index:1}
   .kingWindows button{min-width:25px;padding:3px}
@@ -250,8 +256,8 @@ dd{margin:0;font:400 14px/24px Mono,monospace}
 }
 @media(max-width:510px){
   table[data-view=summary] .medium{display:none}
-  .weight{gap:4px}
-  .weight:before{width:19px}
+  .weight{display:block}
+  .weight:before{display:none}
 }
 @media(max-width:470px){
   #details[data-panel=commits] .note{font-size:14px;line-height:1.45;margin-bottom:12px}

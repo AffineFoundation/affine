@@ -99,18 +99,29 @@ function prices(){
   text('taoPrice',usd(dollar));
   text('rates',[rate?'α/TAO '+clock(q.alpha_tao_at)+' UTC':'α/TAO unavailable',
     dollar?'TAO/USD '+clock(q.tao_usd_at)+' UTC':'TAO/USD unavailable'].join('  ·  '));
+  const d=feeds.miner;
+  const pool=d?.trainingAlphaPerDay;
+  const current=finite(pool)&&pool>=0&&now()-d.updated<150&&now()-d.updated>=-60;
+  const convert=(value,quote)=>value===0?0:finite(value)&&finite(quote)?value*quote:null;
   for(const r of rows){
-    r.tao=r.alpha===0?0:rate?r.alpha*rate:null;
-    r.usd=r.tao===0?0:finite(r.tao)&&dollar?r.tao*dollar:null;
+    r.dailyAlpha=current&&finite(r.weight)?pool*r.weight/100:null;
+    r.dailyTao=convert(r.dailyAlpha,rate);
+    r.dailyUsd=convert(r.dailyTao,dollar);
+    r.tao=convert(r.alpha,rate);
+    r.usd=convert(r.tao,dollar);
   }
+  text('rewardStatus',d?.settlementDelayed
+    ? (d.settledBlock?'Settlement delayed. Totals through block '+fmt(d.settledBlock,0)+'.':'Waiting for settlement data.')
+    : '');
 }
-// A UID can be reassigned. Join scores, current incentives and lifetime earnings by hotkey identity.
+// A UID can be reassigned. Join data for this run by hotkey identity.
 function standings(){
   const d=feeds.miner;
   setScoringLabels();
   const index=new Map();
+  const settled=Number.isInteger(d.settledBlock);
   function ensure(r){
-    if(!index.has(r.key))index.set(r.key,{key:r.key,uid:r.uid,actual:0,alpha:0,active:false});
+    if(!index.has(r.key))index.set(r.key,{key:r.key,uid:r.uid,actual:0,alpha:settled?0:null,active:false});
     return index.get(r.key);
   }
   for(const r of d.scores){
@@ -120,7 +131,7 @@ function standings(){
       penalty:sumModel()?deduction*sd:null,points:r.points,evidence:r.evidence});
   }
   for(const line of d.incentiveShares)if(line.key!=='burn')ensure(line).actual+=latest(line);
-  for(const line of d.payouts)ensure(line).alpha=latest(line);
+  if(settled)for(const line of d.payouts)ensure(line).alpha=latest(line);
   rows=[...index.values()];
   reused.clear();
   const seen=new Set();
@@ -142,9 +153,12 @@ const trainingCols=[
   ['score','Score','Payout score · pp','stat medium score',pp],
   ['weight','Projected','Next training weight','financial start',pct],
   ['actual','On-chain','Finalized incentive share','financial',pct],
-  ['alpha','Alpha','Cumulative α','financial wide start',v=>units(v,3)],
-  ['tao','TAO','Current value','financial secondary',v=>units(v,4)],
-  ['usd','USD','Current value','financial',usd]
+  ['dailyAlpha','Alpha','Projected training α per day','financial wide start',v=>units(v,3),'α/day'],
+  ['dailyTao','TAO','Projected TAO per day at current prices','financial secondary',v=>units(v,4),'TAO/day'],
+  ['dailyUsd','USD','Projected USD per day at current prices','financial',usd,'USD/day'],
+  ['alpha','Alpha','Training α earned this run','financial wide start',v=>units(v,3),'α total'],
+  ['tao','TAO','Current TAO value of training α earned this run','financial secondary',v=>units(v,4),'TAO total'],
+  ['usd','USD','Current USD value of training α earned this run','financial',usd,'USD total']
 ];
 // Continue displaying the publisher's scores if its scoring model changes.
 // Only show calculated deductions and the v10 explanation for a v10 snapshot.
@@ -171,12 +185,12 @@ function setScoringLabels(){
     title.querySelector('.expand').setAttribute('aria-label','Expand '+panels[id][0]);
   }
   $('groups').replaceChildren();
-  for(const [label,span] of [['Miner',3],['Performance · pp',v10?5:4],['Weight',2],['Est. earnings',3]]){
+  for(const [label,span] of [['Miner',3],['Performance · pp',v10?5:4],['Weight',2],['Projected per day',3],['Earned this run',3]]){
     const th=node('th','',label);
     th.colSpan=span;th.scope='colgroup';$('groups').append(th);
   }
   $('columns').replaceChildren();
-  for(const [k,title,unit,cls] of cols){
+  for(const [k,title,unit,cls,,short] of cols){
     const th=node('th',cls);
     th.scope='col';
     const b=button(title,()=>{
@@ -184,6 +198,10 @@ function setScoringLabels(){
       sort=k;
       renderRows();
     });
+    if(short){
+      b.replaceChildren(node('span','fullLabel',title),node('span','compactLabel',short));
+      b.setAttribute('aria-label',unit);
+    }
     b.title=unit;th.append(b);
     $('columns').append(th);
   }
@@ -867,9 +885,11 @@ function detail(){
       el.append(formula);
     }
     const dl=node('dl');
-    for(const [k,title,unit,,format] of cols.slice(1)){
+    for(const [k,title,unit,,format,short] of cols.slice(1)){
       const div=node('div');
-      div.append(node('dt','',unit.includes(' · pp')&&['mean','sd','penalty','score'].includes(k)?title+' · pp':title),node('dd','',finite(r[k])?format(r[k]):'—'));
+      const label=short?(k.startsWith('daily')?'Projected '+short:title+' earned this run')
+        :unit.includes(' · pp')?title+' · pp':title;
+      div.append(node('dt','',label),node('dd','',finite(r[k])?format(r[k]):'—'));
       dl.append(div);
     }
     el.append(dl);

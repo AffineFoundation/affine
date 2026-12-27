@@ -15,7 +15,10 @@ The validator uses `decaying-sum-lcb-v10` for continuous training (mechanism 0).
 | Payout score | Decayed gain less the deduction, floored at zero. |
 | Projected weight | The eligible hotkey’s share of the positive score total. |
 | On-chain share | Latest finalized incentive share. It can lag the hourly weight update. |
-| Estimated α | Estimated cumulative earnings from completed epochs. TAO and USD values use current quotes. |
+| Projected per day | Training rewards over 24 hours if the projected weight, emission rate and allocation stay the same. The block rate comes from the last completed epoch. |
+| Earned this run | Training α credited to this hotkey at completed settlements during this run. Earlier rewards remain visible even at zero current weight. |
+
+The daily training pool equals α issued per block × miner allocation × training mechanism share × blocks per day. Each miner’s projection uses its projected weight. The next on-chain distribution can differ. Run totals use finalized miner reward events and the hotkey registered to the UID at each settlement. Both groups use current quotes to convert α to TAO and USD. A dash means data is unavailable.
 
 The validator tracks hotkeys. A new holder of a UID does not inherit the previous holder’s score. Select a UID in the table for its current calculation.
 

@@ -100,6 +100,7 @@
       </div>
     </div>
     <div class="board">
+      <p id="rewardNote">Daily estimates use projected weights and current emissions. Run totals include only settled rewards. Both use current prices. <span id="rewardStatus" role="status"></span></p>
       <div class="views" role="group" aria-label="Table columns">
         <button data-view="summary" aria-pressed="true">Overview</button>
         <button data-view="results" aria-pressed="false">Performance</button>
@@ -107,7 +108,7 @@
         <button data-view="full" aria-pressed="false">All columns</button>
       </div>
       <div class="scroll" tabindex="0" role="region" aria-label="Sortable miner standings">
-        <table data-view="summary"><thead><tr id="groups"></tr><tr id="columns"></tr></thead><tbody id="standings"><tr><td>Loading standings…</td></tr></tbody></table>
+        <table data-view="summary" aria-describedby="rewardNote"><thead><tr id="groups"></tr><tr id="columns"></tr></thead><tbody id="standings"><tr><td>Loading standings…</td></tr></tbody></table>
       </div>
       <footer><span id="rowCount"></span><span id="rates"></span></footer>
     </div>
