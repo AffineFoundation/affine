@@ -4,8 +4,15 @@ Trains up to N rank-8 LoRAs on the exact same king head ``theta_t`` in parallel,
 one candidate per GPU (``CUDA_VISIBLE_DEVICES=gpu_id``).
 
 On the live pod, ``LiquidTrainBackend`` spawns one isolated subprocess per GPU
-that invokes ``sn120_v2.liquid.runner.LiquidRunner`` and
-``runner.built.trainer.train(TrainRequest(...))``.
+mirroring ``gpu_worker.train`` and ``gpu_worker.configure``:
+- Copies ``job.json``, ``batch.json``, and ``irt.json`` into the per-job work dir.
+- Calls ``fetch_head(job, work)`` to populate ``work/cache/<base_hash>`` and
+  ``work/cache/<master_digest>`` from ``SN120_LIQUID_SHARED``.
+- Runs ``LiquidRunner(job, work)`` -> ``runner.prepare(use_submitted_rewards=True)``
+  -> ``TrainRequest(...)`` -> ``runner.built.trainer.train(request).to_dict()``
+  -> ``runner.built.trainer.close()``.
+- Verifies the produced adapter directory ``work / "store" / artifact["prefix"]``
+  against ``artifact["files"]`` and ``manifest_digest(...) == artifact["lora_hash"]``.
 """
 
 from __future__ import annotations
@@ -13,17 +20,24 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol, Sequence
+from typing import Any, Mapping, Protocol, Sequence
 
-from ..sampling import train_seed
-from .config import SyncConfig
+from ..canonical import file_sha256, manifest_digest
+from .config import DEFAULT_CODE_V2_PATH, SyncConfig
 from .intake import Candidate
+
+REQUIRED_ADAPTER_FILES = (
+    "adapter_config.json",
+    "adapter_model.safetensors",
+    "train_report.json",
+)
 
 
 @dataclass(frozen=True)
@@ -67,69 +81,127 @@ class TrainBackend(Protocol):
     ) -> TrainJobResult: ...
 
 
+def verify_adapter_dir(
+    adapter_dir: Path,
+    *,
+    expected_files: Mapping[str, str],
+    expected_lora_hash: str,
+) -> tuple[bool, str]:
+    """Verify trained adapter directory matching ``gpu_worker.verified_adapter``.
+
+    Checks that:
+    1. Every required file (``adapter_config.json``, ``adapter_model.safetensors``,
+       ``train_report.json``) is listed in ``expected_files`` and present on disk.
+    2. Every file in ``expected_files`` exists and matches its SHA-256 hex digest.
+    3. ``manifest_digest(actual_files) == expected_lora_hash``.
+    """
+    if not adapter_dir.is_dir():
+        return False, f"adapter directory missing: {adapter_dir}"
+    if not expected_files:
+        return False, "artifact missing files manifest"
+    for req_name in REQUIRED_ADAPTER_FILES:
+        if req_name not in expected_files:
+            return False, f"artifact files manifest missing required file {req_name!r}"
+
+    actual_files: dict[str, str] = {}
+    for rel_name, expected_sha in sorted(expected_files.items()):
+        fpath = adapter_dir / rel_name
+        if not fpath.is_file():
+            return False, f"adapter file missing: {rel_name}"
+        actual_sha = file_sha256(fpath)
+        if actual_sha != expected_sha:
+            return False, f"adapter file sha256 mismatch for {rel_name}: expected={expected_sha[:12]} actual={actual_sha[:12]}"
+        actual_files[rel_name] = actual_sha
+
+    computed_hash = manifest_digest(actual_files)
+    if computed_hash != expected_lora_hash:
+        return False, f"adapter manifest_digest mismatch: expected={expected_lora_hash[:12]} actual={computed_hash[:12]}"
+    return True, ""
+
+
 def _hash_adapter_dir(adapter_dir: Path) -> str:
-    h = hashlib.sha256()
     if not adapter_dir.is_dir():
         return ""
-    for path in sorted(p for p in adapter_dir.rglob("*") if p.is_file()):
-        rel = path.relative_to(adapter_dir).as_posix()
-        h.update(rel.encode("utf-8"))
-        h.update(b"\0")
-        with path.open("rb") as fh:
-            while True:
-                chunk = fh.read(1 << 20)
-                if not chunk:
-                    break
-                h.update(chunk)
-    return h.hexdigest()
+    files = {
+        path.relative_to(adapter_dir).as_posix(): file_sha256(path)
+        for path in sorted(p for p in adapter_dir.rglob("*") if p.is_file())
+    }
+    return manifest_digest(files) if files else ""
 
 
-# Inline child-process entrypoint so each GPU trains in a clean CUDA context.
+def build_liquid_train_env(config: SyncConfig, gpu_id: int, code_v2_path: Path) -> dict[str, str]:
+    """Mirror ``gpu_worker.configure`` environment for a single-GPU training subprocess."""
+    env = os.environ.copy()
+    env.update(
+        {
+            "SN120_LIQUID_SHARED": str(config.liquid_shared_dir),
+            "SN120_RESERVE_DIR": str(config.reserve_dir),
+            "SN120_LIQUID_ADMITTED_ON_AV": "1",
+            "SN120_EPOCH_DEFER_KING": "1",
+            "SN120_PERSIST_TRAIN_CACHE": "1",
+            "SN120_LIQUID_TRAIN_GPUS": str(gpu_id),
+            "CUDA_VISIBLE_DEVICES": str(gpu_id),
+            "PYTHONPATH": str(code_v2_path),
+        }
+    )
+    return env
+
+
+def stage_train_workdir(candidate: Candidate, work_dir: Path) -> Path:
+    """Copy ``job.json``, ``batch.json``, and optional ``irt.json`` into ``work_dir``."""
+    work_dir.mkdir(parents=True, exist_ok=True)
+    for fname in ("job.json", "batch.json", "irt.json"):
+        src = candidate.job_dir / fname
+        if src.is_file():
+            shutil.copy2(src, work_dir / fname)
+    return work_dir
+
+
+# Exact live pod training script mirroring gpu_worker.train (no silent kwargs filtering).
 _LIQUID_TRAIN_CHILD_SCRIPT = r"""
-import json, os, sys
+import json
+import sys
 from pathlib import Path
 
-spec = json.loads(sys.argv[1])
-from sn120_v2.liquid.runner import LiquidRunner
-from sn120_v2.liquid.types import TrainRequest
+work = Path(sys.argv[1])
+job = json.loads((work / "job.json").read_text(encoding="utf-8"))
 
-runner = LiquidRunner.from_env() if hasattr(LiquidRunner, "from_env") else LiquidRunner()
-req_kwargs = {
-    "batch_path": spec["batch_path"],
-    "output_dir": spec["output_dir"],
-    "base_dir": spec["base_dir"],
-    "head_version_id": spec["head_version_id"],
-    "seed": int(spec["seed"]),
-    "rank": int(spec["rank"]),
-}
-if spec.get("train_overrides"):
-    req_kwargs["train_overrides"] = spec["train_overrides"]
+from sn120_v2.liquid.runner import LiquidRunner, fetch_head
+from sn120_v2.worker import TrainRequest, layout, train_seed
 
-# Filter kwargs to the TrainRequest signature so minor pod/repo field differences stay compatible.
-import dataclasses, inspect
+fetch_head(job, work)
+runner = LiquidRunner(job, work)
+runner.prepare(use_submitted_rewards=True)
+ticket = runner.ticket
+(entry,) = ticket.entries
+request = TrainRequest(
+    round_id=ticket.round_id,
+    head=ticket.head,
+    entry=entry,
+    params=ticket.params,
+    seed=train_seed(
+        ticket.draw.round_seed,
+        entry.batch.batch_sha256,
+        ticket.params.train_seed_scope,
+    ),
+    gpu_ids=(0,),
+    out_prefix=layout.pending_lora_prefix(ticket.round_id, ticket.lease_id, entry.queue_pos),
+)
 try:
-    sig = inspect.signature(TrainRequest)
-    valid_keys = set(sig.parameters.keys())
-    filtered = {k: v for k, v in req_kwargs.items() if k in valid_keys}
-except Exception:
-    filtered = req_kwargs
+    artifact = runner.built.trainer.train(request).to_dict()
+finally:
+    runner.built.trainer.close()
 
-req = TrainRequest(**filtered)
-res = runner.built.trainer.train(req)
-out = {
-    "adapter_dir": str(getattr(res, "adapter_dir", spec["output_dir"])),
-    "ok": True,
-}
-print(json.dumps(out))
+print(json.dumps({"artifact": artifact}))
 """
 
 
 class LiquidTrainBackend:
-    """Live pod trainer invoking ``sn120_v2.liquid.runner.LiquidRunner`` per GPU."""
+    """Live pod trainer mirroring ``gpu_worker.train`` and ``gpu_worker.configure``."""
 
-    def __init__(self, *, python_bin: str | None = None, code_v2_path: str | None = None) -> None:
+    def __init__(self, *, python_bin: str | None = None, code_v2_path: str | Path | None = None) -> None:
         self._python = python_bin or sys.executable
-        self._code_v2_path = code_v2_path
+        self._code_v2_path = Path(code_v2_path) if code_v2_path else None
 
     def train_one(
         self,
@@ -141,6 +213,7 @@ class LiquidTrainBackend:
         out_dir: Path,
         config: SyncConfig,
     ) -> TrainJobResult:
+        _ = (round_id, round_seed)
         started = time.monotonic()
         if config.skip_train and candidate.prebuilt_adapter_path is not None:
             return TrainJobResult(
@@ -154,30 +227,17 @@ class LiquidTrainBackend:
                 reused_prebuilt=True,
             )
 
-        out_dir.mkdir(parents=True, exist_ok=True)
-        seed = train_seed(round_seed, candidate.batch_sha256, scope="round")
-        spec = {
-            "round_id": round_id,
-            "batch_path": str(candidate.batch_path),
-            "output_dir": str(out_dir),
-            "base_dir": str(config.base_model_dir),
-            "head_version_id": config.king_head_version,
-            "seed": seed,
-            "rank": config.lora_rank,
-            "train_overrides": candidate.train_overrides,
-        }
-
-        env = os.environ.copy()
-        env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
-        if self._code_v2_path:
-            existing = env.get("PYTHONPATH", "")
-            env["PYTHONPATH"] = f"{self._code_v2_path}:{existing}" if existing else self._code_v2_path
+        work_dir = stage_train_workdir(candidate, out_dir / "train_work")
+        code_v2 = self._code_v2_path or config.code_v2_path or Path(DEFAULT_CODE_V2_PATH)
+        env = build_liquid_train_env(config, gpu_id, code_v2)
+        cwd = str(code_v2) if code_v2.is_dir() else None
 
         log_path = out_dir / "train.log"
         try:
             proc = subprocess.run(
-                [self._python, "-c", _LIQUID_TRAIN_CHILD_SCRIPT, json.dumps(spec)],
+                [self._python, "-c", _LIQUID_TRAIN_CHILD_SCRIPT, str(work_dir)],
                 env=env,
+                cwd=cwd,
                 capture_output=True,
                 text=True,
                 timeout=config.train_timeout_s,
@@ -200,24 +260,58 @@ class LiquidTrainBackend:
                     wall_s=wall,
                     error=f"train subprocess failed (rc={proc.returncode}): {err_tail}",
                 )
-            adapter_dir = out_dir
+
+            artifact: dict[str, Any] | None = None
             for line in reversed(proc.stdout.splitlines()):
                 line = line.strip()
                 if line.startswith("{") and line.endswith("}"):
                     try:
                         parsed = json.loads(line)
-                        if parsed.get("adapter_dir"):
-                            adapter_dir = Path(parsed["adapter_dir"])
-                        break
+                        if isinstance(parsed.get("artifact"), dict):
+                            artifact = parsed["artifact"]
+                            break
                     except json.JSONDecodeError:
                         pass
+            if artifact is None:
+                return TrainJobResult(
+                    model_id=candidate.model_id,
+                    hotkey=candidate.hotkey,
+                    gpu_id=gpu_id,
+                    ok=False,
+                    adapter_path=None,
+                    adapter_hash="",
+                    wall_s=wall,
+                    error="train subprocess did not emit artifact JSON",
+                )
+
+            prefix = str(artifact.get("prefix") or "")
+            lora_hash = str(artifact.get("lora_hash") or "")
+            files_map = artifact.get("files") if isinstance(artifact.get("files"), dict) else {}
+            adapter_dir = work_dir / "store" / prefix
+            ok, verify_err = verify_adapter_dir(
+                adapter_dir,
+                expected_files=files_map,
+                expected_lora_hash=lora_hash,
+            )
+            if not ok:
+                return TrainJobResult(
+                    model_id=candidate.model_id,
+                    hotkey=candidate.hotkey,
+                    gpu_id=gpu_id,
+                    ok=False,
+                    adapter_path=None,
+                    adapter_hash="",
+                    wall_s=wall,
+                    error=f"adapter verification failed: {verify_err}",
+                )
+
             return TrainJobResult(
                 model_id=candidate.model_id,
                 hotkey=candidate.hotkey,
                 gpu_id=gpu_id,
                 ok=True,
                 adapter_path=adapter_dir,
-                adapter_hash=_hash_adapter_dir(adapter_dir),
+                adapter_hash=lora_hash,
                 wall_s=wall,
             )
         except subprocess.TimeoutExpired:
@@ -261,6 +355,7 @@ class FakeTrainBackend:
         out_dir: Path,
         config: SyncConfig,
     ) -> TrainJobResult:
+        _ = round_seed
         started = time.monotonic()
         if self._sleep_s > 0:
             time.sleep(self._sleep_s)
@@ -288,14 +383,20 @@ class FakeTrainBackend:
             ),
             encoding="utf-8",
         )
-        (out_dir / "adapter_model.bin").write_bytes(candidate.batch_sha256.encode("utf-8"))
+        (out_dir / "adapter_model.safetensors").write_bytes(candidate.batch_sha256.encode("utf-8"))
+        (out_dir / "train_report.json").write_text(
+            json.dumps({"ok": True, "round_id": round_id}, sort_keys=True),
+            encoding="utf-8",
+        )
+        files_map = {name: file_sha256(out_dir / name) for name in REQUIRED_ADAPTER_FILES}
+        lora_hash = manifest_digest(files_map)
         return TrainJobResult(
             model_id=candidate.model_id,
             hotkey=candidate.hotkey,
             gpu_id=gpu_id,
             ok=True,
             adapter_path=out_dir,
-            adapter_hash=_hash_adapter_dir(out_dir),
+            adapter_hash=lora_hash,
             wall_s=time.monotonic() - started,
         )
 

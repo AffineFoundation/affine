@@ -121,6 +121,8 @@ def build_vllm_argv(
         cfg.indexer_kv_dtype,
         "--scheduling-policy",
         cfg.scheduling_policy,
+        "--limit-mm-per-prompt",
+        cfg.limit_mm_per_prompt,
     ]
     if cfg.enable_prefix_caching:
         argv.append("--enable-prefix-caching")
@@ -129,9 +131,8 @@ def build_vllm_argv(
     if cfg.trust_remote_code:
         argv.append("--trust-remote-code")
     if cfg.cudagraph_capture_sizes:
-        sizes_json = json.dumps(list(cfg.cudagraph_capture_sizes))
-        argv.extend(["--compilation-config", json.dumps({"cudagraph_capture_sizes": list(cfg.cudagraph_capture_sizes)})])
-        _ = sizes_json
+        argv.append("--cudagraph-capture-sizes")
+        argv.extend(str(s) for s in cfg.cudagraph_capture_sizes)
     if initial_loras:
         argv.append("--lora-modules")
         for name, path in sorted(initial_loras.items()):
@@ -210,6 +211,7 @@ class VllmPool:
         head_version_id: str,
         staged_base_dir: Path,
         max_loras: int,
+        initial_loras: Mapping[str, Path] | None = None,
     ) -> VllmServerHandle:
         port = self.cfg.first_port + gpu_id
         url = f"http://127.0.0.1:{port}"
@@ -218,10 +220,13 @@ class VllmPool:
             port=port,
             cfg=self.cfg,
             max_loras=max_loras,
+            initial_loras=initial_loras,
         )
         env = os.environ.copy()
+        # Docker shim forwards CUDA_VISIBLE_DEVICES to the container for this single GPU.
         env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
-        env["VLLM_ALLOW_RUNTIME_LORA_UPDATING"] = "1"
+        if self.cfg.allow_runtime_lora_updating:
+            env["VLLM_ALLOW_RUNTIME_LORA_UPDATING"] = "1"
         env["VLLM_NO_USAGE_STATS"] = "1"
         env["DO_NOT_TRACK"] = "1"
         env["HF_HUB_OFFLINE"] = "1"
@@ -236,12 +241,14 @@ class VllmPool:
             head_version_id=head_version_id,
             max_loras=max_loras,
             process=proc,
+            loaded_loras=set(initial_loras.keys()) if initial_loras else set(),
             log_path=log_path,
         )
         self._wait_ready(handle)
         return handle
 
     def _stop_server(self, gpu_id: int) -> None:
+        # Only ever terminates processes spawned by this VllmPool instance.
         handle = self._handles.pop(gpu_id, None)
         if handle is None or handle.process is None:
             return
@@ -253,25 +260,58 @@ class VllmPool:
                 handle.process.kill()
                 handle.process.wait(timeout=10.0)
 
-    def _sync_loras(self, handle: VllmServerHandle, desired_staged: Mapping[str, Path]) -> None:
+    def _sync_loras_or_restart(
+        self,
+        *,
+        gpu_id: int,
+        head_version_id: str,
+        staged_base_dir: Path,
+        max_loras: int,
+        desired_staged: Mapping[str, Path],
+    ) -> bool:
+        """Hot-swap LoRAs via runtime API; if unavailable or disabled, fall back to restarting
+        this GPU's server with ``--lora-modules``. Returns True if restarted.
+        """
+        handle = self._handles[gpu_id]
         desired_names = set(desired_staged.keys())
-        # Unload stale LoRAs first to free adapter slots.
-        for stale in sorted(handle.loaded_loras - desired_names):
-            try:
-                _http_json(f"{handle.url}/v1/unload_lora_adapter", {"lora_name": stale}, 60.0)
-            except Exception:  # noqa: BLE001
-                pass
-            handle.loaded_loras.discard(stale)
+        if handle.loaded_loras == desired_names:
+            return False
 
-        # Load missing LoRAs via runtime LoRA updating API.
-        for name in sorted(desired_names - handle.loaded_loras):
-            path = desired_staged[name]
-            _http_json(
-                f"{handle.url}/v1/load_lora_adapter",
-                {"lora_name": name, "lora_path": str(path)},
-                300.0,
+        if not self.cfg.allow_runtime_lora_updating:
+            self._stop_server(gpu_id)
+            self._handles[gpu_id] = self._start_server(
+                gpu_id=gpu_id,
+                head_version_id=head_version_id,
+                staged_base_dir=staged_base_dir,
+                max_loras=max_loras,
+                initial_loras=desired_staged,
             )
-            handle.loaded_loras.add(name)
+            return True
+
+        try:
+            for stale in sorted(handle.loaded_loras - desired_names):
+                _http_json(f"{handle.url}/v1/unload_lora_adapter", {"lora_name": stale}, 60.0)
+                handle.loaded_loras.discard(stale)
+
+            for name in sorted(desired_names - handle.loaded_loras):
+                path = desired_staged[name]
+                _http_json(
+                    f"{handle.url}/v1/load_lora_adapter",
+                    {"lora_name": name, "lora_path": str(path)},
+                    300.0,
+                )
+                handle.loaded_loras.add(name)
+            return False
+        except Exception:  # noqa: BLE001 - runtime LoRA API unavailable -> fall back to restart with --lora-modules
+            self._stop_server(gpu_id)
+            self._handles[gpu_id] = self._start_server(
+                gpu_id=gpu_id,
+                head_version_id=head_version_id,
+                staged_base_dir=staged_base_dir,
+                max_loras=max_loras,
+                initial_loras=desired_staged,
+            )
+            return True
 
     def ensure_ready(
         self,
@@ -293,10 +333,9 @@ class VllmPool:
                     staged_loras_by_name[name] = stage_directory(src_path, stage_root / "loras" / name)
         t_stage = time.monotonic()
 
-        # Restart any server whose head or max_loras changed, or that is not alive, or when cold restart is requested.
         needed_gpus = sorted(gpu_loras.keys())
         to_start: list[int] = []
-        warm_reused = 0
+        warm_gpus: list[int] = []
         for gpu_id in list(self._handles.keys()):
             if gpu_id not in gpu_loras:
                 self._stop_server(gpu_id)
@@ -314,7 +353,7 @@ class VllmPool:
                 self._stop_server(gpu_id)
                 to_start.append(gpu_id)
             else:
-                warm_reused += 1
+                warm_gpus.append(gpu_id)
 
         if to_start:
             with ThreadPoolExecutor(max_workers=len(to_start)) as pool:
@@ -325,6 +364,7 @@ class VllmPool:
                             head_version_id=head_version_id,
                             staged_base_dir=staged_base,
                             max_loras=max(max_loras_per_gpu, 1),
+                            initial_loras={name: staged_loras_by_name[name] for name in gpu_loras[g]},
                         ),
                         to_start,
                     )
@@ -333,22 +373,30 @@ class VllmPool:
                 self._handles[h.gpu_id] = h
         t_serve = time.monotonic()
 
-        # Hot-swap LoRAs in parallel across GPUs.
-        def _load_gpu(gpu_id: int) -> None:
-            handle = self._handles[gpu_id]
-            desired = {name: staged_loras_by_name[name] for name in gpu_loras[gpu_id]}
-            self._sync_loras(handle, desired)
+        # Hot-swap LoRAs on warm GPUs (with automatic fallback to restart if runtime API is disabled).
+        fallback_restarts = 0
+        if warm_gpus:
+            def _swap_gpu(gpu_id: int) -> bool:
+                desired = {name: staged_loras_by_name[name] for name in gpu_loras[gpu_id]}
+                return self._sync_loras_or_restart(
+                    gpu_id=gpu_id,
+                    head_version_id=head_version_id,
+                    staged_base_dir=staged_base,
+                    max_loras=max(max_loras_per_gpu, 1),
+                    desired_staged=desired,
+                )
 
-        with ThreadPoolExecutor(max_workers=max(1, len(needed_gpus))) as pool:
-            list(pool.map(_load_gpu, needed_gpus))
+            with ThreadPoolExecutor(max_workers=len(warm_gpus)) as pool:
+                restarted_flags = list(pool.map(_swap_gpu, warm_gpus))
+            fallback_restarts = sum(1 for r in restarted_flags if r)
         t_lora = time.monotonic()
 
         return {
             "stage_s": t_stage - t0,
             "server_start_s": t_serve - t_stage,
             "lora_load_s": t_lora - t_serve,
-            "warm_reused_gpus": float(warm_reused),
-            "cold_started_gpus": float(len(to_start)),
+            "warm_reused_gpus": float(len(warm_gpus) - fallback_restarts),
+            "cold_started_gpus": float(len(to_start) + fallback_restarts),
         }
 
     def chat_completion(self, gpu_id: int, body: dict[str, Any], timeout_s: float) -> dict[str, Any]:

@@ -24,8 +24,12 @@ import math
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
-from ..types import NULL_MODEL, PASS
+from ..types import ERROR, FAIL, NULL_MODEL, PASS
 from .config import ScoringConfig
+
+
+class UngradableThresholdError(RuntimeError):
+    """Raised when ungradable ('E') tasks exceed ``max_ungradable_fraction`` (default 0.5%)."""
 
 
 @dataclass(frozen=True)
@@ -93,6 +97,7 @@ class RoundScoreResult:
     credit: float
     promoted: bool
     config: ScoringConfig
+    symmetric_dropped_tasks: tuple[int, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -106,6 +111,8 @@ class RoundScoreResult:
             "promoted": self.promoted,
             "z": self.config.z,
             "p": self.config.p,
+            "symmetric_dropped_count": len(self.symmetric_dropped_tasks),
+            "symmetric_dropped_tasks": list(self.symmetric_dropped_tasks),
         }
 
 
@@ -188,6 +195,54 @@ def _task_scores_from_codes(
     return scores, passes, total
 
 
+def apply_symmetric_drop(
+    king_codes: Sequence[Sequence[str]],
+    candidate_codes: Mapping[str, Sequence[Sequence[str]]],
+    *,
+    max_ungradable_fraction: float = 0.005,
+) -> tuple[list[list[str]], dict[str, list[list[str]]], tuple[int, ...]]:
+    """Port of ``gpu_worker`` symmetric drop rule for ungradable (``'E'``) tasks.
+
+    Any task ``j`` where the king OR any challenger has code ``'E'`` in any sample
+    is marked ungradable:
+    - If ``len(dropped) / M <= max_ungradable_fraction`` (default 0.5%):
+      symmetrically score task ``j`` as ``'F'`` for ALL models (king + challengers)
+      so ungradable tasks never bias paired differences.
+    - If ``len(dropped) / M > max_ungradable_fraction``:
+      raise ``UngradableThresholdError`` (fail closed on widespread grader/infra fault).
+    """
+    m = len(king_codes)
+    clean_king = [list(row) for row in king_codes]
+    clean_cands = {mid: [list(row) for row in rows] for mid, rows in candidate_codes.items()}
+    if m == 0:
+        return clean_king, clean_cands, ()
+
+    dropped: list[int] = []
+    for j in range(m):
+        has_e = ERROR in clean_king[j]
+        if not has_e:
+            for rows in clean_cands.values():
+                if j < len(rows) and ERROR in rows[j]:
+                    has_e = True
+                    break
+        if has_e:
+            dropped.append(j)
+
+    if dropped:
+        frac = len(dropped) / m
+        if frac > max_ungradable_fraction:
+            raise UngradableThresholdError(
+                f"ungradable tasks {len(dropped)}/{m} ({frac:.2%}) exceed max_ungradable_fraction ({max_ungradable_fraction:.2%})"
+            )
+        for j in dropped:
+            clean_king[j] = [FAIL] * len(clean_king[j])
+            for rows in clean_cands.values():
+                if j < len(rows):
+                    rows[j] = [FAIL] * len(rows[j])
+
+    return clean_king, clean_cands, tuple(dropped)
+
+
 def score_round(
     *,
     king_codes: Sequence[Sequence[str]],
@@ -200,10 +255,22 @@ def score_round(
     ``king_codes`` and each ``candidate_codes[model_id]`` are sequences of length ``M``
     (one element per paired task), where each element is a sequence of ``k`` outcome
     codes (``'P'``, ``'F'``, ``'C'``, ``'E'``).
+    Applies the symmetric drop rule (<=0.5% ungradable tasks scored F for all models).
     """
-    m = len(king_codes)
-    k = len(king_codes[0]) if m > 0 else 0
-    king_scores, king_passes, king_total = _task_scores_from_codes(king_codes)
+    active_cand_codes = {
+        meta.model_id: candidate_codes[meta.model_id]
+        for meta in candidate_metas
+        if meta.model_id in candidate_codes
+    }
+    clean_king, clean_cands, dropped_tasks = apply_symmetric_drop(
+        king_codes,
+        active_cand_codes,
+        max_ungradable_fraction=config.max_ungradable_fraction,
+    )
+
+    m = len(clean_king)
+    k = len(clean_king[0]) if m > 0 else 0
+    king_scores, king_passes, king_total = _task_scores_from_codes(clean_king)
     king_mean = _mean(king_scores)
     king_var = _sample_var(king_scores, king_mean)
     king_se = math.sqrt(king_var / m) if m >= 2 else math.inf
@@ -229,7 +296,7 @@ def score_round(
 
     prelim: list[dict[str, Any]] = []
     for meta in candidate_metas:
-        codes = candidate_codes.get(meta.model_id)
+        codes = clean_cands.get(meta.model_id)
         if codes is None:
             continue
         if len(codes) != m:
@@ -279,6 +346,7 @@ def score_round(
             credit=0.0,
             promoted=False,
             config=config,
+            symmetric_dropped_tasks=dropped_tasks,
         )
 
     # Winner i* = argmax_i Delta_i; tie-break: earliest commit_time (asc), then hotkey (asc).
@@ -331,6 +399,7 @@ def score_round(
         credit=winner_credit,
         promoted=promoted,
         config=config,
+        symmetric_dropped_tasks=dropped_tasks,
     )
 
 

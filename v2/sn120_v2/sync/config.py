@@ -13,9 +13,15 @@ DEFAULT_KING_HEAD_VERSION = "1cde121726b82ae2d2e96d5ab4d7445649272862b20f31b5089
 DEFAULT_BASE_HASH = "788e24b506cf6abb7dacb892b331fcb3c22b60294a32f721a2d356c70614b8ac"
 DEFAULT_FP32_MASTER_DIGEST = "3195f6ea2bc60ad5ceba1159ee9803d366c9f18b3ea5fa860deb06d56108f37c"
 DEFAULT_CACHE_ROOT = "/root/liq/fleet/shared/cache"
+DEFAULT_LIQUID_SHARED = "/root/liq/fleet/shared"
 DEFAULT_RESERVE_DIR = "/root/liq/reserve-live"
 DEFAULT_STAGE_DIR = "/tmp/sn120_sync_stage"
 DEFAULT_VLLM_PYTHON = "/root/liq/venv/bin/python"
+DEFAULT_CODE_V2_PATH = "/root/liq/code/v2"
+DEFAULT_CUDAGRAPH_CAPTURE_SIZES = (
+    1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512,
+    768, 1024, 1536, 2048, 3072, 4096, 6144, 8192,
+)
 
 LAYOUT_STATIC = "static_per_gpu"       # Layout A: 1 model per GPU, static task split
 LAYOUT_SHARED = "shared_multilora"     # Layout B: multi-LoRA on all GPUs + 1 shared work-stealing queue
@@ -37,6 +43,7 @@ class ScoringConfig:
     half_life_hours: float = 12.0
     burn_uid: int = 0
     min_paired_tasks: int = 2
+    max_ungradable_fraction: float = 0.005  # <=0.5% ungradable (E) tasks symmetrically scored F for all models
 
     def __post_init__(self) -> None:
         if self.z < 0:
@@ -47,6 +54,8 @@ class ScoringConfig:
             raise ValueError("half_life_hours must be > 0")
         if self.min_paired_tasks < 2:
             raise ValueError("min_paired_tasks must be >= 2")
+        if not 0.0 <= self.max_ungradable_fraction <= 1.0:
+            raise ValueError("max_ungradable_fraction must be in [0, 1]")
 
 
 @dataclass(frozen=True)
@@ -55,7 +64,7 @@ class VllmServeConfig:
 
     python_bin: str = DEFAULT_VLLM_PYTHON
     stage_dir: str = DEFAULT_STAGE_DIR
-    first_port: int = 8200
+    first_port: int = 8300  # non-overlapping shadow port range (live uses 8100+gpu)
     dtype: str = "bfloat16"
     kv_cache_dtype: str = "nvfp4"
     max_model_len: int = 69632
@@ -68,16 +77,19 @@ class VllmServeConfig:
     tool_call_parser: str = "qwen4"
     indexer_kv_dtype: str = "fp8"
     scheduling_policy: str = "priority"
+    limit_mm_per_prompt: str = '{"image":0,"video":0}'
     enable_prefix_caching: bool = True
     enable_auto_tool_choice: bool = True
     trust_remote_code: bool = True
     # MTP is intentionally disabled because it fails during LoRA profiling on Qwen4.
-    cudagraph_capture_sizes: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64, 128, 256, 384, 512)
+    cudagraph_capture_sizes: tuple[int, ...] = DEFAULT_CUDAGRAPH_CAPTURE_SIZES
     start_timeout_s: float = 600.0
     request_timeout_s: float = 1800.0
     request_retries: int = 2
     keep_warm_between_rounds: bool = True
-    temperature: float = 0.6
+    allow_runtime_lora_updating: bool = True
+    # Live chat_body sampling defaults (matches Params: temperature=1.0, top_p=0.95, top_k=20).
+    temperature: float = 1.0
     top_p: float = 0.95
     top_k: int = 20
 
@@ -88,7 +100,9 @@ class SyncConfig:
 
     work_dir: Path
     cache_root: Path = Path(DEFAULT_CACHE_ROOT)
+    liquid_shared_dir: Path = Path(DEFAULT_LIQUID_SHARED)
     reserve_dir: Path = Path(DEFAULT_RESERVE_DIR)
+    code_v2_path: Path = Path(DEFAULT_CODE_V2_PATH)
     king_head_version: str = DEFAULT_KING_HEAD_VERSION
     base_hash: str = DEFAULT_BASE_HASH
     fp32_master_digest: str = DEFAULT_FP32_MASTER_DIGEST
@@ -148,7 +162,7 @@ class SyncConfig:
 
     def to_dict(self) -> dict[str, Any]:
         raw = dataclasses.asdict(self)
-        for key in ("work_dir", "cache_root", "reserve_dir"):
+        for key in ("work_dir", "cache_root", "liquid_shared_dir", "reserve_dir", "code_v2_path"):
             raw[key] = str(raw[key])
         return raw
 

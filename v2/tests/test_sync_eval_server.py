@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from sn120_v2.canonical import file_sha256, manifest_digest
 from sn120_v2.sync import (
     AdaptiveConcurrencyController,
     BenchCase,
@@ -23,6 +24,8 @@ from sn120_v2.sync import (
     LAYOUT_HYBRID,
     LAYOUT_SHARED,
     LAYOUT_STATIC,
+    LiveCatalogAdapter,
+    MathGraderBackend,
     QUEUE_INTERLEAVED,
     QUEUE_TASK_MAJOR,
     ScoringConfig,
@@ -30,8 +33,12 @@ from sn120_v2.sync import (
     SyncEvalServer,
     SyncStateStore,
     SyntheticCatalog,
+    TaskItem,
+    UngradableThresholdError,
     VllmServeConfig,
     analyze_variance,
+    apply_symmetric_drop,
+    build_liquid_train_env,
     build_round_draw,
     build_schedule_plan,
     build_vllm_argv,
@@ -41,9 +48,12 @@ from sn120_v2.sync import (
     run_benchmark_suite,
     scan_intake_dir,
     score_round,
+    stage_train_workdir,
+    verify_adapter_dir,
 )
 from sn120_v2.sync.cli import main as cli_main
-from sn120_v2.types import CAP, FAIL, NULL_MODEL, PASS
+from sn120_v2.sync.scheduler import build_chat_body
+from sn120_v2.types import CAP, ERROR, FAIL, NULL_MODEL, PASS
 
 
 def _write_job_dir(
@@ -273,7 +283,7 @@ def test_exponential_decay_and_burn_fallback() -> None:
 
 
 def test_final_answer_reasoning_only_and_cap_hit() -> None:
-    # Normal content + reasoning
+    # Normal content delegates to sn120_v2.gpu.evaluator.read_reply (strips <|im_end|> on stop)
     text, cap, tok = final_answer(
         {
             "choices": [
@@ -285,11 +295,27 @@ def test_final_answer_reasoning_only_and_cap_hit() -> None:
             "usage": {"completion_tokens": 123},
         }
     )
-    assert text == "<think>2+2=4</think>\n\\boxed{4}"
+    assert text == "\\boxed{4}"
     assert cap is False
     assert tok == 123
 
-    # Reasoning-only completion hitting token cap
+    # Reasoning-only stop => empty answer, NOT an error (matches gpu_worker.final_answer)
+    text_rstop, cap_rstop, tok_rstop = final_answer(
+        {
+            "choices": [
+                {
+                    "message": {"reasoning_content": "stopped mid-thought", "content": None},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"completion_tokens": 999},
+        }
+    )
+    assert text_rstop == ""
+    assert cap_rstop is False
+    assert tok_rstop == 999
+
+    # Reasoning-only completion hitting token cap => cap_hit=True (grades as C)
     text2, cap2, tok2 = final_answer(
         {
             "choices": [
@@ -301,9 +327,193 @@ def test_final_answer_reasoning_only_and_cap_hit() -> None:
             "usage": {"completion_tokens": 65536},
         }
     )
-    assert text2 == "<think>long thought...</think>"
+    assert text2 == ""
     assert cap2 is True
     assert tok2 == 65536
+
+
+def test_request_parity_chat_body_defaults() -> None:
+    cfg = VllmServeConfig()
+    assert cfg.first_port == 8300
+    assert cfg.temperature == 1.0
+    assert cfg.top_p == 0.95
+    assert cfg.top_k == 20
+    assert cfg.max_output_tokens == 65536
+
+    task = TaskItem(task_id="t1", prompt="What is 2+2?", reference="4")
+    body = build_chat_body(NULL_MODEL, task, 12345, cfg)
+    assert body["model"] == NULL_MODEL
+    assert body["seed"] == 12345
+    assert body["temperature"] == 1.0
+    assert body["top_p"] == 0.95
+    assert body["top_k"] == 20
+    assert body["max_tokens"] == 65536
+    assert body["chat_template_kwargs"] == {"enable_thinking": True}
+    assert body["messages"][0]["role"] == "system"
+    assert body["messages"][1] == {"role": "user", "content": "What is 2+2?"}
+
+
+def test_trainer_env_workdir_staging_and_adapter_verification(tmp_path: Path) -> None:
+    intake_dir = tmp_path / "intake"
+    jdir = _write_job_dir(intake_dir, "j1", hotkey="hk_1", uid=1, commit_time=10.0, batch_payload={"rows": [1]})
+    (jdir / "irt.json").write_text('{"tasks": []}', encoding="utf-8")
+    cand = scan_intake_dir(intake_dir).accepted[0]
+
+    train_work = stage_train_workdir(cand, tmp_path / "train_work")
+    assert (train_work / "job.json").is_file()
+    assert (train_work / "batch.json").is_file()
+    assert (train_work / "irt.json").is_file()
+
+    cfg = SyncConfig(work_dir=tmp_path / "w")
+    env = build_liquid_train_env(cfg, gpu_id=3, code_v2_path=Path("/root/liq/code/v2"))
+    assert env["SN120_LIQUID_SHARED"] == "/root/liq/fleet/shared"
+    assert env["SN120_RESERVE_DIR"] == "/root/liq/reserve-live"
+    assert env["SN120_LIQUID_ADMITTED_ON_AV"] == "1"
+    assert env["SN120_EPOCH_DEFER_KING"] == "1"
+    assert env["SN120_PERSIST_TRAIN_CACHE"] == "1"
+    assert env["SN120_LIQUID_TRAIN_GPUS"] == "3"
+    assert env["CUDA_VISIBLE_DEVICES"] == "3"
+    assert env["PYTHONPATH"] == "/root/liq/code/v2"
+
+    # Build a valid adapter directory and verify manifest_digest + required files
+    adapter_dir = tmp_path / "adapter"
+    adapter_dir.mkdir()
+    (adapter_dir / "adapter_config.json").write_text('{"r": 8}', encoding="utf-8")
+    (adapter_dir / "adapter_model.safetensors").write_bytes(b"weights")
+    (adapter_dir / "train_report.json").write_text('{"ok": true}', encoding="utf-8")
+    files = {
+        name: file_sha256(adapter_dir / name)
+        for name in ("adapter_config.json", "adapter_model.safetensors", "train_report.json")
+    }
+    lora_hash = manifest_digest(files)
+
+    ok, err = verify_adapter_dir(adapter_dir, expected_files=files, expected_lora_hash=lora_hash)
+    assert ok is True
+    assert err == ""
+
+    # Tampered file fails verification
+    (adapter_dir / "adapter_model.safetensors").write_bytes(b"corrupt")
+    ok2, err2 = verify_adapter_dir(adapter_dir, expected_files=files, expected_lora_hash=lora_hash)
+    assert ok2 is False
+    assert "sha256 mismatch" in err2
+
+
+def test_live_catalog_adapter_uses_allow_retired_and_properties_no_fallback(tmp_path: Path) -> None:
+    calls: list[tuple[Path | None, bool]] = []
+
+    class StubLiveCatalog:
+        def __init__(self, root=None, *, allow_retired: bool) -> None:
+            calls.append((root, allow_retired))
+            self._tasks = {"t1": type("T", (), {"problem": "1+1", "answer": "2"})()}
+
+        @property
+        def task_ids(self) -> tuple[str, ...]:
+            return ("t1",)
+
+        @property
+        def sha256(self) -> str:
+            return "abc123catalogsha"
+
+        def task(self, task_id: str):
+            return self._tasks[task_id]
+
+    adapter = LiveCatalogAdapter(reserve_dir=tmp_path, allow_retired=True, catalog_cls=StubLiveCatalog)
+    assert calls == [(tmp_path, True)]
+    assert tuple(adapter.task_ids()) == ("t1",)
+    assert adapter.snapshot_id() == "abc123catalogsha"
+    assert adapter.get_task("t1").reference == "2"
+
+    # Must NOT silently fall back when LiveCatalog raises TypeError
+    class BrokenLiveCatalog:
+        def __init__(self, root=None, *, allow_retired: bool) -> None:
+            raise TypeError("bad catalog init")
+
+    with pytest.raises(TypeError, match="bad catalog init"):
+        LiveCatalogAdapter(reserve_dir=tmp_path, catalog_cls=BrokenLiveCatalog)
+
+
+def test_math_grader_backend_timeout_retry_and_main_thread_guard() -> None:
+    calls: list[dict[str, object]] = []
+
+    class FakeGradeObj:
+        def __init__(self, code: str, rule: str, machine_cause: str | None = None) -> None:
+            self.code = code
+            self.cap_hit = False
+            self.answer = "4" if code == PASS else None
+            self.rule = rule
+            self.machine_cause = machine_cause
+
+    class StubGraderMod:
+        GRADER_VERSION = "math-verify-0.9.0+lenient-v3"
+
+        def grade(self, target, text, cap_hit, *, parse_timeout: int = 5, verify_timeout: int = 5):
+            calls.append({"parse_timeout": parse_timeout, "verify_timeout": verify_timeout})
+            if len(calls) == 1:
+                return FakeGradeObj(ERROR, "grader-timeout", machine_cause="time-limit")
+            return FakeGradeObj(PASS, "live")
+
+    backend = MathGraderBackend(
+        require_main_thread=True,
+        retry_parse_timeout_s=30,
+        retry_verify_timeout_s=30,
+        grader_mod=StubGraderMod(),
+    )
+    task = TaskItem(task_id="t1", prompt="2+2", reference="4")
+    res = backend.grade(task, "\\boxed{4}", False)
+    assert res.code == PASS
+    assert res.reward == 1.0
+    assert len(calls) == 2
+    assert calls[1] == {"parse_timeout": 30, "verify_timeout": 30}
+
+    # Verify non-main-thread guard raises RuntimeError
+    thread_err: list[Exception] = []
+
+    def _bg() -> None:
+        try:
+            backend.grade(task, "\\boxed{4}", False)
+        except Exception as exc:  # noqa: BLE001
+            thread_err.append(exc)
+
+    t = threading.Thread(target=_bg)
+    t.start()
+    t.join()
+    assert len(thread_err) == 1
+    assert isinstance(thread_err[0], RuntimeError)
+
+
+def test_symmetric_drop_rule_within_and_above_half_percent() -> None:
+    # 200 tasks: 1 ungradable task = 0.5% (exactly at threshold) -> symmetrically scored F for all models
+    king = [[PASS]] * 200
+    cand = [[PASS]] * 200
+    cand[10] = [ERROR]  # challenger has E on task 10; king had P on task 10
+
+    clean_k, clean_c, dropped = apply_symmetric_drop(king, {"m1": cand}, max_ungradable_fraction=0.005)
+    assert dropped == (10,)
+    assert clean_k[10] == [FAIL]
+    assert clean_c["m1"][10] == [FAIL]
+
+    # Through score_round: king and challenger both get F on task 10 -> Delta == 0.0 (no bias against challenger!)
+    res = score_round(
+        king_codes=king,
+        candidate_metas=[CandidateMeta("m1", "hk_1", 1, 10.0)],
+        candidate_codes={"m1": cand},
+        config=ScoringConfig(max_ungradable_fraction=0.005),
+    )
+    assert res.symmetric_dropped_tasks == (10,)
+    assert res.winner is not None
+    assert res.winner.delta == 0.0
+
+    # 2 ungradable tasks out of 200 = 1.0% > 0.5% -> raises UngradableThresholdError
+    cand_bad = [[PASS]] * 200
+    cand_bad[10] = [ERROR]
+    cand_bad[20] = [ERROR]
+    with pytest.raises(UngradableThresholdError):
+        score_round(
+            king_codes=king,
+            candidate_metas=[CandidateMeta("m1", "hk_1", 1, 10.0)],
+            candidate_codes={"m1": cand_bad},
+            config=ScoringConfig(max_ungradable_fraction=0.005),
+        )
 
 
 def test_prometheus_parser_and_adaptive_concurrency() -> None:
@@ -344,9 +554,10 @@ vllm:generation_tokens_total{model_name="null"} 500000
 
 def test_vllm_argv_contains_required_qwen4_flags_and_no_mtp(tmp_path: Path) -> None:
     cfg = VllmServeConfig()
-    argv = build_vllm_argv(staged_base_dir=tmp_path / "base", port=8200, cfg=cfg, max_loras=7)
+    argv = build_vllm_argv(staged_base_dir=tmp_path / "base", port=8300, cfg=cfg, max_loras=7)
     joined = " ".join(argv)
     for required in (
+        "--port 8300",
         "--enable-lora",
         "--max-lora-rank 16",
         "--served-model-name null",
@@ -362,8 +573,11 @@ def test_vllm_argv_contains_required_qwen4_flags_and_no_mtp(tmp_path: Path) -> N
         "--tool-call-parser qwen4",
         "--attention-config.indexer_kv_dtype fp8",
         "--scheduling-policy priority",
+        '--limit-mm-per-prompt {"image":0,"video":0}',
+        "--cudagraph-capture-sizes 1 2 4 8 16 24 32 48 64 96 128 192 256 384 512 768 1024 1536 2048 3072 4096 6144 8192",
     ):
         assert required in joined
+    assert "--compilation-config" not in joined
     assert "speculative" not in joined
     assert "mtp" not in joined.lower()
 

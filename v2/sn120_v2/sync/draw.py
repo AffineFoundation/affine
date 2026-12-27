@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, Sequence
 
+from ..gpu.batch import chat_messages
 from ..sampling import make_round_seed, rollout_seed, uniform_draw
 
 
@@ -41,7 +42,7 @@ class TaskItem:
     def messages(self) -> list[dict[str, str]]:
         if self.raw_task is not None and hasattr(self.raw_task, "messages"):
             return list(self.raw_task.messages())
-        return [{"role": "user", "content": self.prompt}]
+        return chat_messages(self.prompt)
 
 
 @dataclass(frozen=True)
@@ -135,58 +136,50 @@ class JsonlCatalog:
 
 
 class LiveCatalogAdapter:
-    """Adapter around ``sn120_v2.catalog_view.LiveCatalog`` (live pod) with fallback to ``math_pool``."""
+    """Adapter around the live pod's ``sn120_v2.catalog_view.LiveCatalog``.
 
-    def __init__(self, reserve_dir: Path | None = None) -> None:
+    Calls ``LiveCatalog(reserve_dir, allow_retired=True)`` directly like ``gpu_worker``
+    and reads its ``task_ids`` and ``sha256`` properties. Never silently falls back
+    to a different task pool.
+    """
+
+    def __init__(
+        self,
+        reserve_dir: Path | None = None,
+        *,
+        allow_retired: bool = True,
+        catalog_cls: Any = None,
+    ) -> None:
         self._reserve_dir = reserve_dir
+        self._allow_retired = allow_retired
+        self._catalog_cls = catalog_cls
         self._backend: Any = None
-        self._snapshot = "unknown"
+        self._snapshot = ""
         self._ids: tuple[str, ...] = ()
         self._load()
 
     def _load(self) -> None:
         if self._reserve_dir is not None:
-            os.environ.setdefault("SN120_RESERVE_DIR", str(self._reserve_dir))
+            os.environ["SN120_RESERVE_DIR"] = str(self._reserve_dir)
 
-        # 1. Try live pod's sn120_v2.catalog_view.LiveCatalog
-        try:
+        cls = self._catalog_cls
+        if cls is None:
             from ..catalog_view import LiveCatalog  # type: ignore[import-not-found]
 
-            cat = LiveCatalog.from_env() if hasattr(LiveCatalog, "from_env") else LiveCatalog(str(self._reserve_dir))
-            self._backend = cat
-            if hasattr(cat, "task_ids"):
-                raw_ids = cat.task_ids() if callable(cat.task_ids) else cat.task_ids
-            elif hasattr(cat, "ids"):
-                raw_ids = cat.ids() if callable(cat.ids) else cat.ids
-            else:
-                raw_ids = list(cat)
-            self._ids = tuple(sorted(str(x) for x in raw_ids))
-            self._snapshot = str(getattr(cat, "snapshot_id", "live-catalog"))
-            return
-        except ImportError:
-            pass
+            cls = LiveCatalog
 
-        # 2. Fallback to repo's sn120_v2.envs.math_pool
-        from ..envs.math_pool import MathPool
-
-        pool = MathPool.default() if hasattr(MathPool, "default") else MathPool()
-        self._backend = pool
-        if hasattr(pool, "task_ids"):
-            raw_ids = pool.task_ids() if callable(pool.task_ids) else pool.task_ids
-        elif hasattr(pool, "ids"):
-            raw_ids = pool.ids() if callable(pool.ids) else pool.ids
-        else:
-            raw_ids = list(getattr(pool, "_tasks", {}).keys())
-        self._ids = tuple(sorted(str(x) for x in raw_ids))
-        self._snapshot = f"math-pool-{len(self._ids)}"
+        cat = cls(self._reserve_dir, allow_retired=self._allow_retired)
+        self._backend = cat
+        self._ids = tuple(str(x) for x in cat.task_ids)
+        self._snapshot = str(cat.sha256)
 
     def task_ids(self) -> Sequence[str]:
         return self._ids
 
     def get_task(self, task_id: str) -> TaskItem:
         raw = self._backend.task(task_id)
-        prompt = str(getattr(raw, "prompt", getattr(raw, "question", "")))
-        ref = str(getattr(raw, "reference", getattr(raw, "answer", "")))
+        prompt = str(getattr(raw, "problem", getattr(raw, "prompt", getattr(raw, "question", ""))))
+        ref = str(getattr(raw, "answer", getattr(raw, "reference", "")))
         return TaskItem(task_id=task_id, prompt=prompt, reference=ref, raw_task=raw)
 
     def snapshot_id(self) -> str:

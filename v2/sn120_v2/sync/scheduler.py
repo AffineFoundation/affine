@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from ..gpu.evaluator import chat_body
 from ..types import NULL_MODEL
 from .config import (
     LAYOUT_HYBRID,
@@ -117,17 +118,10 @@ def build_chat_body(
     seed: int,
     vllm_cfg: VllmServeConfig,
 ) -> dict[str, Any]:
-    """Construct the OpenAI chat completion request body matching ``sn120_v2.gpu.evaluator.chat_body``."""
-    return {
-        "model": model,
-        "messages": task.messages(),
-        "seed": seed,
-        "max_tokens": vllm_cfg.max_output_tokens,
-        "temperature": vllm_cfg.temperature,
-        "top_p": vllm_cfg.top_p,
-        "top_k": vllm_cfg.top_k,
-        "skip_special_tokens": False,
-    }
+    """Reuse ``sn120_v2.gpu.evaluator.chat_body`` directly for exact request parity
+    (including ``chat_template_kwargs={'enable_thinking': True}`` and live sampling params).
+    """
+    return chat_body(model, task.messages(), seed, vllm_cfg)  # type: ignore[arg-type]
 
 
 def _order_items(

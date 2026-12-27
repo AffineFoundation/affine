@@ -22,8 +22,10 @@ from .bench import BenchCase, default_ab_matrix, run_benchmark_suite
 from .config import (
     DEFAULT_BASE_HASH,
     DEFAULT_CACHE_ROOT,
+    DEFAULT_CODE_V2_PATH,
     DEFAULT_FP32_MASTER_DIGEST,
     DEFAULT_KING_HEAD_VERSION,
+    DEFAULT_LIQUID_SHARED,
     DEFAULT_RESERVE_DIR,
     DEFAULT_STAGE_DIR,
     DEFAULT_VLLM_PYTHON,
@@ -47,6 +49,7 @@ from .vllm_pool import FakeVllmPool, ServerPoolProtocol, VllmPool
 def _add_common_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--work-dir", type=Path, required=True, help="Shadow state & output directory")
     p.add_argument("--cache-root", type=Path, default=Path(DEFAULT_CACHE_ROOT))
+    p.add_argument("--liquid-shared-dir", type=Path, default=Path(DEFAULT_LIQUID_SHARED))
     p.add_argument("--reserve-dir", type=Path, default=Path(DEFAULT_RESERVE_DIR))
     p.add_argument("--king-head", default=DEFAULT_KING_HEAD_VERSION)
     p.add_argument("--base-hash", default=DEFAULT_BASE_HASH)
@@ -63,11 +66,12 @@ def _add_common_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--adaptive-concurrency", action="store_true")
     p.add_argument("--max-concurrency", type=int, default=640)
     p.add_argument("--max-num-seqs", type=int, default=512, help="vLLM --max-num-seqs")
-    p.add_argument("--first-port", type=int, default=8200)
+    p.add_argument("--first-port", type=int, default=8300, help="Shadow base port (non-overlapping with live 8100+gpu)")
     p.add_argument("--stage-dir", default=DEFAULT_STAGE_DIR)
     p.add_argument("--vllm-python", default=DEFAULT_VLLM_PYTHON)
-    p.add_argument("--code-v2-path", default=None, help="Optional PYTHONPATH for /root/liq/code/v2")
+    p.add_argument("--code-v2-path", type=Path, default=Path(DEFAULT_CODE_V2_PATH), help="Path to /root/liq/code/v2")
     p.add_argument("--cold-restart", action="store_true", help="Disable warm vLLM reuse between rounds")
+    p.add_argument("--no-runtime-lora-updating", action="store_true", help="Disable /v1/load_lora_adapter and always restart with --lora-modules")
     p.add_argument("--skip-train", action="store_true", help="Reuse prebuilt adapters from job dirs if present")
     p.add_argument("--promotion-mode", choices=("plan_only", "fold"), default="plan_only")
     p.add_argument("--z", type=float, default=1.5)
@@ -84,6 +88,7 @@ def _build_config(args: argparse.Namespace) -> SyncConfig:
         first_port=args.first_port,
         max_num_seqs=max(args.max_num_seqs, args.concurrency),
         keep_warm_between_rounds=not args.cold_restart,
+        allow_runtime_lora_updating=not args.no_runtime_lora_updating,
     )
     scoring_cfg = ScoringConfig(
         z=args.z,
@@ -93,7 +98,9 @@ def _build_config(args: argparse.Namespace) -> SyncConfig:
     return SyncConfig(
         work_dir=args.work_dir,
         cache_root=args.cache_root,
+        liquid_shared_dir=args.liquid_shared_dir,
         reserve_dir=args.reserve_dir,
+        code_v2_path=args.code_v2_path,
         king_head_version=args.king_head,
         base_hash=args.base_hash,
         fp32_master_digest=args.fp32_master_digest,
