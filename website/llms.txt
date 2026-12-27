@@ -129,22 +129,17 @@ Weights are proportional to S_m over every registered hotkey with S_m > 0. There
 no top-10 cap and no minimum floor. If no hotkey has S_m > 0, the allocation burns
 to UID 0.
 
-Why: summing rewards total contribution, so splitting one operator's batches across
-several hotkeys cannot raise its total payout (the uncertainty penalty grows when
-split). The fixed 1.5 * sqrt(V_m) hurdle makes the reward convex in compute: a
-stronger batch clears the hurdle by more than proportionally, while many tiny noisy
-batches are absorbed by it. A single strong batch that moves the frontier earns
-credit immediately.
+Affine Live shows the observed average gain across paired tasks separately from
+decayed gain D_m. Standard error is sqrt(V_m). Deduction is 1.5 times that error.
+The payout score is S_m. All four quantities are in percentage points.
+Select a UID for the calculation. A short hotkey ID distinguishes records when a
+UID changes hands. Score charts replay Epoch 8 under this rule. Past settlements
+stay unchanged. Only completed scores advance the clock. Queue time, outages,
+failed runs and duplicate retries do not count. There is no hard expiry.
 
-On Affine Live, Estimate shows D_m, Uncertainty shows sqrt(V_m) and Score shows S_m,
-all in percentage points. The history is replayed under this rule from the start of
-Epoch 8. Expiry no longer resets a hotkey's record, so the Expiry column is blank.
-Historical settlements stay unchanged.
-See https://affine.io/live and https://github.com/AffineFoundation/affine/blob/main/v2/sn120_v2/continuous_scoring.py.
+Training receives 90% of the subnet miner allocation and generator receives 10%.
+See https://affine.io/live#miners and https://github.com/AffineFoundation/affine/blob/main/v2/SCORING.md.
 
-Under decaying-sum-lcb-v10 there is no hard expiry: every completed batch stays in a
-hotkey's decayed sum, with a half-life of 32 completed scores. Only completed scores
-advance that clock; queue time, outages, failed runs and retries do not.
 The table below the charts shows projected weights and estimated cumulative alpha.
 Weights only pay when the on-chain miner allocation is positive. Check https://affine.io/public/telemetry/miner-series.json (minerShare, in percent).
 See https://affine.io/public/evals.json for current results and https://affine.io/public/telemetry/commitments.json for recent fees.

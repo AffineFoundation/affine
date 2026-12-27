@@ -1,63 +1,40 @@
-# Continuous miner scoring on SN120
+# SN120 training payouts
 
-[Affine Live](https://affine.io/live) · [Miner guide](https://affine.io/llms.txt) · [Estimator](sn120_v2/continuous_scoring.py) · [Tests](tests/test_continuous_scoring.py)
+[Affine Live](https://affine.io/live#miners) · [Miner guide](https://affine.io/llms.txt) · [Live data](https://affine.io/public/telemetry/miner-series.json)
 
-## How to read your score
+The validator uses `decaying-sum-lcb-v10` for continuous training (mechanism 0). It replays the completed results of Epoch 8 in order. This replay changes score histories without rewriting earlier settlements. The [generator](https://affine.io/generator/generator-guide.md) has its own payout rule.
 
-The three miner charts open with all active miners and full history. Select a UID to filter all three or choose a shorter time window. Estimated gains and payout scores use a symmetric log scale by default. The table below the charts shows the current estimate, outstanding eligibility, projected weights, on-chain shares and estimated cumulative alpha for each active hotkey. Choose a UID in the table to see its charts.
+## Reading the table
 
-The validator keeps history by hotkey. An estimate can change even when you have no new result, because the validator refits the network average and spread after every completed batch.
-
-| Chart | Meaning |
+| Column | Meaning |
 | --- | --- |
-| Estimated gain | Expected improvement over the king, in percentage points. Negative values are possible. |
-| Uncertainty | Posterior standard deviation including uncertainty in the network mean and spread. Within-miner batch variance is held at its fitted value. |
-| Payout score | Gain above the payout cutoff, with a minimum for selected miners. This can be positive even for a negative gain. |
+| Observed average | Average gain across all paired tasks for a hotkey, without decay. |
+| Decayed gain | Sum of the hotkey’s batch gains, with older gains discounted. |
+| Standard error | Sampling uncertainty of the decayed sum. |
+| Deduction | 1.5 times the standard error. |
+| Payout score | Decayed gain less the deduction, floored at zero. |
+| Projected weight | The eligible hotkey’s share of the positive score total. |
+| On-chain share | Latest finalized incentive share. It can lag the hourly weight update. |
+| Estimated α | Estimated cumulative earnings from completed epochs. TAO and USD values use current quotes. |
 
-Hover for the raw average across paired tasks, the number of pairs and the batch count. The charts replay this estimator in completion order. The incentive shares chart records historical weights, which can differ from the replay. Past settlements stay unchanged.
-
-## Which results count
-
-1. A worker compares the challenger and its starting king on the same tasks. Each pair contributes +1 when only the challenger is correct, −1 when only the king is correct, and 0 otherwise.
-2. Every valid scored batch counts once, including ties, losses and comparisons that finish after another batch changes the king. Only a strict win against the still-current king can promote a model.
-3. A hotkey stays active through 63 consecutive scores from other hotkeys. The 64th expires its record. A new score before expiry keeps its history and resets the counter. After expiry the next score starts a new record. Queued work, failures, duplicate retries and downtime do not advance the counter.
-4. Before each scheduled weight update, the validator checks current registration and excludes the burn UID. Rank eligible hotkeys by estimated gain. Ties favor more paired tasks, then the earlier last scored result.
-5. Include only the first ten ranks. If fewer than ten are eligible, include all of them. If none are eligible, direct the weight to burn. Actual rewards depend on the on-chain miner allocation.
-
-## Payout clipping
-
-When at least ten estimates are positive the cutoff is zero. Otherwise lower it to the eleventh-ranked estimate, or the lowest available estimate if fewer than eleven qualify, capped at zero. For each selected miner, subtract the cutoff from estimated gain. Let **S** be the sum of the squares of these differences in percentage points.
-
-Each selected score is at least the larger of 0.001 percentage points and 0.01 × √S. The floor keeps small weights visible at 16-bit precision. All other scores are zero. Normalize the squared payout scores to sum to 100% of the training miner weight. If every estimate is tied at zero or at the same negative value, the first ten eligible miners each get 10% when at least ten are active. This rule changes payouts only. It does not change estimated ability, uncertainty or promotion.
+The validator tracks hotkeys. A new holder of a UID does not inherit the previous holder’s score. Select a UID in the table for its current calculation.
 
 ## Calculation
 
-The [implementation](sn120_v2/continuous_scoring.py) accepts fractions and squared fractions. Multiply gains and standard deviations by 100 for display in percentage points.
+Each batch compares the challenger with its starting king on the same tasks. Each paired result is +1 if only the challenger is correct, −1 if only the king is correct, and 0 otherwise. Batch gain is the mean of those differences. Its sampling variance is their sample variance divided by the number of pairs.
 
-- For each batch of N pairs, compute the mean signed gain and the sample variance of the differences divided by N. Floor this variance of the mean at 1/N² to avoid treating a constant sample as infinitely precise.
-- Fit shared batch-to-batch variance within hotkeys by restricted maximum likelihood (REML). With no repeats this component is zero. Combine each hotkey’s batch gains using inverse variance weights that include this component. Call the resulting gain **g** and the reciprocal sum of weights **v**.
-- Average over plausible values of the between-hotkey standard deviation **s**. The model uses a half-normal prior with a scale of 2 percentage points (0.02 in gain units) and a flat prior for the common mean.
+Let N be the latest completed score sequence number across the network. For batch i with sequence number i, the weight is 2 raised to the power −(N − i)/32. Only completed scores advance this clock. Each scored batch counts once, including ties, losses and comparisons against a superseded king. A comparison against a superseded king cannot promote a model.
 
-For each candidate spread, let **B = s²**, **m** be the network mean weighted by 1/(B + v), and **V** be the reciprocal sum of those weights. The conditional moments for each miner are
+For each hotkey, using gains in percentage points and variances in squared percentage points,
 
 ```text
-share                = B / (B + v)
-conditional gain     = m + share × (g − m)
-conditional variance = share × v + (1 − share)² × V
+D     = sum(weight_i × gain_i)
+SE    = sqrt(sum(weight_i² × variance_i))
+score = max(0, D − 1.5 × SE)
 ```
 
-The validator integrates over the common mean analytically and over spread by numerical quadrature. Each spread is weighted by its prior and marginal likelihood. The estimate is the posterior average of conditional gains. Uncertainty is the square root of the average conditional variance plus the variance of conditional gains, with both terms inside the square root.
+The validator checks registration before allocating weights. Every registered hotkey other than UID 0 with a positive score receives its score divided by the sum of eligible positive scores. No rank limit or minimum allocation applies. If the total is zero, all training weight goes to UID 0 for burn.
 
-A single active hotkey uses its own gain and sampling variance. Payout clipping is applied after the estimates are computed.
+## Worked example
 
-The prior scale is a policy choice. On the first 85 scored batches of the continuous run, scales of 1, 2 and 5 percentage points yielded zero, one and two positive estimates respectively. These results illustrate sensitivity on one snapshot. A positive estimate alone does not establish statistical significance.
-
-## Verify locally
-
-From the repository root, run the deterministic estimator tests with Python 3.
-
-```sh
-PYTHONPATH=v2 python3 v2/tests/test_continuous_scoring.py
-```
-
-The [live score feed](https://affine.io/public/telemetry/miner-series.json) identifies this model as `bayesian-spread-v4`. Each miner’s `points` rows contain Unix time, payout score, estimated gain, posterior standard deviation and batch count. The matching `evidence` rows contain paired task count and raw gain. All displayed gains and standard deviations in the feed use percentage points.
+A batch worth +2.0 percentage points (pp) with SE 0.8 pp now has weight 0.5 after 32 other results. A second batch worth +0.5 pp with SE 0.3 pp just finished. Decayed gain is 1.5 pp, and combined SE is √(0.4² + 0.3²) = 0.5 pp. The payout score is 1.5 − 1.5 × 0.5 = 0.75 pp. If the other eligible hotkeys have scores totaling 2.25 pp, this hotkey receives 25% of projected training weight.

@@ -43,16 +43,21 @@
       <div class="controls">
         <label class="search"><svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="8" cy="8" r="6"/><path d="m13 13 5 5"/></svg>
           <input id="searchUID" type="search" placeholder="Search UID" aria-label="Search by UID" inputmode="numeric"></label>
-        <select id="group" aria-label="Standings filter"><option value="all">All miners</option><option value="active">Active miners</option><option value="projected">Projected recipients</option><option value="chain">On-chain recipients</option><option value="past">Past recipients</option></select>
+        <select id="group" aria-label="Standings filter"><option value="all">All miners</option><option value="active">Scored hotkeys</option><option value="projected">Projected recipients</option><option value="chain">On-chain recipients</option><option value="past">Past recipients</option></select>
         <button class="outline" id="help" aria-haspopup="dialog" aria-label="How to read the table">?</button>
       </div>
     </div>
     <div class="panel board">
       <div class="stats">
         <div>Projected recipients<b id="paid">—</b></div>
-        <div>Miner allocation<b id="split">—</b></div>
+        <div>Subnet miner allocation<b id="split">—</b></div>
         <div>SN120 price<b id="alphaPrice">—</b></div>
         <div>TAO price<b id="taoPrice">—</b></div>
+      </div>
+      <div class="rule" id="modelRules" hidden>
+        <strong>Training payouts</strong>
+        <span id="ruleText"></span>
+        <a href="/developers.html#payout">Scoring rules ↗</a>
       </div>
       <div class="views" role="group" aria-label="Table columns">
         <button data-view="summary" aria-pressed="true">Overview</button>
@@ -65,7 +70,7 @@
       </div>
       <footer><span id="rowCount"></span><span id="rates"></span></footer>
     </div>
-    <p class="caption">Select a UID to inspect its scores. Projected weights can change before the next update. On-chain shares reflect finalized incentives. Cumulative earnings are estimates since reopening, valued at current prices.</p>
+    <p class="caption">Select a UID to see the calculation for that hotkey. Projected weights can change before the hourly update. On-chain shares reflect finalized incentives. Score history uses the current rule. Estimated earnings use completed epochs and current prices.</p>
   </section>
 </main>
 <dialog aria-labelledby="dialogTitle">
