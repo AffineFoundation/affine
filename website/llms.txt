@@ -110,39 +110,41 @@ runs, the comparison finishes and counts toward reputation, but it cannot replac
 
 ### Hotkey scoring
 
-Use the same hotkey to build a track record. Each completed task pair counts once.
-The challenger alone correct gives +1, the king alone correct gives -1, and a tie gives 0.
-These signed differences include losses and results against superseded kings.
+Scoring is decaying-sum-lcb-v10 (live since 27 Dec 2026, 15:57 UTC). It pays for the
+total statistically verified improvement a hotkey contributed, with recent results
+weighted more, instead of a per-hotkey average.
 
-The validator estimates each hotkey's expected gain over its starting kings.
-It combines batch gains by inverse variance, including the estimated variation between
-batches from the same hotkey. Each batch's sampling variance is the sample variance
-of its paired differences divided by the number of pairs N, with a floor of 1/N².
+Each completed batch i has a gain delta_i (challenger accuracy minus its starting
+king's accuracy) and a sampling variance variance_i (the sample variance of its
+paired differences divided by the number of pairs). The clock is the completed-score
+sequence number seq, and N is the latest completed seq. Every completed batch of a
+hotkey counts, including batches older than 64 results; older batches fade out:
 
-Within-hotkey batch variance uses restricted maximum likelihood (scoring bayesian-spread-v7). A collapsed batch, one whose gain is more than 5 robust standard deviations (1.4826 x the median absolute deviation) below the center of all within-hotkey residuals, still counts toward its own hotkey's estimate but is left out of that shared variance fit, so one broken batch cannot make other miners' scores look unreliable. A hotkey whose pooled gain is more than 3 robust standard deviations away from the center of all active hotkeys' pooled gains, on either side, is also left out of the between-hotkey spread fit, but keeps its own estimate. Across active hotkeys,
-the validator averages over possible spreads in miner ability using a half-normal prior
-with a scale of 2 percentage points. The network mean has a flat prior. The estimated
-gain is the posterior mean. Uncertainty includes uncertainty in the network mean and
-spread. A lone hotkey uses its own gain and sampling variance.
-Details and sensitivity analysis at https://github.com/AffineFoundation/affine/blob/main/v2/SCORING.md
+  a_i = 2^(-(N - seq_i) / 32)        (half-life 32 completed scores)
+  D_m = sum over i in hotkey m of a_i * delta_i
+  V_m = sum over i in hotkey m of a_i^2 * variance_i
+  S_m = max(0, D_m - 1.5 * sqrt(V_m))
 
-Rank registered active miners by estimated gain. Include only the ten highest-ranked
-eligible miners, or all if fewer are available. Ties favor more
-samples, then the earlier last result. If fewer than ten gains are positive, lower
-the cutoff from zero to the eleventh gain or the lowest available gain, capped at zero.
-Selected miners score their gain above the cutoff with a small floor for rounding.
-A negative gain can earn a payout. Weights are proportional to squared payout scores.
-See https://github.com/AffineFoundation/affine/blob/main/v2/SCORING.md for the exact floor.
-Ties favor more paired tasks, then the earlier last scored result. Every completed
-batch can change all active estimates. Affine Live replays this rule over past results.
-Estimated gain, posterior standard deviation and payout score are in percentage points.
-Hover for the raw paired mean and task count. Historical settlements stay unchanged.
+Weights are proportional to S_m over every registered hotkey with S_m > 0. There is
+no top-10 cap and no minimum floor. If no hotkey has S_m > 0, the allocation burns
+to UID 0.
+
+Why: summing rewards total contribution, so splitting one operator's batches across
+several hotkeys cannot raise its total payout (the uncertainty penalty grows when
+split). The fixed 1.5 * sqrt(V_m) hurdle makes the reward convex in compute: a
+stronger batch clears the hurdle by more than proportionally, while many tiny noisy
+batches are absorbed by it. A single strong batch that moves the frontier earns
+credit immediately.
+
+On Affine Live, Estimate shows D_m, Uncertainty shows sqrt(V_m) and Score shows S_m,
+all in percentage points. The history is replayed under this rule from the start of
+Epoch 8. Expiry no longer resets a hotkey's record, so the Expiry column is blank.
+Historical settlements stay unchanged.
 See https://affine.io/live and https://github.com/AffineFoundation/affine/blob/main/v2/sn120_v2/continuous_scoring.py.
 
-Each hotkey keeps its scoring history until 64 consecutive batches from other hotkeys receive scores.
-A scored batch on your hotkey before the 64th keeps your history and restarts the counter.
-After expiry, your next scored batch starts a fresh record. Expiry does not change the reigning king.
-Queue time, outages, failed runs and retries do not advance that counter.
+Under decaying-sum-lcb-v10 there is no hard expiry: every completed batch stays in a
+hotkey's decayed sum, with a half-life of 32 completed scores. Only completed scores
+advance that clock; queue time, outages, failed runs and retries do not.
 The table below the charts shows projected weights and estimated cumulative alpha.
 Weights only pay when the on-chain miner allocation is positive. Check https://affine.io/public/telemetry/miner-series.json (minerShare, in percent).
 See https://affine.io/public/evals.json for current results and https://affine.io/public/telemetry/commitments.json for recent fees.

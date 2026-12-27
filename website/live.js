@@ -583,10 +583,10 @@ function detail(){
     text('dialogTitle','Reading the standings');
     const lines=[
       ['Performance','Batches are scored submissions. Samples are paired tasks. Observed gain is the measured difference from the king in percentage points. Estimate and uncertainty show the posterior mean and standard deviation.'],
-      ['Payout score','The validator ranks active registered miners by estimated gain. It adjusts the cutoff to include up to '+(feeds.miner?.topK??10)+' recipients even when gains are negative. Projected weights are proportional to squared payout scores.'],
+      ['Payout score',feeds.miner?.scoring==='decaying-sum-lcb-v10'?'Scoring is decaying-sum-lcb-v10. For each hotkey, batch gains are summed with a half-life of 32 completed scores (D), and the payout score is max(0, D - 1.5 x the standard error of that sum). Projected weights are proportional to the payout score over every registered hotkey above zero, with no top-10 cap. Estimate shows D and Uncertainty shows that standard error.':'The validator ranks active registered miners by estimated gain. It adjusts the cutoff to include up to '+(feeds.miner?.topK??10)+' recipients even when gains are negative. Projected weights are proportional to squared payout scores.'],
       ['On-chain share','The latest finalized share of training incentives. It can differ from the next projected weight. The miner allocation is the fraction of subnet emissions assigned to miners.'],
       ['Earnings','Estimated cumulative α covers completed epochs since reopening. TAO and USD use recent market prices before fees or slippage. A dash means the value is unavailable.'],
-      ['Expiry','How many more results from other miners can arrive before a score resets. Past recipients keep their earnings history. Records follow the hotkey even when a UID changes hands.']
+      ['Expiry',feeds.miner?.scoring==='decaying-sum-lcb-v10'?'Under decaying-sum-lcb-v10 there is no hard expiry: older results fade with a half-life of 32 completed scores, so this column is blank. Past recipients keep their earnings history. Records follow the hotkey even when a UID changes hands.':'How many more results from other miners can arrive before a score resets. Past recipients keep their earnings history. Records follow the hotkey even when a UID changes hands.']
     ];
     for(const [title,copy] of lines)el.append(node('h3','',title),node('p','',copy));
   }else if(modal==='bench'){
