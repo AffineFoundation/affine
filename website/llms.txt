@@ -24,6 +24,19 @@ Signed links are valid for 24 hours and refreshed about every 10 minutes.
 Manifest https://affine.io/public/head.json
 Links https://affine.io/public/read_links.json
 
+Folded head snapshots. The validator publishes the full folded files (bf16 base and
+fp32 master) of a head as a checkpoint at least every 5 crowns, so a fetch replays at
+most a few winning adapters. https://affine.io/public/head-snapshot.json names the
+newest published snapshot, how many crowns the live head is ahead of it, and the
+links to use. The snapshot files are the checkpoint in read_links.json.
+
+By default the client folds all remaining adapters in one pass instead of one fold per
+crown, and runs the fold on a GPU when the machine has one (otherwise on the CPU, with
+the same bytes). Set SN120_FOLD_DEVICES=cpu to force the CPU, or SN120_FOLD_DEVICES=cuda:0,cuda:1
+to share the fold across GPUs. Set SN120_FOLD_SINGLE_PASS=0 to fold one crown at a time
+as before. Either way the result is checked against the hashes of the head.
+The fold kernel copies non-float tensors (such as I64 layer multipliers) unchanged.
+
 ### Prepare a batch
 
 The validator trains on your submitted rollout rewards without regrading those answers. Only the separate, validator-selected math evaluation determines performance.
@@ -70,8 +83,21 @@ torch `2.14.0+cu132`, transformers `5.24.1`, tiktoken `0.14.0`, xgrammar `0.2.9`
 `v2/miner/Dockerfile.qwen4-miner` builds on that image and adds `flash-linear-attention==0.6.0`.
 The live training venv does not install `causal-conv1d`; its causal conv uses the torch path.
 
-Miner CLI source: https://github.com/AffineFoundation/affine/tree/live/code-epoch-20261214/v2/miner
-Check out the live/code-epoch-20261214 branch. From the repository root, check your batch with the current model tokenizer.
+Miner CLI source: https://github.com/AffineFoundation/affine/tree/main/v2/miner
+Use the main branch to get the unified pre-flight CLI, the Qwen4 miner environment, and the single-pass GPU fold together.
+
+```sh
+git clone --branch main https://github.com/AffineFoundation/affine.git
+cd affine
+```
+
+If you already have a checkout, switch to main and update it from the repository root:
+
+```sh
+git checkout main && git pull --ff-only origin main
+```
+
+From the repository root, check your batch with the current model tokenizer.
 
 ```sh
 python v2/miner/affine_miner.py check --mining-json https://affine.io/mining.json --hotkey <hotkey> --tokenizer <head_dir> batch.json

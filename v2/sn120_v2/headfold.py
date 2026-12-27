@@ -598,6 +598,74 @@ def _checkpoint_files(source: Source, head: Mapping[str, Any], work: Path) -> No
     fetch_set(source, BASE, head["base_hash"], base_files, work)
 
 
+SINGLE_PASS_ENV = "SN120_FOLD_SINGLE_PASS"  # "0": fold one chain step at a time, as before
+
+
+def single_pass_enabled(environ: Mapping[str, str] = os.environ) -> bool:
+    """A reader folds every remaining step of one kernel in one pass by default. ``SN120_FOLD_SINGLE_PASS=0`` turns it off."""
+    return environ.get(SINGLE_PASS_ENV, "").strip() != "0"
+
+
+def reader_settings(environ: Mapping[str, str] = os.environ) -> FoldSettings:
+    """The fold settings of a reader: as ``from_env``, but on a GPU (``cuda:0``) when no device is named and this machine has one."""
+    settings = FoldSettings.from_env(environ, box=False)
+    if not environ.get(DEVICES_ENV, "").strip():
+        try:
+            if torch.cuda.is_available():
+                settings = dataclasses.replace(settings, devices=("cuda:0",))
+        except Exception:  # noqa: BLE001 - no driver: the CPU folds
+            pass
+    return settings
+
+
+class _SinglePassMismatch(Exception):
+    """A single-pass fold gave other hashes than the chain record. The caller folds one step at a time to name the step."""
+
+
+def _kernel_runs(steps: Sequence[Mapping[str, Any]]) -> list[list[Mapping[str, Any]]]:
+    """The steps split into runs of one kernel. One run is one fold: its LoRAs, in chain order, go into the master together."""
+    runs: list[list[Mapping[str, Any]]] = []
+    for step in steps:
+        if runs and runs[-1][-1]["kernel"] == step["kernel"]:
+            runs[-1].append(step)
+        else:
+            runs.append([step])
+    return runs
+
+
+def _rebuild_single_pass(steps, at, cache: Path, work: Path, source: Source, settings: FoldSettings, run: Runner):
+    """Fold the ``steps`` in as few passes as there are kernel runs. Returns (the head reached, the number of passes).
+
+    Each fold applies the LoRAs of every step of its run, in chain order, to the fp32 master, and writes the
+    base and the master one time. A fold adds each LoRA delta to the fp32 master in list order, and the next
+    step starts from that fp32 master, so the bytes are those of the steps done one at a time. Only the head
+    at the end of a run is written, and its files must have the hashes of the chain record.
+    """
+    passes = 0
+    for group in _kernel_runs(steps):
+        last = group[-1]
+        loras = tuple((fetch_set(source, LORA, lora["lora_hash"], lora["files"], work), int(lora["rank"])) for step in group for lora in step["loras"])
+        out = work / "fold" / last["version_id"]
+        shutil.rmtree(out, ignore_errors=True)
+        job = FoldJob(cache / at["base_fp32_master_digest"], cache / at["base_hash"], loras, out / MASTER, out / BASE, kernel=last["kernel"])
+        label = f"single-pass fold of {len(group)} step(s) to head {last['version_id'][:12]}"
+        say(f"{label}: {len(loras)} LoRA(s) on {','.join(settings.devices)}")
+        try:
+            result = fold_checked(job, settings, run, label)[0]
+            passes += 1
+            if result.ids != (last["base_hash"], last["base_fp32_master_digest"]):
+                raise _SinglePassMismatch(f"{label} gave files with other hashes than the chain record")
+            for kind, key in _IDS:
+                shutil.rmtree(cache / last[key], ignore_errors=True)
+                (out / kind).rename(cache / last[key])
+        finally:
+            shutil.rmtree(out, ignore_errors=True)
+        for stale in {at["base_hash"], at["base_fp32_master_digest"], *(path.name for path, _ in loras)} - {last["base_hash"], last["base_fp32_master_digest"]}:
+            shutil.rmtree(cache / stale, ignore_errors=True)
+        at = last
+    return at, passes
+
+
 def _other_hashes(step: Mapping[str, Any], implementation: str) -> str:
     text = f"the step to head {step['version_id'][:12]} (kernel {step['kernel']}, implementation {implementation}) gave files with other hashes than the chain record; they were deleted. "
     if implementation == BLAS:
@@ -624,7 +692,7 @@ def rebuild(
     The head before a step is deleted after the step.
     """
     check_chain(doc)
-    settings = dataclasses.replace(settings or FoldSettings(), twice=False)  # the record decides here, not a second fold
+    settings = dataclasses.replace(settings or reader_settings(), twice=False)  # the record decides here, not a second fold
     target = target or heads_of(doc)[-1]["version_id"]
     work = Path(work).resolve()
     cache, known = work / "cache", {}
@@ -644,23 +712,40 @@ def rebuild(
     if not held(start):
         say(f"start: checkpoint {start['version_id'][:12]}, then {len(steps)} step(s)")
         _checkpoint_files(source, start, work)
-    for step in steps:
-        loras = tuple((fetch_set(source, LORA, lora["lora_hash"], lora["files"], work), int(lora["rank"])) for lora in step["loras"])
-        out = work / "fold" / step["version_id"]
-        shutil.rmtree(out, ignore_errors=True)
-        job = FoldJob(cache / at["base_fp32_master_digest"], cache / at["base_hash"], loras, out / MASTER, out / BASE, kernel=step["kernel"])
+    passes = 0
+    done_single = False
+    if steps and single_pass_enabled():
         try:
-            result = fold_checked(job, settings, run, f"step to head {step['version_id'][:12]}")[0]
-            if result.ids != (step["base_hash"], step["base_fp32_master_digest"]):
-                raise VerifyError(_other_hashes(step, settings.implementation))
-            for kind, key in _IDS:
-                shutil.rmtree(cache / step[key], ignore_errors=True)
-                (out / kind).rename(cache / step[key])
-        finally:
+            at, passes = _rebuild_single_pass(steps, at, cache, work, source, settings, run)
+            done_single = True
+        except _SinglePassMismatch as mismatch:
+            say(f"{mismatch}; folding again one step at a time to find the step")
+            known.clear()
+            at, steps = route(doc, target, held)
+            if not (held(at) and all((cache / lora["lora_hash"]).is_dir() or source.has(LORA, lora["lora_hash"]) for step in steps for lora in step["loras"])):
+                at, steps = route(doc, target, whole)
+            start = at
+            if not held(start):
+                _checkpoint_files(source, start, work)
+    if not done_single:
+        passes = len(steps)
+        for step in steps:
+            loras = tuple((fetch_set(source, LORA, lora["lora_hash"], lora["files"], work), int(lora["rank"])) for lora in step["loras"])
+            out = work / "fold" / step["version_id"]
             shutil.rmtree(out, ignore_errors=True)
-        for stale in {at["base_hash"], at["base_fp32_master_digest"], *(path.name for path, _ in loras)} - {step["base_hash"], step["base_fp32_master_digest"]}:
-            shutil.rmtree(cache / stale, ignore_errors=True)
-        at = step
+            job = FoldJob(cache / at["base_fp32_master_digest"], cache / at["base_hash"], loras, out / MASTER, out / BASE, kernel=step["kernel"])
+            try:
+                result = fold_checked(job, settings, run, f"step to head {step['version_id'][:12]}")[0]
+                if result.ids != (step["base_hash"], step["base_fp32_master_digest"]):
+                    raise VerifyError(_other_hashes(step, settings.implementation))
+                for kind, key in _IDS:
+                    shutil.rmtree(cache / step[key], ignore_errors=True)
+                    (out / kind).rename(cache / step[key])
+            finally:
+                shutil.rmtree(out, ignore_errors=True)
+            for stale in {at["base_hash"], at["base_fp32_master_digest"], *(path.name for path, _ in loras)} - {step["base_hash"], step["base_fp32_master_digest"]}:
+                shutil.rmtree(cache / stale, ignore_errors=True)
+            at = step
     result = {"version_id": at["version_id"], "base_hash": at["base_hash"], "base_dir": str(cache / at["base_hash"])}
     result |= {"base_fp32_master_digest": at["base_fp32_master_digest"], "master_dir": str(cache / at["base_fp32_master_digest"])}
     return result | {"started_from": start["version_id"], "steps": len(steps), "fetched_bytes": source.fetched}
@@ -868,10 +953,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     where.add_argument("--links", metavar="SOURCE", help="the links file (read_links.json): a file or an address (default: the one that mining.json names)")
     where.add_argument("--store", action="store_true", help="read the object store with the SN120_R2_* variables of this machine")
     build.add_argument("--head", metavar="VERSION_ID", help="the folded head to make (default: the last one of the chain)")
-    build.add_argument("--device", help=f"where the product runs: cpu or cuda:N (default: {DEVICES_ENV}, else cpu)")
+    build.add_argument("--device", help=f"where the product runs: cpu or cuda:N (default: {DEVICES_ENV}, else cuda:0 when this machine has a GPU, else cpu)")
     args = parser.parse_args(argv)
     try:
-        settings = FoldSettings.from_env({**os.environ, DEVICES_ENV: args.device} if args.device else os.environ, box=False)
+        settings = FoldSettings.from_env({**os.environ, DEVICES_ENV: args.device}, box=False) if args.device else reader_settings()
         doc = read_json(args.chain, "the chain file")
         if not doc.get("head_chain") and "contract" in doc:
             raise ConfigError(

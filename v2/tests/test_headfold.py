@@ -704,3 +704,62 @@ def test_full_mode_after_chain_mode_needs_the_local_head_or_a_checkpoint(world):
     world.now += world.params.apply_retry_s
     world.round()
     assert world.state.head.folded and weights_of(world.head) <= set(world.store.weights())
+
+
+# ---- the single-pass fold of a reader, and the GPU default ----
+
+
+def test_a_reader_folds_every_remaining_step_in_one_pass_with_the_bytes_of_the_steps_one_at_a_time(world, tmp_path, monkeypatch):
+    from sn120_v2 import headfold
+
+    world.king()
+    world.start(CHAIN)
+    world.wait()
+    for _ in range(4):
+        world.king()
+    doc = tail(world.chain_file())
+    assert doc["start"]["steps_to_head"] == 4
+    calls = []
+    real = headfold.fold_checked
+
+    def counted(job, settings, run, label):
+        calls.append(label)
+        return real(job, settings, run, label)
+
+    monkeypatch.setattr(headfold, "fold_checked", counted)
+    one = rebuild(doc, tmp_path / "single", LinkSource(links_of(world)))
+    assert len(calls) == 1 and calls[0].startswith("single-pass fold of 4 step(s)")
+    calls.clear()
+    monkeypatch.setenv("SN120_FOLD_SINGLE_PASS", "0")
+    stepwise = rebuild(doc, tmp_path / "stepwise", LinkSource(links_of(world)))
+    assert len(calls) == 4
+    assert one["steps"] == stepwise["steps"] == 4 and one["base_hash"] == stepwise["base_hash"]
+    assert is_head(world, world.head, tmp_path / "single" / "cache") and is_head(world, world.head, tmp_path / "stepwise" / "cache")
+    assert sorted(p.name for p in (tmp_path / "single" / "cache").iterdir()) == sorted(p.name for p in (tmp_path / "stepwise" / "cache").iterdir())
+
+
+def test_a_single_pass_result_with_other_hashes_falls_back_to_one_step_at_a_time(world, tmp_path, monkeypatch):
+    from sn120_v2 import headfold
+
+    world.king()
+    world.start(CHAIN)
+    world.wait()
+    for _ in range(2):
+        world.king()
+    doc = copy.deepcopy(tail(world.chain_file()))
+    doc["steps"][-1]["base_hash"] = "0" * 64  # the record of the target is wrong: both ways must refuse it
+    with pytest.raises(VerifyError):
+        rebuild(doc, tmp_path / "wrong", LinkSource(links_of(world)))
+
+
+def test_a_reader_uses_a_gpu_when_the_machine_has_one_and_no_device_is_named(monkeypatch):
+    from sn120_v2 import headfold
+
+    monkeypatch.delenv(DEVICES_ENV, raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    assert headfold.reader_settings().devices == ("cuda:0",)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert headfold.reader_settings().devices == ("cpu",)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setenv(DEVICES_ENV, "cpu")
+    assert headfold.reader_settings().devices == ("cpu",)

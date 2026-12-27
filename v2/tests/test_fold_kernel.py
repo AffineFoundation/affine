@@ -530,3 +530,26 @@ def test_a_replay_fails_closed(head, tmp_path):
     with pytest.raises(VerifyError, match="larger than one upload"):
         replay_fold(master, base, pairs, None, None, part_bytes=100)
     assert {entry.dtype for entry in read_index(sorted(master.iterdir())[0]).values()} == {"F32"}
+
+
+def test_non_float_tensors_pass_through_a_fold_unchanged(tmp_path):
+    from sn120_v2.sim_head import tiny_base, tiny_lora
+
+    base = tiny_base(tmp_path / "base")
+    shard = sorted(base.glob("*.safetensors"))[-1]
+    tensors = load_file(shard)
+    tensors["layer_multipliers"] = torch.arange(6, dtype=torch.int64) * 3
+    save_file(tensors, shard, metadata={"format": "pt"})
+    upcast_master(base, tmp_path / "master")
+    master = {}
+    for part in sorted((tmp_path / "master").glob("*.safetensors")):
+        master.update(load_file(part))
+    assert master["layer_multipliers"].dtype == torch.int64 and torch.equal(master["layer_multipliers"], tensors["layer_multipliers"])
+    (tmp_path / "lora").mkdir()
+    for file, data in tiny_lora("first", 4, 37.7).items():
+        (tmp_path / "lora" / file).write_bytes(data)
+    folded = replay_fold(tmp_path / "master", base, [read_pairs(tmp_path / "lora", 4)], tmp_path / "out" / "master", tmp_path / "out" / "base")
+    out = {}
+    for file in sorted((tmp_path / "out" / "base").glob("*.safetensors")):
+        out.update(load_file(file))
+    assert out["layer_multipliers"].dtype == torch.int64 and torch.equal(out["layer_multipliers"], tensors["layer_multipliers"])

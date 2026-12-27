@@ -378,7 +378,7 @@ def fetch_by_chain(contract: Contract, work: Path, links: Mapping[str, Any], now
     if not same:
         raise VerifyError("the head chain of mining.json does not end at the base of the head")
     say("the head is not a checkpoint: this machine makes its base from the newest checkpoint and the LoRAs after it")
-    built = rebuild(chain, work, LinkSource(links, now), target["version_id"], settings=FoldSettings.from_env(box=False))
+    built = rebuild(chain, work, LinkSource(links, now), target["version_id"], settings=None)
     result = {
         "base_hash": head.base_hash,
         "base_dir": built["base_dir"],
