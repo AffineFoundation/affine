@@ -45,7 +45,7 @@ const panels = {
   commits:['Commitments','Commitment fee, hourly count, burn and miner emissions'],
   shares:['Incentive shares','On-chain distribution · 100% of training incentives'],
   delta:['Delta','Per-UID paired delta against the king in each synchronous round · pp',1],
-  rarity:['Rarity lift','Per-UID rarity score minus the king\'s, r − r_king, in each synchronous round (from sync_0007)',2],
+  rarity:['Rarity lift','Per-UID rarity score minus the king\'s, r − r_king, in each synchronous round',2],
   credit:['Credit','Per-UID round credit c and 6 h half-life decayed ledger credit',3]
 };
 // The brief card titles stay compact. Explain the plotted quantity in the expanded view.
@@ -64,9 +64,9 @@ function explanation(id){
     case 'delta':
       return 'Each line shows one miner’s paired score difference against the king in each synchronous round, in percentage points. Above zero means the miner scored higher than the king in that round. The challenger with the highest delta above zero is crowned.';
     case 'rarity':
-      return 'Each line shows one miner’s rarity score minus the king’s (r − r_king) in each synchronous round. Each valid task splits 1 point equally among the models that pass it, so solving tasks that few other models solve raises the rarity score. Rarity is recorded from sync_0007.';
+      return 'Each line shows one miner’s rarity score minus the king’s (r − r_king) in each synchronous round. Each valid task splits 1 point equally among the models that pass it, so solving tasks that few other models solve raises the rarity score.';
     case 'credit':
-      return 'Each line shows one miner’s decayed credit in the 6 h half-life ledger. Every challenger earns c = max(0, delta) × max(0, (r − r_king) / M) for its round, and earlier credit counts half as much every 6 hours. Training weights follow these ledger credits.';
+      return 'Each line shows one miner’s decayed credit in the 6 h half-life ledger. Each round scores challengers against the round mean with raw = max(0, pass − mean_pass) × max(0, (r − mean_r) / M), normalized to sum to 1.0 per round, and earlier credit counts half as much every 6 hours. Training weights follow these ledger credits.';
   }
 }
 const feeds={}, faults=new Set(), cards={};
@@ -135,8 +135,8 @@ const trainingCols=[
   ['uid','UID','','',v=>Number.isInteger(v)?String(v):'—'],
   ['rounds','Rounds','Synchronous rounds this hotkey was evaluated in','stat detail',v=>fmt(v,0)],
   ['delta','Delta','Latest round: paired score difference against the king · pp','stat secondary',v=>signed(v*100)],
-  ['rarity','Rarity lift','Latest round: rarity score minus the king\'s, r − r_king (from sync_0007)','stat detail',v=>signed(v)],
-  ['credit','Credit','Latest round: credit c = max(0, delta) × max(0, (r − r_king) / M)','stat detail',v=>creditFmt(v)],
+  ['rarity','Rarity lift','Latest round: rarity score minus the king\'s, r − r_king','stat detail',v=>signed(v)],
+  ['credit','Credit','Latest round: normalized rarity credit (sums to 1.0 per round)','stat detail',v=>creditFmt(v)],
   ['ledger','Ledger','Decayed credit in the 6 h half-life ledger','stat medium score',v=>creditFmt(v)],
   ['weight','Projected','Next training weight from the credit ledger','financial start',pct],
   ['actual','On-chain','Finalized incentive share','financial',pct],
@@ -1145,7 +1145,7 @@ function syncHistory(){
   const d=feeds.sync;
   const rows=(d&&Array.isArray(d.submission_history))?d.submission_history.filter(r=>r&&typeof r==='object'):[];
   const rules=$('submissionsRules');
-  if(rules&&d&&d.rules)rules.textContent=`${d.rules.candidates_per_round} submissions per round, M = ${d.rules.paired_tasks_per_round} paired tasks, credit = max(0, delta) * max(0, (r - r_king) / M) per challenger, best delta > 0 crowned, half-life ${d.rules.half_life_hours} h`;
+  if(rules&&d&&d.rules)rules.textContent=`${d.rules.candidates_per_round} submissions per round, M = ${d.rules.paired_tasks_per_round} paired tasks, raw = max(0, pass − mean_pass) × max(0, (r − mean_r) / M) normalized to 1.0/round, best delta > 0 crowned, half-life ${d.rules.half_life_hours} h`;
   const live=$('submissionsLive');
   const cur=d&&d.current_round;
   if(live){

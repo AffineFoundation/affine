@@ -159,7 +159,7 @@ For each challenger i, the paired gain delta_i is its accuracy minus the king's 
 those tasks, and SE_i is the standard error of that paired difference (reported for
 information only).
 
-Scoring from round sync_0007 (rarity credit, always crown the best):
+Scoring (within-round mean 1/k_t rarity credit, normalized to 1 per round, always crown the best):
 
 Each valid task t (paired tasks that were not dropped as ungradable) splits 1 point equally
 among the models that pass it, counting the king and every challenger:
@@ -167,21 +167,23 @@ among the models that pass it, counting the king and every challenger:
   k_t = number of models (king + challengers) that pass task t
   r_j = sum over tasks t with k_t > 0 of s_j[t] / k_t        (s_j[t] = 1 if model j passed t)
 
-Every challenger earns credit from its own rarity score:
+Credits use the within-round challenger mean as baseline (mean_pass and mean_r across
+evaluated challengers; if only 1 challenger is evaluated, king_pass and r_king are used):
 
-  c_i = max(0, delta_i) * max(0, (r_i - r_king) / M)
+  raw_i = max(0, pass_i - mean_pass) * max(0, (r_i - mean_r) / M)
+  c_i   = raw_i / sum_j(raw_j)   (when sum_j(raw_j) > 0, else 0)
 
-A challenger that did not beat the king (delta_i <= 0) earns nothing, even if its rarity
-score is above the king's. Solving tasks that few other models solve earns more per task
-than solving tasks everyone passes. Copies of the same model split the same tasks, so
-submitting duplicates of one strategy lowers that strategy's rarity score and its credit.
+Every paying round sums to 1.0 total credit so rounds carry equal weight in the 6-hour
+decayed ledger and challengers earn signal even when the king holds. Challengers must beat
+the round average on both raw accuracy and rarity. Solving tasks that few other models solve
+earns more per task than solving tasks everyone passes, and cloning a strategy splits its
+unique solves while pulling the round mean toward itself, diluting combined credit.
 
 The king is replaced every round by the challenger with the highest delta_i, whenever that
 delta_i is above 0 (ties: higher r_i - r_king, then earlier commit). There is no z * SE
-margin required to crown or to earn credit. If no challenger beats the king, the king stays.
-
-Rounds before sync_0007 used the previous rule (winner only,
-credit = max(0, delta - 2.0 * SE) ^ 1.5) and keep their recorded results.
+margin required to crown or to earn credit. If no challenger beats the king, the king stays
+while challengers still earn that round's normalized credit. Completed synchronous rounds
+from sync_0000 onward are backfilled under this rule.
 
 ### Hotkey weights
 

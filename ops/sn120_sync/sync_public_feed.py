@@ -28,12 +28,11 @@ RULES = {
     "samples_per_task": 1,
     "half_life_hours": 6.0,
     "drought_half_lives": 5.0,
-    "scoring_rule": "rarity_1_over_k",
-    "effective_from_round": "sync_0007",
+    "scoring_rule": "rarity_1_over_k_mean",
+    "effective_from_round": "sync_0000",
     "rarity": "r_j = sum over valid tasks t of s_j[t] / k_t, where k_t = number of models (king + challengers) passing t",
-    "credit": "every challenger: c_i = max(0, delta_i) * max(0, (r_i - r_king) / M)",
+    "credit": "within-round mean baseline: raw_i = max(0, pass_i - mean_pass) * max(0, (r_i - mean_r) / M), normalized c_i = raw_i / sum(raw) to sum to 1.0 per round (solo challenger falls back to king baseline)",
     "promotion": "crown the challenger with the highest delta_i > 0 (tie-break: higher r_i - r_king, then earlier commit); no z / SE gate",
-    "previous_rule": "rounds before sync_0007: winner only, credit = max(0, delta - 2.0*SE) ** 1.5, promote when credit > 0",
 }
 
 

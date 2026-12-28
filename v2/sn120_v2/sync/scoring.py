@@ -1,12 +1,16 @@
 """Per-task 1/k_t rarity credit scoring, always-crown-best promotion, exponential decay, and variance analysis.
 
-Live scoring rule (from sync_0007):
+Live scoring rule (within-round mean 1/k_t rarity, normalized to 1 per round):
 - Valid tasks are the M paired tasks that were not symmetrically dropped.
 - For each valid task t, s_j[t] = 1 if model j passed it (all samples 'P'), else 0, for
   j in {king, challengers}; k_t = sum_j s_j[t].
 - r_j = sum_{t: k_t > 0} s_j[t] / k_t.
-- Challenger credit: c_i = max(0, delta_i) * max(0, (r_i - r_king) / M).
-- Every challenger with c_i > 0 earns c_i in the decayed credit ledger.
+- Within-round baseline across evaluated challengers:
+  when >= 2 challengers are evaluated, mean_pass = mean(pass_i) and mean_r = mean(r_i);
+  when exactly 1 challenger is evaluated, fall back to king_pass and r_king.
+- Raw score: raw_i = max(0, pass_i - mean_pass) * max(0, (r_i - mean_r) / M).
+- Normalized credit: if sum(raw) > 0, c_i = raw_i / sum(raw) (so paying rounds sum to 1.0);
+  otherwise c_i = 0.0. Every challenger with c_i > 0 earns c_i in the 6h decayed ledger.
 - Promotion: the challenger with the highest delta_i > 0 is crowned (tie-break: higher
   r_i - r_king, then earlier commit_time, then hotkey). No z / SE gate.
 
@@ -117,6 +121,8 @@ class RoundScoreResult:
     symmetric_dropped_tasks: tuple[int, ...] = ()
     n_valid_tasks: int | None = None
     king_rarity_score: float | None = None
+    mean_pass_rate: float | None = None
+    mean_rarity_score: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -128,11 +134,13 @@ class RoundScoreResult:
             "winner": self.winner.to_dict() if self.winner is not None else None,
             "credit": self.credit,
             "promoted": self.promoted,
-            "scoring_rule": "rarity_1_over_k",
-            "credit_rule": "c_i = max(0, delta_i) * max(0, (r_i - r_king) / M); every challenger with c_i > 0 earns c_i",
+            "scoring_rule": "rarity_1_over_k_mean",
+            "credit_rule": "raw_i = max(0, pass_i - mean_pass) * max(0, (r_i - mean_r) / M); c_i = raw_i / sum(raw) (solo challenger uses king baseline)",
             "promotion_rule": "crown highest delta_i > 0 (tie-break: higher r_i - r_king, then earlier commit_time)",
             "n_valid_tasks": self.n_valid_tasks,
             "king_rarity_score": self.king_rarity_score,
+            "mean_pass_rate": self.mean_pass_rate,
+            "mean_rarity_score": self.mean_rarity_score,
             "symmetric_dropped_count": len(self.symmetric_dropped_tasks),
             "symmetric_dropped_tasks": list(self.symmetric_dropped_tasks),
         }
@@ -415,9 +423,23 @@ def score_round(
         r_i = rarity[rec["meta"].model_id]
         rec["rarity"] = r_i
         rec["rarity_diff"] = r_i - r_king
-        dr = (r_i - r_king) / m_valid if m_valid > 0 else 0.0
+
+    # Within-round baseline across evaluated challengers (solo challenger falls back to king).
+    if len(prelim) >= 2:
+        baseline_pass = _mean([rec["pass_rate"] for rec in prelim])
+        baseline_r = _mean([rec["rarity"] for rec in prelim])
+    else:
+        baseline_pass = king_mean
+        baseline_r = r_king
+
+    for rec in prelim:
+        dr = (rec["rarity"] - baseline_r) / m_valid if m_valid > 0 else 0.0
         rec["dr"] = dr
-        rec["credit"] = max(0.0, rec["delta"]) * max(0.0, dr)
+        rec["raw_credit"] = max(0.0, rec["pass_rate"] - baseline_pass) * max(0.0, dr)
+
+    raw_total = sum(rec["raw_credit"] for rec in prelim)
+    for rec in prelim:
+        rec["credit"] = (rec["raw_credit"] / raw_total) if raw_total > 0.0 else 0.0
 
     king_stats = dataclasses.replace(
         king_stats, rarity_score=r_king, king_rarity_score=r_king, rarity_diff=0.0
@@ -483,6 +505,8 @@ def score_round(
         symmetric_dropped_tasks=dropped_tasks,
         n_valid_tasks=m_valid,
         king_rarity_score=r_king,
+        mean_pass_rate=baseline_pass,
+        mean_rarity_score=baseline_r,
     )
 
 

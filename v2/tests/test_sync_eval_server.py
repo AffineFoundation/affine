@@ -200,15 +200,22 @@ def test_scoring_paired_delta_se_convex_credit_and_tiebreak() -> None:
     expected_se = math.sqrt((2.4 / 9.0) / 10.0)
     assert math.isclose(res.winner.se, expected_se, rel_tol=1e-9)
 
-    # Rarity credit: c_i = max(0, delta_i) * max(0, (r_i - r_king) / M), every earner.
+    # Within-round mean rarity credit, normalized to sum to 1.0 per paying round.
     credits_by_hk = {m.hotkey: m.credit for m in res.models}
+    mean_pass = sum(m.pass_rate for m in res.models) / len(res.models)
+    mean_r = sum(m.rarity_score for m in res.models) / len(res.models)
+    raw = {
+        m.hotkey: max(0.0, m.pass_rate - mean_pass) * max(0.0, (m.rarity_score - mean_r) / res.n_valid_tasks)
+        for m in res.models
+    }
+    raw_sum = sum(raw.values())
     for m in res.models:
-        expected = max(0.0, m.delta) * max(0.0, (m.rarity_score - res.king_rarity_score) / res.n_valid_tasks)
+        expected = raw[m.hotkey] / raw_sum if raw_sum > 0 else 0.0
         assert math.isclose(m.credit, expected, rel_tol=1e-9, abs_tol=1e-15)
     assert credits_by_hk["hk_z"] > 0.0
     assert credits_by_hk["hk_a"] > 0.0  # multi-earner: runner-up also earns
     assert credits_by_hk["hk_b"] == 0.0
-    assert math.isclose(res.credit, sum(credits_by_hk.values()), rel_tol=1e-9)
+    assert math.isclose(res.credit, 1.0, rel_tol=1e-9)
     assert res.promoted is True
 
 
