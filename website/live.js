@@ -43,7 +43,10 @@ const palette=['var(--primary)','var(--contrast)','var(--third)'];
 const panels = {
   king:['King accuracy','15 min accuracy · all environments'],
   commits:['Commitments','Commitment fee, hourly count, burn and miner emissions'],
-  shares:['Incentive shares','On-chain distribution · 100% of training incentives']
+  shares:['Incentive shares','On-chain distribution · 100% of training incentives'],
+  delta:['Delta','Per-UID paired delta against the king in each synchronous round · pp',1],
+  rarity:['Rarity lift','Per-UID rarity score minus the king\'s, r − r_king, in each synchronous round (from sync_0007)',2],
+  credit:['Credit','Per-UID round credit c and 6 h half-life decayed ledger credit',3]
 };
 // The brief card titles stay compact. Explain the plotted quantity in the expanded view.
 function explanation(id){
@@ -58,6 +61,12 @@ function explanation(id){
       return selected
         ? 'This line shows the percentage of training incentives assigned to this miner at each finalized update. A larger share earns a larger fraction of the available rewards. The amount paid also depends on how much the subnet issues.'
         : 'Each band shows one miner’s share of the training incentives recorded on chain. A thicker band means a larger share. Together the bands fill 100%, including any share sent to burn, shown with dots. The amount paid also depends on how much the subnet issues.';
+    case 'delta':
+      return 'Each line shows one miner’s paired score difference against the king in each synchronous round, in percentage points. Above zero means the miner scored higher than the king in that round. The challenger with the highest delta above zero is crowned.';
+    case 'rarity':
+      return 'Each line shows one miner’s rarity score minus the king’s (r − r_king) in each synchronous round. Each valid task splits 1 point equally among the models that pass it, so solving tasks that few other models solve raises the rarity score. Rarity is recorded from sync_0007.';
+    case 'credit':
+      return 'Each line shows one miner’s decayed credit in the 6 h half-life ledger. Every challenger earns c = max(0, delta) × max(0, (r − r_king) / M) for its round, and earlier credit counts half as much every 6 hours. Training weights follow these ledger credits.';
   }
 }
 const feeds={}, faults=new Set(), cards={};
@@ -257,7 +266,7 @@ function card(id){
   expand.setAttribute('aria-label','Expand '+panels[id][0]);
   expand.innerHTML='<svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M3 11l8-8M3 3h8v8"/></svg>';
   const heading=node('h2','',panels[id][0]);
-  if(panels[id][2])heading.append(node('small','','pp'));
+  if(id==='delta')heading.append(node('small','','pp'));
   head.append(heading,expand);
   section.append(head);
   $('charts').append(section);
@@ -384,6 +393,7 @@ function chart(id,{plot,legend,note}){
   plot.onpointermove=plot.onpointerleave=plot.onpointerdown=null;
   const w=plot.clientWidth,h=plot.clientHeight;
   const [title,description,index]=panels[id];
+  if(id==='delta'||id==='rarity'||id==='credit')return syncChart(id,{plot,legend,note});
   const source=id==='king'||id==='commits'?id:'miner';
   const d=feeds[source];
   const expanded=plot.closest('dialog');
@@ -698,6 +708,118 @@ function chart(id,{plot,legend,note}){
   };
   plot.onpointerleave=()=>{tip.hidden=true;sync()};
 }
+
+// Per-UID synchronous-round charts, drawn in the same style as the earlier per-miner score charts.
+function syncChart(id,{plot,legend,note}){
+  const w=plot.clientWidth,h=plot.clientHeight;
+  const [title,description]=panels[id];
+  const expanded=plot.closest('dialog');
+  note.textContent=expanded?explanation(id):'';
+  plot.title='';
+  if(!expanded)plot.parentNode.querySelector('h2').title=description;
+  const empty=msg=>plot.append(node('div','empty',msg));
+  const d=feeds.sync;
+  if(!d)return empty(faults.has('sync')?'Feed unavailable · retrying':'Loading…');
+  if(w<100||h<40)return;
+  let lines=[...syncSeries.values()].filter(l=>l.uid!==null||l.ledger.length);
+  if(selected)lines=lines.filter(l=>l.key===selected);
+  const field=id==='credit'?'ledger':id;
+  lines=lines.filter(l=>l[field].length);
+  if(!lines.length)return empty(id==='rarity'?'No rarity scores yet · recorded from sync_0007':selected?'No rounds for this miner yet':'No synchronous rounds finished yet');
+  const all=lines.flatMap(l=>l[field]);
+  let end=Math.max(now(),...all.map(p=>p[0]));
+  let start=Math.min(...all.map(p=>p[0]));
+  if(start===end)start-=900;
+  start-=(end-start)*0.02;
+  const L=35,R=w-6,T=8,B=h-25;
+  const x=t=>L+(R-L)*(t-start)/(end-start);
+  let low=Infinity,high=-Infinity;
+  for(const p of all){low=Math.min(low,p[1]);high=Math.max(high,p[1])}
+  if(id!=='credit')low=Math.min(low,0);
+  high=Math.max(high,0);
+  if(id==='credit')low=0;
+  if(high===low){high+=id==='credit'?.0001:.1;if(id!=='credit')low-=.1}
+  const pad=(high-low)*.08;
+  high+=pad;
+  if(id!=='credit'&&low<0)low-=pad;
+  // Highlight the three leading miners by current ledger credit, then latest delta.
+  const rank=[...syncSeries.values()].sort((a,b)=>(b.ledger.at(-1)?.[1]||0)-(a.ledger.at(-1)?.[1]||0)||(b.delta.at(-1)?.[1]??-Infinity)-(a.delta.at(-1)?.[1]??-Infinity));
+  const colors=new Map(rank.slice(0,3).map((r,i)=>[r.key,palette[i]]));
+  const series=lines.map(l=>({r:l,pts:l[field].filter(p=>p[0]>=start),color:colors.get(l.key)||(selected?palette[0]:'var(--peer)'),
+    dim:!selected&&!colors.has(l.key)})).filter(s=>s.pts.length).reverse();
+  if(!series.length)return empty('No scores yet');
+  const y=v=>B-(B-T)*(v-low)/(high-low);
+  const round=v=>Math.round(v*10)/10;
+  let svg='';
+  const label=(left,top,str,anchor='end')=>'<text x="'+left+'" y="'+top+'" text-anchor="'+anchor+'" fill="var(--tick)">'+str+'</text>';
+  const ticks=valueTicks(low,high,false,B-T);
+  for(const v of ticks){
+    if(v<low||v>high)continue;
+    const pos=round(y(v)),axis=v===0;
+    svg+='<path d="M'+L+' '+pos+'H'+R+'" stroke="'+(axis?'var(--axis)':'var(--grid)')+'" stroke-width=".8"'+(axis?'':' stroke-dasharray="1.5 3"')+'/>';
+    svg+=label(L-6,pos+3.5,id==='credit'?creditFmt(v):fmt(v,Math.abs(v)<1&&v!==0?2:1));
+  }
+  const span=end-start;
+  const nT=Math.max(2,Math.min(6,Math.floor((R-L)/90)));
+  for(let i=0;i<=nT;i++){
+    const t=start+span*i/nT;
+    svg+=label(x(t),B+16,span>2*86400?stamp(t).slice(0,5):clock(t),i===0?'start':i===nT?'end':'middle');
+  }
+  series.forEach((s,i)=>{
+    let path='';
+    s.pts.forEach(([t,v],j)=>{path+=(j?'L':'M')+round(x(t))+' '+round(y(v))});
+    const stroke=s.dim?.85:1.55;
+    svg+='<path class="'+(s.dim?'peer':'leader')+'" data-series="'+i+'" d="'+path+'" fill="none" stroke="'+s.color+'" stroke-opacity="'+(s.dim?.26:1)+'" stroke-width="'+stroke+'" stroke-linejoin="round" stroke-linecap="round"/>';
+    if(id!=='credit'||!s.dim)for(const [t,v,rnd] of s.pts)if(rnd!==undefined)svg+='<circle cx="'+round(x(t))+'" cy="'+round(y(v))+'" r="'+(s.dim?1.8:3)+'" fill="'+s.color+'" fill-opacity="'+(s.dim?.35:1)+'" stroke="var(--paper)" stroke-width="1"/>';
+  });
+  plot.innerHTML='<svg aria-hidden="true">'+svg+'<g class="cursor" visibility="hidden"><path stroke="var(--crosshair)" stroke-width=".9"/></g></svg>';
+  plot.setAttribute('role','img');
+  plot.setAttribute('aria-label',title+' · '+description);
+  const root=plot.firstChild,cursor=root.lastChild,tip=node('div','tip');
+  tip.hidden=true;plot.append(tip);
+  plot.onpointermove=plot.onpointerdown=e=>{
+    const rect=plot.getBoundingClientRect();
+    const t=start+(end-start)*Math.max(0,Math.min(1,(e.clientX-rect.left-L)/(R-L)));
+    // Nearest round time across all lines.
+    let ts=null;
+    for(const s of series)for(const p of s.r.rows)if(ts===null||Math.abs(p.t-t)<Math.abs(ts-t))ts=p.t;
+    if(ts===null)ts=t;
+    let hit=null,dist=Infinity;
+    for(const s of series){
+      const p=at(s.pts,ts);
+      if(!p)continue;
+      const diff=Math.abs(y(p[1])-(e.clientY-rect.top));
+      if(diff<dist){dist=diff;hit=s}
+    }
+    cursor.setAttribute('visibility','visible');
+    cursor.firstChild.setAttribute('d','M'+round(x(ts))+' '+T+'V'+B);
+    const items=[];
+    if(hit){
+      const l=hit.r,row=l.rows.find(r=>r.t===ts);
+      items.push(focusName({key:l.key,uid:l.uid})+(row?'   '+row.round:''));
+      if(row){
+        items.push('Delta   '+(row.delta===null?'—':signed(row.delta)+' pp'));
+        items.push('Rarity lift   '+(row.rarity===null?'—':signed(row.rarity)));
+        items.push('Round credit   '+creditFmt(row.credit));
+      }
+      const lp=at(l.ledger,ts);
+      items.push('Ledger   '+(lp?creditFmt(lp[1]):'—'));
+    }
+    tip.replaceChildren(node('time','',stamp(ts)+' UTC'));
+    for(const line of items){
+      const [name,value]=line.split('   ');
+      const item=node('div','',name);
+      if(value)item.append(node('b','',value));
+      tip.append(item);
+    }
+    tip.hidden=!items.length;
+    const offset=x(ts);
+    const left=offset+14+tip.offsetWidth>w?offset-tip.offsetWidth-14:offset+14;
+    tip.style.left=Math.max(0,Math.min(w-tip.offsetWidth,left))+'px';
+    tip.style.top=Math.min(h-tip.offsetHeight,Math.max(0,e.clientY-rect.top-tip.offsetHeight/2))+'px';
+  };
+  plot.onpointerleave=()=>{tip.hidden=true;cursor.setAttribute('visibility','hidden')};
+}
 // Keep the disclosure independent of the periodic holdout refresh.
 function setHoldouts(open){
   $('showBench').setAttribute('aria-expanded',String(open));
@@ -894,6 +1016,7 @@ async function poll(id,file,interval){
     buildSyncPerf().then(()=>{
       if(feeds.miner)standings();
       prices();renderRows();
+      draw();
       if(modal==='miner')detail();
     }).catch(e=>console.warn('Affine Live sync',e.message));
     return;
@@ -917,6 +1040,8 @@ poll('bench',root+'holdout.json',60000);
 // Synchronous-round performance per hotkey, from sync-rounds.json.
 // miner-series identifies a hotkey by sha256(hotkey)[:16]; match the two feeds on that ID.
 let syncPerf=new Map();
+// Per-hotkey-ID time series for the per-UID charts: delta (pp), rarity lift, round credit and decayed ledger.
+let syncSeries=new Map();
 const keyCache=new Map();
 async function hotkeyId(hk){
   if(keyCache.has(hk))return keyCache.get(hk);
@@ -959,6 +1084,57 @@ async function buildSyncPerf(){
     }
   }
   syncPerf=next;
+  await buildSyncSeries();
+}
+
+async function buildSyncSeries(){
+  const d=feeds.sync,next=new Map();
+  if(!d||!Array.isArray(d.submission_history)){syncSeries=next;return}
+  const halfLife=finite(d.rules?.half_life_hours)&&d.rules.half_life_hours>0?d.rules.half_life_hours*3600:6*3600;
+  const byHotkey=new Map();
+  for(const r of d.submission_history){
+    if(!r||typeof r!=='object'||r.role==='king'||typeof r.hotkey!=='string'||r.hotkey==='king'||r.status==='not_evaluated')continue;
+    const t=Date.parse(r.finished_at)/1000;
+    if(!finite(t))continue;
+    if(!byHotkey.has(r.hotkey))byHotkey.set(r.hotkey,{uid:null,rows:[]});
+    const e=byHotkey.get(r.hotkey);
+    if(Number.isInteger(r.uid))e.uid=r.uid;
+    e.rows.push({t,round:r.round,delta:finite(r.delta)?r.delta*100:null,rarity:finite(r.rarity_diff)?r.rarity_diff:null,
+      credit:finite(r.credit)?r.credit:0});
+  }
+  const ledger=d.weights&&typeof d.weights.decayed_scores==='object'&&d.weights.decayed_scores?d.weights.decayed_scores:{};
+  for(const hk of Object.keys(ledger))if(hk!=='burn'&&!byHotkey.has(hk))byHotkey.set(hk,{uid:null,rows:[]});
+  const end=Math.max(now(),finite(d.weights?.now_ts)?d.weights.now_ts:0);
+  for(const [hk,e] of byHotkey){
+    const id=await hotkeyId(hk);
+    if(!id)continue;
+    const rs=e.rows.slice().sort((a,b)=>a.t-b.t);
+    // Replay the ledger: decay to each award, add the round credit, then decay to now.
+    const led=[];
+    let bal=0,last=null;
+    for(const r of rs){
+      if(last!==null&&r.t>last){
+        for(let k=1;k<6;k++){const t=last+(r.t-last)*k/6;led.push([t,bal*Math.pow(0.5,(t-last)/halfLife)])}
+        bal*=Math.pow(0.5,(r.t-last)/halfLife);
+      }
+      bal+=r.credit;
+      led.push([r.t,bal]);
+      last=r.t;
+    }
+    if(last!==null&&end>last){
+      for(let k=1;k<6;k++){const t=last+(end-last)*k/6;led.push([t,bal*Math.pow(0.5,(t-last)/halfLife)])}
+      bal*=Math.pow(0.5,(end-last)/halfLife);
+      led.push([end,bal]);
+    }
+    // The published ledger is authoritative for the current balance.
+    if(finite(ledger[hk])&&led.length)led[led.length-1][1]=ledger[hk];
+    next.set(id,{key:id,uid:e.uid,hotkey:hk,
+      delta:rs.filter(r=>r.delta!==null).map(r=>[r.t,r.delta,r.round]),
+      rarity:rs.filter(r=>r.rarity!==null).map(r=>[r.t,r.rarity,r.round]),
+      roundCredit:rs.map(r=>[r.t,r.credit,r.round]),
+      ledger:led,rows:rs});
+  }
+  syncSeries=next;
 }
 // Submission history for synchronous rounds (public/telemetry/sync-rounds.json).
 let submissionsExpanded=false;
