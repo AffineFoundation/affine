@@ -973,6 +973,7 @@ async function poll(id,file,interval){
   setTimeout(()=>poll(id,file,interval),interval);
   status();
   if(id==='bench'){benchmarks();return}
+  if(id==='sync'){syncHistory();return}
   if(id==='miner'&&feeds.miner)standings();
   if(id==='miner'||id==='prices'){
     prices();renderRows();
@@ -987,4 +988,38 @@ poll('commits',root+'commitments.json',30000);
 poll('king',root+'king-accuracy.json',30000);
 poll('prices','/incentive-live.json',60000);
 poll('bench',root+'holdout.json',60000);
+
+// Submission history for synchronous rounds (public/telemetry/sync-rounds.json).
+function syncHistory(){
+  const body=$('submissionRows');
+  if(!body)return;
+  const d=feeds.sync;
+  const rows=(d&&Array.isArray(d.submission_history))?d.submission_history:[];
+  const rules=$('submissionsRules');
+  if(rules&&d&&d.rules)rules.textContent=`${d.rules.candidates_per_round} submissions per round, M = ${d.rules.paired_tasks_per_round} paired tasks, z = ${d.rules.z}, p = ${d.rules.p}, half-life ${d.rules.half_life_hours} h`;
+  body.replaceChildren();
+  if(!rows.length){
+    const tr=document.createElement('tr'),td=document.createElement('td');
+    td.colSpan=14;td.textContent=faults.has('sync')?'Submission history unavailable':'No synchronous rounds finished yet.';
+    tr.append(td);body.append(tr);return;
+  }
+  const pct=v=>(typeof v==='number'&&Number.isFinite(v))?(v*100).toFixed(2)+'%':'—';
+  const pp=v=>(typeof v==='number'&&Number.isFinite(v))?(v>=0?'+':'')+(v*100).toFixed(2):'—';
+  const num=v=>(typeof v==='number'&&Number.isFinite(v))?String(v):'—';
+  const dur=v=>(typeof v==='number'&&Number.isFinite(v))?(v>=120?(v/60).toFixed(1)+' min':v.toFixed(0)+' s'):'—';
+  const labels={king:'king',winner_promoted:'winner, promoted',top_no_credit:'top, no credit',no_credit:'no credit',not_evaluated:'not evaluated'};
+  for(const r of rows.slice(0,300)){
+    const tr=document.createElement('tr');
+    const delta=r.role==='king'?'—':(pp(r.delta)+(typeof r.se==='number'?' ± '+(r.se*100).toFixed(2):''));
+    const hk=r.hotkey==null?'—':(r.hotkey==='king'?'king':r.hotkey.slice(0,6)+'…'+r.hotkey.slice(-4));
+    const cells=[r.round,r.finished_at?r.finished_at.replace('T',' ').replace('Z',''):'—',r.uid==null?'—':String(r.uid),hk,
+      dur(r.eval_duration_s),num(r.samples),num(r.right),num(r.wrong),num(r.capped),num(r.errors),pct(r.pass_rate),delta,
+      typeof r.credit==='number'?r.credit.toExponential(3):'—',labels[r.outcome]||r.outcome||'—'];
+    for(const c of cells){const td=document.createElement('td');td.textContent=c;tr.append(td)}
+    if(r.winner)tr.dataset.winner='1';
+    body.append(tr);
+  }
+}
+
+poll('sync',root+'sync-rounds.json',30000);
 })();

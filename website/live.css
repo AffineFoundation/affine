@@ -283,3 +283,9 @@ dd{margin:0;font:400 14px/24px Mono,monospace}
 @media(max-width:359px){.action{padding:5px 7px;font-size:12px}}
 #details a{color:var(--green)}
 #details a:hover{text-decoration:underline}
+
+#submissions{margin-top:24px}
+#submissions h2{margin:0;font-size:clamp(18px,1.6vw,24px)}
+#submissions .note{opacity:.75}
+#submissionRows tr[data-winner='1'] td{font-weight:600}
+#submissions td:first-child,#submissions th:first-child,#submissions td:nth-child(4){text-align:left}

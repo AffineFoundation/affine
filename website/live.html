@@ -91,6 +91,21 @@
       </div>
     </div>
   </section>
+  <section id="submissions" aria-labelledby="submissionsTitle">
+    <div class="toolbar">
+      <h2 id="submissionsTitle">Submission history</h2>
+      <span id="submissionsRules" class="note"></span>
+    </div>
+    <div class="board">
+      <div class="scroll" tabindex="0" role="region" aria-label="Submission history">
+        <table aria-describedby="submissionsNote"><thead><tr>
+          <th>Round</th><th>Finished (UTC)</th><th>UID</th><th>Hotkey</th><th>Eval time</th><th>Samples</th>
+          <th>Right</th><th>Wrong</th><th>Capped</th><th>Errors</th><th>Pass rate</th><th>Paired delta +/- SE</th><th>Credit</th><th>Outcome</th>
+        </tr></thead><tbody id="submissionRows"><tr><td colspan="14">No synchronous rounds finished yet.</td></tr></tbody></table>
+      </div>
+      <footer><span id="submissionsNote">Each row is one evaluated submission in a synchronous round. Eval time is the round evaluation wall time shared by all submissions in that round.</span></footer>
+    </div>
+  </section>
   <section id="miners">
     <div class="toolbar">
       <h1>Miners</h1>
