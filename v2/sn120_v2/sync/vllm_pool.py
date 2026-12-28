@@ -69,6 +69,14 @@ class KeepAliveHttpPool:
         try:
             conn = self._pool.get_nowait()
             conn.timeout = timeout_s
+            # http.client only applies ``timeout`` when the socket is created, so a reused
+            # keep-alive connection kept the timeout of whoever opened it (for example the
+            # 3 s /metrics poller). Apply this request's timeout to the live socket.
+            if conn.sock is not None:
+                try:
+                    conn.sock.settimeout(timeout_s)
+                except OSError:
+                    pass
             return conn
         except queue.Empty:
             return http.client.HTTPConnection(self.host, self.port, timeout=timeout_s)

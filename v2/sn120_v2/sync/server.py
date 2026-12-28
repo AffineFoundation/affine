@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from ..types import NULL_MODEL
+from ..types import ERROR, NULL_MODEL
 from .config import SyncConfig
 from .draw import RoundDraw, TaskCatalog, build_round_draw
 from .grading import GraderBackend
@@ -104,6 +104,11 @@ class SyncEvalServer:
         raw = self.state.load_rollouts(round_id)
         out: dict[tuple[str, int, int], RolloutOutcome] = {}
         for key, row in raw.items():
+            # An 'E' row is a request/grader fault (for example the client dropping a
+            # generation at request_timeout_s), not a graded answer. Re-run it on resume
+            # instead of replaying the fault into scoring forever.
+            if str(row["code"]) == ERROR:
+                continue
             out[key] = RolloutOutcome(
                 model_id=row["model_id"],
                 task_idx=int(row["task_idx"]),

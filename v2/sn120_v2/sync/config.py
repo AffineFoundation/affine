@@ -93,7 +93,9 @@ class VllmServeConfig:
     # MTP is intentionally disabled because it fails during LoRA profiling on Qwen4.
     cudagraph_capture_sizes: tuple[int, ...] = DEFAULT_CUDAGRAPH_CAPTURE_SIZES
     start_timeout_s: float = 600.0
-    request_timeout_s: float = 1800.0
+    # Must exceed the slowest full-length generation (65,536 tokens took ~2,900 s in live
+    # sync_0000); 1800 s cut 815 still-running generations and marked them 'E'.
+    request_timeout_s: float = 7200.0
     request_retries: int = 2
     keep_warm_between_rounds: bool = True
     allow_runtime_lora_updating: bool = True
