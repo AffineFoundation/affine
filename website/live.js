@@ -938,6 +938,8 @@ function parse(id,d){
   }
   if(id==='bench'){
     if(!d.benchmarks||!d.baseline)throw Error('Missing benchmarks');
+  }else if(id==='sync'){
+    if(!d||!Array.isArray(d.submission_history))throw Error('Missing submission history');
   }else if(id==='miner'){
     const validLine=r=>Number.isInteger(r.uid)&&typeof r.key==='string'&&r.points?.length&&validPoints(r.points,2);
     if(!finite(d.updated)||!finite(d.block)||!Array.isArray(d.scores)
@@ -990,6 +992,8 @@ poll('prices','/incentive-live.json',60000);
 poll('bench',root+'holdout.json',60000);
 
 // Submission history for synchronous rounds (public/telemetry/sync-rounds.json).
+let submissionsExpanded=false;
+const SUBMISSIONS_PAGE=40;
 function syncHistory(){
   const body=$('submissionRows');
   if(!body)return;
@@ -997,29 +1001,55 @@ function syncHistory(){
   const rows=(d&&Array.isArray(d.submission_history))?d.submission_history:[];
   const rules=$('submissionsRules');
   if(rules&&d&&d.rules)rules.textContent=`${d.rules.candidates_per_round} submissions per round, M = ${d.rules.paired_tasks_per_round} paired tasks, z = ${d.rules.z}, p = ${d.rules.p}, half-life ${d.rules.half_life_hours} h`;
+  const live=$('submissionsLive');
+  const cur=d&&d.current_round;
+  if(live){
+    if(cur&&cur.round_id){
+      const n=v=>(typeof v==='number'&&Number.isFinite(v))?v.toLocaleString('en-US'):'—';
+      const started=cur.started_at?cur.started_at.replace('T',' ').replace('Z',''):null;
+      live.textContent=`Now: ${cur.round_id} ${cur.status||''}`.trim()+` · ${n(cur.candidates_trained)}/${n(cur.candidates_total)} trained · ${n(cur.rollouts_done)} / ${n(cur.rollouts_expected)} rollouts`+(started?` · started ${started} UTC`:'');
+      live.hidden=false;
+    }else live.hidden=true;
+  }
   body.replaceChildren();
+  const more=$('submissionsMore');
   if(!rows.length){
     const tr=document.createElement('tr'),td=document.createElement('td');
-    td.colSpan=14;td.textContent=faults.has('sync')?'Submission history unavailable':'No synchronous rounds finished yet.';
-    tr.append(td);body.append(tr);return;
+    td.colSpan=17;td.textContent=faults.has('sync')&&!d?'Submission history unavailable':'No synchronous rounds finished yet.';
+    tr.append(td);body.append(tr);if(more)more.hidden=true;return;
   }
-  const pct=v=>(typeof v==='number'&&Number.isFinite(v))?(v*100).toFixed(2)+'%':'—';
-  const pp=v=>(typeof v==='number'&&Number.isFinite(v))?(v>=0?'+':'')+(v*100).toFixed(2):'—';
-  const num=v=>(typeof v==='number'&&Number.isFinite(v))?String(v):'—';
-  const dur=v=>(typeof v==='number'&&Number.isFinite(v))?(v>=120?(v/60).toFixed(1)+' min':v.toFixed(0)+' s'):'—';
-  const labels={king:'king',winner_promoted:'winner, promoted',top_no_credit:'top, no credit',no_credit:'no credit',not_evaluated:'not evaluated'};
-  for(const r of rows.slice(0,300)){
+  const ok=v=>typeof v==='number'&&Number.isFinite(v);
+  const pct=v=>ok(v)?(v*100).toFixed(2)+'%':'—';
+  const pp=v=>ok(v)?(v>=0?'+':'')+(v*100).toFixed(2):'—';
+  const num=v=>ok(v)?v.toLocaleString('en-US'):'—';
+  const dur=v=>ok(v)?(v>=120?(v/60).toFixed(1)+' min':v.toFixed(0)+' s'):'—';
+  const credit=v=>!ok(v)?'—':v===0?'0':v<0.001?v.toExponential(2):v.toFixed(4);
+  const labels={king:'king',winner_promoted:'promoted',top_no_credit:'top, king held',no_credit:'king held',not_evaluated:'not evaluated'};
+  const shown=submissionsExpanded?rows:rows.slice(0,SUBMISSIONS_PAGE);
+  for(const r of shown){
     const tr=document.createElement('tr');
-    const delta=r.role==='king'?'—':(pp(r.delta)+(typeof r.se==='number'?' ± '+(r.se*100).toFixed(2):''));
+    const isKing=r.role==='king';
+    const delta=isKing?'—':(pp(r.delta)+(ok(r.se)?' ± '+(r.se*100).toFixed(2):''));
     const hk=r.hotkey==null?'—':(r.hotkey==='king'?'king':r.hotkey.slice(0,6)+'…'+r.hotkey.slice(-4));
-    const cells=[r.round,r.finished_at?r.finished_at.replace('T',' ').replace('Z',''):'—',r.uid==null?'—':String(r.uid),hk,
-      dur(r.eval_duration_s),num(r.samples),num(r.right),num(r.wrong),num(r.capped),num(r.errors),pct(r.pass_rate),delta,
-      typeof r.credit==='number'?r.credit.toExponential(3):'—',labels[r.outcome]||r.outcome||'—'];
-    for(const c of cells){const td=document.createElement('td');td.textContent=c;tr.append(td)}
+    const kingScore=ok(r.king_pass_rate)?r.king_pass_rate:null;
+    const cells=[r.round??'—',r.finished_at?r.finished_at.replace('T',' ').replace('Z',''):'—',r.uid==null?'—':String(r.uid),hk,
+      labels[r.outcome]||r.outcome||r.status||'—',
+      num(r.samples),num(r.right),num(r.wrong),num(r.capped),num(r.errors),
+      isKing?'—':dur(r.train_duration_s),dur(r.eval_duration_s),dur(r.round_duration_s),
+      pct(r.pass_rate),pct(kingScore),delta,credit(r.credit)];
+    for(const c of cells){const td=document.createElement('td');td.textContent=c==null?'—':String(c);tr.append(td)}
     if(r.winner)tr.dataset.winner='1';
+    if(isKing)tr.dataset.king='1';
+    if(r.outcome==='winner_promoted')tr.dataset.promoted='1';
     body.append(tr);
   }
+  if(more){
+    more.hidden=rows.length<=SUBMISSIONS_PAGE;
+    more.textContent=submissionsExpanded?`Show latest ${SUBMISSIONS_PAGE}`:`Show all ${rows.length}`;
+    more.setAttribute('aria-expanded',String(submissionsExpanded));
+  }
 }
+$('submissionsMore')?.addEventListener('click',()=>{submissionsExpanded=!submissionsExpanded;syncHistory()});
 
 poll('sync',root+'sync-rounds.json',30000);
 })();

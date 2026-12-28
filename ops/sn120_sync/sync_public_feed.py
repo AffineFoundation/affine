@@ -89,6 +89,14 @@ def build(db_path: Path, limit: int = 500) -> dict:
             "warm_reused_gpus": (report.get("serving") or {}).get("warm_reused_gpus"),
         })
         entries = [(king.get("model_id") or "null", king)] + [(m.get("model_id"), m) for m in models]
+        train_by_model = {
+            str(c["model_id"]): c["train_wall_s"]
+            for c in con.execute("SELECT model_id, train_wall_s FROM candidates WHERE round_id=?", (rid,))
+        }
+        king_rate = scoring.get("king_pass_rate")
+        if king_rate is None:
+            king_rate = king.get("pass_rate")
+        round_train_s = timings.get("train_s")
         scored_ids = {mid for mid, _ in entries}
         for mid, m in entries:
             counts = {"P": 0, "F": 0, "C": 0, "E": 0}
@@ -115,6 +123,9 @@ def build(db_path: Path, limit: int = 500) -> dict:
                 "role": "king" if is_king else "challenger",
                 "eval_duration_s": round(float(eval_s), 1) if eval_s is not None else duration,
                 "round_duration_s": duration,
+                "train_duration_s": None if is_king or train_by_model.get(str(mid)) is None else round(float(train_by_model[str(mid)]), 1),
+                "round_train_s": round(float(round_train_s), 1) if round_train_s is not None else None,
+                "king_pass_rate": king_rate,
                 "samples": sum(counts.values()),
                 "tasks": m.get("n_tasks"),
                 "right": counts["P"],
@@ -129,7 +140,7 @@ def build(db_path: Path, limit: int = 500) -> dict:
                 "outcome": outcome,
                 "status": "evaluated",
             })
-        for c in con.execute("SELECT model_id, status FROM candidates WHERE round_id=?", (rid,)):
+        for c in con.execute("SELECT model_id, status, train_wall_s FROM candidates WHERE round_id=?", (rid,)):
             if c["model_id"] not in scored_ids:
                 history.append({
                     "round": rid,
@@ -137,6 +148,8 @@ def build(db_path: Path, limit: int = 500) -> dict:
                     "uid": None,
                     "hotkey": None,
                     "role": "challenger",
+                    "train_duration_s": round(float(c["train_wall_s"]), 1) if c["train_wall_s"] is not None else None,
+                    "round_train_s": round(float(round_train_s), 1) if round_train_s is not None else None,
                     "status": "not_evaluated",
                     "outcome": "not_evaluated",
                 })

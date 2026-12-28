@@ -288,4 +288,11 @@ dd{margin:0;font:400 14px/24px Mono,monospace}
 #submissions h2{margin:0;font-size:clamp(18px,1.6vw,24px)}
 #submissions .note{opacity:.75}
 #submissionRows tr[data-winner='1'] td{font-weight:600}
+#submissionRows tr[data-king='1'] td{color:var(--secondary)}
+#submissionRows tr[data-promoted='1'] td:nth-child(5){color:var(--green)}
+#submissionsLive{margin:-8px 0 12px;font:var(--mono);color:var(--green)}
+#submissions .scroll{max-height:min(70dvh,720px);overflow:auto}
+#submissions thead{top:0}
+#submissionsMore{font:var(--mono);color:var(--green)}
+#submissions td:nth-child(5),#submissions th:nth-child(5){text-align:left}
 #submissions td:first-child,#submissions th:first-child,#submissions td:nth-child(4){text-align:left}
