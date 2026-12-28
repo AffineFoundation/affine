@@ -23,8 +23,6 @@ const fmt = (x,n=2) => finite(x) ? x.toLocaleString('en-US',{maximumFractionDigi
 // Decay leaves nonzero balances that can be much smaller than a thousandth of a point.
 const pp = x => finite(x)&&x!==0&&Math.abs(x)<.001 ? x.toExponential(1) : fmt(x,3);
 const signed = x => (x>0?'+':'')+pp(x);
-const sumModel = () => feeds.miner?.scoring==='decaying-sum-lcb-v10';
-const deduction = 1.5;
 const pct = x => !finite(x)?'—':x>0&&x<.001?'<0.001%':fmt(x,x===0||x===100?0:3)+'%';
 const usd = x => !finite(x)?'—':x>0&&x<.01?'<$0.01':'$'+fmt(x);
 const units = (x,n) => x>0&&x<10**-n?'<'+fmt(10**-n,n):fmt(x,n);
@@ -45,10 +43,7 @@ const palette=['var(--primary)','var(--contrast)','var(--third)'];
 const panels = {
   king:['King accuracy','15 min accuracy · all environments'],
   commits:['Commitments','Commitment fee, hourly count, burn and miner emissions'],
-  shares:['Incentive shares','On-chain distribution · 100% of training incentives'],
-  mean:['Decayed gain','Sum of gains · half-life of 64 scored batches · pp',2],
-  sd:['Standard error','Uncertainty of the decayed sum, including a 1.0 pp baseline · pp',3],
-  score:['Payout score','Decayed gain minus 1.5 × SE (with 1.0 pp baseline), floored at zero · pp',1]
+  shares:['Incentive shares','On-chain distribution · 100% of training incentives']
 };
 // The brief card titles stay compact. Explain the plotted quantity in the expanded view.
 function explanation(id){
@@ -63,18 +58,6 @@ function explanation(id){
       return selected
         ? 'This line shows the percentage of training incentives assigned to this miner at each finalized update. A larger share earns a larger fraction of the available rewards. The amount paid also depends on how much the subnet issues.'
         : 'Each band shows one miner’s share of the training incentives recorded on chain. A thicker band means a larger share. Together the bands fill 100%, including any share sent to burn, shown with dots. The amount paid also depends on how much the subnet issues.';
-    case 'mean':
-      return sumModel()
-        ? 'Each line adds up one miner’s gains and losses against the king it trained from. Getting one more answer right per 100 tasks adds one percentage point. Every 64 batches scored across the network, earlier results count half as much.'
-        : 'Each line shows the gain the validator estimates for one miner, in percentage points. Positive values mean the miner improved on the king. Negative values mean it did worse.';
-    case 'sd':
-      return sumModel()
-        ? 'Each line estimates how much a miner’s total gain could vary if we asked a different set of questions. A new batch can push the line up. As older results count less, their uncertainty fades too. A low value alone doesn’t mean the miner improved the king.'
-        : 'Each line shows how uncertain the validator is about a miner’s gain. A higher line means the estimate is less precise. A low value alone doesn’t mean the miner improved the king.';
-    case 'score':
-      return sumModel()
-        ? 'The validator subtracts '+deduction+' times the standard error from each miner’s decayed gain. If the result is negative, the score is zero. Eligible miners split the training rewards in proportion to their positive scores.'
-        : 'Each line shows the score the validator uses to divide training rewards. Higher scores can earn a larger share. The on-chain share updates separately.';
   }
 }
 const feeds={}, faults=new Set(), cards={};
@@ -124,12 +107,9 @@ function standings(){
     if(!index.has(r.key))index.set(r.key,{key:r.key,uid:r.uid,actual:0,alpha:settled?0:null,active:false});
     return index.get(r.key);
   }
-  for(const r of d.scores){
-    const [,score,mean,sd,count]=r.points.at(-1);
-    const [samples,raw]=r.evidence.at(-1);
-    Object.assign(ensure(r),{active:true,samples,raw,count,mean,sd,score,weight:r.projectedWeight*100,
-      penalty:sumModel()?deduction*sd:null,points:r.points,evidence:r.evidence});
-  }
+  // Performance comes from the synchronous rounds (sync-rounds.json), keyed by the miner-series hotkey ID.
+  for(const r of d.scores)ensure(r);
+  for(const [key,p] of syncPerf)Object.assign(ensure({key,uid:p.uid}),p);
   for(const line of d.incentiveShares)if(line.key!=='burn')ensure(line).actual+=latest(line);
   if(settled)for(const line of d.payouts)ensure(line).alpha=latest(line);
   rows=[...index.values()];
@@ -140,18 +120,16 @@ function standings(){
     seen.add(uid);
   }
   active=rows.filter(r=>r.active);
-  if(!active.some(r=>r.key===selected))selected='';
+  if(!rows.some(r=>r.key===selected))selected='';
 }
 const trainingCols=[
-  ['uid','UID','','',v=>String(v)],
-  ['count','Batches','Scored submissions','stat detail',v=>fmt(v,0)],
-  ['samples','Samples','Paired tasks','stat wide',v=>fmt(v,0)],
-  ['raw','Avg. gain','Observed average · pp','stat detail start',signed],
-  ['mean','Decayed gain','Weighted sum · pp','stat secondary',signed],
-  ['sd','SE','Standard error · pp','stat detail',pp],
-  ['penalty','Deduction','1.5 × SE · pp','stat detail',pp],
-  ['score','Score','Payout score · pp','stat medium score',pp],
-  ['weight','Projected','Next training weight','financial start',pct],
+  ['uid','UID','','',v=>Number.isInteger(v)?String(v):'—'],
+  ['rounds','Rounds','Synchronous rounds this hotkey was evaluated in','stat detail',v=>fmt(v,0)],
+  ['delta','Delta','Latest round: paired score difference against the king · pp','stat secondary',v=>signed(v*100)],
+  ['rarity','Rarity lift','Latest round: rarity score minus the king\'s, r − r_king (from sync_0007)','stat detail',v=>signed(v)],
+  ['credit','Credit','Latest round: credit c = max(0, delta) × max(0, (r − r_king) / M)','stat detail',v=>creditFmt(v)],
+  ['ledger','Ledger','Decayed credit in the 6 h half-life ledger','stat medium score',v=>creditFmt(v)],
+  ['weight','Projected','Next training weight from the credit ledger','financial start',pct],
   ['actual','On-chain','Finalized incentive share','financial',pct],
   ['dailyAlpha','Alpha','Projected training α per day','financial wide start',v=>units(v,3),'α/day'],
   ['dailyTao','TAO','Projected TAO per day at current prices','financial secondary',v=>units(v,4),'TAO/day'],
@@ -160,32 +138,13 @@ const trainingCols=[
   ['tao','TAO','Current TAO value of training α earned this run','financial secondary',v=>units(v,4),'TAO total'],
   ['usd','USD','Current USD value of training α earned this run','financial',usd,'USD total']
 ];
-// Continue displaying the publisher's scores if its scoring model changes.
-// Only show calculated deductions and the v10 explanation for a v10 snapshot.
-let cols=trainingCols,labelsFor;
-const trainingPanels={...panels};
+const creditFmt = v => !finite(v)?'—':v===0?'0':v>0&&v<.001?v.toExponential(1):fmt(v,4);
+let cols=trainingCols,labelsDone=false;
 function setScoringLabels(){
-  const v10=sumModel();
-  if(labelsFor===v10)return;
-  labelsFor=v10;
-  cols=v10?trainingCols:trainingCols.filter(c=>c[0]!=='penalty').map(c=>{
-    if(c[0]==='mean')return ['mean','Gain','pp',c[3],signed];
-    if(c[0]==='sd')return ['sd','Uncertainty','pp',c[3],pp];
-    return c;
-  });
-  if(!cols.some(c=>c[0]===sort)){sort='weight';order=-1}
-  Object.assign(panels,v10?trainingPanels:{
-    mean:['Gain','Validator gain · pp',2],
-    sd:['Uncertainty','Validator uncertainty · pp',3],
-    score:['Payout score','Validator score · pp',1]
-  });
-  for(const id of ['mean','sd','score']){
-    const title=cards[id].plot.parentNode.querySelector('.title');
-    title.querySelector('h2').replaceChildren(panels[id][0],node('small','','pp'));
-    title.querySelector('.expand').setAttribute('aria-label','Expand '+panels[id][0]);
-  }
+  if(labelsDone)return;
+  labelsDone=true;
   $('groups').replaceChildren();
-  for(const [label,span] of [['Miner',3],['Performance · pp',v10?5:4],['Weight',2],['Projected per day',3],['Earned this run',3]]){
+  for(const [label,span] of [['Miner',2],['Latest synchronous round',4],['Weight',2],['Projected per day',3],['Earned this run',3]]){
     const th=node('th','',label);
     th.colSpan=span;th.scope='colgroup';$('groups').append(th);
   }
@@ -210,7 +169,7 @@ function renderRows(){
   if(!feeds.miner)return;
   const list=rows.slice();
   const by=(a,b)=>Number(finite(b[sort]))-Number(finite(a[sort]))||
-    order*(a[sort]-b[sort])||Number(b.active)-Number(a.active)||b.mean-a.mean||a.uid-b.uid;
+    order*(a[sort]-b[sort])||Number(b.active)-Number(a.active)||(b.ledger||0)-(a.ledger||0)||a.uid-b.uid;
   list.sort(by);
   cols.forEach(([key],i)=>{
     const th=$('columns').children[i];
@@ -238,7 +197,7 @@ function renderRows(){
       }else{
         cell.textContent=format(v);
         if(v===0)cell.classList.add('zero');
-        else if(k==='raw'||k==='mean')cell.classList.add(v>0?'pos':'neg');
+        else if(k==='delta'||k==='rarity')cell.classList.add(v>0?'pos':'neg');
       }
       if(finite(v)&&k!=='uid')cell.title=String(v);
       tr.append(cell);
@@ -260,7 +219,7 @@ document.querySelectorAll('.views button').forEach(b=>b.onclick=()=>{
   table.dataset.view=b.dataset.view;
   for(const item of b.parentNode.children)item.setAttribute('aria-pressed',String(item===b));
   if(!$('columns').querySelector('[aria-sort]')?.offsetWidth){
-    sort=b.dataset.view==='results'?'mean':'weight';order=-1;renderRows();
+    sort=b.dataset.view==='results'?'ledger':'weight';order=-1;renderRows();
   }
   table.parentNode.scrollLeft=0;
 });
@@ -601,39 +560,6 @@ function chart(id,{plot,legend,note}){
         return [ts,focusName(r)+'   '+pct(part.value),r.key];
       };
     }
-  }else{
-    series=group.map(r=>({
-      r,pts:windowed(r.points,start,end,true).map(p=>[p[0],p[index]]),
-      color:colors.get(r.key)||(selected?palette[0]:'var(--peer)'),dim:!selected&&!colors.has(r.key),step:true
-    })).filter(s=>s.pts.length).reverse();
-    // History never expires. Avoid spreading a growing result log into function arguments.
-    low=Infinity;high=-Infinity;
-    for(const line of series)for(const [,v] of line.pts){
-      low=Math.min(low,v);high=Math.max(high,v);
-    }
-    if(id==='mean'||id==='sd')low=Math.min(low,0);
-    if(id!=='sd')high=Math.max(high,0);
-    if(id==='score')low=0;
-    if(high===low){high+=.1;low=id==='mean'?low-.1:Math.max(0,low-.1)}
-    if(!series.length)return empty('No scores yet');
-    tipAt=(t,py)=>{
-      let hit=null,distance=Infinity;
-      for(let i=series.length-1;i>=0;i--){
-        const line=series[i],p=at(line.pts,t);
-        if(!p)continue;
-        const diff=Math.abs(y(p[1])-py);
-        if(diff<distance){hit=line.r;distance=diff}
-      }
-      if(!hit)return [t,'No scores yet'];
-      const i=hit.points.findLastIndex(p=>p[0]<=t);
-      const [,score,mean,sd,n]=hit.points[i], [samples,raw]=hit.evidence[i];
-      const values=[focusName(hit),fmt(samples,0)+' tasks · '+n+(n===1?' batch':' batches'),
-        'Avg. gain   '+signed(raw),'Decayed gain   '+signed(mean),'SE   '+pp(sd)];
-      if(sumModel())values.push('Deduction   '+pp(deduction*sd));
-      else values[3]='Gain   '+signed(mean);
-      values.push('Payout score   '+pp(score));
-      return [t,values.join('\n'),hit.key];
-    };
   }
   const y=v=>B-(B-T)*(trans(v)-trans(low))/(trans(high)-trans(low));
   const round=v=>Math.round(v*10)/10;
@@ -872,18 +798,6 @@ function detail(){
     text('dialogTitle',r?focusName(r):'No longer active');
     if(!r)return;
     el.append(node('p','','Hotkey ID '+r.key));
-    if(r.active&&sumModel()){
-      const formula=node('div','calculation');
-      formula.append(node('strong','','Payout score · percentage points'),
-        node('p','','max(0, '+(r.mean<0?'('+pp(r.mean)+')':pp(r.mean))+' − 1.5 × '+pp(r.sd)+') ≈ '+pp(r.score)));
-      const explanation=r.weight>0
-        ? 'This hotkey accounts for '+pct(r.weight)+' of the eligible score total.'
-        : r.mean<=r.penalty
-          ? 'Decayed gain must exceed the deduction to earn training weight.'
-          : 'The validator has excluded this hotkey from projected weights. Check its current registration.';
-      formula.append(node('span','',explanation));
-      el.append(formula);
-    }
     const dl=node('dl');
     for(const [k,title,unit,,format,short] of cols.slice(1)){
       const div=node('div');
@@ -975,7 +889,15 @@ async function poll(id,file,interval){
   setTimeout(()=>poll(id,file,interval),interval);
   status();
   if(id==='bench'){benchmarks();return}
-  if(id==='sync'){syncHistory();return}
+  if(id==='sync'){
+    syncHistory();
+    buildSyncPerf().then(()=>{
+      if(feeds.miner)standings();
+      prices();renderRows();
+      if(modal==='miner')detail();
+    }).catch(e=>console.warn('Affine Live sync',e.message));
+    return;
+  }
   if(id==='miner'&&feeds.miner)standings();
   if(id==='miner'||id==='prices'){
     prices();renderRows();
@@ -991,6 +913,53 @@ poll('king',root+'king-accuracy.json',30000);
 poll('prices','/incentive-live.json',60000);
 poll('bench',root+'holdout.json',60000);
 
+
+// Synchronous-round performance per hotkey, from sync-rounds.json.
+// miner-series identifies a hotkey by sha256(hotkey)[:16]; match the two feeds on that ID.
+let syncPerf=new Map();
+const keyCache=new Map();
+async function hotkeyId(hk){
+  if(keyCache.has(hk))return keyCache.get(hk);
+  if(!globalThis.crypto?.subtle)return null;
+  const buf=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(hk));
+  const id=[...new Uint8Array(buf)].map(b=>b.toString(16).padStart(2,'0')).join('').slice(0,16);
+  keyCache.set(hk,id);
+  return id;
+}
+async function buildSyncPerf(){
+  const d=feeds.sync,next=new Map();
+  if(d&&Array.isArray(d.submission_history)){
+    const w=d.weights&&typeof d.weights==='object'?d.weights:null;
+    const ledger=w&&w.decayed_scores&&typeof w.decayed_scores==='object'?w.decayed_scores:{};
+    const share=w&&w.weights_by_hotkey&&typeof w.weights_by_hotkey==='object'?w.weights_by_hotkey:{};
+    const byHotkey=new Map();
+    const get=hk=>{
+      if(!byHotkey.has(hk))byHotkey.set(hk,{rounds:0,latest:null,latestRound:''});
+      return byHotkey.get(hk);
+    };
+    // History is newest round first; keep the newest evaluated row per hotkey.
+    for(const r of d.submission_history){
+      if(!r||r.role==='king'||typeof r.hotkey!=='string'||r.hotkey==='king')continue;
+      const e=get(r.hotkey);
+      if(r.status==='not_evaluated')continue;
+      e.rounds++;
+      if(typeof r.round==='string'&&(!e.latest||r.round>e.latestRound)){e.latest=r;e.latestRound=r.round}
+      if(Number.isInteger(r.uid))e.uid=r.uid;
+    }
+    for(const hk of [...Object.keys(ledger),...Object.keys(share)])if(hk!=='burn')get(hk);
+    for(const [hk,e] of byHotkey){
+      const id=await hotkeyId(hk);
+      if(!id)continue;
+      const r=e.latest||{};
+      const p={rounds:e.rounds,delta:finite(r.delta)?r.delta:null,rarity:finite(r.rarity_diff)?r.rarity_diff:null,
+        credit:finite(r.credit)?r.credit:null,ledger:w?(finite(ledger[hk])?ledger[hk]:0):null,
+        weight:w?(finite(share[hk])?share[hk]*100:0):null,active:true};
+      if(Number.isInteger(e.uid))p.uid=e.uid;
+      next.set(id,p);
+    }
+  }
+  syncPerf=next;
+}
 // Submission history for synchronous rounds (public/telemetry/sync-rounds.json).
 let submissionsExpanded=false;
 const SUBMISSIONS_PAGE=40;
@@ -998,7 +967,7 @@ function syncHistory(){
   const body=$('submissionRows');
   if(!body)return;
   const d=feeds.sync;
-  const rows=(d&&Array.isArray(d.submission_history))?d.submission_history:[];
+  const rows=(d&&Array.isArray(d.submission_history))?d.submission_history.filter(r=>r&&typeof r==='object'):[];
   const rules=$('submissionsRules');
   if(rules&&d&&d.rules)rules.textContent=`${d.rules.candidates_per_round} submissions per round, M = ${d.rules.paired_tasks_per_round} paired tasks, credit = max(0, delta) * max(0, (r - r_king) / M) per challenger, best delta > 0 crowned, half-life ${d.rules.half_life_hours} h`;
   const live=$('submissionsLive');
@@ -1015,7 +984,7 @@ function syncHistory(){
   const more=$('submissionsMore');
   if(!rows.length){
     const tr=document.createElement('tr'),td=document.createElement('td');
-    td.colSpan=17;td.textContent=faults.has('sync')&&!d?'Submission history unavailable':'No synchronous rounds finished yet.';
+    td.colSpan=19;td.textContent=faults.has('sync')&&!d?'Submission history unavailable':'No synchronous rounds finished yet.';
     tr.append(td);body.append(tr);if(more)more.hidden=true;return;
   }
   const ok=v=>typeof v==='number'&&Number.isFinite(v);
@@ -1024,21 +993,28 @@ function syncHistory(){
   const num=v=>ok(v)?v.toLocaleString('en-US'):'—';
   const dur=v=>ok(v)?(v>=120?(v/60).toFixed(1)+' min':v.toFixed(0)+' s'):'—';
   const credit=v=>!ok(v)?'—':v===0?'0':v<0.001?v.toExponential(2):v.toFixed(4);
-  const labels={king:'king',winner_promoted:'promoted',top_no_credit:'top, king held',no_credit:'king held',not_evaluated:'not evaluated'};
+  const rar=v=>ok(v)?fmt(v,2):'—';
+  const lift=v=>ok(v)?(v>0?'+':'')+fmt(v,2):'—';
+  const labels={king:'king',winner_promoted:'crowned',top_no_credit:'top, king held',no_credit:'no credit',not_evaluated:'not evaluated'};
+  // From sync_0007 every challenger can earn credit, so a non-top challenger with credit > 0 is an earner.
+  const result=r=>{
+    if(r.role!=='king'&&r.outcome==='no_credit'&&ok(r.credit)&&r.credit>0)return 'earned credit';
+    return labels[r.outcome]||r.outcome||r.status||'—';
+  };
   const shown=submissionsExpanded?rows:rows.slice(0,SUBMISSIONS_PAGE);
   for(const r of shown){
     const tr=document.createElement('tr');
     const isKing=r.role==='king';
-    const delta=isKing?'—':(pp(r.delta)+(ok(r.se)?' ± '+(r.se*100).toFixed(2):''));
+    const delta=isKing?'—':pp(r.delta);
     const hk=r.hotkey==null?'—':(r.hotkey==='king'?'king':r.hotkey.slice(0,6)+'…'+r.hotkey.slice(-4));
     const kingScore=ok(r.king_pass_rate)?r.king_pass_rate:null;
     const cells=[r.round??'—',r.finished_at?r.finished_at.replace('T',' ').replace('Z',''):'—',r.uid==null?'—':String(r.uid),hk,
-      labels[r.outcome]||r.outcome||r.status||'—',
+      result(r),
       num(r.samples),num(r.right),num(r.wrong),num(r.capped),num(r.errors),
       isKing?'—':dur(r.train_duration_s),dur(r.eval_duration_s),dur(r.round_duration_s),
-      pct(r.pass_rate),pct(kingScore),delta,credit(r.credit)];
+      pct(r.pass_rate),pct(kingScore),delta,rar(r.rarity_score),isKing?'—':lift(r.rarity_diff),credit(r.credit)];
     for(const c of cells){const td=document.createElement('td');td.textContent=c==null?'—':String(c);tr.append(td)}
-    if(r.winner)tr.dataset.winner='1';
+    if(r.winner&&r.outcome==='winner_promoted')tr.dataset.winner='1';
     if(isKing)tr.dataset.king='1';
     if(r.outcome==='winner_promoted')tr.dataset.promoted='1';
     body.append(tr);

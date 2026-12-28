@@ -59,10 +59,9 @@ header:has(#health:not(.fresh)) .live-link::before{background:var(--muted)}
 .stats{gap:6px 26px;flex-wrap:wrap;font-size:13px;color:var(--secondary);line-height:20px}
 .stats b{font:var(--mono);font-size:13px;color:var(--ink)}
 .pos,.up{color:var(--green)}.neg,.down{color:var(--red)}
-/* Six plots share a single canvas, with space between independent axes. */
-#charts{display:grid;grid-template:repeat(2,minmax(0,1fr))/repeat(3,minmax(0,1fr));column-gap:var(--space);min-height:0}
+/* Three plots share a single canvas, with space between independent axes. */
+#charts{display:grid;grid-template:minmax(0,1fr)/repeat(3,minmax(0,1fr));column-gap:var(--space);min-height:0}
 article{position:relative;min-width:0;min-height:0;display:flex;flex-direction:column;padding:clamp(14px,2.5vh,30px) 0}
-article:nth-child(n+4){border-top:1px solid var(--line)}
 /* Keep labels and values on one line, with the same plot bounds across each row. */
 .title{align-items:center;gap:6px;min-height:27px;margin-bottom:clamp(12px,2.2vh,28px)}
 .title h2{display:flex;align-items:baseline;gap:7px;font-weight:400;letter-spacing:-.045em}
@@ -217,9 +216,9 @@ dd{margin:0;font:400 14px/24px Mono,monospace}
   .kingWindows{gap:0}
 }
 @media(max-width:960px){
-  #charts{grid-template:repeat(3,minmax(0,1fr))/repeat(2,minmax(0,1fr))}
-  #overview{min-height:840px}
-  article:nth-child(3){border-top:1px solid var(--line)}
+  #charts{grid-template:repeat(2,minmax(0,1fr))/repeat(2,minmax(0,1fr))}
+  #overview{min-height:640px}
+  article:nth-child(3){border-top:1px solid var(--line);grid-column:1/-1}
   article{padding-block:15px}
   table[data-view=summary] .secondary{display:none}
 }
@@ -235,7 +234,7 @@ dd{margin:0;font:400 14px/24px Mono,monospace}
   header:has(#health:not(.fresh)) .live-link{color:var(--secondary)}
   #overview{height:auto;min-height:0;display:flex;flex-direction:column;padding-top:18px}
   .run{padding-bottom:14px}
-  #charts{grid-template:repeat(6,300px)/minmax(0,1fr)}
+  #charts{grid-template:repeat(3,300px)/minmax(0,1fr)}
   article{padding:18px 0}
   article+article{border-top:1px solid var(--line)}
   .kingWindows button{padding:5px 2px;min-width:27px}
