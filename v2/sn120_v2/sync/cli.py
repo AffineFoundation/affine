@@ -86,7 +86,7 @@ def _add_common_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--p", type=float, default=1.5)
     p.add_argument("--half-life-hours", type=float, default=6.0)
     p.add_argument("--drought-half-lives", type=float, default=5.0, help="Ignore credit events older than L half-lives (e.g. 4-6)")
-    p.add_argument("--burn-credit-floor", type=float, default=1e-9, help="Burn 100% to UID 0 when total decayed credit <= floor")
+    p.add_argument("--burn-credit-floor", type=float, default=1e-9, help="Burn 100%% to UID 0 when total decayed credit <= floor")
     p.add_argument("--tasks-jsonl", type=Path, default=None, help="Optional JSONL task file instead of LiveCatalog")
     p.add_argument("--fake", action="store_true", help="Run with CPU-only fake trainer/vLLM/grader for dry-run testing")
 

@@ -133,6 +133,7 @@ def _load_swe_scorer(refs_path: str, relay_url: str | None) -> Any:
     relay = relay_url if relay_url is not None else os.environ.get("SN120_SWE_RELAY", "")
     cls = None
     for mod_name in (
+        "sn120_v2.envs.swe.scorer",
         "sn120_v2.envs.swe_scorer",
         "sn120_v2.envs.swe",
         "sn120_v2.swe_scorer",
@@ -150,9 +151,9 @@ def _load_swe_scorer(refs_path: str, relay_url: str | None) -> Any:
     sig = inspect.signature(cls)
     kwargs: dict[str, Any] = {}
     if "refs_path" in sig.parameters:
-        kwargs["refs_path"] = Path(refs_path)
+        kwargs["refs_path"] = str(refs_path)
     elif "refs" in sig.parameters:
-        kwargs["refs"] = Path(refs_path)
+        kwargs["refs"] = str(refs_path)
     if "relay" in sig.parameters and relay:
         kwargs["relay"] = relay
     elif "relay_url" in sig.parameters and relay:
@@ -166,6 +167,7 @@ def _load_if_scorer() -> Any:
     """Lazy-load live pod ``IfScorer``."""
     cls = None
     for mod_name in (
+        "sn120_v2.envs.ifv.scorer",
         "sn120_v2.envs.if_scorer",
         "sn120_v2.envs.if_verify",
         "sn120_v2.if_scorer",
@@ -184,6 +186,8 @@ def _load_if_scorer() -> Any:
 
 def _invoke_scorer(scorer: Any, task: TaskItem, text: str, cap_hit: bool) -> Any:
     target = task.raw_task if task.raw_task is not None else task
+    if hasattr(scorer, "grade_many"):
+        return scorer.grade_many([(target, text, cap_hit)])[0]
     if hasattr(scorer, "grade"):
         return scorer.grade(target, text, cap_hit)
     if hasattr(scorer, "score"):

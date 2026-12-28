@@ -52,9 +52,12 @@ class TaskItem:
                 raw_env = self.raw_task.get("env_id") or self.raw_task.get("env")
                 if isinstance(raw_env, str) and raw_env:
                     return raw_env
+        slc = self.resolved_slice()
+        if slc in ("swe_patch_v1", "if_verify_v1"):
+            return slc
         if self.task_id.startswith("swe:"):
             return "swe_patch_v1"
-        if self.task_id.startswith("if:") or self.task_id.startswith("if_"):
+        if self.task_id.startswith(("if:", "if_", "ifv:")):
             return "if_verify_v1"
         return "math_v1"
 
