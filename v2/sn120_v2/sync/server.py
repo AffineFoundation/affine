@@ -9,6 +9,7 @@ shadow promotion -> SQLite persistence & machine-readable JSON round report.
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -73,6 +74,31 @@ class SyncEvalServer:
         if latest and latest.get("head_version_id"):
             return str(latest["head_version_id"])
         return self.config.king_head_version
+
+    def _head_record(self, head_version_id: str) -> dict[str, Any] | None:
+        getter = getattr(self.state, "get_head", None)
+        if callable(getter):
+            return getter(head_version_id)
+        latest = self.state.latest_head()
+        if latest and latest.get("head_version_id") == head_version_id:
+            return latest
+        return None
+
+    def _base_dir_for_head(self, head_version_id: str) -> Path:
+        """bf16 serving directory of ``head_version_id`` (folded heads live under their own base hash)."""
+        rec = self._head_record(head_version_id)
+        base_hash = str(rec["base_hash"]) if rec and rec.get("base_hash") else self.config.base_hash
+        return Path(self.config.cache_root) / base_hash
+
+    def _activate_head_for_training(self, head_version_id: str) -> None:
+        """Point the training subprocess at the active head manifest (live fold mode only)."""
+        if self.config.promotion_mode != "live_fold":
+            os.environ.pop("SN120_SYNC_HEAD_MANIFEST", None)
+            return
+        manifest = self.config.work_dir / "heads" / f"{head_version_id}.json"
+        if not manifest.is_file():
+            raise FileNotFoundError(f"missing head manifest for active head {head_version_id[:12]}: {manifest}")
+        os.environ["SN120_SYNC_HEAD_MANIFEST"] = str(manifest)
 
     def _load_resumed_outcomes(self, round_id: str) -> dict[tuple[str, int, int], RolloutOutcome]:
         raw = self.state.load_rollouts(round_id)
@@ -155,6 +181,8 @@ class SyncEvalServer:
         )
         self.state.save_candidates(round_id, intake.accepted)
 
+        self._activate_head_for_training(active_head)
+
         # Phase 2: Parallel Training (resume skips candidates already marked trained with existing adapter)
         t_train0 = time.monotonic()
         saved_cands = {r["model_id"]: r for r in self.state.get_candidates(round_id)}
@@ -180,10 +208,38 @@ class SyncEvalServer:
                         reused_prebuilt=True,
                     )
                 )
+            elif prev and prev.get("status") == "train_timeout":
+                # A candidate that hit the hard training timeout stays out of this round on resume.
+                train_results.append(
+                    TrainJobResult(
+                        model_id=cand.model_id,
+                        hotkey=cand.hotkey,
+                        gpu_id=int(prev.get("gpu_id") or 0),
+                        ok=False,
+                        adapter_path=None,
+                        adapter_hash="",
+                        wall_s=float(prev.get("train_wall_s") or 0.0),
+                        error="train timed out",
+                    )
+                )
             else:
                 to_train.append(cand)
 
         if to_train:
+            # Warm vLLM servers from the previous round hold ~240 GiB per GPU and make
+            # training OOM. Release them before training; eval starts fresh servers
+            # (pipelined prewarm overlaps startup with training).
+            stop = getattr(self.pool, "_stop_server", None)
+            handles = getattr(self.pool, "_handles", None)
+            if callable(stop) and isinstance(handles, dict) and handles:
+                released = sorted(handles)
+                for gpu_id in released:
+                    try:
+                        stop(gpu_id)
+                    except Exception:  # noqa: BLE001
+                        pass
+                print(json.dumps({"event": "released_warm_servers_for_training", "round": round_id, "gpus": released}), flush=True)
+                time.sleep(3)
             adapters_root = self.config.work_dir / "rounds" / round_id / "adapters"
             # Pipeline vLLM server startup with training: start vLLM immediately on
             # idle GPUs and on each training GPU as soon as its LoRA finishes.
@@ -201,7 +257,7 @@ class SyncEvalServer:
                         prewarm_fn(
                             gpu_id=idle_gpu,
                             head_version_id=active_head,
-                            base_model_dir=self.config.base_model_dir,
+                            base_model_dir=self._base_dir_for_head(active_head),
                             max_loras=max_loras_est,
                         )
 
@@ -210,7 +266,7 @@ class SyncEvalServer:
                     prewarm_fn(
                         gpu_id=gpu_id,
                         head_version_id=active_head,
-                        base_model_dir=self.config.base_model_dir,
+                        base_model_dir=self._base_dir_for_head(active_head),
                         max_loras=max_loras_est,
                     )
 
@@ -227,7 +283,7 @@ class SyncEvalServer:
                 self.state.update_candidate_train(
                     round_id,
                     res.model_id,
-                    status="trained" if res.ok else "train_failed",
+                    status=("trained" if res.ok else "train_timeout" if "timed out" in (res.error or "") else "train_failed"),
                     adapter_path=str(res.adapter_path) if res.adapter_path else None,
                     train_wall_s=res.wall_s,
                     gpu_id=res.gpu_id,
@@ -257,7 +313,7 @@ class SyncEvalServer:
 
         serve_timings = self.pool.ensure_ready(
             head_version_id=active_head,
-            base_model_dir=self.config.base_model_dir,
+            base_model_dir=self._base_dir_for_head(active_head),
             gpu_loras=plan.gpu_loras,
             max_loras_per_gpu=plan.max_loras_per_gpu,
         )
@@ -322,30 +378,59 @@ class SyncEvalServer:
             w = score_res.winner
             tr = trained_by_id[w.model_id]
             assert tr.adapter_path is not None
-            promotion = promote_winner(
-                round_id=round_id,
-                config=self.config,
-                parent_head_version_id=active_head,
-                winner_hotkey=w.hotkey,
-                winner_uid=w.uid,
-                winner_model_id=w.model_id,
-                adapter_path=tr.adapter_path,
-                adapter_hash=tr.adapter_hash,
-                credit=score_res.credit,
-                delta=w.delta,
-                se=w.se,
-            )
-            new_head_id = promotion.new_head_version_id
-            # In shadow plan_only mode, keep the base weights unchanged unless folded.
-            self.state.ensure_head(
-                head_version_id=new_head_id,
-                parent_head_version_id=active_head,
-                base_hash=self.config.base_hash,
-                fp32_master_digest=self.config.fp32_master_digest,
-                adapter_path=promotion.adapter_path,
-                round_id=round_id,
-                metadata=promotion.to_dict(),
-            )
+            if self.config.promotion_mode == "live_fold":
+                from .promotion import fold_winner_live
+
+                parent_manifest_path = self.config.work_dir / "heads" / f"{active_head}.json"
+                promotion = fold_winner_live(
+                    round_id=round_id,
+                    config=self.config,
+                    parent_head_version_id=active_head,
+                    parent_manifest=json.loads(parent_manifest_path.read_text(encoding="utf-8")),
+                    winner_hotkey=w.hotkey,
+                    winner_uid=w.uid,
+                    winner_model_id=w.model_id,
+                    adapter_path=tr.adapter_path,
+                    credit=score_res.credit,
+                    delta=w.delta,
+                    se=w.se,
+                )
+                new_head_id = promotion.new_head_version_id
+                child = json.loads((self.config.work_dir / "heads" / f"{new_head_id}.json").read_text(encoding="utf-8"))
+                self.state.ensure_head(
+                    head_version_id=new_head_id,
+                    parent_head_version_id=active_head,
+                    base_hash=child["head"]["base_hash"],
+                    fp32_master_digest=child["head"]["base_fp32_master_digest"],
+                    adapter_path=promotion.adapter_path,
+                    round_id=round_id,
+                    metadata=promotion.to_dict(),
+                )
+            else:
+                promotion = promote_winner(
+                    round_id=round_id,
+                    config=self.config,
+                    parent_head_version_id=active_head,
+                    winner_hotkey=w.hotkey,
+                    winner_uid=w.uid,
+                    winner_model_id=w.model_id,
+                    adapter_path=tr.adapter_path,
+                    adapter_hash=tr.adapter_hash,
+                    credit=score_res.credit,
+                    delta=w.delta,
+                    se=w.se,
+                )
+                new_head_id = promotion.new_head_version_id
+                # In shadow plan_only mode, keep the base weights unchanged unless folded.
+                self.state.ensure_head(
+                    head_version_id=new_head_id,
+                    parent_head_version_id=active_head,
+                    base_hash=self.config.base_hash,
+                    fp32_master_digest=self.config.fp32_master_digest,
+                    adapter_path=promotion.adapter_path,
+                    round_id=round_id,
+                    metadata=promotion.to_dict(),
+                )
         promotion_s = time.monotonic() - t_promo0
 
         finished_ts = time.time() if now_ts is None else now_ts
@@ -392,7 +477,7 @@ class SyncEvalServer:
         report: dict[str, Any] = {
             "round_id": round_id,
             "head_version_id": active_head,
-            "base_model_dir": str(self.config.base_model_dir),
+            "base_model_dir": str(self._base_dir_for_head(active_head)),
             "round_seed": draw.round_seed,
             "entropy": draw.entropy,
             "snapshot_id": draw.snapshot_id,

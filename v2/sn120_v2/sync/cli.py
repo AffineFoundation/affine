@@ -81,7 +81,9 @@ def _add_common_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--cold-restart", action="store_true", help="Disable warm vLLM reuse between rounds")
     p.add_argument("--no-runtime-lora-updating", action="store_true", help="Disable /v1/load_lora_adapter and always restart with --lora-modules")
     p.add_argument("--skip-train", action="store_true", help="Reuse prebuilt adapters from job dirs if present")
-    p.add_argument("--promotion-mode", choices=("plan_only", "fold"), default="plan_only")
+    p.add_argument("--promotion-mode", choices=("plan_only", "fold", "live_fold"), default="plan_only")
+    p.add_argument("--publish-mode", choices=("dry-run", "live"), default="dry-run",
+                   help="dry-run never touches production R2; live lets the validator publisher publish new heads")
     p.add_argument("--z", type=float, default=2.0)
     p.add_argument("--p", type=float, default=1.5)
     p.add_argument("--half-life-hours", type=float, default=6.0)
@@ -135,6 +137,7 @@ def _build_config(args: argparse.Namespace) -> SyncConfig:
         adaptive_concurrency=args.adaptive_concurrency,
         max_concurrency_per_gpu=max(args.max_concurrency, args.concurrency),
         promotion_mode=args.promotion_mode,
+        publish_mode=args.publish_mode,
         skip_train=args.skip_train,
         scoring=scoring_cfg,
         vllm=vllm_cfg,
@@ -387,7 +390,40 @@ def build_parser() -> argparse.ArgumentParser:
     p_analyze.add_argument("--heavy-token-threshold", type=int, default=30000)
     p_analyze.set_defaults(func=_cmd_analyze)
 
+    p_live = sub.add_parser("serve-live", help="Persistent live synchronous-round loop over the bridged intake queue")
+    _add_common_args(p_live)
+    p_live.add_argument("--queue-dir", type=Path, required=True, help="Intake queue filled by the validator bridge")
+    p_live.add_argument("--prefix", default="sync")
+    p_live.add_argument("--poll-s", type=float, default=30.0)
+    p_live.add_argument("--max-rounds", type=int, default=None, help="Stop after this many rounds (testing)")
+    p_live.add_argument("--genesis-manifest", type=Path, required=True, help="Head manifest of the starting king")
+    p_live.add_argument("--entropy-endpoint", default="wss://entrypoint-finney.opentensor.ai:443")
+    p_live.set_defaults(func=_cmd_serve_live)
+
     return parser
+
+
+def _cmd_serve_live(args: argparse.Namespace) -> int:
+    from .live import install_genesis_manifest, serve_live
+
+    cfg = _build_config(args)
+    catalog, trainer, pool, grader = _build_backends(args, cfg)
+    server = SyncEvalServer(config=cfg, catalog=catalog, trainer=trainer, pool=pool, grader=grader)
+    install_genesis_manifest(server, args.genesis_manifest)
+    try:
+        serve_live(
+            server,
+            queue_dir=args.queue_dir,
+            prefix=args.prefix,
+            poll_s=args.poll_s,
+            max_rounds=args.max_rounds,
+            entropy_endpoint=args.entropy_endpoint,
+        )
+    finally:
+        server.close(shutdown_pool=True)
+        if hasattr(grader, "close"):
+            grader.close()
+    return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:

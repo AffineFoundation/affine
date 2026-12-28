@@ -143,7 +143,14 @@ class SyncStateStore:
     def latest_head(self) -> dict[str, Any] | None:
         with self._lock:
             row = self._conn.execute(
-                "SELECT * FROM heads ORDER BY created_at DESC LIMIT 1"
+                "SELECT * FROM heads ORDER BY created_at DESC, rowid DESC LIMIT 1"
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def get_head(self, head_version_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM heads WHERE head_version_id = ?", (head_version_id,)
             ).fetchone()
         return dict(row) if row is not None else None
 

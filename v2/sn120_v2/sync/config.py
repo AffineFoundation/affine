@@ -123,7 +123,7 @@ class SyncConfig:
     target_paired_tasks: int = 2000  # critical noise threshold (SE <= ~1.10pp at M=2000)
     samples_per_task: int = 1
     eval_budget_s: float | None = None  # None = run all n_tasks; >0 = wall-clock cap (e.g. 5400s)
-    train_timeout_s: float = 1800.0
+    train_timeout_s: float = 1200.0
     lora_rank: int = 8
 
     # Scheduler & throughput tuning
@@ -143,7 +143,8 @@ class SyncConfig:
     swe_grade_refs_path: str = "/root/liq/swe/swe_grade_refs_v1.jsonl.gz"
 
     # Promotion & shadow safety
-    promotion_mode: str = "plan_only"  # "plan_only" or "fold"
+    promotion_mode: str = "plan_only"  # "plan_only", "fold" or "live_fold"
+    publish_mode: str = "dry-run"  # "dry-run" (never touches prod R2) or "live"
     skip_train: bool = False
     scoring: ScoringConfig = field(default_factory=ScoringConfig)
     vllm: VllmServeConfig = field(default_factory=VllmServeConfig)
@@ -167,8 +168,10 @@ class SyncConfig:
             raise ValueError(f"queue_order must be one of {VALID_QUEUE_ORDERS}, got {self.queue_order!r}")
         if self.hybrid_groups < 1:
             raise ValueError("hybrid_groups must be >= 1")
-        if self.promotion_mode not in ("plan_only", "fold"):
-            raise ValueError("promotion_mode must be 'plan_only' or 'fold'")
+        if self.promotion_mode not in ("plan_only", "fold", "live_fold"):
+            raise ValueError("promotion_mode must be 'plan_only', 'fold' or 'live_fold'")
+        if self.publish_mode not in ("dry-run", "live"):
+            raise ValueError("publish_mode must be 'dry-run' or 'live'")
 
     @property
     def base_model_dir(self) -> Path:

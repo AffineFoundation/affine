@@ -113,6 +113,14 @@ def _parse_commit_time(job: dict[str, Any], job_path: Path) -> float:
                 return float(val.strip())
             except ValueError:
                 pass
+    commitment = job_path.parent / "commitment.json"
+    if commitment.is_file():
+        try:
+            block = json.loads(commitment.read_text(encoding="utf-8")).get("block")
+            if isinstance(block, int) and not isinstance(block, bool):
+                return float(block)
+        except (OSError, ValueError, AttributeError):
+            pass
     return float(job_path.stat().st_mtime)
 
 

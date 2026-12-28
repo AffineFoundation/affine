@@ -21,6 +21,8 @@ import hashlib
 import json
 import os
 import shutil
+import os
+import signal
 import subprocess
 import sys
 import time
@@ -79,6 +81,76 @@ class TrainBackend(Protocol):
         out_dir: Path,
         config: SyncConfig,
     ) -> TrainJobResult: ...
+
+
+
+def _descendants(root: int) -> list[int]:
+    """All descendant pids of root, found through /proc (children may start their own session)."""
+    children: dict[int, list[int]] = {}
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / "stat").read_text()
+            ppid = int(stat[stat.rindex(")") + 2:].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+        children.setdefault(ppid, []).append(int(entry.name))
+    out: list[int] = []
+    stack = [root]
+    while stack:
+        pid = stack.pop()
+        for ch in children.get(pid, []):
+            out.append(ch)
+            stack.append(ch)
+    return out
+
+
+def _kill_tree(proc: "subprocess.Popen") -> None:
+    """Kill a timed-out training process and every descendant, then wait for GPU memory release.
+
+    The liquid train child launches sn120_v2.gpu.train_job in its own session, so killing the
+    process group alone leaves the GPU occupied. Descendants are snapshotted first.
+    """
+    pids = _descendants(proc.pid) + [proc.pid]
+    marker = str(getattr(proc, "_sn120_work_dir", "") or "")
+    if marker:
+        # train_job may already be reparented to init; match it by its work dir argument.
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit() or int(entry.name) in pids:
+                continue
+            try:
+                cmd = (entry / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+            except OSError:
+                continue
+            if "train_job" in cmd and marker in cmd:
+                pid = int(entry.name)
+                pids.extend(_descendants(pid))
+                pids.append(pid)
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        for pid in pids:
+            try:
+                os.kill(pid, sig)
+            except ProcessLookupError:
+                pass
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            pass
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            alive = [pid for pid in pids if Path(f"/proc/{pid}").exists()]
+            if not alive and proc.poll() is not None:
+                break
+            time.sleep(1)
+        else:
+            continue
+        break
+    try:
+        proc.communicate(timeout=10)
+    except subprocess.TimeoutExpired:
+        pass
+    time.sleep(5)
 
 
 def verify_adapter_dir(
@@ -206,6 +278,7 @@ def rewrite_job_for_workdir(work_dir: Path) -> bytes:
 
 # Exact live pod training script mirroring gpu_worker.run + gpu_worker.train.
 _LIQUID_TRAIN_CHILD_SCRIPT = r"""
+import os
 import hashlib
 import json
 import sys
@@ -237,6 +310,11 @@ data.update(
     task_start=0,
     task_stop=raw_stop,
 )
+
+_sync_head_manifest = os.environ.get("SN120_SYNC_HEAD_MANIFEST", "")
+if _sync_head_manifest:
+    # Live synchronous rounds train every candidate on the current king head.
+    data.setdefault("contract", {})["head"] = json.loads(Path(_sync_head_manifest).read_bytes())
 
 from sn120_v2.liquid.runner import LiquidRunner, fetch_head
 try:
@@ -311,15 +389,24 @@ class LiquidTrainBackend:
 
         log_path = out_dir / "train.log"
         try:
-            proc = subprocess.run(
+            # Own session so a timeout kills the whole training tree (grandchildren kept the GPU
+            # and made the pipelined vLLM start OOM on the shadow smoke).
+            proc = subprocess.Popen(
                 [self._python, "-c", _LIQUID_TRAIN_CHILD_SCRIPT, str(work_dir)],
                 env=env,
                 cwd=cwd,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                timeout=config.train_timeout_s,
-                check=False,
+                start_new_session=True,
             )
+            proc._sn120_work_dir = str(work_dir)
+            try:
+                out, err = proc.communicate(timeout=config.train_timeout_s)
+            except subprocess.TimeoutExpired:
+                _kill_tree(proc)
+                raise
+            proc = subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
             log_path.write_text(
                 f"=== STDOUT ===\n{proc.stdout}\n=== STDERR ===\n{proc.stderr}\n",
                 encoding="utf-8",
