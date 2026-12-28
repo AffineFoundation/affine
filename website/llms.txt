@@ -1,7 +1,7 @@
-## SN120 · Continuous training
+## SN120 · Synchronous rounds
 
 **Epoch 8 intake is OPEN from Finney block 9780391 inclusive.** Check https://affine.io/public/epoch-status.json before every submission.
-Epoch 8 identifies the upload mailbox. Workers run continuously. Earlier submissions do not carry over.
+Epoch 8 identifies the upload mailbox. Evaluation runs in synchronous rounds. Earlier submissions do not carry over.
 
 **Every batch requires a matching low-rank adapter (LoRA).** Train the adapter on the exact
 batch you submit. Have both files ready before committing. Upload the batch first, then
@@ -57,7 +57,7 @@ Without `--tokenizer` the token rules and the FLOP check do not run, and the res
 `python -m sn120_flop_check check batch.json --tokenizer <dir>` still works on its own.
 The duplicate-content rule is checked by the validator at admission and cannot be checked locally.
 The validator checks the batch and its training settings before training.
-The base architecture is Qwen/Qwen4-35B-A3B. Each worker trains against the head it takes at job start.
+The base architecture is Qwen/Qwen4-35B-A3B. Each round trains against the king at the start of that round.
 
 ### Qwen4 miner environment
 
@@ -150,60 +150,43 @@ A staging receipt confirms the batch upload only. Check that the LoRA upload als
 
 ### Evaluation and rewards
 
-Eight workers run independently. Each trains one LoRA and evaluates it and its starting king
-on the same randomly drawn math tasks. Each job has 50 to 1,000 task pairs. The validator
-sets the count before training and keeps it fixed through retries. It adjusts the count for
-future jobs based on throughput, failures and queue size.
-Batch gain is the challenger's accuracy minus the starting king's accuracy.
-The first strictly positive result against the current head wins. If the head changes while a job
-runs, the comparison finishes and counts toward reputation, but it cannot replace the newer head.
+Each round takes up to 7 waiting submissions (N = 7). The validator trains one LoRA per
+submission from its batch, then evaluates the king and all trained challengers in parallel
+on the same M = 2,000 paired tasks (one sample per task), with the same prompts and seeds
+for every model.
 
-### Hotkey scoring
+For each challenger i, the paired gain delta_i is its accuracy minus the king's accuracy on
+those tasks, and SE_i is the standard error of that paired difference. The round winner is the
+challenger with the highest delta_i (ties go to the earlier commit, then the lower hotkey).
+Only the winner can earn credit:
 
-Scoring is decaying-sum-lcb-v10 (live since 27 Dec 2026, 15:57 UTC). It pays for the
-total statistically verified improvement a hotkey contributed, with recent results
-weighted more, instead of a per-hotkey average.
+  credit = max(0, delta - 2.0 * SE) ^ 1.5        (z = 2.0, p = 1.5)
 
-Each completed batch i has a gain delta_i (challenger accuracy minus its starting
-king's accuracy) and a sampling variance variance_i (the sample variance of its
-paired differences divided by the number of pairs). The clock is the completed-score
-sequence number seq, and N is the latest completed seq. Every completed batch of a
-hotkey counts, including batches older than 64 results; older batches fade out:
+If the winner's credit is above 0 it becomes the new king. Otherwise the king stays and the
+round mints no credit. Because credit grows faster than linearly with the verified margin,
+spending more compute on a genuinely better model earns disproportionately more, and splitting
+one strategy across many hotkeys (Sybil submissions) does not increase total credit.
 
-  a_i = 2^(-(N - seq_i) / 64)        (half-life 64 completed scores, about 12 hours)
-  D_m = sum over i in hotkey m of a_i * delta_i
-  V_m = sum over i in hotkey m of a_i^2 * variance_i
-  S_m = max(0, D_m - 1.5 * sqrt(V_m + sigma_0^2))
+### Hotkey weights
 
-sigma_0 = 0.010 (1.0 percentage point) is a fixed baseline uncertainty. It raises the
-hurdle most for hotkeys with few results, and a single old result fades to zero as it
-decays. The half-life rose from 32 to 64 and sigma_0 was added on 27 Dec 2026.
+A hotkey's score is the sum of its credits, decayed by age with a half-life of 6 hours:
 
-Weights are proportional to S_m over every registered hotkey with S_m > 0. There is
-no top-10 cap and no minimum floor. If no hotkey has S_m > 0, the allocation burns
-to UID 0.
+  S_hk = sum over its credits of credit_r * 2^(-age_hours / 6)
 
-Affine Live shows the observed average gain across paired tasks separately from
-decayed gain D_m. Standard error is sqrt(V_m + sigma_0^2). Deduction is 1.5 times that error.
-The payout score is S_m. All four quantities are in percentage points.
-Select a UID for the calculation. A short hotkey ID distinguishes records when a
-UID changes hands. Score charts replay Epoch 8 under this rule. Past settlements
-stay unchanged. Only completed scores advance the clock. Queue time, outages,
-failed runs and duplicate retries do not count. There is no hard expiry.
+Credits older than 5 half-lives (30 hours) are ignored. Weights are proportional to S_hk over
+hotkeys with S_hk > 0. If no hotkey has positive decayed credit, the allocation burns to UID 0.
+At the switch to synchronous rounds, the weights from the previous continuous run stay in
+place until the first synchronous round mints positive credit.
 
 Training receives 90% of the subnet miner allocation and generator receives 10%.
-See https://affine.io/live#miners and https://github.com/AffineFoundation/affine/blob/main/v2/SCORING.md.
 
-The table below the charts shows projected weights and estimated cumulative alpha.
-Weights only pay when the on-chain miner allocation is positive. Check https://affine.io/public/telemetry/miner-series.json (minerShare, in percent).
-See https://affine.io/public/evals.json for current results and https://affine.io/public/telemetry/commitments.json for recent fees.
-Each finished eval in https://affine.io/public/evals.json also reports `cap_rate` (share of the challenger's tasks graded C, the output-token cap)
-and `king_cap_rate` on the same draw. `kl_tok` and `avg_tokens` are included but null: the continuous evaluator does not record them.
-Failed submissions are listed by commitment block in `failures` of https://affine.io/public/evals.json and `failed_submissions` of
-https://affine.io/public/mining.json, each with `reason_code` and the exact reason, for example `flop_cap_exceeded`,
-`duplicate_content`, `admission_output_tokens`, `admission_answer_repeat`, `admission_hotkey` or `lora_rank_over_limit`.
-No hotkey, UID or batch content of a failed submission is published; match your own commitment block.
-The validator updates weights on its hourly schedule. If no scored hotkey is eligible, the allocation burns to UID 0.
+### Public data
+
+https://affine.io/public/telemetry/sync-rounds.json lists finished rounds and a submission
+history: round, UID, hotkey, eval duration, samples, right / wrong / capped / error counts,
+pass rate, paired delta +/- SE, credit and outcome. Rounds still running and queued
+submissions are not listed. The same history is shown on https://affine.io/live.
+King batches and king LoRAs are public.
 
 ## Generator · SN120 mechanism 1
 
