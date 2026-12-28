@@ -200,15 +200,16 @@ def test_scoring_paired_delta_se_convex_credit_and_tiebreak() -> None:
     expected_se = math.sqrt((2.4 / 9.0) / 10.0)
     assert math.isclose(res.winner.se, expected_se, rel_tol=1e-9)
 
-    expected_credit = max(0.0, 0.4 - 1.5 * expected_se) ** 1.5
-    assert math.isclose(res.credit, expected_credit, rel_tol=1e-9)
-    assert res.promoted is True
-
-    # Winner-take-all: only winner has credit > 0
+    # Rarity credit: c_i = max(0, delta_i) * max(0, (r_i - r_king) / M), every earner.
     credits_by_hk = {m.hotkey: m.credit for m in res.models}
-    assert credits_by_hk["hk_z"] == res.credit
-    assert credits_by_hk["hk_a"] == 0.0
+    for m in res.models:
+        expected = max(0.0, m.delta) * max(0.0, (m.rarity_score - res.king_rarity_score) / res.n_valid_tasks)
+        assert math.isclose(m.credit, expected, rel_tol=1e-9, abs_tol=1e-15)
+    assert credits_by_hk["hk_z"] > 0.0
+    assert credits_by_hk["hk_a"] > 0.0  # multi-earner: runner-up also earns
     assert credits_by_hk["hk_b"] == 0.0
+    assert math.isclose(res.credit, sum(credits_by_hk.values()), rel_tol=1e-9)
+    assert res.promoted is True
 
 
 def test_scoring_tiebreak_same_commit_time_uses_hotkey() -> None:
@@ -228,8 +229,8 @@ def test_scoring_tiebreak_same_commit_time_uses_hotkey() -> None:
     assert res.promoted is True
 
 
-def test_scoring_no_promotion_when_below_z_threshold() -> None:
-    # Small noisy gain: Delta = 0.1, SE ~ 0.1 -> Delta - 1.5*SE < 0 -> credit = 0, promoted = False
+def test_scoring_small_positive_delta_is_crowned_without_z_gate() -> None:
+    # Small gain: Delta = 0.1 that would fail the legacy z gate is crowned and earns credit.
     king = [[PASS]] * 5 + [[FAIL]] * 5
     cand = [[PASS]] * 6 + [[FAIL]] * 4
     res = score_round(
@@ -238,8 +239,9 @@ def test_scoring_no_promotion_when_below_z_threshold() -> None:
         candidate_codes={"m1": cand},
         config=ScoringConfig(z=1.5, p=1.5),
     )
-    assert res.credit == 0.0
-    assert res.promoted is False
+    assert res.promoted is True
+    assert res.winner is not None and res.winner.delta > 0.0
+    assert res.models[0].credit > 0.0
 
 
 def test_scoring_k_greater_than_1_and_variance_decomposition() -> None:
@@ -898,7 +900,14 @@ def test_end_to_end_round_resume_and_warm_loop(tmp_path: Path) -> None:
         assert r1["scoring"]["promoted"] is True
         assert r1["promotion"]["mode"] == "shadow_plan_only"
         assert Path(r1["promotion"]["plan_path"]).is_file()
-        assert r1["weights"]["weights_by_uid"]["10"] == 1.0
+        w1 = r1["weights"]["weights_by_uid"]
+        assert w1["10"] > 0.5
+        assert math.isclose(sum(w1.values()), 1.0, rel_tol=1e-9)
+        shares = server.state._conn.execute(
+            "SELECT hotkey, credit FROM credit_shares WHERE round_id='r001'"
+        ).fetchall()
+        assert {row[0] for row in shares} <= {"hk_strong", "hk_weak"}
+        assert any(row[0] == "hk_strong" and row[1] > 0 for row in shares)
         assert r1["burn"]["triggered"] is False
         assert r1["burn"]["reason"] == ""
         assert r1["throughput"]["paired_tasks"] == 20

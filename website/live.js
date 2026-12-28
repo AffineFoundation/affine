@@ -1000,7 +1000,7 @@ function syncHistory(){
   const d=feeds.sync;
   const rows=(d&&Array.isArray(d.submission_history))?d.submission_history:[];
   const rules=$('submissionsRules');
-  if(rules&&d&&d.rules)rules.textContent=`${d.rules.candidates_per_round} submissions per round, M = ${d.rules.paired_tasks_per_round} paired tasks, z = ${d.rules.z}, p = ${d.rules.p}, half-life ${d.rules.half_life_hours} h`;
+  if(rules&&d&&d.rules)rules.textContent=`${d.rules.candidates_per_round} submissions per round, M = ${d.rules.paired_tasks_per_round} paired tasks, credit = max(0, delta) * max(0, (r - r_king) / M) per challenger, best delta > 0 crowned, half-life ${d.rules.half_life_hours} h`;
   const live=$('submissionsLive');
   const cur=d&&d.current_round;
   if(live){

@@ -74,6 +74,17 @@ CREATE TABLE IF NOT EXISTS credits (
     new_head_version_id TEXT
 );
 
+CREATE TABLE IF NOT EXISTS credit_shares (
+    round_id TEXT NOT NULL,
+    hotkey TEXT NOT NULL,
+    uid INTEGER NOT NULL,
+    credit REAL NOT NULL,
+    awarded_at REAL NOT NULL,
+    promoted INTEGER NOT NULL,
+    new_head_version_id TEXT,
+    PRIMARY KEY (round_id, hotkey)
+);
+
 CREATE TABLE IF NOT EXISTS heads (
     head_version_id TEXT PRIMARY KEY,
     parent_head_version_id TEXT,
@@ -412,10 +423,50 @@ class SyncStateStore:
             )
             self._conn.commit()
 
+    def record_credit_share(
+        self,
+        *,
+        round_id: str,
+        hotkey: str,
+        uid: int,
+        credit: float,
+        awarded_at: float,
+        promoted: bool,
+        new_head_version_id: str | None = None,
+    ) -> None:
+        """Record one challenger's rarity credit for a round (multi-earner ledger).
+
+        Stored in ``credit_shares`` (one row per round and hotkey) so the legacy
+        one-row-per-round ``credits`` table and its historical rows stay untouched.
+        """
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO credit_shares (
+                    round_id, hotkey, uid, credit, awarded_at, promoted, new_head_version_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    round_id,
+                    hotkey,
+                    uid,
+                    credit,
+                    awarded_at,
+                    1 if promoted else 0,
+                    new_head_version_id,
+                ),
+            )
+            self._conn.commit()
+
     def load_credits(self) -> list[CreditEntry]:
         with self._lock:
             rows = self._conn.execute(
-                "SELECT round_id, hotkey, uid, credit, awarded_at FROM credits ORDER BY awarded_at ASC"
+                """
+                SELECT round_id, hotkey, uid, credit, awarded_at FROM credits
+                UNION ALL
+                SELECT round_id, hotkey, uid, credit, awarded_at FROM credit_shares
+                ORDER BY awarded_at ASC
+                """
             ).fetchall()
         return [
             CreditEntry(

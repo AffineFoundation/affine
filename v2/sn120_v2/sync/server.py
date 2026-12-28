@@ -375,7 +375,7 @@ class SyncEvalServer:
         if score_res.winner is not None and score_res.winner.model_id in cand_codes:
             variance_diag = analyze_variance(king_codes, cand_codes[score_res.winner.model_id])
 
-        # Promotion if credit > 0
+        # Promotion if the best challenger has delta > 0
         t_promo0 = time.monotonic()
         promotion: PromotionRecord | None = None
         new_head_id: str | None = None
@@ -396,7 +396,7 @@ class SyncEvalServer:
                     winner_uid=w.uid,
                     winner_model_id=w.model_id,
                     adapter_path=tr.adapter_path,
-                    credit=score_res.credit,
+                    credit=w.credit,
                     delta=w.delta,
                     se=w.se,
                 )
@@ -421,7 +421,7 @@ class SyncEvalServer:
                     winner_model_id=w.model_id,
                     adapter_path=tr.adapter_path,
                     adapter_hash=tr.adapter_hash,
-                    credit=score_res.credit,
+                    credit=w.credit,
                     delta=w.delta,
                     se=w.se,
                 )
@@ -439,16 +439,23 @@ class SyncEvalServer:
         promotion_s = time.monotonic() - t_promo0
 
         finished_ts = time.time() if now_ts is None else now_ts
-        if score_res.winner is not None and score_res.credit > 0.0:
-            self.state.record_credit(
-                round_id=round_id,
-                hotkey=score_res.winner.hotkey,
-                uid=score_res.winner.uid,
-                credit=score_res.credit,
-                awarded_at=finished_ts,
-                promoted=score_res.promoted,
-                new_head_version_id=new_head_id,
-            )
+        # Multi-earner ledger: every challenger with c_i > 0 earns its c_i credit.
+        for ms in score_res.models:
+            if ms.credit > 0.0:
+                is_crowned = (
+                    score_res.promoted
+                    and score_res.winner is not None
+                    and ms.model_id == score_res.winner.model_id
+                )
+                self.state.record_credit_share(
+                    round_id=round_id,
+                    hotkey=ms.hotkey,
+                    uid=ms.uid,
+                    credit=ms.credit,
+                    awarded_at=finished_ts,
+                    promoted=is_crowned,
+                    new_head_version_id=new_head_id if is_crowned else None,
+                )
 
         all_credits = self.state.load_credits()
         weights_res: WeightsResult = compute_decayed_weights(

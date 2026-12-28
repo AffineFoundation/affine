@@ -1,6 +1,16 @@
-"""Single-pass winner-take-all convex scoring, exponential decay, and variance analysis.
+"""Per-task 1/k_t rarity credit scoring, always-crown-best promotion, exponential decay, and variance analysis.
 
-Scoring rule:
+Live scoring rule (from sync_0007):
+- Valid tasks are the M paired tasks that were not symmetrically dropped.
+- For each valid task t, s_j[t] = 1 if model j passed it (all samples 'P'), else 0, for
+  j in {king, challengers}; k_t = sum_j s_j[t].
+- r_j = sum_{t: k_t > 0} s_j[t] / k_t.
+- Challenger credit: c_i = max(0, delta_i) * max(0, (r_i - r_king) / M).
+- Every challenger with c_i > 0 earns c_i in the decayed credit ledger.
+- Promotion: the challenger with the highest delta_i > 0 is crowned (tie-break: higher
+  r_i - r_king, then earlier commit_time, then hotkey). No z / SE gate.
+
+Legacy (rounds before sync_0007) scoring rule:
 - Per-task score for model ``i`` on task ``j``:
   ``score_ij = mean_{s=0..k-1} (1.0 if code_{ijs} == 'P' else 0.0)``
   (for k=1, P=1.0, F/C/E=0.0).
@@ -20,6 +30,7 @@ Scoring rule:
 
 from __future__ import annotations
 
+import dataclasses
 import math
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
@@ -62,6 +73,9 @@ class ModelStats:
     z_score: float | None
     credit: float
     is_winner: bool
+    rarity_score: float | None = None
+    king_rarity_score: float | None = None
+    rarity_diff: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -81,6 +95,9 @@ class ModelStats:
             "z_score": self.z_score,
             "credit": self.credit,
             "is_winner": self.is_winner,
+            "rarity_score": self.rarity_score,
+            "king_rarity_score": self.king_rarity_score,
+            "rarity_diff": self.rarity_diff,
         }
 
 
@@ -98,6 +115,8 @@ class RoundScoreResult:
     promoted: bool
     config: ScoringConfig
     symmetric_dropped_tasks: tuple[int, ...] = ()
+    n_valid_tasks: int | None = None
+    king_rarity_score: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -109,8 +128,11 @@ class RoundScoreResult:
             "winner": self.winner.to_dict() if self.winner is not None else None,
             "credit": self.credit,
             "promoted": self.promoted,
-            "z": self.config.z,
-            "p": self.config.p,
+            "scoring_rule": "rarity_1_over_k",
+            "credit_rule": "c_i = max(0, delta_i) * max(0, (r_i - r_king) / M); every challenger with c_i > 0 earns c_i",
+            "promotion_rule": "crown highest delta_i > 0 (tie-break: higher r_i - r_king, then earlier commit_time)",
+            "n_valid_tasks": self.n_valid_tasks,
+            "king_rarity_score": self.king_rarity_score,
             "symmetric_dropped_count": len(self.symmetric_dropped_tasks),
             "symmetric_dropped_tasks": list(self.symmetric_dropped_tasks),
         }
@@ -260,7 +282,7 @@ def score_round(
     candidate_codes: Mapping[str, Sequence[Sequence[str]]],
     config: ScoringConfig = ScoringConfig(),
 ) -> RoundScoreResult:
-    """Score all challengers against the king using the single-pass winner-take-all convex rule.
+    """Score all challengers against the king with the 1/k_t rarity credit rule and always-crown-best promotion.
 
     ``king_codes`` and each ``candidate_codes[model_id]`` are sequences of length ``M``
     (one element per paired task), where each element is a sequence of ``k`` outcome
@@ -357,21 +379,67 @@ def score_round(
             promoted=False,
             config=config,
             symmetric_dropped_tasks=dropped_tasks,
+            n_valid_tasks=m - len(dropped_tasks),
+            king_rarity_score=0.0,
         )
 
-    # Winner i* = argmax_i Delta_i; tie-break: earliest commit_time (asc), then hotkey (asc).
-    winner_rec = min(
-        prelim,
-        key=lambda rec: (-rec["delta"], rec["meta"].commit_time, rec["meta"].hotkey),
-    )
-    winner_id = winner_rec["meta"].model_id
-    if math.isfinite(winner_rec["se"]):
-        margin = max(0.0, winner_rec["delta"] - config.z * winner_rec["se"])
-        winner_credit = margin ** config.p if margin > 0.0 else 0.0
-    else:
-        winner_credit = 0.0
+    # Per-task 1/k_t rarity scores over the valid (non-dropped) tasks.
+    dropped_set = set(dropped_tasks)
+    valid = [t for t in range(m) if t not in dropped_set]
+    m_valid = len(valid)
 
-    promoted = winner_credit > 0.0
+    def _passed(row: Sequence[str]) -> int:
+        return 1 if row and all(c == PASS for c in row) else 0
+
+    king_pass = [_passed(clean_king[t]) for t in range(m)]
+    cand_pass = {
+        rec["meta"].model_id: [
+            _passed(clean_cands[rec["meta"].model_id][t]) if t < len(clean_cands[rec["meta"].model_id]) else 0
+            for t in range(m)
+        ]
+        for rec in prelim
+    }
+    rarity: dict[str, float] = {NULL_MODEL: 0.0, **{mid: 0.0 for mid in cand_pass}}
+    for t in valid:
+        k_t = king_pass[t] + sum(cp[t] for cp in cand_pass.values())
+        if k_t <= 0:
+            continue
+        share = 1.0 / k_t
+        if king_pass[t]:
+            rarity[NULL_MODEL] += share
+        for mid, cp in cand_pass.items():
+            if cp[t]:
+                rarity[mid] += share
+    r_king = rarity[NULL_MODEL]
+    for rec in prelim:
+        r_i = rarity[rec["meta"].model_id]
+        rec["rarity"] = r_i
+        rec["rarity_diff"] = r_i - r_king
+        dr = (r_i - r_king) / m_valid if m_valid > 0 else 0.0
+        rec["dr"] = dr
+        rec["credit"] = max(0.0, rec["delta"]) * max(0.0, dr)
+
+    king_stats = dataclasses.replace(
+        king_stats, rarity_score=r_king, king_rarity_score=r_king, rarity_diff=0.0
+    )
+
+    # Crown: highest delta_i among challengers with delta_i > 0; tie-break higher
+    # r_i - r_king, then earlier commit_time, then hotkey.
+    eligible = [rec for rec in prelim if rec["delta"] > 0.0]
+    promoted = bool(eligible)
+    if eligible:
+        winner_rec = min(
+            eligible,
+            key=lambda rec: (-rec["delta"], -rec["rarity_diff"], rec["meta"].commit_time, rec["meta"].hotkey),
+        )
+    else:
+        # Nobody beat the king: report the top challenger (not crowned) for telemetry.
+        winner_rec = min(
+            prelim,
+            key=lambda rec: (-rec["delta"], -rec["rarity_diff"], rec["meta"].commit_time, rec["meta"].hotkey),
+        )
+    winner_id = winner_rec["meta"].model_id
+
     model_stats: list[ModelStats] = []
     winner_stats: ModelStats | None = None
     for rec in prelim:
@@ -392,8 +460,11 @@ def score_round(
             unpaired_se=rec["unpaired_se"],
             paired_corr_r=rec["corr_r"],
             z_score=rec["z_score"],
-            credit=winner_credit if is_w else 0.0,
-            is_winner=is_w,
+            credit=rec["credit"],
+            is_winner=is_w and promoted,
+            rarity_score=rec["rarity"],
+            king_rarity_score=r_king,
+            rarity_diff=rec["rarity_diff"],
         )
         model_stats.append(ms)
         if is_w:
@@ -406,10 +477,12 @@ def score_round(
         king_stats=king_stats,
         models=tuple(model_stats),
         winner=winner_stats,
-        credit=winner_credit,
+        credit=sum(rec["credit"] for rec in prelim),
         promoted=promoted,
         config=config,
         symmetric_dropped_tasks=dropped_tasks,
+        n_valid_tasks=m_valid,
+        king_rarity_score=r_king,
     )
 
 

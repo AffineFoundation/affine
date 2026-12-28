@@ -156,16 +156,32 @@ on the same M = 2,000 paired tasks (one sample per task), with the same prompts 
 for every model.
 
 For each challenger i, the paired gain delta_i is its accuracy minus the king's accuracy on
-those tasks, and SE_i is the standard error of that paired difference. The round winner is the
-challenger with the highest delta_i (ties go to the earlier commit, then the lower hotkey).
-Only the winner can earn credit:
+those tasks, and SE_i is the standard error of that paired difference (reported for
+information only).
 
-  credit = max(0, delta - 2.0 * SE) ^ 1.5        (z = 2.0, p = 1.5)
+Scoring from round sync_0007 (rarity credit, always crown the best):
 
-If the winner's credit is above 0 it becomes the new king. Otherwise the king stays and the
-round mints no credit. Because credit grows faster than linearly with the verified margin,
-spending more compute on a genuinely better model earns disproportionately more, and splitting
-one strategy across many hotkeys (Sybil submissions) does not increase total credit.
+Each valid task t (paired tasks that were not dropped as ungradable) splits 1 point equally
+among the models that pass it, counting the king and every challenger:
+
+  k_t = number of models (king + challengers) that pass task t
+  r_j = sum over tasks t with k_t > 0 of s_j[t] / k_t        (s_j[t] = 1 if model j passed t)
+
+Every challenger earns credit from its own rarity score:
+
+  c_i = max(0, delta_i) * max(0, (r_i - r_king) / M)
+
+A challenger that did not beat the king (delta_i <= 0) earns nothing, even if its rarity
+score is above the king's. Solving tasks that few other models solve earns more per task
+than solving tasks everyone passes. Copies of the same model split the same tasks, so
+submitting duplicates of one strategy lowers that strategy's rarity score and its credit.
+
+The king is replaced every round by the challenger with the highest delta_i, whenever that
+delta_i is above 0 (ties: higher r_i - r_king, then earlier commit). There is no z * SE
+margin required to crown or to earn credit. If no challenger beats the king, the king stays.
+
+Rounds before sync_0007 used the previous rule (winner only,
+credit = max(0, delta - 2.0 * SE) ^ 1.5) and keep their recorded results.
 
 ### Hotkey weights
 
@@ -184,7 +200,7 @@ Training receives 90% of the subnet miner allocation and generator receives 10%.
 
 https://affine.io/public/telemetry/sync-rounds.json lists finished rounds and a submission
 history: round, UID, hotkey, eval duration, samples, right / wrong / capped / error counts,
-pass rate, paired delta +/- SE, credit and outcome. Rounds still running and queued
+pass rate, paired delta +/- SE, rarity score, credit and outcome. Rounds still running and queued
 submissions are not listed. The same history is shown on https://affine.io/live.
 King batches and king LoRAs are public.
 
