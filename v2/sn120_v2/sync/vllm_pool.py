@@ -12,21 +12,159 @@ Live pod constraints handled here:
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
+import queue
+import resource
 import shutil
 import subprocess
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from ..types import NULL_MODEL
 from .config import DEFAULT_FP32_MASTER_DIGEST, VllmServeConfig
+
+
+def ensure_fd_limit(needed_fds: int, *, min_target: int = 65536) -> tuple[int, int]:
+    """Raise soft ``RLIMIT_NOFILE`` up to ``min(hard, max(needed_fds, min_target))``.
+
+    Prevents ``URLError: [Errno 24] Too many open files`` at high concurrency
+    (e.g. 512-768 concurrent requests/GPU across 8 GPUs). Returns ``(soft, hard)``.
+    """
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft == resource.RLIM_INFINITY:
+        return (soft, hard)
+    wanted = max(needed_fds, min_target)
+    target = wanted if hard == resource.RLIM_INFINITY else min(wanted, hard)
+    if target > soft:
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+            soft = target
+        except (OSError, ValueError):
+            pass
+    return (soft, hard)
+
+
+class KeepAliveHttpPool:
+    """Thread-safe HTTP/1.1 keep-alive connection pool for one local vLLM server.
+
+    Eliminates per-request TCP connection churn and FD exhaustion compared to
+    ``urllib.request.urlopen``.
+    """
+
+    def __init__(self, host: str, port: int, *, max_connections: int = 1024) -> None:
+        self.host = host
+        self.port = port
+        self._pool: queue.LifoQueue[http.client.HTTPConnection] = queue.LifoQueue(maxsize=max(1, max_connections))
+
+    def _borrow(self, timeout_s: float) -> http.client.HTTPConnection:
+        try:
+            conn = self._pool.get_nowait()
+            conn.timeout = timeout_s
+            return conn
+        except queue.Empty:
+            return http.client.HTTPConnection(self.host, self.port, timeout=timeout_s)
+
+    def _return(self, conn: http.client.HTTPConnection) -> None:
+        try:
+            self._pool.put_nowait(conn)
+        except queue.Full:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def request_json(
+        self,
+        path: str,
+        body: dict[str, Any] | None,
+        timeout_s: float,
+    ) -> dict[str, Any]:
+        payload = None if body is None else json.dumps(body).encode("utf-8")
+        method = "POST" if payload is not None else "GET"
+        headers = {"Connection": "keep-alive"}
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            conn = self._borrow(timeout_s)
+            try:
+                conn.request(method, path, body=payload, headers=headers)
+                resp = conn.getresponse()
+                raw = resp.read()
+                status = resp.status
+                will_close = resp.will_close
+                if will_close:
+                    conn.close()
+                else:
+                    self._return(conn)
+                if status >= 400:
+                    raise urllib.error.HTTPError(
+                        f"http://{self.host}:{self.port}{path}",
+                        status,
+                        resp.reason,
+                        resp.headers,
+                        None,
+                    )
+                if not raw:
+                    return {}
+                parsed = json.loads(raw.decode("utf-8"))
+                return parsed if isinstance(parsed, dict) else {}
+            except (http.client.RemoteDisconnected, http.client.BadStatusLine, BrokenPipeError, ConnectionResetError) as exc:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                last_exc = exc
+                if attempt == 0:
+                    continue
+                raise
+            except Exception:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                raise
+        assert last_exc is not None
+        raise last_exc
+
+    def request_text(self, path: str, timeout_s: float = 3.0) -> str:
+        conn = self._borrow(timeout_s)
+        try:
+            conn.request("GET", path, headers={"Connection": "keep-alive"})
+            resp = conn.getresponse()
+            raw = resp.read()
+            if resp.will_close:
+                conn.close()
+            else:
+                self._return(conn)
+            return raw.decode("utf-8", errors="replace")
+        except Exception:
+            try:
+                conn.close()
+            except OSError:
+                pass
+            raise
+
+    def close_all(self) -> None:
+        while True:
+            try:
+                conn = self._pool.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                conn.close()
+            except OSError:
+                pass
 
 
 def _http_json(url: str, body: dict[str, Any] | None, timeout_s: float) -> dict[str, Any]:
@@ -124,6 +262,10 @@ def build_vllm_argv(
         "--limit-mm-per-prompt",
         cfg.limit_mm_per_prompt,
     ]
+    if cfg.max_num_batched_tokens is not None:
+        argv.extend(["--max-num-batched-tokens", str(cfg.max_num_batched_tokens)])
+    if cfg.enable_chunked_prefill:
+        argv.append("--enable-chunked-prefill")
     if cfg.enable_prefix_caching:
         argv.append("--enable-prefix-caching")
     if cfg.enable_auto_tool_choice:
@@ -179,18 +321,83 @@ class ServerPoolProtocol(Protocol):
 
 
 class VllmPool:
-    """Manages one vLLM server per GPU with warm LoRA hot-swapping across rounds."""
+    """Manages one vLLM server per GPU with warm LoRA hot-swapping, pipelined
+    per-GPU prewarm during training, and pooled keep-alive HTTP connections.
+    """
 
     def __init__(self, cfg: VllmServeConfig, log_dir: Path) -> None:
         self.cfg = cfg
         self.log_dir = log_dir
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self._handles: dict[int, VllmServerHandle] = {}
+        self._http_pools: dict[int, KeepAliveHttpPool] = {}
+        self._prewarm_futures: dict[int, Future[VllmServerHandle]] = {}
+        self._prewarm_executor = ThreadPoolExecutor(max_workers=16, thread_name_prefix="vllm-prewarm")
         self._lock = threading.Lock()
+
+    def _get_http_pool(self, gpu_id: int) -> KeepAliveHttpPool:
+        with self._lock:
+            pool = self._http_pools.get(gpu_id)
+            if pool is None:
+                port = self._handles[gpu_id].port
+                pool = KeepAliveHttpPool("127.0.0.1", port, max_connections=max(1024, self.cfg.max_num_seqs + 64))
+                self._http_pools[gpu_id] = pool
+            return pool
 
     def server_urls(self) -> dict[int, str]:
         with self._lock:
             return {gpu: h.url for gpu, h in sorted(self._handles.items())}
+
+    def prewarm_gpu_async(
+        self,
+        *,
+        gpu_id: int,
+        head_version_id: str,
+        base_model_dir: Path,
+        max_loras: int,
+    ) -> None:
+        """Start vLLM on ``gpu_id`` in the background while other GPUs finish training.
+
+        No-op if ``gpu_id`` already has a compatible warm server or pending prewarm.
+        """
+        if base_model_dir.name == DEFAULT_FP32_MASTER_DIGEST or "fp32" in base_model_dir.name.lower():
+            raise ValueError(
+                f"refusing to serve fp32 master directory {base_model_dir}; "
+                "serving must use the bf16 base checkpoint"
+            )
+        with self._lock:
+            h = self._handles.get(gpu_id)
+            if (
+                h is not None
+                and h.alive()
+                and h.head_version_id == head_version_id
+                and h.max_loras >= max_loras
+            ):
+                return
+            if gpu_id in self._prewarm_futures:
+                return
+            stage_root = Path(self.cfg.stage_dir)
+
+            def _do_prewarm() -> VllmServerHandle:
+                staged_base = stage_directory(base_model_dir, stage_root / "base" / head_version_id)
+                return self._start_server(
+                    gpu_id=gpu_id,
+                    head_version_id=head_version_id,
+                    staged_base_dir=staged_base,
+                    max_loras=max(1, max_loras),
+                    initial_loras=None,
+                )
+
+            self._prewarm_futures[gpu_id] = self._prewarm_executor.submit(_do_prewarm)
+
+    def _collect_prewarms(self) -> None:
+        with self._lock:
+            pending = dict(self._prewarm_futures)
+            self._prewarm_futures.clear()
+        for gpu_id, fut in pending.items():
+            handle = fut.result()
+            with self._lock:
+                self._handles[gpu_id] = handle
 
     def _wait_ready(self, handle: VllmServerHandle) -> None:
         deadline = time.monotonic() + self.cfg.start_timeout_s
@@ -249,6 +456,9 @@ class VllmPool:
 
     def _stop_server(self, gpu_id: int) -> None:
         # Only ever terminates processes spawned by this VllmPool instance.
+        hp = self._http_pools.pop(gpu_id, None)
+        if hp is not None:
+            hp.close_all()
         handle = self._handles.pop(gpu_id, None)
         if handle is None or handle.process is None:
             return
@@ -326,6 +536,8 @@ class VllmPool:
                 f"refusing to serve fp32 master directory {base_model_dir}; "
                 "serving must use the bf16 base checkpoint"
             )
+        # Collect any servers that were prewarmed asynchronously during training.
+        self._collect_prewarms()
         stage_root = Path(self.cfg.stage_dir)
         t0 = time.monotonic()
         staged_base = stage_directory(base_model_dir, stage_root / "base" / head_version_id)
@@ -405,18 +617,19 @@ class VllmPool:
         }
 
     def chat_completion(self, gpu_id: int, body: dict[str, Any], timeout_s: float) -> dict[str, Any]:
-        url = self._handles[gpu_id].url
-        return _http_json(f"{url}/v1/chat/completions", body, timeout_s)
+        return self._get_http_pool(gpu_id).request_json("/v1/chat/completions", body, timeout_s)
 
     def fetch_metrics(self, gpu_id: int) -> str:
-        url = self._handles[gpu_id].url
-        req = urllib.request.Request(f"{url}/metrics", method="GET")
-        with urllib.request.urlopen(req, timeout=3.0) as resp:  # noqa: S310
-            return resp.read().decode("utf-8", errors="replace")
+        return self._get_http_pool(gpu_id).request_text("/metrics", timeout_s=3.0)
 
     def shutdown(self) -> None:
+        try:
+            self._collect_prewarms()
+        except Exception:  # noqa: BLE001
+            pass
         for gpu_id in list(self._handles.keys()):
             self._stop_server(gpu_id)
+        self._prewarm_executor.shutdown(wait=False)
 
 
 class FakeVllmPool:
@@ -461,6 +674,21 @@ class FakeVllmPool:
         self.requests_seen: list[tuple[int, str, int]] = []
         self.cold_starts: int = 0
         self.warm_reuses: int = 0
+        self.prewarmed_gpus: set[int] = set()
+
+    def prewarm_gpu_async(
+        self,
+        *,
+        gpu_id: int,
+        head_version_id: str,
+        base_model_dir: Path,
+        max_loras: int,
+    ) -> None:
+        _ = (base_model_dir, max_loras)
+        with self._lock:
+            self._active_head = head_version_id
+            self.prewarmed_gpus.add(gpu_id)
+            self._gpu_loras.setdefault(gpu_id, set())
 
     def ensure_ready(
         self,

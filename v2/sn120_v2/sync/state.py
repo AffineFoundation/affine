@@ -351,6 +351,28 @@ class SyncStateStore:
             for r in rows
         }
 
+    def load_task_length_history(self, *, exclude_round_id: str | None = None) -> dict[str, float]:
+        """Return historical mean completion_tokens per task_id from prior rounds.
+
+        Used strictly as a non-leaking length predictor for longest-first tail-aware
+        scheduling (never touches answers or pass/fail outcomes).
+        """
+        with self._lock:
+            if exclude_round_id:
+                rows = self._conn.execute(
+                    "SELECT task_id, AVG(completion_tokens) AS avg_tok "
+                    "FROM rollouts WHERE round_id != ? AND completion_tokens > 0 "
+                    "GROUP BY task_id",
+                    (exclude_round_id,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT task_id, AVG(completion_tokens) AS avg_tok "
+                    "FROM rollouts WHERE completion_tokens > 0 "
+                    "GROUP BY task_id"
+                ).fetchall()
+        return {str(r["task_id"]): float(r["avg_tok"]) for r in rows}
+
     # ---- Credits ----
 
     def record_credit(

@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from ..types import NULL_MODEL
+from .analysis import analyze_rollouts_file
 from .bench import BenchCase, default_ab_matrix, run_benchmark_suite
 from .config import (
     DEFAULT_BASE_HASH,
@@ -30,7 +31,7 @@ from .config import (
     DEFAULT_STAGE_DIR,
     DEFAULT_VLLM_PYTHON,
     LAYOUT_SHARED,
-    QUEUE_TASK_MAJOR,
+    QUEUE_LONGEST_FIRST,
     ScoringConfig,
     SyncConfig,
     VALID_LAYOUTS,
@@ -38,7 +39,7 @@ from .config import (
     VllmServeConfig,
 )
 from .draw import JsonlCatalog, LiveCatalogAdapter, SyntheticCatalog, TaskCatalog
-from .grading import FakeGraderBackend, GraderBackend, MathGraderBackend
+from .grading import FakeGraderBackend, GraderBackend, MathGraderBackend, ProcessPoolGrader
 from .scoring import CandidateMeta, analyze_variance, compute_decayed_weights, score_round
 from .server import SyncEvalServer
 from .state import SyncStateStore
@@ -62,11 +63,17 @@ def _add_common_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--eval-budget-s", type=float, default=None, help="Optional wall-clock eval budget in seconds")
     p.add_argument("--layout", choices=VALID_LAYOUTS, default=LAYOUT_SHARED)
     p.add_argument("--hybrid-groups", type=int, default=2)
-    p.add_argument("--queue-order", choices=VALID_QUEUE_ORDERS, default=QUEUE_TASK_MAJOR)
+    p.add_argument("--queue-order", choices=VALID_QUEUE_ORDERS, default=QUEUE_LONGEST_FIRST)
+    p.add_argument("--no-task-affinity", action="store_true", help="Disable per-task GPU affinity bundling on shared queues")
+    p.add_argument("--no-pipeline-vllm-start", action="store_true", help="Disable pipelining vLLM startup with training")
+    p.add_argument("--grade-workers", type=int, default=8, help="Process-pool grading workers (1 = main-thread only)")
     p.add_argument("--concurrency", type=int, default=512, help="Client concurrency per GPU")
     p.add_argument("--adaptive-concurrency", action="store_true")
-    p.add_argument("--max-concurrency", type=int, default=640)
+    p.add_argument("--max-concurrency", type=int, default=768)
     p.add_argument("--max-num-seqs", type=int, default=512, help="vLLM --max-num-seqs")
+    p.add_argument("--max-num-batched-tokens", type=int, default=None, help="Optional vLLM --max-num-batched-tokens")
+    p.add_argument("--gpu-memory-utilization", type=float, default=0.90)
+    p.add_argument("--no-chunked-prefill", action="store_true")
     p.add_argument("--first-port", type=int, default=8300, help="Shadow base port (non-overlapping with live 8100+gpu)")
     p.add_argument("--stage-dir", default=DEFAULT_STAGE_DIR)
     p.add_argument("--vllm-python", default=DEFAULT_VLLM_PYTHON)
@@ -90,6 +97,9 @@ def _build_config(args: argparse.Namespace) -> SyncConfig:
         stage_dir=args.stage_dir,
         first_port=args.first_port,
         max_num_seqs=max(args.max_num_seqs, args.concurrency),
+        max_num_batched_tokens=args.max_num_batched_tokens,
+        gpu_memory_utilization=args.gpu_memory_utilization,
+        enable_chunked_prefill=not args.no_chunked_prefill,
         keep_warm_between_rounds=not args.cold_restart,
         allow_runtime_lora_updating=not args.no_runtime_lora_updating,
     )
@@ -118,6 +128,9 @@ def _build_config(args: argparse.Namespace) -> SyncConfig:
         layout=args.layout,
         hybrid_groups=args.hybrid_groups,
         queue_order=args.queue_order,
+        task_affinity_dispatch=not args.no_task_affinity,
+        pipeline_vllm_start=not args.no_pipeline_vllm_start,
+        grade_workers=args.grade_workers,
         client_concurrency_per_gpu=args.concurrency,
         adaptive_concurrency=args.adaptive_concurrency,
         max_concurrency_per_gpu=max(args.max_concurrency, args.concurrency),
@@ -153,7 +166,10 @@ def _build_backends(
     )
     trainer = LiquidTrainBackend(python_bin=args.vllm_python, code_v2_path=args.code_v2_path)
     pool = VllmPool(cfg.vllm, cfg.work_dir / "vllm_logs")
-    grader = MathGraderBackend(require_main_thread=True)
+    if cfg.grade_workers > 1:
+        grader = ProcessPoolGrader(max_workers=cfg.grade_workers, swe_refs_path=cfg.swe_grade_refs_path)
+    else:
+        grader = MathGraderBackend(require_main_thread=True, swe_refs_path=cfg.swe_grade_refs_path)
     return catalog, trainer, pool, grader
 
 
@@ -169,6 +185,8 @@ def _cmd_run_round(args: argparse.Namespace) -> int:
         )
     finally:
         server.close(shutdown_pool=True)
+        if hasattr(grader, "close"):
+            grader.close()  # type: ignore[attr-defined]
     print(json.dumps(report, indent=2, sort_keys=True))
     return 0
 
@@ -314,6 +332,13 @@ def _cmd_score(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_analyze(args: argparse.Namespace) -> int:
+    """Offline variance, M x 1 vs M/2 x 2, all-pass/all-fail, and tail-latency analysis."""
+    out = analyze_rollouts_file(args.rollouts, heavy_token_threshold=args.heavy_token_threshold)
+    print(json.dumps(out, indent=2, sort_keys=True))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m sn120_v2.sync",
@@ -353,6 +378,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_score.add_argument("--z", type=float, default=2.0)
     p_score.add_argument("--p", type=float, default=1.5)
     p_score.set_defaults(func=_cmd_score)
+
+    p_analyze = sub.add_parser(
+        "analyze",
+        help="Offline M x 1 vs M/2 x 2 SE, all-pass/all-fail fractions, and tail-latency analysis",
+    )
+    p_analyze.add_argument("--rollouts", type=Path, required=True)
+    p_analyze.add_argument("--heavy-token-threshold", type=int, default=30000)
+    p_analyze.set_defaults(func=_cmd_analyze)
 
     return parser
 

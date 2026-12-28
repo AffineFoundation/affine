@@ -1,19 +1,30 @@
 """Shadow synchronous parallel eval server for Bittensor SN120 (Affine)."""
 
+from .analysis import analyze_rollouts, analyze_rollouts_file
 from .bench import BenchCase, default_ab_matrix, run_benchmark_suite
 from .config import (
     LAYOUT_HYBRID,
     LAYOUT_SHARED,
     LAYOUT_STATIC,
     QUEUE_INTERLEAVED,
+    QUEUE_LONGEST_FIRST,
     QUEUE_MODEL_MAJOR,
     QUEUE_TASK_MAJOR,
     ScoringConfig,
     SyncConfig,
     VllmServeConfig,
 )
-from .draw import LiveCatalogAdapter, RoundDraw, SyntheticCatalog, TaskItem, build_round_draw, derive_round_seed
-from .grading import FakeGraderBackend, GradeResult, MathGraderBackend, final_answer
+from .draw import (
+    LiveCatalogAdapter,
+    RoundDraw,
+    SyntheticCatalog,
+    TaskItem,
+    build_round_draw,
+    derive_round_seed,
+    predict_task_length_score,
+    stratified_draw,
+)
+from .grading import FakeGraderBackend, GradeResult, MathGraderBackend, ProcessPoolGrader, final_answer
 from .intake import Candidate, IntakeRejection, IntakeResult, scan_intake_dir
 from .metrics import MetricsPoller, ServerMetricsSample, parse_prometheus_metrics
 from .promotion import PromotionRecord, promote_winner
@@ -44,12 +55,13 @@ from .trainer import (
     LiquidTrainBackend,
     TrainJobResult,
     build_liquid_train_env,
+    estimate_train_cost,
     rewrite_job_for_workdir,
     stage_train_workdir,
     train_candidates_parallel,
     verify_adapter_dir,
 )
-from .vllm_pool import FakeVllmPool, VllmPool, build_vllm_argv, stage_directory
+from .vllm_pool import FakeVllmPool, KeepAliveHttpPool, VllmPool, build_vllm_argv, ensure_fd_limit, stage_directory
 
 __all__ = [
     "AdaptiveConcurrencyController",

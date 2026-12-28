@@ -27,6 +27,7 @@ from sn120_v2.sync import (
     LiveCatalogAdapter,
     MathGraderBackend,
     QUEUE_INTERLEAVED,
+    QUEUE_LONGEST_FIRST,
     QUEUE_TASK_MAJOR,
     ScoringConfig,
     SyncConfig,
@@ -36,6 +37,7 @@ from sn120_v2.sync import (
     TaskItem,
     UngradableThresholdError,
     VllmServeConfig,
+    analyze_rollouts,
     analyze_variance,
     apply_symmetric_drop,
     build_liquid_train_env,
@@ -43,14 +45,18 @@ from sn120_v2.sync import (
     build_schedule_plan,
     build_vllm_argv,
     compute_decayed_weights,
+    ensure_fd_limit,
+    estimate_train_cost,
     final_answer,
     parse_prometheus_metrics,
+    predict_task_length_score,
     promote_winner,
     rewrite_job_for_workdir,
     run_benchmark_suite,
     scan_intake_dir,
     score_round,
     stage_train_workdir,
+    stratified_draw,
     verify_adapter_dir,
 )
 from sn120_v2.sync.cli import main as cli_main
@@ -440,6 +446,8 @@ def test_trainer_env_workdir_staging_and_adapter_verification(tmp_path: Path) ->
     assert env["SN120_LIQUID_ADMITTED_ON_AV"] == "1"
     assert env["SN120_EPOCH_DEFER_KING"] == "1"
     assert env["SN120_PERSIST_TRAIN_CACHE"] == "1"
+    assert env["SN120_SEQ_NO_EARLY_STOP"] == "1"
+    assert env["SN120_SEQ_CLAIM_WINDOW"] == "0"
     assert env["SN120_LIQUID_TRAIN_GPUS"] == "3"
     assert env["CUDA_VISIBLE_DEVICES"] == "3"
     assert env["PYTHONPATH"] == "/root/liq/code/v2"
@@ -830,6 +838,7 @@ def test_end_to_end_round_resume_and_warm_loop(tmp_path: Path) -> None:
         n_tasks=20,
         samples_per_task=1,
         layout=LAYOUT_SHARED,
+        pipeline_vllm_start=False,
         client_concurrency_per_gpu=4,
         metrics_poll_interval_s=0.5,
         vllm=VllmServeConfig(keep_warm_between_rounds=True),
@@ -964,3 +973,236 @@ def test_benchmark_harness_and_cli(tmp_path: Path, capsys: pytest.CaptureFixture
     assert rc3 == 0
     out_score = json.loads(capsys.readouterr().out)
     assert out_score["scoring"]["n_paired_tasks"] == 8
+
+    rc4 = cli_main(["analyze", "--rollouts", str(rollouts_file)])
+    assert rc4 == 0
+    out_analyze = json.loads(capsys.readouterr().out)
+    assert out_analyze["n_complete_paired_tasks"] == 8
+    assert "concordance" in out_analyze
+    assert "tail_diagnostics" in out_analyze
+
+
+# ---------------------------------------------------------------------------
+# 7. Optimization Cycle 1 tests
+# ---------------------------------------------------------------------------
+
+
+def test_multi_env_grader_routes_swe_and_if_without_touching_math_grader() -> None:
+    calls: list[str] = []
+
+    class StubMath:
+        GRADER_VERSION = "math-verify-0.9.0+lenient-v3"
+
+        def grade(self, target, text, cap_hit):
+            calls.append(f"math:{target.task_id}")
+            return type("G", (), {"code": PASS, "cap_hit": False, "answer": "4", "rule": "live", "machine_cause": None})()
+
+    class StubSwe:
+        def grade(self, target, text, cap_hit):
+            calls.append(f"swe:{target.task_id}")
+            return {"code": PASS, "rule": "swe_passed"}
+
+    class StubIf:
+        def score(self, target, text, cap_hit):
+            calls.append(f"if:{target.task_id}")
+            return {"code": FAIL, "rule": "if_failed"}
+
+    grader = MathGraderBackend(
+        require_main_thread=True,
+        grader_mod=StubMath(),
+        swe_scorer=StubSwe(),
+        if_scorer=StubIf(),
+    )
+    t_swe = TaskItem(task_id="swe:184", prompt="fix bug", reference="")
+    t_if = TaskItem(task_id="if:42", prompt="follow instructions", reference="")
+    t_math = TaskItem(task_id="math:1", prompt="2+2", reference="4")
+
+    assert grader.grade(t_swe, "diff --git ...", False).code == PASS
+    assert grader.grade(t_if, "hello", False).code == FAIL
+    assert grader.grade(t_math, "\\boxed{4}", False).code == PASS
+    assert calls == ["swe:swe:184", "if:if:42", "math:math:1"]
+
+
+def test_fair_share_and_task_affinity_use_all_8_gpus_and_co_locate_models(tmp_path: Path) -> None:
+    """With concurrency=768 and M=16 tasks across 8 GPUs, fair-share ensures ALL 8 GPUs
+    get work (2 tasks * 4 models = 8 rollouts each) and task-affinity routes all models
+    for a task to the same GPU for prefix-cache hits.
+    """
+    catalog = SyntheticCatalog(n_tasks=32)
+    draw = build_round_draw(
+        round_id="r_fair",
+        head_version_id="head_0",
+        catalog=catalog,
+        n_tasks=16,
+        samples_per_task=1,
+        entropy="fair_entropy",
+    )
+    adapters = {f"cand_{i}": tmp_path / f"a_{i}" for i in range(3)}
+    all_models = [NULL_MODEL, *adapters.keys()]
+    cfg = SyncConfig(
+        work_dir=tmp_path / "w_fair",
+        n_gpus=8,
+        n_tasks=16,
+        layout=LAYOUT_SHARED,
+        queue_order=QUEUE_TASK_MAJOR,
+        task_affinity_dispatch=True,
+        client_concurrency_per_gpu=768,  # Much larger than total rollouts (64)!
+        metrics_poll_interval_s=0.5,
+    )
+    plan = build_schedule_plan(config=cfg, draw=draw, model_adapters=adapters)
+    pool = FakeVllmPool(n_gpus=8, base_latency_s=0.0005, cold_start_s=0.0, lora_swap_s=0.0)
+    pool.ensure_ready(
+        head_version_id="head_0",
+        base_model_dir=tmp_path,
+        gpu_loras=plan.gpu_loras,
+        max_loras_per_gpu=plan.max_loras_per_gpu,
+    )
+    sched = EvalScheduler(config=cfg, pool=pool, grader=FakeGraderBackend())
+    res = sched.run(round_id="r_fair", draw=draw, plan=plan, all_models=all_models)
+
+    assert res.completed_paired_tasks == 16
+    # Every single GPU got work (no 0-rollout idle GPUs!)
+    assert all(res.per_gpu_rollouts[g] > 0 for g in range(8))
+    # Task affinity: every model for a given task_idx executed on the SAME GPU
+    gpus_by_task: dict[int, set[int]] = {}
+    for (_model, task_idx, _sample), outcome in res.outcomes.items():
+        gpus_by_task.setdefault(task_idx, set()).add(outcome.gpu_id)
+    assert all(len(gpus) == 1 for gpus in gpus_by_task.values())
+
+
+def test_longest_first_non_leaking_ordering_and_stratified_draw(tmp_path: Path) -> None:
+    t_short = TaskItem(task_id="t_short", prompt="1+1", reference="2", env_id="if_verify_v1")
+    t_long = TaskItem(task_id="t_long", prompt="x" * 2000, reference="999", env_id="swe_patch_v1")
+    t_hist = TaskItem(task_id="t_hist", prompt="2+2", reference="4", env_id="math_v1")
+
+    history = {"t_hist": 55000.0}
+    assert predict_task_length_score(t_hist, history) > predict_task_length_score(t_long, history)
+    assert predict_task_length_score(t_long, history) > predict_task_length_score(t_short, history)
+
+    # Build a plan with QUEUE_LONGEST_FIRST and verify task order starts with t_hist, then t_long, then t_short
+    from sn120_v2.sync.draw import RoundDraw
+
+    draw = RoundDraw(
+        round_id="r_lf",
+        head_version_id="h0",
+        entropy="e",
+        round_seed="s",
+        snapshot_id="snap",
+        tasks=(t_short, t_long, t_hist),
+        samples_per_task=1,
+    )
+    cfg = SyncConfig(work_dir=tmp_path / "w_lf", n_gpus=2, n_tasks=3, queue_order=QUEUE_LONGEST_FIRST)
+    plan = build_schedule_plan(
+        config=cfg,
+        draw=draw,
+        model_adapters={"c1": tmp_path / "c1"},
+        history_lengths=history,
+    )
+    ordered_task_ids = [item.task_id for item in plan.queue_items[0]]
+    assert ordered_task_ids == ["t_hist", "t_hist", "t_long", "t_long", "t_short", "t_short"]
+
+    # Difficulty-stratified draw selects proportionally across difficulty strata
+    pool_ids = [f"task_{i:03d}" for i in range(100)]
+    diffs = {f"task_{i:03d}": i / 100.0 for i in range(100)}
+    chosen = stratified_draw(pool_ids, diffs, "snap", "seed_123", n_tasks=20, n_strata=5)
+    assert len(chosen) == 20
+    assert len(set(chosen)) == 20
+    # Each quintile [0..19], [20..39], ..., [80..99] must have exactly 4 tasks
+    bins = [0] * 5
+    for tid in chosen:
+        idx = int(tid.split("_")[1])
+        bins[idx // 20] += 1
+    assert bins == [4, 4, 4, 4, 4]
+
+
+def test_bench_warm_pool_reuse_and_pipelined_prewarm(tmp_path: Path) -> None:
+    intake_dir = tmp_path / "intake"
+    intake_dir.mkdir()
+    _write_job_dir(intake_dir, "j1", hotkey="hk_1", uid=1, commit_time=10.0, batch_payload={"rows": [1]})
+    _write_job_dir(intake_dir, "j2", hotkey="hk_2", uid=2, commit_time=20.0, batch_payload={"rows": [2]})
+
+    pools_created: list[FakeVllmPool] = []
+
+    def pool_factory(c: SyncConfig) -> FakeVllmPool:
+        p = FakeVllmPool(n_gpus=c.n_gpus, base_latency_s=0.0001, cold_start_s=0.005, lora_swap_s=0.0, keep_warm=True)
+        pools_created.append(p)
+        return p
+
+    base_cfg = SyncConfig(
+        work_dir=tmp_path / "bw",
+        n_gpus=4,
+        n_tasks=8,
+        client_concurrency_per_gpu=4,
+        pipeline_vllm_start=True,
+        metrics_poll_interval_s=0.5,
+    )
+    cases = [
+        BenchCase(name="c1_static", layout=LAYOUT_STATIC, client_concurrency_per_gpu=4, n_tasks=8),
+        BenchCase(name="c2_shared", layout=LAYOUT_SHARED, client_concurrency_per_gpu=8, n_tasks=8),
+    ]
+    run_benchmark_suite(
+        base_config=base_cfg,
+        intake_dir=intake_dir,
+        out_dir=tmp_path / "bout",
+        cases=cases,
+        catalog=SyntheticCatalog(n_tasks=30),
+        trainer=FakeTrainBackend(),
+        pool_factory=pool_factory,
+        grader=FakeGraderBackend(),
+    )
+    # Only ONE pool was created and reused warmly across both compatible cases!
+    assert len(pools_created) == 1
+    assert pools_created[0].warm_reuses >= 1
+    # Pipelined prewarm ran on all 4 GPUs (2 idle GPUs + 2 training GPUs)
+    assert pools_created[0].prewarmed_gpus == {0, 1, 2, 3}
+
+
+def test_offline_analysis_all_pass_all_fail_and_mx1_vs_halfmx2() -> None:
+    # 8 tasks, k=2 samples, king + 1 challenger
+    # Tasks 0,1: all-pass; Tasks 2,3: all-fail; Tasks 4..7: discordant
+    rows = []
+    for t in range(8):
+        for s in range(2):
+            if t in (0, 1):
+                k_code, c_code = PASS, PASS
+            elif t in (2, 3):
+                k_code, c_code = FAIL, FAIL
+            else:
+                k_code = PASS if (t + s) % 2 == 0 else FAIL
+                c_code = PASS
+            tok = 40000 if t == 7 else 5000
+            rows.append(
+                {
+                    "model_id": NULL_MODEL,
+                    "task_idx": t,
+                    "sample_idx": s,
+                    "code": k_code,
+                    "completion_tokens": tok,
+                    "latency_s": 100.0 if t == 7 else 10.0,
+                    "cap_hit": False,
+                }
+            )
+            rows.append(
+                {
+                    "model_id": "cand_1",
+                    "task_idx": t,
+                    "sample_idx": s,
+                    "code": c_code,
+                    "completion_tokens": tok,
+                    "latency_s": 120.0 if t == 7 else 12.0,
+                    "cap_hit": False,
+                }
+            )
+    out = analyze_rollouts(rows, heavy_token_threshold=30000)
+    assert out["n_complete_paired_tasks"] == 8
+    assert out["samples_per_task_k"] == 2
+    assert math.isclose(out["concordance"]["all_pass_fraction"], 0.25)
+    assert math.isclose(out["concordance"]["all_fail_fraction"], 0.25)
+    assert math.isclose(out["concordance"]["discordant_fraction"], 0.50)
+    assert "empirical_mx1_vs_halfmx2" in out["per_model"]["cand_1"]
+    assert "M=2000" in out["per_model"]["cand_1"]["se_projections_at_observed_k"]
+    assert out["tail_diagnostics"]["heavy_tasks_count"] == 1
+    assert out["tail_diagnostics"]["heavy_tasks_token_share"] > 0.5
+
+    soft, hard = ensure_fd_limit(4096)
+    assert soft > 0 and (hard == -1 or soft <= hard)

@@ -27,7 +27,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Protocol, Sequence
+from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from ..canonical import file_sha256, manifest_digest
 from .config import DEFAULT_CODE_V2_PATH, SyncConfig
@@ -139,6 +139,8 @@ def build_liquid_train_env(config: SyncConfig, gpu_id: int, code_v2_path: Path) 
             "SN120_LIQUID_ADMITTED_ON_AV": "1",
             "SN120_EPOCH_DEFER_KING": "1",
             "SN120_PERSIST_TRAIN_CACHE": "1",
+            "SN120_SEQ_NO_EARLY_STOP": "1",
+            "SN120_SEQ_CLAIM_WINDOW": "0",
             "SN120_LIQUID_TRAIN_GPUS": str(gpu_id),
             "CUDA_VISIBLE_DEVICES": str(gpu_id),
             "PYTHONPATH": str(code_v2_path),
@@ -476,6 +478,20 @@ class FakeTrainBackend:
         )
 
 
+def estimate_train_cost(candidate: Candidate) -> float:
+    """Heuristic pre-training cost score so longest training jobs start first.
+
+    Uses only public batch size and miner train overrides (``steps``, ``minibatches``,
+    ``target_len``) without altering miner semantics.
+    """
+    ov = candidate.train_overrides
+    steps = float(ov.get("steps", 1) or 1)
+    minibatches = float(ov.get("minibatches", 1) or 1)
+    target_len_factor = 1.0 + (float(ov.get("target_len", 0) or 0) / 16384.0)
+    size_mb = max(0.01, candidate.batch_bytes / (1024.0 * 1024.0))
+    return size_mb * max(1.0, steps) * max(1.0, minibatches ** 0.5) * target_len_factor
+
+
 def train_candidates_parallel(
     *,
     candidates: Sequence[Candidate],
@@ -484,25 +500,47 @@ def train_candidates_parallel(
     adapters_root: Path,
     config: SyncConfig,
     backend: TrainBackend,
+    on_gpu_done: Callable[[int, TrainJobResult], None] | None = None,
 ) -> list[TrainJobResult]:
-    """Train all candidates in parallel, assigning one GPU per candidate (round-robin if N > n_gpus)."""
+    """Train all candidates in parallel, longest estimated job first, one GPU per candidate.
+
+    If ``on_gpu_done`` is provided, invokes it as soon as a GPU completes its
+    last assigned training job so callers can pipeline vLLM server startup on
+    that GPU while slower training jobs are still finishing.
+    """
     if not candidates:
         return []
     adapters_root.mkdir(parents=True, exist_ok=True)
-    max_workers = min(len(candidates), config.n_gpus)
+    # Longest-job-first ordering so straggler recipes (e.g. steps=25) start at t=0.
+    ordered = sorted(candidates, key=lambda c: (-estimate_train_cost(c), c.commit_time, c.hotkey))
+    max_workers = min(len(ordered), config.n_gpus)
 
-    def _run(idx_cand: tuple[int, Candidate]) -> TrainJobResult:
-        idx, cand = idx_cand
-        gpu_id = idx % config.n_gpus
-        out_dir = adapters_root / cand.model_id
-        return backend.train_one(
-            candidate=cand,
-            gpu_id=gpu_id,
-            round_id=round_id,
-            round_seed=round_seed,
-            out_dir=out_dir,
-            config=config,
-        )
+    # Track how many jobs are assigned to each GPU so on_gpu_done fires once a GPU is completely free.
+    gpu_assignments: dict[int, list[Candidate]] = {}
+    for idx, cand in enumerate(ordered):
+        gpu_assignments.setdefault(idx % config.n_gpus, []).append(cand)
 
+    def _run_gpu(gpu_id: int) -> list[TrainJobResult]:
+        gpu_results: list[TrainJobResult] = []
+        for cand in gpu_assignments[gpu_id]:
+            out_dir = adapters_root / cand.model_id
+            res = backend.train_one(
+                candidate=cand,
+                gpu_id=gpu_id,
+                round_id=round_id,
+                round_seed=round_seed,
+                out_dir=out_dir,
+                config=config,
+            )
+            gpu_results.append(res)
+        if on_gpu_done is not None and gpu_results:
+            on_gpu_done(gpu_id, gpu_results[-1])
+        return gpu_results
+
+    results_by_model: dict[str, TrainJobResult] = {}
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        return list(pool.map(_run, enumerate(candidates)))
+        for gpu_res_list in pool.map(_run_gpu, sorted(gpu_assignments.keys())):
+            for r in gpu_res_list:
+                results_by_model[r.model_id] = r
+
+    return [results_by_model[c.model_id] for c in candidates]

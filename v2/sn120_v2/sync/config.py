@@ -31,7 +31,8 @@ VALID_LAYOUTS = (LAYOUT_STATIC, LAYOUT_SHARED, LAYOUT_HYBRID)
 QUEUE_TASK_MAJOR = "task_major"        # All models for task 0, then task 1, ... (prefix-cache friendly)
 QUEUE_MODEL_MAJOR = "model_major"      # All tasks for model 0, then model 1, ...
 QUEUE_INTERLEAVED = "interleaved"      # Interleave king with challengers per task
-VALID_QUEUE_ORDERS = (QUEUE_TASK_MAJOR, QUEUE_MODEL_MAJOR, QUEUE_INTERLEAVED)
+QUEUE_LONGEST_FIRST = "longest_first"  # Predicted longest tasks first (tail-aware + task-major prefix caching)
+VALID_QUEUE_ORDERS = (QUEUE_TASK_MAJOR, QUEUE_MODEL_MAJOR, QUEUE_INTERLEAVED, QUEUE_LONGEST_FIRST)
 
 
 @dataclass(frozen=True)
@@ -76,6 +77,8 @@ class VllmServeConfig:
     max_model_len: int = 69632
     max_output_tokens: int = 65536
     max_num_seqs: int = 512
+    max_num_batched_tokens: int | None = None
+    enable_chunked_prefill: bool = True
     max_lora_rank: int = 16
     max_loras: int = 8
     gpu_memory_utilization: float = 0.90
@@ -126,14 +129,18 @@ class SyncConfig:
     # Scheduler & throughput tuning
     layout: str = LAYOUT_SHARED
     hybrid_groups: int = 2
-    queue_order: str = QUEUE_TASK_MAJOR
+    queue_order: str = QUEUE_LONGEST_FIRST
+    task_affinity_dispatch: bool = True  # Keep all models of a task on one GPU for prefix-cache hits
+    pipeline_vllm_start: bool = True     # Start vLLM on idle/finished GPUs while slower trainers still run
+    grade_workers: int = 8               # Process-pool grading workers (>1 avoids main-thread grading bottleneck)
     client_concurrency_per_gpu: int = 512
     adaptive_concurrency: bool = False
     min_concurrency_per_gpu: int = 64
-    max_concurrency_per_gpu: int = 640
+    max_concurrency_per_gpu: int = 768
     kv_high_water: float = 0.88
     kv_low_water: float = 0.75
     metrics_poll_interval_s: float = 5.0
+    swe_grade_refs_path: str = "/root/liq/swe/swe_grade_refs_v1.jsonl.gz"
 
     # Promotion & shadow safety
     promotion_mode: str = "plan_only"  # "plan_only" or "fold"

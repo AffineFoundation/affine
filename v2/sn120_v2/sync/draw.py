@@ -24,25 +24,98 @@ import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol, Sequence
+from typing import Any, Mapping, Protocol, Sequence
 
 from ..gpu.batch import chat_messages
-from ..sampling import make_round_seed, rollout_seed, uniform_draw
+from ..sampling import draw_rank, make_round_seed, rollout_seed, uniform_draw
 
 
 @dataclass(frozen=True)
 class TaskItem:
-    """One math evaluation task."""
+    """One evaluation task (math, swe_patch_v1, or if_verify_v1)."""
 
     task_id: str
     prompt: str
     reference: str
     raw_task: Any = None  # Underlying catalog/math_pool task object if available
+    env_id: str = ""
+    task_slice: str = ""
+
+    def resolved_env_id(self) -> str:
+        if self.env_id:
+            return self.env_id
+        if self.raw_task is not None:
+            raw_env = getattr(self.raw_task, "env_id", None) or getattr(self.raw_task, "env", None)
+            if isinstance(raw_env, str) and raw_env:
+                return raw_env
+            if isinstance(self.raw_task, dict):
+                raw_env = self.raw_task.get("env_id") or self.raw_task.get("env")
+                if isinstance(raw_env, str) and raw_env:
+                    return raw_env
+        if self.task_id.startswith("swe:"):
+            return "swe_patch_v1"
+        if self.task_id.startswith("if:") or self.task_id.startswith("if_"):
+            return "if_verify_v1"
+        return "math_v1"
+
+    def resolved_slice(self) -> str:
+        if self.task_slice:
+            return self.task_slice
+        if self.raw_task is not None:
+            s = getattr(self.raw_task, "slice", None) or getattr(self.raw_task, "source", None)
+            if isinstance(s, str) and s:
+                return s
+            if isinstance(self.raw_task, dict):
+                s = self.raw_task.get("slice") or self.raw_task.get("source")
+                if isinstance(s, str) and s:
+                    return s
+        return ""
 
     def messages(self) -> list[dict[str, str]]:
         if self.raw_task is not None and hasattr(self.raw_task, "messages"):
             return list(self.raw_task.messages())
         return chat_messages(self.prompt)
+
+
+# Non-leaking slice/env priors for predicted output length (tokens).
+# Derived strictly from public task source/slice metadata, NEVER from answers.
+_SLICE_LENGTH_PRIOR: dict[str, float] = {
+    "swe_patch_v1": 28000.0,
+    "olympiad": 32000.0,
+    "aime": 28000.0,
+    "putnam": 35000.0,
+    "arxiv": 30000.0,
+    "hard": 28000.0,
+    "competition": 26000.0,
+    "math": 18000.0,
+    "if_verify_v1": 6000.0,
+    "gsm8k": 4000.0,
+}
+
+
+def predict_task_length_score(
+    task: TaskItem,
+    history_lengths: Mapping[str, float] | None = None,
+) -> float:
+    """Predict expected generation length (higher = start earlier) without answer leakage.
+
+    Uses only pre-generation public signals:
+    1. Prior-round empirical mean completion tokens for ``task_id`` (if available).
+    2. Task ``env_id`` / ``slice`` length prior.
+    3. Prompt character length (longer problem statements correlate with longer reasoning).
+    """
+    if history_lengths is not None and task.task_id in history_lengths:
+        return float(history_lengths[task.task_id])
+
+    env = task.resolved_env_id().lower()
+    slc = task.resolved_slice().lower()
+    prior = _SLICE_LENGTH_PRIOR.get(env, 16000.0)
+    for key, val in _SLICE_LENGTH_PRIOR.items():
+        if key in slc:
+            prior = max(prior, val)
+    # Prompt length tie-breaker / modifier (~2 tokens expected output per prompt char, capped).
+    prompt_bonus = min(12000.0, len(task.prompt) * 2.0)
+    return prior + prompt_bonus
 
 
 @dataclass(frozen=True)
@@ -180,10 +253,61 @@ class LiveCatalogAdapter:
         raw = self._backend.task(task_id)
         prompt = str(getattr(raw, "problem", getattr(raw, "prompt", getattr(raw, "question", ""))))
         ref = str(getattr(raw, "answer", getattr(raw, "reference", "")))
-        return TaskItem(task_id=task_id, prompt=prompt, reference=ref, raw_task=raw)
+        env_id = str(getattr(raw, "env_id", getattr(raw, "env", "")) or "")
+        slc = str(getattr(raw, "slice", getattr(raw, "source", "")) or "")
+        return TaskItem(task_id=task_id, prompt=prompt, reference=ref, raw_task=raw, env_id=env_id, task_slice=slc)
 
     def snapshot_id(self) -> str:
         return self._snapshot
+
+
+def stratified_draw(
+    pool_ids: Sequence[str],
+    difficulty_by_task: Mapping[str, float],
+    snapshot_id: str,
+    round_seed: str,
+    n_tasks: int,
+    *,
+    n_strata: int = 5,
+) -> tuple[str, ...]:
+    """Unbiased difficulty-stratified proportional draw using ``draw_rank``.
+
+    Partitions ``pool_ids`` into ``n_strata`` equal-size difficulty quantile bins
+    (based on pre-round IRT difficulty or historical pass rate), draws proportionally
+    from each stratum using ``draw_rank(round_seed, task_id)``, and returns the
+    selected task IDs in deterministic ``draw_rank`` order.
+    """
+    n_want = min(n_tasks, len(pool_ids))
+    if n_want < 1:
+        raise ValueError("n_tasks must be >= 1 and pool non-empty")
+    ordered = sorted(pool_ids, key=lambda tid: (float(difficulty_by_task.get(tid, 0.5)), tid))
+    k_strata = max(1, min(n_strata, n_want, len(ordered)))
+    strata: list[list[str]] = [[] for _ in range(k_strata)]
+    for idx, tid in enumerate(ordered):
+        s_idx = min(k_strata - 1, (idx * k_strata) // len(ordered))
+        strata[s_idx].append(tid)
+
+    # Proportional allocation with largest-remainder rounding so sum == n_want.
+    exact = [n_want * len(s) / len(ordered) for s in strata]
+    alloc = [min(len(strata[i]), int(exact[i])) for i in range(k_strata)]
+    rem = n_want - sum(alloc)
+    remainders = sorted(range(k_strata), key=lambda i: -(exact[i] - alloc[i]))
+    for i in remainders:
+        if rem <= 0:
+            break
+        if alloc[i] < len(strata[i]):
+            alloc[i] += 1
+            rem -= 1
+
+    chosen: list[str] = []
+    for s_items, take in zip(strata, alloc):
+        if take > 0:
+            ranked = sorted(s_items, key=lambda tid: draw_rank(round_seed, tid))
+            chosen.extend(ranked[:take])
+    # Final order by draw_rank so any prefix under a wall-clock budget remains stratified!
+    chosen.sort(key=lambda tid: draw_rank(round_seed, tid))
+    _ = snapshot_id
+    return tuple(chosen)
 
 
 def derive_round_seed(round_id: str, head_version_id: str, entropy: str | None = None) -> tuple[str, str]:

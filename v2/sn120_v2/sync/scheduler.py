@@ -1,17 +1,24 @@
 """Evaluation scheduler supporting Layout A (static 1-model/GPU), Layout B (shared
-multi-LoRA work-stealing), and Hybrid (grouped multi-LoRA), with adaptive KV-aware
-concurrency and main-thread streaming grading.
+multi-LoRA work-stealing), and Hybrid (grouped multi-LoRA), with:
+- Fair-share dispatch on shared queues (prevents GPU starvation at high concurrency)
+- Task-affinity bundling (routes all models for a task to the same GPU for prefix-cache hits)
+- Longest-first tail-aware ordering using non-leaking length prediction
+- Round-robin worker thread spawning + automatic RLIMIT_NOFILE raising
+- Adaptive KV-aware concurrency control from /metrics
+- Async process-pool grading (overlapped with GPU decode) or main-thread grading
 """
 
 from __future__ import annotations
 
+import math
 import queue
 import threading
 import time
 from collections import deque
+from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 from ..gpu.evaluator import chat_body
 from ..types import NULL_MODEL
@@ -20,16 +27,17 @@ from .config import (
     LAYOUT_SHARED,
     LAYOUT_STATIC,
     QUEUE_INTERLEAVED,
+    QUEUE_LONGEST_FIRST,
     QUEUE_MODEL_MAJOR,
     QUEUE_TASK_MAJOR,
     SyncConfig,
     VllmServeConfig,
 )
-from .draw import RoundDraw, TaskItem
+from .draw import RoundDraw, TaskItem, predict_task_length_score
 from .grading import GradeResult, GraderBackend, error_grade, final_answer
 from .metrics import MetricsPoller, parse_prometheus_metrics
 from .state import SyncStateStore
-from .vllm_pool import ServerPoolProtocol
+from .vllm_pool import ServerPoolProtocol, ensure_fd_limit
 
 
 @dataclass(frozen=True)
@@ -129,12 +137,28 @@ def _order_items(
     draw: RoundDraw,
     queue_order: str,
     already_done: Mapping[tuple[str, int, int], Any],
+    *,
+    history_lengths: Mapping[str, float] | None = None,
 ) -> list[RolloutItem]:
     items: list[RolloutItem] = []
     n_tasks = len(draw.tasks)
     k = draw.samples_per_task
 
-    if queue_order == QUEUE_TASK_MAJOR:
+    if queue_order == QUEUE_LONGEST_FIRST:
+        # Sort tasks by descending non-leaking predicted length so 65k-token stragglers
+        # start at t=0, while keeping all models grouped per task for prefix caching.
+        task_indices = sorted(
+            range(n_tasks),
+            key=lambda j: (-predict_task_length_score(draw.tasks[j], history_lengths), j),
+        )
+        for sample_idx in range(k):
+            for task_idx in task_indices:
+                task_id = draw.tasks[task_idx].task_id
+                seed = draw.seed_for(task_idx, sample_idx)
+                for model_id in models:
+                    if (model_id, task_idx, sample_idx) not in already_done:
+                        items.append(RolloutItem(model_id, task_idx, sample_idx, task_id, seed))
+    elif queue_order == QUEUE_TASK_MAJOR:
         # Prefix-cache optimal: all models run task 0 sample 0, then task 1 sample 0, ...
         for sample_idx in range(k):
             for task_idx in range(n_tasks):
@@ -175,6 +199,7 @@ def build_schedule_plan(
     draw: RoundDraw,
     model_adapters: Mapping[str, Path],
     already_done: Mapping[tuple[str, int, int], Any] | None = None,
+    history_lengths: Mapping[str, float] | None = None,
 ) -> SchedulePlan:
     """Build GPU-to-LoRA assignment and rollout queues for Layout A, B, or Hybrid."""
     done = already_done or {}
@@ -183,12 +208,10 @@ def build_schedule_plan(
     n_gpus = config.n_gpus
 
     if config.layout == LAYOUT_STATIC:
-        # Layout A: 1 model per GPU (GPU 0 = king, GPUs 1..N = challengers; wrap if more models than GPUs).
         gpu_models: dict[int, list[str]] = {g: [] for g in range(n_gpus)}
         for idx, m in enumerate(all_models):
             gpu_models[idx % n_gpus].append(m)
 
-        # Only activate GPUs that have at least one model assigned.
         active_gpus = [g for g in range(n_gpus) if gpu_models[g]]
         gpu_loras: dict[int, dict[str, Path]] = {}
         queues: list[list[RolloutItem]] = []
@@ -196,7 +219,9 @@ def build_schedule_plan(
         for q_idx, g in enumerate(active_gpus):
             models_here = gpu_models[g]
             gpu_loras[g] = {m: model_adapters[m] for m in models_here if m != NULL_MODEL}
-            queues.append(_order_items(models_here, draw, config.queue_order, done))
+            queues.append(
+                _order_items(models_here, draw, config.queue_order, done, history_lengths=history_lengths)
+            )
             gpu_to_q[g] = q_idx
         max_loras = max((len(v) for v in gpu_loras.values()), default=1)
         return SchedulePlan(
@@ -208,9 +233,10 @@ def build_schedule_plan(
         )
 
     if config.layout == LAYOUT_SHARED:
-        # Layout B: Every GPU loads ALL challengers + king, pulling from ONE shared work-stealing queue.
         gpu_loras = {g: dict(model_adapters) for g in range(n_gpus)}
-        shared_q = _order_items(all_models, draw, config.queue_order, done)
+        shared_q = _order_items(
+            all_models, draw, config.queue_order, done, history_lengths=history_lengths
+        )
         gpu_to_q = {g: 0 for g in range(n_gpus)}
         return SchedulePlan(
             layout=LAYOUT_SHARED,
@@ -221,7 +247,6 @@ def build_schedule_plan(
         )
 
     if config.layout == LAYOUT_HYBRID:
-        # Hybrid: Partition GPUs into G groups; each group loads a disjoint slice of challengers + king.
         g_count = max(1, min(config.hybrid_groups, n_gpus, max(1, len(challengers))))
         group_gpus: list[list[int]] = [[] for _ in range(g_count)]
         for g in range(n_gpus):
@@ -231,7 +256,6 @@ def build_schedule_plan(
         for idx, m in enumerate(challengers):
             group_challengers[idx % g_count].append(m)
 
-        # Split king tasks evenly across groups so king work is balanced across all GPUs.
         n_tasks = len(draw.tasks)
         k = draw.samples_per_task
         gpu_loras = {}
@@ -244,8 +268,9 @@ def build_schedule_plan(
                 gpu_loras[g] = dict(loras_here)
                 gpu_to_q[g] = grp_idx
 
-            items = _order_items(cands_here, draw, config.queue_order, done)
-            # Add this group's slice of king rollouts.
+            items = _order_items(
+                cands_here, draw, config.queue_order, done, history_lengths=history_lengths
+            )
             king_items: list[RolloutItem] = []
             for sample_idx in range(k):
                 for task_idx in range(grp_idx, n_tasks, g_count):
@@ -259,7 +284,6 @@ def build_schedule_plan(
                                 draw.seed_for(task_idx, sample_idx),
                             )
                         )
-            # Interleave king items at the front so paired king outcomes complete early.
             queues.append(king_items + items)
 
         max_loras = max((len(v) for v in gpu_loras.values()), default=1)
@@ -274,14 +298,92 @@ def build_schedule_plan(
     raise ValueError(f"unsupported layout: {config.layout!r}")
 
 
-class AdaptiveConcurrencyController:
-    """Dynamic per-GPU concurrency gate driven by vLLM ``/metrics`` KV usage & preemptions.
+class _SharedWorkQueue:
+    """Fair-share + optional task-affinity work-stealing queue shared by peer GPUs.
 
-    When ``adaptive=False``, holds a fixed concurrency ceiling per GPU.
-    When ``adaptive=True``, increases concurrency toward ``max_conc`` while
-    ``kv_cache_usage < kv_low_water`` and ``preemptions_delta == 0``, and backs
-    off when ``kv_cache_usage > kv_high_water`` or preemptions increase.
+    - Fair-share rule: a GPU may only pop while its ``in_flight[gpu] < ceil(outstanding / n_peers)``
+      (where ``outstanding = remaining_items + sum(peer_in_flight)``), ensuring all GPUs
+      receive balanced work even when ``client_concurrency_per_gpu > total_items / n_gpus``.
+    - Task-affinity rule (when enabled and ``n_task_bundles >= n_peers``): groups all
+      models for the same ``(task_idx, sample_idx)`` into one bundle popped atomically
+      into that GPU's local affinity buffer so all 7 models of a task hit the SAME GPU's
+      prefix cache (turning 0% prefix-cache hit rate into ~85%).
     """
+
+    def __init__(
+        self,
+        items: Sequence[RolloutItem],
+        peers: Sequence[int],
+        *,
+        task_affinity: bool = True,
+    ) -> None:
+        self._peers = tuple(peers)
+        self._lock = threading.Lock()
+        self._in_flight: dict[int, int] = {g: 0 for g in self._peers}
+        self._local_buf: dict[int, deque[RolloutItem]] = {g: deque() for g in self._peers}
+
+        # Group contiguous items of the same (task_idx, sample_idx) into bundles if affinity enabled.
+        bundles: list[list[RolloutItem]] = []
+        if task_affinity and len(self._peers) > 1:
+            for item in items:
+                key = (item.task_idx, item.sample_idx)
+                if bundles and (bundles[-1][0].task_idx, bundles[-1][0].sample_idx) == key:
+                    bundles[-1].append(item)
+                else:
+                    bundles.append([item])
+            # If fewer bundles than peers, fall back to item-level granularity so all GPUs get work.
+            if len(bundles) < len(self._peers):
+                bundles = [[item] for item in items]
+        else:
+            bundles = [[item] for item in items]
+
+        self._bundles: deque[list[RolloutItem]] = deque(bundles)
+        self._remaining_items: int = len(items)
+
+    def remaining(self) -> int:
+        with self._lock:
+            return self._remaining_items + sum(len(b) for b in self._local_buf.values())
+
+    def pop_for_gpu(self, gpu_id: int) -> tuple[RolloutItem | None, bool]:
+        """Return ``(item, exhausted)``.
+
+        If ``item is None`` and ``exhausted is False``, this GPU is temporarily above
+        its fair share and should briefly yield so peer GPUs can claim their share.
+        """
+        with self._lock:
+            local = self._local_buf[gpu_id]
+            if local:
+                item = local.popleft()
+                self._in_flight[gpu_id] += 1
+                return item, False
+
+            if not self._bundles:
+                return None, True
+
+            n_peers = max(1, len(self._peers))
+            total_local = sum(len(b) for b in self._local_buf.values())
+            total_in_flight = sum(self._in_flight.values())
+            outstanding = self._remaining_items + total_local + total_in_flight
+            fair_share = max(1, math.ceil(outstanding / n_peers))
+
+            if self._in_flight[gpu_id] >= fair_share:
+                return None, False
+
+            bundle = self._bundles.popleft()
+            self._remaining_items -= len(bundle)
+            first = bundle[0]
+            if len(bundle) > 1:
+                local.extend(bundle[1:])
+            self._in_flight[gpu_id] += 1
+            return first, False
+
+    def mark_done(self, gpu_id: int) -> None:
+        with self._lock:
+            self._in_flight[gpu_id] = max(0, self._in_flight[gpu_id] - 1)
+
+
+class AdaptiveConcurrencyController:
+    """Dynamic per-GPU concurrency gate driven by vLLM ``/metrics`` KV usage & preemptions."""
 
     def __init__(
         self,
@@ -329,7 +431,6 @@ class AdaptiveConcurrencyController:
             preempt_delta = preemptions_total - prev_preempt
 
             if preempt_delta > 0:
-                # Hard back-off on any preemption.
                 new_lim = max(self._min, int(cur * 0.75))
             elif kv_usage > self._kv_high:
                 new_lim = max(self._min, int(cur * 0.88))
@@ -375,7 +476,9 @@ def completed_paired_prefix(
 
 
 class EvalScheduler:
-    """Executes a ``SchedulePlan`` against a ``ServerPoolProtocol`` with main-thread grading."""
+    """Executes a ``SchedulePlan`` against a ``ServerPoolProtocol`` with fair-share
+    work-stealing, task-affinity prefix caching, and async or main-thread grading.
+    """
 
     def __init__(
         self,
@@ -407,19 +510,30 @@ class EvalScheduler:
         total_planned = len(all_models) * len(draw.tasks) * draw.samples_per_task
 
         active_gpus = sorted(plan.gpu_loras.keys())
-        # Thread-safe deques for each logical queue.
-        q_locks = [threading.Lock() for _ in plan.queue_items]
-        q_deques = [deque(items) for items in plan.queue_items]
 
-        stop_dispatch = threading.Event()
-        budget_hit = False
-
+        # Raise soft RLIMIT_NOFILE automatically so high concurrency never hits EMFILE.
         max_conc = (
             max(self.config.client_concurrency_per_gpu, self.config.max_concurrency_per_gpu)
             if self.config.adaptive_concurrency
             else self.config.client_concurrency_per_gpu
         )
-        # Cap worker thread count to remaining queue size per GPU to avoid spawning idle threads in tests.
+        ensure_fd_limit(len(active_gpus) * max_conc * 2 + 2048)
+
+        # Build peer-aware fair-share queues.
+        peers_by_q: dict[int, list[int]] = {}
+        for g in active_gpus:
+            peers_by_q.setdefault(plan.gpu_to_queue_idx[g], []).append(g)
+
+        work_queues = [
+            _SharedWorkQueue(
+                items,
+                peers_by_q.get(q_idx, []),
+                task_affinity=self.config.task_affinity_dispatch,
+            )
+            for q_idx, items in enumerate(plan.queue_items)
+        ]
+
+        stop_dispatch = threading.Event()
         conc_ctrl = AdaptiveConcurrencyController(
             active_gpus,
             initial=self.config.client_concurrency_per_gpu,
@@ -448,7 +562,6 @@ class EvalScheduler:
         )
         poller.start()
 
-        # Raw reply queue drained exclusively on the main thread for signal.alarm-safe grading.
         raw_queue: queue.Queue[tuple[RolloutItem, str, bool, int, float, int, str | None] | None] = queue.Queue()
 
         per_gpu_rollouts: dict[int, int] = {g: 0 for g in active_gpus}
@@ -456,25 +569,25 @@ class EvalScheduler:
         per_gpu_finish: dict[int, float] = {g: started for g in active_gpus}
         stats_lock = threading.Lock()
 
-        def _pop_next(q_idx: int) -> RolloutItem | None:
-            if stop_dispatch.is_set():
-                return None
-            if deadline is not None and time.monotonic() >= deadline:
-                stop_dispatch.set()
-                return None
-            with q_locks[q_idx]:
-                if not q_deques[q_idx]:
-                    return None
-                return q_deques[q_idx].popleft()
-
         def _worker(gpu_id: int, q_idx: int) -> None:
+            wq = work_queues[q_idx]
             while True:
+                if stop_dispatch.is_set():
+                    return
+                if deadline is not None and time.monotonic() >= deadline:
+                    stop_dispatch.set()
+                    return
                 if not conc_ctrl.acquire(gpu_id, stop_dispatch):
                     return
+                item: RolloutItem | None = None
                 try:
-                    item = _pop_next(q_idx)
+                    item, exhausted = wq.pop_for_gpu(gpu_id)
                     if item is None:
-                        return
+                        if exhausted:
+                            return
+                        # Temporarily above fair share -> yield briefly so peers claim their share.
+                        time.sleep(0.002)
+                        continue
                     task = draw.tasks[item.task_idx]
                     body = build_chat_body(item.model_id, task, item.seed, self.config.vllm)
                     t_req = time.monotonic()
@@ -505,25 +618,35 @@ class EvalScheduler:
                         per_gpu_finish[gpu_id] = time.monotonic()
                     raw_queue.put((item, text, cap_hit, tokens, lat, gpu_id, err_msg))
                 finally:
+                    if item is not None:
+                        wq.mark_done(gpu_id)
                     conc_ctrl.release(gpu_id)
 
-        # Spawn worker threads per GPU.
-        threads: list[threading.Thread] = []
+        # Spawn worker threads ROUND-ROBIN across GPUs (and capped to initial fair share)
+        # so all GPUs start dispatching immediately without thread-creation lag.
+        per_gpu_threads: dict[int, int] = {}
         for gpu_id in active_gpus:
             q_idx = plan.gpu_to_queue_idx[gpu_id]
             q_len = len(plan.queue_items[q_idx])
-            n_threads = min(max_conc, max(1, q_len)) if q_len > 0 else 0
-            for t_i in range(n_threads):
-                t = threading.Thread(
-                    target=_worker,
-                    args=(gpu_id, q_idx),
-                    name=f"eval-gpu{gpu_id}-w{t_i}",
-                    daemon=True,
-                )
-                t.start()
-                threads.append(t)
+            n_peers = max(1, len(peers_by_q.get(q_idx, [gpu_id])))
+            fair_cap = math.ceil(q_len / n_peers) if q_len > 0 else 0
+            per_gpu_threads[gpu_id] = min(max_conc, fair_cap) if q_len > 0 else 0
 
-        # Sentinel watcher signals main thread once all worker threads finish.
+        max_t = max(per_gpu_threads.values(), default=0)
+        threads: list[threading.Thread] = []
+        for t_i in range(max_t):
+            for gpu_id in active_gpus:
+                if t_i < per_gpu_threads[gpu_id]:
+                    q_idx = plan.gpu_to_queue_idx[gpu_id]
+                    t = threading.Thread(
+                        target=_worker,
+                        args=(gpu_id, q_idx),
+                        name=f"eval-gpu{gpu_id}-w{t_i}",
+                        daemon=True,
+                    )
+                    t.start()
+                    threads.append(t)
+
         def _join_workers() -> None:
             for t in threads:
                 t.join()
@@ -532,11 +655,73 @@ class EvalScheduler:
         joiner = threading.Thread(target=_join_workers, name="eval-joiner", daemon=True)
         joiner.start()
 
-        # Main thread: grade every rollout safely (signal.alarm safe) and batch-checkpoint to SQLite.
+        # Grade replies: async process pool (if grader exposes .submit) or main thread.
+        has_async_submit = callable(getattr(self.grader, "submit", None))
+        in_flight_grades: list[tuple[RolloutItem, int, float, int, Future[GradeResult]]] = []
         grade_cpu_s = 0.0
         executed = 0
         pending_db_rows: list[tuple[Any, ...]] = []
         FLUSH_EVERY = 32
+
+        def _record_outcome(
+            item: RolloutItem,
+            g_res: GradeResult,
+            tokens: int,
+            lat: float,
+            gpu_id: int,
+        ) -> None:
+            nonlocal executed
+            outcome = RolloutOutcome(
+                model_id=item.model_id,
+                task_idx=item.task_idx,
+                sample_idx=item.sample_idx,
+                task_id=item.task_id,
+                code=g_res.code,
+                reward=g_res.reward,
+                completion_tokens=tokens,
+                latency_s=lat,
+                gpu_id=gpu_id,
+                cap_hit=g_res.cap_hit,
+                rule=g_res.rule,
+            )
+            outcomes[(item.model_id, item.task_idx, item.sample_idx)] = outcome
+            executed += 1
+            if self.state is not None:
+                pending_db_rows.append(
+                    (
+                        round_id,
+                        outcome.model_id,
+                        outcome.task_idx,
+                        outcome.sample_idx,
+                        outcome.task_id,
+                        outcome.code,
+                        outcome.reward,
+                        outcome.completion_tokens,
+                        outcome.latency_s,
+                        outcome.gpu_id,
+                        1 if outcome.cap_hit else 0,
+                        outcome.rule,
+                    )
+                )
+                if len(pending_db_rows) >= FLUSH_EVERY:
+                    self.state.save_rollouts_batch(pending_db_rows)
+                    pending_db_rows.clear()
+
+        def _drain_completed_futures() -> None:
+            nonlocal grade_cpu_s
+            still_pending: list[tuple[RolloutItem, int, float, int, Future[GradeResult]]] = []
+            for item, tokens, lat, gpu_id, fut in in_flight_grades:
+                if fut.done():
+                    t_g0 = time.monotonic()
+                    try:
+                        g_res = fut.result()
+                    except Exception as exc:  # noqa: BLE001
+                        g_res = error_grade(f"grade_worker_error:{type(exc).__name__}", self.grader.version)
+                    grade_cpu_s += time.monotonic() - t_g0
+                    _record_outcome(item, g_res, tokens, lat, gpu_id)
+                else:
+                    still_pending.append((item, tokens, lat, gpu_id, fut))
+            in_flight_grades[:] = still_pending
 
         try:
             while True:
@@ -544,49 +729,29 @@ class EvalScheduler:
                 if entry is None:
                     break
                 item, text, cap_hit, tokens, lat, gpu_id, err_msg = entry
-                t_g0 = time.monotonic()
                 if err_msg is not None:
-                    g_res: GradeResult = error_grade(err_msg, self.grader.version)
+                    _record_outcome(item, error_grade(err_msg, self.grader.version), tokens, lat, gpu_id)
+                elif has_async_submit:
+                    fut = self.grader.submit(draw.tasks[item.task_idx], text, cap_hit)  # type: ignore[attr-defined]
+                    in_flight_grades.append((item, tokens, lat, gpu_id, fut))
+                    if len(in_flight_grades) >= 16:
+                        _drain_completed_futures()
                 else:
+                    t_g0 = time.monotonic()
                     g_res = self.grader.grade(draw.tasks[item.task_idx], text, cap_hit)
+                    grade_cpu_s += time.monotonic() - t_g0
+                    _record_outcome(item, g_res, tokens, lat, gpu_id)
+
+            # Await any remaining async grading futures
+            for item, tokens, lat, gpu_id, fut in in_flight_grades:
+                t_g0 = time.monotonic()
+                try:
+                    g_res = fut.result()
+                except Exception as exc:  # noqa: BLE001
+                    g_res = error_grade(f"grade_worker_error:{type(exc).__name__}", self.grader.version)
                 grade_cpu_s += time.monotonic() - t_g0
-
-                outcome = RolloutOutcome(
-                    model_id=item.model_id,
-                    task_idx=item.task_idx,
-                    sample_idx=item.sample_idx,
-                    task_id=item.task_id,
-                    code=g_res.code,
-                    reward=g_res.reward,
-                    completion_tokens=tokens,
-                    latency_s=lat,
-                    gpu_id=gpu_id,
-                    cap_hit=g_res.cap_hit,
-                    rule=g_res.rule,
-                )
-                outcomes[(item.model_id, item.task_idx, item.sample_idx)] = outcome
-                executed += 1
-
-                if self.state is not None:
-                    pending_db_rows.append(
-                        (
-                            round_id,
-                            outcome.model_id,
-                            outcome.task_idx,
-                            outcome.sample_idx,
-                            outcome.task_id,
-                            outcome.code,
-                            outcome.reward,
-                            outcome.completion_tokens,
-                            outcome.latency_s,
-                            outcome.gpu_id,
-                            1 if outcome.cap_hit else 0,
-                            outcome.rule,
-                        )
-                    )
-                    if len(pending_db_rows) >= FLUSH_EVERY:
-                        self.state.save_rollouts_batch(pending_db_rows)
-                        pending_db_rows.clear()
+                _record_outcome(item, g_res, tokens, lat, gpu_id)
+            in_flight_grades.clear()
         finally:
             joiner.join(timeout=10.0)
             if self.state is not None and pending_db_rows:

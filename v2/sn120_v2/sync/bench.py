@@ -148,6 +148,19 @@ def _extract_case_summary(case: BenchCase, reports: Sequence[dict[str, Any]]) ->
     }
 
 
+def _pool_compat_key(cfg: SyncConfig) -> tuple[Any, ...]:
+    """Server-level parameters that require a cold restart if changed between benchmark cases."""
+    return (
+        cfg.n_gpus,
+        cfg.base_hash,
+        cfg.vllm.max_num_seqs,
+        cfg.vllm.max_num_batched_tokens,
+        cfg.vllm.gpu_memory_utilization,
+        cfg.vllm.enable_chunked_prefill,
+        cfg.vllm.allow_runtime_lora_updating,
+    )
+
+
 def run_benchmark_suite(
     *,
     base_config: SyncConfig,
@@ -159,55 +172,88 @@ def run_benchmark_suite(
     pool_factory: Callable[[SyncConfig], ServerPoolProtocol],
     grader: GraderBackend,
 ) -> dict[str, Any]:
-    """Run all benchmark cases and write a JSON metrics file per run + summary."""
+    """Run all benchmark cases and write a JSON metrics file per run + summary.
+
+    Reuses the warm ``VllmPool`` across consecutive benchmark cases whenever
+    ``keep_warm_between_rounds=True`` and server-level vLLM flags are compatible,
+    eliminating unnecessary 135s cold restarts between cases.
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
     summaries: list[dict[str, Any]] = []
 
-    for case in cases:
-        case_work = out_dir / f"work_{case.name}"
-        vllm_cfg = dataclasses.replace(
-            base_config.vllm,
-            keep_warm_between_rounds=case.keep_warm_between_rounds,
-            max_num_seqs=max(base_config.vllm.max_num_seqs, case.client_concurrency_per_gpu),
-        )
-        cfg = dataclasses.replace(
-            base_config,
-            work_dir=case_work,
-            layout=case.layout,
-            hybrid_groups=case.hybrid_groups,
-            queue_order=case.queue_order,
-            client_concurrency_per_gpu=case.client_concurrency_per_gpu,
-            adaptive_concurrency=case.adaptive_concurrency,
-            n_tasks=case.n_tasks,
-            samples_per_task=case.samples_per_task,
-            eval_budget_s=case.eval_budget_s,
-            vllm=vllm_cfg,
-        )
-        pool = pool_factory(cfg)
-        server = SyncEvalServer(
-            config=cfg,
-            catalog=catalog,
-            trainer=trainer,
-            pool=pool,
-            grader=grader,
-        )
-        try:
-            specs = [
-                (f"{case.name}_r{r_idx}", intake_dir, f"bench:{case.name}:r{r_idx}")
-                for r_idx in range(case.n_rounds)
-            ]
-            reports = server.run_loop(round_specs=specs)
-        finally:
-            server.close(shutdown_pool=True)
+    # Use a single high-water max_num_seqs across warm cases so Layout A / B / c384 / c512
+    # can share the exact same warm vLLM pool without cold restarts.
+    shared_max_seqs = max(
+        [base_config.vllm.max_num_seqs, *(c.client_concurrency_per_gpu for c in cases)],
+        default=base_config.vllm.max_num_seqs,
+    )
 
-        summary = _extract_case_summary(case, reports)
-        summaries.append(summary)
+    active_pool: ServerPoolProtocol | None = None
+    active_key: tuple[Any, ...] | None = None
 
-        case_file = out_dir / f"bench_{case.name}.json"
-        case_file.write_text(
-            json.dumps({"summary": summary, "rounds": reports}, indent=2, sort_keys=True),
-            encoding="utf-8",
-        )
+    try:
+        for case in cases:
+            case_work = out_dir / f"work_{case.name}"
+            vllm_cfg = dataclasses.replace(
+                base_config.vllm,
+                keep_warm_between_rounds=case.keep_warm_between_rounds,
+                max_num_seqs=shared_max_seqs if case.keep_warm_between_rounds else max(
+                    base_config.vllm.max_num_seqs, case.client_concurrency_per_gpu
+                ),
+            )
+            cfg = dataclasses.replace(
+                base_config,
+                work_dir=case_work,
+                layout=case.layout,
+                hybrid_groups=case.hybrid_groups,
+                queue_order=case.queue_order,
+                client_concurrency_per_gpu=case.client_concurrency_per_gpu,
+                adaptive_concurrency=case.adaptive_concurrency,
+                n_tasks=case.n_tasks,
+                samples_per_task=case.samples_per_task,
+                eval_budget_s=case.eval_budget_s,
+                vllm=vllm_cfg,
+            )
+
+            compat_key = _pool_compat_key(cfg)
+            if (
+                active_pool is None
+                or not case.keep_warm_between_rounds
+                or compat_key != active_key
+            ):
+                if active_pool is not None:
+                    active_pool.shutdown()
+                active_pool = pool_factory(cfg)
+                active_key = compat_key
+
+            server = SyncEvalServer(
+                config=cfg,
+                catalog=catalog,
+                trainer=trainer,
+                pool=active_pool,
+                grader=grader,
+            )
+            try:
+                specs = [
+                    (f"{case.name}_r{r_idx}", intake_dir, f"bench:{case.name}:r{r_idx}")
+                    for r_idx in range(case.n_rounds)
+                ]
+                reports = server.run_loop(round_specs=specs)
+            finally:
+                # Keep active_pool alive for warm reuse by subsequent compatible cases.
+                server.close(shutdown_pool=False)
+
+            summary = _extract_case_summary(case, reports)
+            summaries.append(summary)
+
+            case_file = out_dir / f"bench_{case.name}.json"
+            case_file.write_text(
+                json.dumps({"summary": summary, "rounds": reports}, indent=2, sort_keys=True),
+                encoding="utf-8",
+            )
+    finally:
+        if active_pool is not None:
+            active_pool.shutdown()
 
     aggregate = {
         "n_cases": len(summaries),

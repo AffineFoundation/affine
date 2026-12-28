@@ -185,6 +185,35 @@ class SyncEvalServer:
 
         if to_train:
             adapters_root = self.config.work_dir / "rounds" / round_id / "adapters"
+            # Pipeline vLLM server startup with training: start vLLM immediately on
+            # idle GPUs and on each training GPU as soon as its LoRA finishes.
+            prewarm_fn = getattr(self.pool, "prewarm_gpu_async", None)
+            can_pipeline = (
+                self.config.pipeline_vllm_start
+                and callable(prewarm_fn)
+                and not self.config.skip_train
+            )
+            max_loras_est = max(1, len(intake.accepted))
+            if can_pipeline:
+                busy_gpus = set(range(min(len(to_train), self.config.n_gpus)))
+                for idle_gpu in range(self.config.n_gpus):
+                    if idle_gpu not in busy_gpus:
+                        prewarm_fn(
+                            gpu_id=idle_gpu,
+                            head_version_id=active_head,
+                            base_model_dir=self.config.base_model_dir,
+                            max_loras=max_loras_est,
+                        )
+
+            def _on_train_gpu_done(gpu_id: int, _res: TrainJobResult) -> None:
+                if can_pipeline:
+                    prewarm_fn(
+                        gpu_id=gpu_id,
+                        head_version_id=active_head,
+                        base_model_dir=self.config.base_model_dir,
+                        max_loras=max_loras_est,
+                    )
+
             fresh_results = train_candidates_parallel(
                 candidates=to_train,
                 round_id=round_id,
@@ -192,6 +221,7 @@ class SyncEvalServer:
                 adapters_root=adapters_root,
                 config=self.config,
                 backend=self.trainer,
+                on_gpu_done=_on_train_gpu_done if can_pipeline else None,
             )
             for res in fresh_results:
                 self.state.update_candidate_train(
@@ -216,11 +246,13 @@ class SyncEvalServer:
         # Phase 3: Serve / Warm LoRA Hot-Swap & Paired Evaluation
         self.state.set_round_status(round_id, "evaluating")
         resumed_outcomes = self._load_resumed_outcomes(round_id)
+        history_lengths = self.state.load_task_length_history(exclude_round_id=round_id)
         plan = build_schedule_plan(
             config=self.config,
             draw=draw,
             model_adapters=model_adapters_clean,
             already_done=resumed_outcomes,
+            history_lengths=history_lengths,
         )
 
         serve_timings = self.pool.ensure_ready(
