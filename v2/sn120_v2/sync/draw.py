@@ -216,7 +216,8 @@ class LiveCatalogAdapter:
 
     Calls ``LiveCatalog(reserve_dir, allow_retired=True)`` directly like ``gpu_worker``
     and reads its ``task_ids`` and ``sha256`` properties. Never silently falls back
-    to a different task pool.
+    to a different task pool. Withdrawn (quality-rejected) task ids listed in the
+    reserve's ``withdrawn.jsonl`` are excluded from the drawable ``task_ids``.
     """
 
     def __init__(
@@ -246,8 +247,37 @@ class LiveCatalogAdapter:
 
         cat = cls(self._reserve_dir, allow_retired=self._allow_retired)
         self._backend = cat
-        self._ids = tuple(str(x) for x in cat.task_ids)
+        withdrawn = self._withdrawn_ids()
+        # ``Catalog.task_ids`` is catalog-wide and re-adds base-pool rows that were
+        # withdrawn for quality (bad key, ambiguous, ill-posed, ...). Those must never
+        # be drawn for a new round. ``get_task`` still resolves them so a saved draw
+        # from an earlier round can resume unchanged.
+        self._ids = tuple(str(x) for x in cat.task_ids if str(x) not in withdrawn)
         self._snapshot = str(cat.sha256)
+
+    def _withdrawn_ids(self) -> frozenset[str]:
+        root = self._reserve_dir
+        if root is None:
+            env = os.environ.get("SN120_RESERVE_DIR")
+            if env:
+                root = Path(env)
+            else:
+                try:
+                    from ..envs.reserve import reserve_dir  # type: ignore[import-not-found]
+
+                    root = Path(reserve_dir())
+                except Exception:
+                    return frozenset()
+        path = Path(root) / "withdrawn.jsonl"
+        if not path.is_file():
+            return frozenset()
+        ids: set[str] = set()
+        with path.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if line:
+                    ids.add(str(json.loads(line)["id"]))
+        return frozenset(ids)
 
     def task_ids(self) -> Sequence[str]:
         return self._ids

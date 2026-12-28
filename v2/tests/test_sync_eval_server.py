@@ -509,6 +509,35 @@ def test_live_catalog_adapter_uses_allow_retired_and_properties_no_fallback(tmp_
         LiveCatalogAdapter(reserve_dir=tmp_path, catalog_cls=BrokenLiveCatalog)
 
 
+def test_live_catalog_adapter_excludes_withdrawn_from_draw_but_resolves_them(tmp_path: Path) -> None:
+    class StubLiveCatalog:
+        def __init__(self, root=None, *, allow_retired: bool) -> None:
+            self._tasks = {
+                tid: type("T", (), {"problem": "1+1", "answer": "2"})()
+                for tid in ("dapo:1", "dapo:2", "gen:3")
+            }
+
+        @property
+        def task_ids(self) -> tuple[str, ...]:
+            return ("dapo:1", "dapo:2", "gen:3")
+
+        @property
+        def sha256(self) -> str:
+            return "abc123catalogsha"
+
+        def task(self, task_id: str):
+            return self._tasks[task_id]
+
+    (tmp_path / "withdrawn.jsonl").write_text(
+        '{"added_at":"2026-12-04","id":"dapo:2","reason":"quality:bad_key"}\n', encoding="utf-8"
+    )
+    adapter = LiveCatalogAdapter(reserve_dir=tmp_path, allow_retired=True, catalog_cls=StubLiveCatalog)
+    assert tuple(adapter.task_ids()) == ("dapo:1", "gen:3")
+    # A saved draw from an earlier round may still reference a withdrawn task.
+    assert adapter.get_task("dapo:2").reference == "2"
+    assert adapter.snapshot_id() == "abc123catalogsha"
+
+
 def test_math_grader_backend_timeout_retry_and_main_thread_guard() -> None:
     calls: list[dict[str, object]] = []
 
