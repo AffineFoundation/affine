@@ -13,25 +13,31 @@ Privacy rules:
 from __future__ import annotations
 
 import argparse
+from collections import defaultdict
+from typing import NamedTuple
 import json
 import math
+from math import fsum, isfinite
 import os
 import sqlite3
+from statistics import median
 import tempfile
 import time
 from pathlib import Path
 
 DONE = {"done", "finished", "scored", "complete", "completed", "published"}
+REPEAT_PAIR_WINDOW = 16
+REPEAT_PAIR_HALF_CREDIT_SE = 0.5
+
 RULES = {
     "design": "synchronous-rounds",
     "candidates_per_round": 7,
     "paired_tasks_per_round": 1200,
     "samples_per_task": 1,
-    "half_life_hours": 6.0,
-    "drought_half_lives": 5.0,
     "scoring_rule": "rarity_1_over_k_mean",
-    "weights_rule": "pooled_z_minus1_sq",
-    "z_margin": 1.0,
+    "weights_rule": "repeat_pair",
+    "weights_window_rounds": REPEAT_PAIR_WINDOW,
+    "half_credit_se": REPEAT_PAIR_HALF_CREDIT_SE,
     "effective_from_round": "sync_0000",
     "draw": {
         "rule": "mostly_active_with_easy_regression",
@@ -44,9 +50,24 @@ RULES = {
     },
     "rarity": "r_j = sum over valid tasks t of s_j[t] / k_t, where k_t = number of models (king + challengers) passing t",
     "credit": "within-round mean baseline: raw_i = max(0, pass_i - mean_pass) * max(0, (r_i - mean_r) / M), normalized c_i = raw_i / sum(raw) to sum to 1.0 per round (solo challenger falls back to king baseline)",
-    "weights": "precision-weighted pooled paired delta across recent rounds (6h half-life, 5 half-lives cutoff): w_ir = 0.5^(age_h/6) / se_ir^2, mu_i = sum(w d)/sum(w), se_i = 1/sqrt(sum w), z_i = mu_i / se_i; weight proportional to max(0, z_i - 1)^2 (falls back to 6h rarity credit ledger if no hotkey has z_i > 1)",
+    "weights": (
+        "repeat-pair weights over the last 16 completed nonempty eval rounds (including losses, deduped by hotkey): "
+        "B = max(0, median paired delta in window); g = max(0, delta - B); "
+        "q = (1 - age_in_rounds/16) * g^2 / (g^2 + (0.5 * paired_SE)^2) (0 when g = 0); "
+        "each currently registered hotkey earns the max sum of pair minima over disjoint cross-round pairs "
+        "(with one batch per round: sort q descending and sum 2nd, 4th, 6th, ...), normalized to 100% of training pool. "
+        "Fallback: if no pairs score, distribute by eligible evaluated batch count; if no eligible results, keep previous eligible distribution. "
+        "Registrations are rechecked at weight time."
+    ),
     "promotion": "crown the challenger with the highest delta_i > 0 (tie-break: higher r_i - r_king, then earlier commit); no z / SE gate",
 }
+
+
+class RepeatResult(NamedTuple):
+    key: str
+    delta: float
+    se: float
+    batch_id: str
 
 
 def _iso(ts):
@@ -55,157 +76,188 @@ def _iso(ts):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(ts)))
 
 
-def _compute_pooled_z2_weights(
-    delta_rows: list[tuple[str, int, float, float, float]],
-    credit_rows: list[tuple[str, int, float, float]],
+def _max_weight_matching_pure(positive: list[tuple[float, int]]) -> float:
+    """Exact maximum-weight matching on cross-round pairs without networkx."""
+    n = len(positive)
+    best = 0.0
+    used = [False] * n
+
+    def upper_bound(start: int) -> float:
+        rem = [positive[k][0] for k in range(start, n) if not used[k]]
+        return fsum(rem[1::2])
+
+    def dfs(idx: int, acc: float) -> None:
+        nonlocal best
+        while idx < n and used[idx]:
+            idx += 1
+        if idx >= n:
+            if acc > best:
+                best = acc
+            return
+        if acc + upper_bound(idx) <= best + 1e-15:
+            return
+        _vi, ti = positive[idx]
+        used[idx] = True
+        seen_rounds: set[int] = set()
+        for j in range(idx + 1, n):
+            if used[j]:
+                continue
+            vj, tj = positive[j]
+            if tj == ti or tj in seen_rounds:
+                continue
+            seen_rounds.add(tj)
+            used[j] = True
+            dfs(idx + 1, acc + vj)
+            used[j] = False
+        used[idx] = False
+        dfs(idx + 1, acc)
+
+    dfs(0, 0.0)
+    return best
+
+
+def _confirmed(entries: list[tuple[int, float]]) -> float:
+    """Maximum sum of weaker credits across disjoint cross-round pairs."""
+    positive = sorted(((float(v), int(t)) for t, v in entries if v > 0), reverse=True)
+    if len(positive) < 2:
+        return 0.0
+    if len({t for _v, t in positive}) == len(positive):
+        return fsum(v for v, _t in positive[1::2])
+    try:
+        import networkx as nx  # type: ignore[import-not-found]
+    except ModuleNotFoundError:
+        return _max_weight_matching_pure(positive)
+    graph = nx.Graph()
+    for j, (vj, tj) in enumerate(positive):
+        for i, (_vi, ti) in enumerate(positive[:j]):
+            if ti != tj:
+                graph.add_edge(i, j, weight=vj)
+    match = nx.max_weight_matching(graph)
+    return fsum(graph[i][j]["weight"] for i, j in match)
+
+
+def _repeat_pair_allocation(
+    rounds: list[list[RepeatResult]],
+    *,
+    registered: set[str] | None = None,
+    window: int = REPEAT_PAIR_WINDOW,
+    half_credit_se: float = REPEAT_PAIR_HALF_CREDIT_SE,
+) -> tuple[dict[str, float], float, str, dict[str, dict]]:
+    """Return (weights_by_key, bar, mode, per_key_stats) over the last window nonempty rounds."""
+    if not isfinite(half_credit_se) or half_credit_se <= 0:
+        raise ValueError("The half-credit scale must be positive")
+    if window < 2:
+        raise ValueError("Need at least two rounds")
+    recent = [r for r in rounds if r][-window:]
+    results = [b for rnd in recent for b in rnd]
+    if any(
+        not b.key
+        or not b.batch_id
+        or not isfinite(b.delta)
+        or not isfinite(b.se)
+        or b.se < 0
+        for b in results
+    ):
+        raise ValueError("Invalid result")
+    if len({b.batch_id for b in results}) != len(results):
+        raise ValueError("Duplicate batch ID")
+    if not results:
+        return {}, 0.0, "keep_previous", {}
+    bar = max(0.0, float(median(b.delta for b in results)))
+    by_key: dict[str, list[tuple[int, float]]] = defaultdict(list)
+    for age, rnd in enumerate(reversed(recent)):
+        for b in rnd:
+            if registered is not None and b.key not in registered:
+                continue
+            gain = max(0.0, b.delta - bar)
+            quality = gain**2 / (gain**2 + (half_credit_se * b.se) ** 2) if gain else 0.0
+            by_key[b.key].append((age, (1.0 - age / window) * quality))
+    if not by_key:
+        return {}, bar, "keep_previous", {}
+    confirmed_vals = {k: _confirmed(p) for k, p in by_key.items()}
+    mode = "confirmed"
+    values: dict[str, float] = confirmed_vals
+    if not any(values.values()):
+        values = {k: float(len(p)) for k, p in by_key.items()}
+        mode = "per_batch"
+    total = fsum(values.values())
+    weights = {k: v / total for k, v in sorted(values.items()) if v > 0}
+    stats = {
+        k: {
+            "batches": len(p),
+            "positive_batches": sum(1 for _a, q in p if q > 0),
+            "confirmed_score": confirmed_vals[k],
+            "weight": weights.get(k, 0.0),
+        }
+        for k, p in sorted(by_key.items())
+    }
+    return weights, bar, mode, stats
+
+
+def _weights_by_uid(weights_by_hotkey: dict[str, float], uid_by_hk: dict[str, int], burn_uid: int = 0) -> dict[str, float]:
+    by_uid: dict[int, float] = {}
+    for hk, w in weights_by_hotkey.items():
+        uid = uid_by_hk.get(hk, burn_uid)
+        by_uid[uid] = by_uid.get(uid, 0.0) + w
+    return {str(k): v for k, v in sorted(by_uid.items())}
+
+
+def _build_weights_payload(
+    chrono_rounds: list[tuple[str, list[RepeatResult]]],
+    uid_by_hk: dict[str, int],
     *,
     now_ts: float,
-    half_life_hours: float = 6.0,
-    drought_half_lives: float = 5.0,
-    burn_credit_floor: float = 1e-9,
-    burn_uid: int = 0,
     head_version_id: str | None = None,
-    z_margin: float = 1.0,
+    burn_uid: int = 0,
+    window: int = REPEAT_PAIR_WINDOW,
+    half_credit_se: float = REPEAT_PAIR_HALF_CREDIT_SE,
 ) -> dict:
-    """Compute pooled max(0, z - z_margin)^2 miner weights with 6h rarity-credit ledger fallback."""
-    max_age_hours = drought_half_lives * half_life_hours
-    if abs(z_margin - 1.0) < 1e-12:
-        rule_name = "pooled_z_minus1_sq"
-    elif z_margin == 0.0:
-        rule_name = "pooled_z2"
-    else:
-        rule_name = f"pooled_z_minus{z_margin:g}_sq"
-
-    decayed_scores: dict[str, float] = {}
-    ledger_uid: dict[str, int] = {}
-    ledger_uid_ts: dict[str, float] = {}
-    positive_credits = 0
-    active_credits = 0
-    expired_credits = 0
-    for hk, uid, credit, awarded_at in credit_rows:
-        if not hk or hk == "king" or credit is None or not math.isfinite(credit) or credit <= 0.0:
-            continue
-        positive_credits += 1
-        dt_h = max(0.0, (now_ts - float(awarded_at)) / 3600.0)
-        if dt_h > max_age_hours:
-            expired_credits += 1
-            continue
-        active_credits += 1
-        decayed = float(credit) * (2.0 ** (-dt_h / half_life_hours))
-        decayed_scores[hk] = decayed_scores.get(hk, 0.0) + decayed
-        if isinstance(uid, int) and uid >= 0 and (hk not in ledger_uid_ts or float(awarded_at) >= ledger_uid_ts[hk]):
-            ledger_uid_ts[hk] = float(awarded_at)
-            ledger_uid[hk] = uid
-
-    total_decayed = sum(decayed_scores.values())
-    if total_decayed <= burn_credit_floor:
-        if positive_credits == 0:
-            burn_reason = "no_credits"
-        elif active_credits == 0 and expired_credits > 0:
-            burn_reason = f"drought_cutoff_exceeded_{drought_half_lives:g}_half_lives"
-        else:
-            burn_reason = f"total_decayed_credit_below_floor_{burn_credit_floor:g}"
-        ledger_w_hk: dict[str, float] = {"burn": 1.0}
-        ledger_w_uid: dict[int, float] = {burn_uid: 1.0}
-        ledger_is_burn = True
-    else:
-        burn_reason = ""
-        ledger_w_hk = {hk: val / total_decayed for hk, val in sorted(decayed_scores.items())}
-        ledger_w_uid = {}
-        for hk, w in ledger_w_hk.items():
-            uid = ledger_uid.get(hk, burn_uid)
-            ledger_w_uid[uid] = ledger_w_uid.get(uid, 0.0) + w
-        ledger_is_burn = False
-
-    sum_w: dict[str, float] = {}
-    sum_wd: dict[str, float] = {}
-    rounds_count: dict[str, int] = {}
-    pooled_uid: dict[str, int] = dict(ledger_uid)
-    pooled_uid_ts: dict[str, float] = {}
-    for hk, uid, delta, se, finished_at in delta_rows:
-        if not hk or hk == "king":
-            continue
-        if delta is None or se is None:
-            continue
-        d_val = float(delta)
-        s_val = float(se)
-        if not (math.isfinite(d_val) and math.isfinite(s_val)) or s_val <= 0.0:
-            continue
-        dt_h = max(0.0, (now_ts - float(finished_at)) / 3600.0)
-        if dt_h > max_age_hours:
-            continue
-        w = (2.0 ** (-dt_h / half_life_hours)) / (s_val * s_val)
-        sum_w[hk] = sum_w.get(hk, 0.0) + w
-        sum_wd[hk] = sum_wd.get(hk, 0.0) + w * d_val
-        rounds_count[hk] = rounds_count.get(hk, 0) + 1
-        if isinstance(uid, int) and uid >= 0 and (hk not in pooled_uid_ts or float(finished_at) >= pooled_uid_ts[hk]):
-            pooled_uid_ts[hk] = float(finished_at)
-            pooled_uid[hk] = uid
-
-    raw_by_hk: dict[str, float] = {}
-    temp_stats: dict[str, tuple[int, int, float, float, float, float]] = {}
-    for hk, sw in sorted(sum_w.items()):
-        if sw <= 0.0:
-            continue
-        mu = sum_wd[hk] / sw
-        se = 1.0 / math.sqrt(sw)
-        z = mu / se
-        raw = max(0.0, z - z_margin) ** 2
-        uid = pooled_uid.get(hk, burn_uid)
-        temp_stats[hk] = (uid, rounds_count[hk], mu, se, z, raw)
-        if raw > 0.0:
-            raw_by_hk[hk] = raw
-
-    total_raw = sum(raw_by_hk.values())
-    if total_raw > 0.0:
-        weights_by_hotkey = {hk: raw / total_raw for hk, raw in sorted(raw_by_hk.items())}
-        weights_by_uid: dict[int, float] = {}
-        for hk, w in weights_by_hotkey.items():
-            uid = pooled_uid.get(hk, burn_uid)
-            weights_by_uid[uid] = weights_by_uid.get(uid, 0.0) + w
-        fallback_used = False
-        is_burn_fallback = False
-        final_burn_reason = ""
-    else:
-        weights_by_hotkey = dict(ledger_w_hk)
-        weights_by_uid = dict(ledger_w_uid)
-        fallback_used = True
-        is_burn_fallback = ledger_is_burn
-        final_burn_reason = burn_reason
-
-    pooled_by_hotkey = {
-        hk: {
-            "uid": uid,
-            "rounds": n_rnd,
-            "mu": mu,
-            "se": se,
-            "z": z,
-            "raw_weight": raw,
-            "weight": weights_by_hotkey.get(hk, 0.0),
+    nonempty = [(rid, r) for rid, r in chrono_rounds if r]
+    recent_pairs = nonempty[-window:]
+    recent_results = [r for _rid, r in recent_pairs]
+    weights_hk, bar, mode, stats = _repeat_pair_allocation(
+        recent_results,
+        window=window,
+        half_credit_se=half_credit_se,
+    )
+    weights_uid = _weights_by_uid(weights_hk, uid_by_hk, burn_uid=burn_uid)
+    for hk, st in stats.items():
+        st["uid"] = uid_by_hk.get(hk, burn_uid)
+    window_rounds_payload = [
+        {
+            "round": rid,
+            "results": [
+                {
+                    "key": b.key,
+                    "uid": uid_by_hk.get(b.key),
+                    "delta": b.delta,
+                    "se": b.se,
+                    "batch_id": b.batch_id,
+                }
+                for b in r
+            ],
         }
-        for hk, (uid, n_rnd, mu, se, z, raw) in sorted(temp_stats.items())
-    }
-
+        for rid, r in recent_pairs
+    ]
     out = {
-        "weights_rule": rule_name,
-        "z_margin": z_margin,
-        "fallback_used": fallback_used,
+        "weights_rule": "repeat_pair",
+        "mode": mode,
+        "fallback_used": mode != "confirmed",
+        "window_rounds_limit": window,
+        "half_credit_se": half_credit_se,
+        "bar": bar,
+        "bar_pp": bar * 100.0,
+        "as_of_round": recent_pairs[-1][0] if recent_pairs else None,
+        "nonempty_rounds_in_window": len(recent_pairs),
+        "batches_in_window": sum(len(r) for r in recent_results),
         "now_ts": now_ts,
-        "half_life_hours": half_life_hours,
-        "drought_half_lives": drought_half_lives,
-        "burn_credit_floor": burn_credit_floor,
         "burn_uid": burn_uid,
-        "decayed_scores": dict(sorted(decayed_scores.items())),
-        "weights_by_hotkey": weights_by_hotkey,
-        "weights_by_uid": {str(k): v for k, v in sorted(weights_by_uid.items())},
-        "pooled_by_hotkey": pooled_by_hotkey,
-        "ledger_weights_by_hotkey": ledger_w_hk,
-        "ledger_weights_by_uid": {str(k): v for k, v in sorted(ledger_w_uid.items())},
-        "total_decayed_score": total_decayed,
-        "is_burn_fallback": is_burn_fallback,
-        "burn_reason": final_burn_reason,
-        "active_credits_count": active_credits,
-        "expired_credits_count": expired_credits,
+        "weights_by_hotkey": weights_hk,
+        "weights_by_uid": weights_uid,
+        "hotkey_stats": stats,
+        "window_rounds": window_rounds_payload,
+        "is_burn_fallback": not bool(weights_hk),
+        "burn_reason": "" if weights_hk else "no_eligible_results",
     }
     if head_version_id:
         out["head_version_id"] = head_version_id
@@ -215,32 +267,38 @@ def _compute_pooled_z2_weights(
 def build(db_path: Path, limit: int = 500, now_ts: float | None = None) -> dict:
     con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
-    rounds = con.execute(
+    # Process completed rounds in strictly chronological order so historical prefixes
+    # have zero lookahead, then reverse summaries and submission_history to newest-first.
+    rounds_asc = con.execute(
         "SELECT round_id, head_version_id, status, started_at, finished_at, report_json "
-        "FROM rounds ORDER BY started_at DESC"
+        "FROM rounds ORDER BY started_at ASC"
     ).fetchall()
-    history: list[dict] = []
-    summaries: list[dict] = []
-    delta_rows: list[tuple[str, int, float, float, float]] = []
-    credit_rows: list[tuple[str, int, float, float]] = []
+
+    chrono_rounds: list[tuple[str, list[RepeatResult]]] = []
+    uid_by_hk: dict[str, int] = {}
+    seen_batch_ids: set[str] = set()
+    summaries_asc: list[dict] = []
+    history_by_round_asc: list[list[dict]] = []
     latest_head: str | None = None
     done_rounds = 0
-    for rnd in rounds:
+
+    for rnd in rounds_asc:
         if str(rnd["status"]).lower() not in DONE or not rnd["report_json"]:
             continue
         done_rounds += 1
         report = json.loads(rnd["report_json"])
         scoring = report.get("scoring") or {}
         timings = report.get("timings") or {}
-        rid = rnd["round_id"]
-        finished_ts = float(rnd["finished_at"]) if rnd["finished_at"] is not None else float(rnd["started_at"] or 0.0)
+        rid = str(rnd["round_id"])
         head_after = (report.get("promotion") or {}).get("new_head_version_id") or rnd["head_version_id"]
-        if latest_head is None and head_after:
+        if head_after:
             latest_head = str(head_after)
         models = list(scoring.get("models") or [])
         king = scoring.get("king") or {}
         king_mid = king.get("model_id")
-        for m in models:
+
+        round_results: list[RepeatResult] = []
+        for idx, m in enumerate(models):
             mid = m.get("model_id")
             if mid in ("king", "null") or (king_mid is not None and mid == king_mid):
                 continue
@@ -248,14 +306,33 @@ def build(db_path: Path, limit: int = 500, now_ts: float | None = None) -> dict:
             uid = m.get("uid")
             if not hk or hk == "king":
                 continue
-            uid_int = int(uid) if isinstance(uid, int) else -1
-            if m.get("delta") is not None and m.get("se") is not None:
-                delta_rows.append((str(hk), uid_int, float(m["delta"]), float(m["se"]), finished_ts))
-            if m.get("credit") is not None and float(m["credit"]) > 0.0:
-                credit_rows.append((str(hk), uid_int, float(m["credit"]), finished_ts))
+            hk_str = str(hk)
+            if isinstance(uid, int) and uid >= 0:
+                uid_by_hk[hk_str] = int(uid)
+            delta = m.get("delta")
+            se = m.get("se")
+            if delta is None or se is None:
+                continue
+            delta_f = float(delta)
+            se_f = float(se)
+            if not isfinite(delta_f) or not isfinite(se_f) or se_f < 0:
+                continue
+            batch_id = f"{rid}:{mid if mid is not None else idx}"
+            if batch_id in seen_batch_ids:
+                continue
+            seen_batch_ids.add(batch_id)
+            round_results.append(RepeatResult(key=hk_str, delta=delta_f, se=se_f, batch_id=batch_id))
 
-        if len(history) >= limit:
-            continue
+        chrono_rounds.append((rid, round_results))
+
+        # Historical-prefix replay at this round's cutoff (strictly no lookahead).
+        prefix_weights_hk, prefix_bar, prefix_mode, _prefix_stats = _repeat_pair_allocation(
+            [r for _id, r in chrono_rounds],
+            window=REPEAT_PAIR_WINDOW,
+            half_credit_se=REPEAT_PAIR_HALF_CREDIT_SE,
+        )
+        prefix_weights_uid = _weights_by_uid(prefix_weights_hk, uid_by_hk)
+
         duration = None
         if rnd["started_at"] is not None and rnd["finished_at"] is not None:
             duration = round(float(rnd["finished_at"]) - float(rnd["started_at"]), 1)
@@ -263,7 +340,7 @@ def build(db_path: Path, limit: int = 500, now_ts: float | None = None) -> dict:
         winner = scoring.get("winner") if isinstance(scoring.get("winner"), dict) else None
         winner_id = winner.get("model_id") if winner else None
         promoted = bool(scoring.get("promoted"))
-        summaries.append({
+        summaries_asc.append({
             "round": rid,
             "started_at": _iso(rnd["started_at"]),
             "finished_at": _iso(rnd["finished_at"]),
@@ -275,6 +352,12 @@ def build(db_path: Path, limit: int = 500, now_ts: float | None = None) -> dict:
             "winner_hotkey": winner.get("hotkey") if winner else None,
             "credit": scoring.get("credit"),
             "scoring_rule": scoring.get("scoring_rule", "legacy_winner_z_gate"),
+            "weights_rule": "repeat_pair",
+            "weights_mode": prefix_mode,
+            "weights_bar": prefix_bar,
+            "weights_by_hotkey": prefix_weights_hk,
+            "weights_by_uid": prefix_weights_uid,
+            "paid_hotkeys": len(prefix_weights_hk),
             "n_valid_tasks": scoring.get("n_valid_tasks"),
             "king_rarity_score": scoring.get("king_rarity_score"),
             "promoted": promoted,
@@ -285,6 +368,8 @@ def build(db_path: Path, limit: int = 500, now_ts: float | None = None) -> dict:
             "promotion_mode": (report.get("promotion") or {}).get("mode"),
             "warm_reused_gpus": (report.get("serving") or {}).get("warm_reused_gpus"),
         })
+
+        round_history: list[dict] = []
         entries = [(king.get("model_id") or "null", king)] + [(m.get("model_id"), m) for m in models]
         train_by_model = {
             str(c["model_id"]): c["train_wall_s"]
@@ -312,11 +397,12 @@ def build(db_path: Path, limit: int = 500, now_ts: float | None = None) -> dict:
                 outcome = "top_no_credit"
             else:
                 outcome = "no_credit"
-            history.append({
+            hk_val = "king" if is_king else m.get("hotkey")
+            round_history.append({
                 "round": rid,
                 "finished_at": _iso(rnd["finished_at"]),
                 "uid": None if is_king else m.get("uid"),
-                "hotkey": "king" if is_king else m.get("hotkey"),
+                "hotkey": hk_val,
                 "role": "king" if is_king else "challenger",
                 "eval_duration_s": round(float(eval_s), 1) if eval_s is not None else duration,
                 "round_duration_s": duration,
@@ -332,6 +418,8 @@ def build(db_path: Path, limit: int = 500, now_ts: float | None = None) -> dict:
                 "pass_rate": m.get("pass_rate"),
                 "delta": None if is_king else m.get("delta"),
                 "se": None if is_king else m.get("se"),
+                "bar": None if is_king else prefix_bar,
+                "projected_weight": None if is_king or not hk_val else prefix_weights_hk.get(str(hk_val), 0.0),
                 "credit": 0.0 if is_king else m.get("credit", 0.0),
                 "rarity_score": m.get("rarity_score"),
                 "king_rarity_score": m.get("king_rarity_score", scoring.get("king_rarity_score")),
@@ -342,7 +430,7 @@ def build(db_path: Path, limit: int = 500, now_ts: float | None = None) -> dict:
             })
         for c in con.execute("SELECT model_id, status, train_wall_s FROM candidates WHERE round_id=?", (rid,)):
             if c["model_id"] not in scored_ids:
-                history.append({
+                round_history.append({
                     "round": rid,
                     "finished_at": _iso(rnd["finished_at"]),
                     "uid": None,
@@ -353,16 +441,25 @@ def build(db_path: Path, limit: int = 500, now_ts: float | None = None) -> dict:
                     "status": "not_evaluated",
                     "outcome": "not_evaluated",
                 })
-    current = _current_round(con, rounds)
+        history_by_round_asc.append(round_history)
+
+    current = _current_round(con, rounds_asc)
     con.close()
+
+    # Reverse to newest-round-first for public feed consumers.
+    summaries = list(reversed(summaries_asc))
+    history: list[dict] = []
+    for rows in reversed(history_by_round_asc):
+        history.extend(rows)
+        if len(history) >= limit:
+            break
+
     ts_now = time.time() if now_ts is None else float(now_ts)
     weights = (
-        _compute_pooled_z2_weights(
-            delta_rows,
-            credit_rows,
+        _build_weights_payload(
+            chrono_rounds,
+            uid_by_hk,
             now_ts=ts_now,
-            half_life_hours=float(RULES["half_life_hours"]),
-            drought_half_lives=float(RULES["drought_half_lives"]),
             head_version_id=latest_head,
         )
         if done_rounds > 0

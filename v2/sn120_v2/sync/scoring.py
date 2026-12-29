@@ -930,3 +930,13 @@ def compute_pooled_z2_weights(
         expired_credits_count=ledger.expired_credits_count,
         z_margin=z_margin,
     )
+
+from .repeat_scoring import (  # noqa: E402
+    HALF_CREDIT_SE as REPEAT_PAIR_HALF_CREDIT_SE,
+    WEIGHTS_RULE as REPEAT_PAIR_WEIGHTS_RULE,
+    WINDOW as REPEAT_PAIR_WINDOW,
+    Result as RepeatPairResult,
+    allocation as compute_repeat_pair_allocation,
+    confirmed as repeat_pair_confirmed,
+    distribute_units as repeat_pair_distribute_units,
+)

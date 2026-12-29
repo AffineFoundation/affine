@@ -1145,7 +1145,7 @@ function syncHistory(){
   const d=feeds.sync;
   const rows=(d&&Array.isArray(d.submission_history))?d.submission_history.filter(r=>r&&typeof r==='object'):[];
   const rules=$('submissionsRules');
-  if(rules&&d&&d.rules){const dr=d.rules.draw;const drawTxt=dr?` (${Math.round((dr.active_frac||0.95)*100)}% active/informative + ${Math.round((dr.regression_easy_frac||0.05)*100)}% easy regression)`:'';rules.textContent=`${d.rules.candidates_per_round} submissions per round, M = ${d.rules.paired_tasks_per_round} paired tasks${dr&&dr.effective_from_round?` from ${dr.effective_from_round}`:''}${drawTxt}, weights ∝ max(0, pooled z − 1)² (6 h half-life, rarity ledger fallback), best delta > 0 crowned`;}
+  if(rules&&d&&d.rules){const dr=d.rules.draw;const drawTxt=dr?` (${Math.round((dr.active_frac||0.95)*100)}% active/informative + ${Math.round((dr.regression_easy_frac||0.05)*100)}% easy regression)`:'';const barTxt=d.weights&&finite(d.weights.bar_pp)?` (B = +${d.weights.bar_pp.toFixed(2)} pp)`:'';rules.textContent=`${d.rules.candidates_per_round} submissions per round, M = ${d.rules.paired_tasks_per_round} paired tasks${dr&&dr.effective_from_round?` from ${dr.effective_from_round}`:''}${drawTxt}, repeat-pair weights over last ${d.rules.weights_window_rounds||16} rounds${barTxt}, best delta > 0 crowned`;}
   const live=$('submissionsLive');
   const cur=d&&d.current_round;
   if(live){

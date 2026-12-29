@@ -187,26 +187,32 @@ margin required to crown or to earn credit. If no challenger beats the king, the
 while challengers still earn that round's normalized credit. Completed synchronous rounds
 from sync_0000 onward are backfilled under this rule.
 
-### Hotkey weights (pooled max(0, z - 1)²)
+### Hotkey weights (repeat-pair)
 
-Miner weights are computed by pooling each hotkey's paired delta against the king across recent
-completed rounds (weights_rule: pooled_z_minus1_sq), weighted by inverse variance and decayed
-with a 6-hour half-life (rounds older than 5 half-lives / 30 hours are ignored):
+Training miner weights use the repeat-pair rule (weights_rule: repeat_pair) over the last 16
+completed nonempty evaluation rounds, including ties and losses, deduplicated per evaluated
+batch and keyed by full hotkey identity (even if a hotkey's UID changes):
 
-  w_ir = 2^(-age_hours / 6) / SE_ir^2
-  mu_i = sum_r(w_ir * delta_ir) / sum_r(w_ir)
-  SE_i = 1 / sqrt(sum_r(w_ir))
-  z_i  = mu_i / SE_i
+  B = max(0, median of all valid paired deltas in the 16-round window)
+  g = max(0, delta - B)
+  q = (1 - age_in_rounds / 16) * g^2 / (g^2 + (0.5 * paired_SE)^2)   (q = 0 when g = 0)
 
-Training weights are proportional to max(0, z_i - 1)^2, normalized to sum to 1.0 across
-hotkeys with z_i > 1. Requiring a 1-SE margin focuses payouts on miners with statistically
-meaningful multi-round gains, while cloning a strategy across hotkeys gives no extra pooled
-weight.
+Here age_in_rounds is 0 for the newest completed nonempty round in the window and 15 for the
+oldest; empty rounds do not age evidence. Deregistered hotkeys remain in the median bar B so
+deregistration cannot lower the hurdle.
 
-Fallback: if no hotkey has z_i > 1, weights fall back to the 6-hour decayed rarity-credit
-ledger (S_hk = sum_r credit_r * 2^(-age_hours / 6), 5 half-lives cutoff). If neither has
-positive score, the allocation burns to UID 0. Crowning is unchanged: highest delta > 0 each
-round.
+For each currently registered hotkey (rechecked on chain at weight time), its confirmed score
+is the maximum sum of pair minima over disjoint pairs of its results drawn from distinct
+rounds. With at most one batch per round, sort its positive q values descending and sum the
+2nd, 4th, 6th, and so on. A single round cannot earn confirmed weight on its own: miners must
+repeat positive gains above B across multiple rounds on the same hotkey.
+
+Training weights normalize confirmed scores to 100% of the training pool. Fallbacks: if no
+registered hotkey has a scoring pair, distribute by eligible evaluated batch count in the
+window; if there are no eligible results, keep the previous eligible distribution restricted
+to currently registered hotkeys and renormalized. Historical feed projections are backfilled
+using strict historical prefixes with no lookahead; already settled on-chain payouts are
+never retroactively adjusted. Crowning is unchanged: highest delta > 0 each round.
 
 Training receives 90% of the subnet miner allocation and generator receives 10%.
 

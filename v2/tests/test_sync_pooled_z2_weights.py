@@ -247,37 +247,30 @@ def test_sync_public_feed_parity_with_scoring(tmp_path: Path):
     con.commit()
     con.close()
 
+    from sn120_v2.sync.repeat_scoring import Result, allocation
+
     feed_mod = _load_feed_module()
     feed = feed_mod.build(db_path, now_ts=now)
-    assert feed["rules"]["weights_rule"] == "pooled_z_minus1_sq"
+    assert feed["rules"]["weights_rule"] == "repeat_pair"
     assert feed["rules"]["draw"]["active_frac"] == pytest.approx(0.95)
     assert feed["rules"]["draw"]["regression_easy_frac"] == pytest.approx(0.05)
     w = feed["weights"]
-    assert w["weights_rule"] == "pooled_z_minus1_sq"
-    assert w["z_margin"] == pytest.approx(1.0)
+    assert w["weights_rule"] == "repeat_pair"
+    assert w["mode"] == "confirmed"
     assert w["fallback_used"] is False
     assert w["head_version_id"] == "head_v2"
 
-    expected = compute_pooled_z2_weights(
+    exp_weights, exp_bar, exp_mode = allocation([
         [
-            PooledDeltaEntry("sync_0000", "hk_a", 10, 0.015, 0.008, t0),
-            PooledDeltaEntry("sync_0000", "hk_b", 20, -0.005, 0.008, t0),
-            PooledDeltaEntry("sync_0001", "hk_a", 10, 0.015, 0.008, t1),
-            PooledDeltaEntry("sync_0001", "hk_c", 30, 0.012, 0.008, t1),
+            Result("hk_a", 0.015, 0.008, "sync_0000:m1"),
+            Result("hk_b", -0.005, 0.008, "sync_0000:m2"),
         ],
         [
-            CreditEntry("sync_0000", "hk_a", 10, 0.7, t0),
-            CreditEntry("sync_0000", "hk_b", 20, 0.3, t0),
-            CreditEntry("sync_0001", "hk_a", 10, 0.6, t1),
-            CreditEntry("sync_0001", "hk_c", 30, 0.4, t1),
+            Result("hk_a", 0.015, 0.008, "sync_0001:m3"),
+            Result("hk_c", 0.012, 0.008, "sync_0001:m4"),
         ],
-        now_ts=now,
-    ).to_dict()
-
-    assert w["weights_by_hotkey"] == pytest.approx(expected["weights_by_hotkey"])
-    assert w["weights_by_uid"] == pytest.approx(expected["weights_by_uid"])
-    assert w["decayed_scores"] == pytest.approx(expected["decayed_scores"])
-    for hk in ("hk_a", "hk_b", "hk_c"):
-        assert w["pooled_by_hotkey"][hk]["mu"] == pytest.approx(expected["pooled_by_hotkey"][hk]["mu"])
-        assert w["pooled_by_hotkey"][hk]["se"] == pytest.approx(expected["pooled_by_hotkey"][hk]["se"])
-        assert w["pooled_by_hotkey"][hk]["z"] == pytest.approx(expected["pooled_by_hotkey"][hk]["z"])
+    ])
+    assert w["mode"] == exp_mode
+    assert w["bar"] == pytest.approx(exp_bar)
+    assert w["weights_by_hotkey"] == pytest.approx(exp_weights)
+    assert w["weights_by_uid"] == pytest.approx({"10": 1.0})

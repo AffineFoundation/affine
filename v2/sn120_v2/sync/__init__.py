@@ -28,6 +28,15 @@ from .grading import FakeGraderBackend, GradeResult, MathGraderBackend, ProcessP
 from .intake import Candidate, IntakeRejection, IntakeResult, scan_intake_dir
 from .metrics import MetricsPoller, ServerMetricsSample, parse_prometheus_metrics
 from .promotion import PromotionRecord, promote_winner
+from .repeat_scoring import (
+    HALF_CREDIT_SE,
+    WEIGHTS_RULE,
+    WINDOW,
+    Result,
+    allocation,
+    confirmed,
+    distribute_units,
+)
 from .scheduler import (
     AdaptiveConcurrencyController,
     EvalRunResult,
@@ -85,7 +94,11 @@ __all__ = [
     "MathGraderBackend",
     "MetricsPoller",
     "ModelStats",
+    "HALF_CREDIT_SE",
     "PromotionRecord",
+    "Result",
+    "WEIGHTS_RULE",
+    "WINDOW",
     "QUEUE_INTERLEAVED",
     "QUEUE_MODEL_MAJOR",
     "QUEUE_TASK_MAJOR",
@@ -105,6 +118,7 @@ __all__ = [
     "VllmPool",
     "VllmServeConfig",
     "WeightsResult",
+    "allocation",
     "analyze_variance",
     "apply_symmetric_drop",
     "build_liquid_train_env",
@@ -112,8 +126,10 @@ __all__ = [
     "build_schedule_plan",
     "build_vllm_argv",
     "compute_decayed_weights",
+    "confirmed",
     "default_ab_matrix",
     "derive_round_seed",
+    "distribute_units",
     "final_answer",
     "parse_prometheus_metrics",
     "promote_winner",
