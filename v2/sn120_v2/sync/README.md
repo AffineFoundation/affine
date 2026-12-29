@@ -16,7 +16,7 @@ Shadow-only R&D implementation of synchronous evaluation rounds ("blocks") on a 
    - `round_seed = sn120_v2.sampling.make_round_seed(round_id, head_version_id, entropy)`
    - In production, `entropy` is a finalized chain block hash observed strictly **after** intake closes. In shadow replay, `entropy` defaults to `shadow:<round_id>` unless `--entropy <block_hash>` is passed.
    - Rollout seed: `rollout_seed(round_seed, task_id, sample_idx) = sha256("<round_seed>|<task_id>|<sample>") >> 193`.
-   - Every LoRA and the king (`null`) evaluate the **exact same `M` tasks**, prompt ordering, and seeds.
+   - Every LoRA and the king (`null`) evaluate the **exact same `M` tasks**, prompt ordering, and seeds. From sync_0020 onward, production draws M = 1,200 paired tasks per round (default for --n-tasks and SyncConfig.n_tasks): 1,140 (95%) active/informative tasks and 60 (5%) retired-easy regression tasks.
 3. **Parallel LoRA Training (`trainer.py`)**: Trains up to `N` rank-8 LoRAs on the same king head in parallel, one per GPU (`CUDA_VISIBLE_DEVICES=gpu_id`), mirroring `gpu_worker.train` and `gpu_worker.configure` (`fetch_head(job, work)` -> `LiquidRunner(job, work)` -> `runner.prepare(use_submitted_rewards=True)` -> `TrainRequest(...)` -> `runner.built.trainer.train(request).to_dict()` -> `runner.built.trainer.close()`), and verifies the produced adapter at `work/store/<prefix>` against `artifact["files"]` and `manifest_digest == artifact["lora_hash"]`. Use `--skip-train` when replaying pre-trained adapters for eval-only benchmarks.
 4. **Warm vLLM Pool & `/tmp` Staging (`vllm_pool.py`)**:
    - Uses shadow port range `8300 + gpu` (non-overlapping with live `8100 + gpu`) and never terminates external processes.

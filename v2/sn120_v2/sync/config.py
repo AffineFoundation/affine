@@ -121,7 +121,7 @@ class SyncConfig:
     # Round shape
     n_gpus: int = 8
     max_candidates: int = 7
-    n_tasks: int = 2000
+    n_tasks: int = 1200
     target_paired_tasks: int = 2000  # critical noise threshold (SE <= ~1.10pp at M=2000)
     samples_per_task: int = 1
     regression_easy_frac: float = 0.05  # fraction of draw reserved for retired-easy ('high') regression tasks

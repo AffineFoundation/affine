@@ -25,7 +25,7 @@ DONE = {"done", "finished", "scored", "complete", "completed", "published"}
 RULES = {
     "design": "synchronous-rounds",
     "candidates_per_round": 7,
-    "paired_tasks_per_round": 2000,
+    "paired_tasks_per_round": 1200,
     "samples_per_task": 1,
     "half_life_hours": 6.0,
     "drought_half_lives": 5.0,
@@ -37,6 +37,9 @@ RULES = {
         "rule": "mostly_active_with_easy_regression",
         "active_frac": 0.95,
         "regression_easy_frac": 0.05,
+        "paired_tasks_per_round": 1200,
+        "primary_tasks": 1140,
+        "regression_easy_tasks": 60,
         "effective_from_round": "sync_0020",
     },
     "rarity": "r_j = sum over valid tasks t of s_j[t] / k_t, where k_t = number of models (king + challengers) passing t",

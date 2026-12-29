@@ -152,9 +152,9 @@ A staging receipt confirms the batch upload only. Check that the LoRA upload als
 
 Each round takes up to 7 waiting submissions (N = 7). The validator trains one LoRA per
 submission from its batch, then evaluates the king and all trained challengers in parallel
-on the same M = 2,000 paired tasks (one sample per task), with the same prompts and seeds
-for every model. From sync_0020 onward, each draw is 95% active/informative tasks (active +
-displaced + low-retired) and 5% retired-easy ('high') tasks as a regression sample, scored
+on the same M = 1,200 paired tasks (one sample per task), with the same prompts and seeds
+for every model. From sync_0020 onward, each draw is 1,140 (95%) active/informative tasks (active +
+displaced + low-retired) and 60 (5%) retired-easy ('high') tasks as a regression sample, scored
 as an unweighted paired delta over all drawn tasks.
 
 For each challenger i, the paired gain delta_i is its accuracy minus the king's accuracy on

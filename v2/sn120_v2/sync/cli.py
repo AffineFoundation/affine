@@ -57,7 +57,7 @@ def _add_common_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--fp32-master-digest", default=DEFAULT_FP32_MASTER_DIGEST)
     p.add_argument("--n-gpus", type=int, default=8)
     p.add_argument("--max-candidates", type=int, default=7)
-    p.add_argument("--n-tasks", type=int, default=2000)
+    p.add_argument("--n-tasks", type=int, default=1200)
     p.add_argument("--target-paired-tasks", type=int, default=2000, help="Critical paired-task threshold (flags report if M < target)")
     p.add_argument("--samples-per-task", type=int, default=1)
     p.add_argument("--regression-easy-frac", type=float, default=0.05, help="Fraction of draw reserved for retired-easy ('high') regression tasks (default 0.05)")
