@@ -674,7 +674,7 @@ def test_vllm_argv_contains_required_qwen4_flags_and_no_mtp(tmp_path: Path) -> N
     for required in (
         "--port 8300",
         "--enable-lora",
-        "--max-lora-rank 16",
+        "--max-lora-rank 64",
         "--served-model-name null",
         "--dtype bfloat16",
         "--kv-cache-dtype nvfp4",
