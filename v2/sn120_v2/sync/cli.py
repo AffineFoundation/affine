@@ -60,6 +60,7 @@ def _add_common_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--n-tasks", type=int, default=2000)
     p.add_argument("--target-paired-tasks", type=int, default=2000, help="Critical paired-task threshold (flags report if M < target)")
     p.add_argument("--samples-per-task", type=int, default=1)
+    p.add_argument("--regression-easy-frac", type=float, default=0.05, help="Fraction of draw reserved for retired-easy ('high') regression tasks (default 0.05)")
     p.add_argument("--eval-budget-s", type=float, default=None, help="Optional wall-clock eval budget in seconds")
     p.add_argument("--layout", choices=VALID_LAYOUTS, default=LAYOUT_SHARED)
     p.add_argument("--hybrid-groups", type=int, default=2)
@@ -126,6 +127,7 @@ def _build_config(args: argparse.Namespace) -> SyncConfig:
         n_tasks=args.n_tasks,
         target_paired_tasks=args.target_paired_tasks,
         samples_per_task=args.samples_per_task,
+        regression_easy_frac=getattr(args, "regression_easy_frac", 0.05),
         eval_budget_s=args.eval_budget_s,
         layout=args.layout,
         hybrid_groups=args.hybrid_groups,

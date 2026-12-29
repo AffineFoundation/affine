@@ -132,6 +132,7 @@ class RoundDraw:
     snapshot_id: str
     tasks: tuple[TaskItem, ...]
     samples_per_task: int = 1
+    composition: dict[str, Any] | None = None
 
     def seed_for(self, task_idx: int, sample_idx: int) -> int:
         return rollout_seed(self.round_seed, self.tasks[task_idx].task_id, sample_idx)
@@ -141,7 +142,7 @@ class RoundDraw:
         return tuple(t.task_id for t in self.tasks)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "round_id": self.round_id,
             "head_version_id": self.head_version_id,
             "entropy": self.entropy,
@@ -151,6 +152,9 @@ class RoundDraw:
             "samples_per_task": self.samples_per_task,
             "task_ids": list(self.task_ids),
         }
+        if self.composition is not None:
+            out["composition"] = dict(self.composition)
+        return out
 
 
 class TaskCatalog(Protocol):
@@ -233,7 +237,21 @@ class LiveCatalogAdapter:
         self._backend: Any = None
         self._snapshot = ""
         self._ids: tuple[str, ...] = ()
+        self._retired_reasons_map: dict[str, str] = {}
         self._load()
+
+    def _resolve_reserve_root(self) -> Path | None:
+        if self._reserve_dir is not None:
+            return Path(self._reserve_dir)
+        env = os.environ.get("SN120_RESERVE_DIR")
+        if env:
+            return Path(env)
+        try:
+            from ..envs.reserve import reserve_dir  # type: ignore[import-not-found]
+
+            return Path(reserve_dir())
+        except Exception:
+            return None
 
     def _load(self) -> None:
         if self._reserve_dir is not None:
@@ -253,22 +271,14 @@ class LiveCatalogAdapter:
         # be drawn for a new round. ``get_task`` still resolves them so a saved draw
         # from an earlier round can resume unchanged.
         self._ids = tuple(str(x) for x in cat.task_ids if str(x) not in withdrawn)
+        self._retired_reasons_map = self._retired_reasons()
         self._snapshot = str(cat.sha256)
 
     def _withdrawn_ids(self) -> frozenset[str]:
-        root = self._reserve_dir
+        root = self._resolve_reserve_root()
         if root is None:
-            env = os.environ.get("SN120_RESERVE_DIR")
-            if env:
-                root = Path(env)
-            else:
-                try:
-                    from ..envs.reserve import reserve_dir  # type: ignore[import-not-found]
-
-                    root = Path(reserve_dir())
-                except Exception:
-                    return frozenset()
-        path = Path(root) / "withdrawn.jsonl"
+            return frozenset()
+        path = root / "withdrawn.jsonl"
         if not path.is_file():
             return frozenset()
         ids: set[str] = set()
@@ -278,6 +288,41 @@ class LiveCatalogAdapter:
                 if line:
                     ids.add(str(json.loads(line)["id"]))
         return frozenset(ids)
+
+    def _retired_reasons(self) -> dict[str, str]:
+        root = self._resolve_reserve_root()
+        if root is None:
+            return {}
+        path = root / "retired.json"
+        if not path.is_file():
+            return {}
+        rows = json.loads(path.read_text(encoding="utf-8"))
+        # Latest retirement row per task id wins.
+        reasons: dict[str, str] = {}
+        for row in rows:
+            tid = str(row.get("id", ""))
+            if tid:
+                reasons[tid] = str(row.get("reason") or "")
+        return reasons
+
+    def retirement_reasons(self) -> Mapping[str, str]:
+        return self._retired_reasons_map
+
+    def draw_pools(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """Partition drawable tasks into (primary_informative, regression_easy).
+
+        primary_informative: active (not retired) + displaced + low-retired tasks.
+        regression_easy: retired-easy tasks whose latest retirement reason is 'high'.
+        """
+        reasons = self._retired_reasons_map
+        primary: list[str] = []
+        easy: list[str] = []
+        for tid in self._ids:
+            if reasons.get(tid) == "high":
+                easy.append(tid)
+            else:
+                primary.append(tid)
+        return tuple(primary), tuple(easy)
 
     def task_ids(self) -> Sequence[str]:
         return self._ids
@@ -358,18 +403,28 @@ def build_round_draw(
     samples_per_task: int = 1,
     entropy: str | None = None,
     irt_path: Path | None = None,
+    regression_easy_frac: float | None = None,
 ) -> RoundDraw:
     """Build the exact paired draw for a synchronous round.
 
     If ``irt_path`` is provided and the pod's ``draw_for_job`` helper is importable,
-    uses ``draw_for_job``; otherwise uses ``sn120_v2.sampling.uniform_draw``.
+    uses ``draw_for_job``. Otherwise, when ``regression_easy_frac`` is provided and
+    ``catalog`` exposes ``draw_pools()``, draws ``1 - regression_easy_frac`` from the
+    primary informative pool (active + displaced + low-retired) and
+    ``regression_easy_frac`` from the retired-easy ('high') regression pool using
+    deterministic ``draw_rank`` ordering. Falls back to ``uniform_draw`` when no
+    pool partition is available.
     """
+    if regression_easy_frac is not None and not (0.0 <= regression_easy_frac <= 1.0):
+        raise ValueError("regression_easy_frac must be in [0.0, 1.0]")
+
     effective_entropy, rseed = derive_round_seed(round_id, head_version_id, entropy)
     pool_ids = tuple(catalog.task_ids())
     if not pool_ids:
         raise ValueError("task catalog is empty")
 
     chosen_ids: tuple[str, ...] | None = None
+    composition: dict[str, Any] | None = None
     snapshot_id = catalog.snapshot_id()
 
     if irt_path is not None and irt_path.is_file():
@@ -382,6 +437,49 @@ def build_round_draw(
             snapshot_id = getattr(drawn, "snapshot_id", snapshot_id)
         except (ImportError, AttributeError):
             chosen_ids = None
+
+    if chosen_ids is None and regression_easy_frac is not None and hasattr(catalog, "draw_pools"):
+        primary_ids, easy_ids = catalog.draw_pools()  # type: ignore[attr-defined]
+        if primary_ids or easy_ids:
+            n_total = min(n_tasks, len(primary_ids) + len(easy_ids))
+            n_easy = min(len(easy_ids), max(0, min(n_total, int(round(n_total * regression_easy_frac)))))
+            n_primary = min(len(primary_ids), n_total - n_easy)
+            if n_primary + n_easy < n_total:
+                n_easy = min(len(easy_ids), n_total - n_primary)
+            picked_primary = (
+                sorted(primary_ids, key=lambda tid: draw_rank(rseed, tid))[:n_primary]
+                if n_primary > 0
+                else []
+            )
+            picked_easy = (
+                sorted(easy_ids, key=lambda tid: draw_rank(rseed, tid))[:n_easy]
+                if n_easy > 0
+                else []
+            )
+            combined = picked_primary + picked_easy
+            combined.sort(key=lambda tid: draw_rank(rseed, tid))
+            chosen_ids = tuple(combined)
+            reasons = catalog.retirement_reasons() if hasattr(catalog, "retirement_reasons") else {}
+            by_reason: dict[str, int] = {"active": 0, "displaced": 0, "low": 0, "high": 0, "other": 0}
+            for tid in chosen_ids:
+                r = reasons.get(tid)
+                if not r:
+                    by_reason["active"] += 1
+                elif r in by_reason:
+                    by_reason[r] += 1
+                else:
+                    by_reason["other"] += 1
+            composition = {
+                "rule": "mostly_active_with_easy_regression",
+                "regression_easy_frac": float(regression_easy_frac),
+                "active_frac": float(1.0 - regression_easy_frac),
+                "n_total": len(chosen_ids),
+                "n_primary": len(picked_primary),
+                "n_regression_easy": len(picked_easy),
+                "pool_primary": len(primary_ids),
+                "pool_regression_easy": len(easy_ids),
+                "by_reason": by_reason,
+            }
 
     if chosen_ids is None:
         draw = uniform_draw(pool_ids, snapshot_id, rseed, min(n_tasks, len(pool_ids)))
@@ -397,4 +495,5 @@ def build_round_draw(
         snapshot_id=snapshot_id,
         tasks=tasks,
         samples_per_task=samples_per_task,
+        composition=composition,
     )

@@ -161,6 +161,7 @@ class SyncEvalServer:
                 snapshot_id=saved_draw["snapshot_id"],
                 tasks=tasks,
                 samples_per_task=int(saved_draw["samples_per_task"]),
+                composition=saved_draw.get("composition"),
             )
             active_head = draw.head_version_id
         else:
@@ -172,6 +173,7 @@ class SyncEvalServer:
                 samples_per_task=self.config.samples_per_task,
                 entropy=entropy,
                 irt_path=irt_path,
+                regression_easy_frac=self.config.regression_easy_frac,
             )
 
         self.state.upsert_round(

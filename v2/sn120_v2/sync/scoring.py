@@ -730,10 +730,12 @@ class PooledWeightsResult:
     burn_reason: str = ""
     active_credits_count: int = 0
     expired_credits_count: int = 0
+    z_margin: float = 1.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "weights_rule": self.weights_rule,
+            "z_margin": self.z_margin,
             "fallback_used": self.fallback_used,
             "now_ts": self.now_ts,
             "half_life_hours": self.half_life_hours,
@@ -768,6 +770,7 @@ def compute_pooled_z2_weights(
     burn_credit_floor: float = 1e-9,
     burn_uid: int = 0,
     uid_by_hotkey: Mapping[str, int] | None = None,
+    z_margin: float = 1.0,
 ) -> PooledWeightsResult:
     """Compute miner weights from precision-weighted pooled paired deltas across rounds.
 
@@ -776,9 +779,10 @@ def compute_pooled_z2_weights(
       mu_i = sum(w_ir * delta_ir) / sum(w_ir)
       SE_i = 1 / sqrt(sum(w_ir))
       z_i  = mu_i / SE_i
-      weight_i proportional to max(0, z_i)^2, normalized to sum to 1.0.
+      weight_i proportional to max(0, z_i - z_margin)^2, normalized to sum to 1.0.
 
-    If no hotkey has z_i > 0, falls back to the 6h decayed rarity-credit ledger
+    Default z_margin = 1.0 (weights_rule = "pooled_z_minus1_sq").
+    If no hotkey has z_i > z_margin, falls back to the 6h decayed rarity-credit ledger
     (compute_decayed_weights) so miners are always paid when credit exists.
     """
     if half_life_hours <= 0:
@@ -787,6 +791,15 @@ def compute_pooled_z2_weights(
         raise ValueError("drought_half_lives must be > 0")
     if burn_credit_floor < 0:
         raise ValueError("burn_credit_floor must be >= 0")
+    if z_margin < 0:
+        raise ValueError("z_margin must be >= 0")
+
+    if abs(z_margin - 1.0) < 1e-12:
+        rule_name = "pooled_z_minus1_sq"
+    elif z_margin == 0.0:
+        rule_name = "pooled_z2"
+    else:
+        rule_name = f"pooled_z_minus{z_margin:g}_sq"
 
     ledger = compute_decayed_weights(
         credits,
@@ -835,7 +848,7 @@ def compute_pooled_z2_weights(
         mu = sum_wd[hk] / sw
         se = 1.0 / math.sqrt(sw)
         z = mu / se
-        raw = max(0.0, z) ** 2
+        raw = max(0.0, z - z_margin) ** 2
         uid = latest_uid.get(hk, burn_uid)
         temp_stats[hk] = (uid, rounds_count[hk], mu, se, z, raw)
         if raw > 0.0:
@@ -867,7 +880,7 @@ def compute_pooled_z2_weights(
             drought_half_lives=drought_half_lives,
             burn_credit_floor=burn_credit_floor,
             burn_uid=burn_uid,
-            weights_rule="pooled_z2",
+            weights_rule=rule_name,
             fallback_used=False,
             decayed_scores=dict(ledger.decayed_scores),
             weights_by_hotkey=weights_by_hotkey,
@@ -880,6 +893,7 @@ def compute_pooled_z2_weights(
             burn_reason="",
             active_credits_count=ledger.active_credits_count,
             expired_credits_count=ledger.expired_credits_count,
+            z_margin=z_margin,
         )
 
     pooled_by_hotkey = {
@@ -901,7 +915,7 @@ def compute_pooled_z2_weights(
         drought_half_lives=drought_half_lives,
         burn_credit_floor=burn_credit_floor,
         burn_uid=burn_uid,
-        weights_rule="pooled_z2",
+        weights_rule=rule_name,
         fallback_used=True,
         decayed_scores=dict(ledger.decayed_scores),
         weights_by_hotkey=dict(ledger.weights_by_hotkey),
@@ -914,4 +928,5 @@ def compute_pooled_z2_weights(
         burn_reason=ledger.burn_reason,
         active_credits_count=ledger.active_credits_count,
         expired_credits_count=ledger.expired_credits_count,
+        z_margin=z_margin,
     )

@@ -1,4 +1,4 @@
-"""Unit tests for pooled_z2 precision-weighted miner weights and feed parity."""
+"""Unit tests for pooled_z_minus1_sq precision-weighted miner weights and feed parity."""
 from __future__ import annotations
 
 import importlib.util
@@ -36,7 +36,8 @@ def test_consistent_multi_round_miner_beats_one_lucky_round():
         PooledDeltaEntry("sync_0003", "hk_steady", 20, 0.009, 0.0082, now),
     ]
     res = compute_pooled_z2_weights(deltas, [], now_ts=now)
-    assert res.weights_rule == "pooled_z2"
+    assert res.weights_rule == "pooled_z_minus1_sq"
+    assert res.z_margin == pytest.approx(1.0)
     assert not res.fallback_used
     assert not res.is_burn_fallback
     assert res.pooled_by_hotkey["hk_steady"].z > res.pooled_by_hotkey["hk_lucky"].z
@@ -50,23 +51,28 @@ def test_exponential_decay_and_drought_cutoff():
     hour = 3600.0
     deltas = [
         PooledDeltaEntry("r0", "hk_expired", 1, 0.05, 0.005, now - 31.0 * hour),
-        PooledDeltaEntry("r1", "hk_old", 2, 0.01, 0.01, now - 6.0 * hour),
-        PooledDeltaEntry("r2", "hk_new", 3, 0.01, 0.01, now),
+        PooledDeltaEntry("r1", "hk_old", 2, 0.03, 0.01, now - 6.0 * hour),
+        PooledDeltaEntry("r2", "hk_new", 3, 0.03, 0.01, now),
     ]
     res = compute_pooled_z2_weights(deltas, [], now_ts=now, half_life_hours=6.0, drought_half_lives=5.0)
     assert "hk_expired" not in res.pooled_by_hotkey
     assert "hk_expired" not in res.weights_by_hotkey
-    assert res.pooled_by_hotkey["hk_new"].z == pytest.approx(1.0)
-    assert res.pooled_by_hotkey["hk_old"].z == pytest.approx(1.0 / math.sqrt(2.0))
-    assert res.weights_by_hotkey["hk_new"] == pytest.approx(2.0 / 3.0)
-    assert res.weights_by_hotkey["hk_old"] == pytest.approx(1.0 / 3.0)
+    z_new = 3.0
+    z_old = 3.0 / math.sqrt(2.0)
+    assert res.pooled_by_hotkey["hk_new"].z == pytest.approx(z_new)
+    assert res.pooled_by_hotkey["hk_old"].z == pytest.approx(z_old)
+    raw_new = (z_new - 1.0) ** 2
+    raw_old = (z_old - 1.0) ** 2
+    assert res.weights_by_hotkey["hk_new"] == pytest.approx(raw_new / (raw_new + raw_old))
+    assert res.weights_by_hotkey["hk_old"] == pytest.approx(raw_old / (raw_new + raw_old))
 
 
-def test_fallback_to_rarity_ledger_when_no_positive_z():
+def test_fallback_to_rarity_ledger_when_no_z_above_margin():
     now = 1_800_000_000.0
+    # Positive z <= 1.0 should still trigger fallback under z_margin=1.0
     deltas = [
-        PooledDeltaEntry("r1", "hk_a", 11, -0.005, 0.008, now),
-        PooledDeltaEntry("r1", "hk_b", 12, 0.0, 0.008, now),
+        PooledDeltaEntry("r1", "hk_a", 11, 0.007, 0.008, now),  # z = 0.875 <= 1.0
+        PooledDeltaEntry("r1", "hk_b", 12, 0.008, 0.008, now),  # z = 1.000 <= 1.0
     ]
     credits = [
         CreditEntry("r1", "hk_a", 11, 0.75, now),
@@ -74,6 +80,7 @@ def test_fallback_to_rarity_ledger_when_no_positive_z():
     ]
     res = compute_pooled_z2_weights(deltas, credits, now_ts=now)
     ledger = compute_decayed_weights(credits, now_ts=now)
+    assert res.weights_rule == "pooled_z_minus1_sq"
     assert res.fallback_used is True
     assert res.is_burn_fallback is False
     assert res.weights_by_hotkey == ledger.weights_by_hotkey
@@ -82,9 +89,9 @@ def test_fallback_to_rarity_ledger_when_no_positive_z():
     assert res.weights_by_hotkey["hk_b"] == pytest.approx(0.25)
 
 
-def test_burn_fallback_when_no_positive_z_and_no_credits():
+def test_burn_fallback_when_no_z_above_margin_and_no_credits():
     now = 1_800_000_000.0
-    deltas = [PooledDeltaEntry("r1", "hk_a", 11, -0.01, 0.008, now)]
+    deltas = [PooledDeltaEntry("r1", "hk_a", 11, 0.004, 0.008, now)]  # z = 0.5 <= 1.0
     res = compute_pooled_z2_weights(deltas, [], now_ts=now)
     assert res.fallback_used is True
     assert res.is_burn_fallback is True
@@ -92,26 +99,41 @@ def test_burn_fallback_when_no_positive_z_and_no_credits():
     assert res.weights_by_uid == {0: 1.0}
 
 
-def test_normalization_and_negative_z_gets_zero():
+def test_normalization_margin_and_sub_margin_gets_zero():
     now = 1_800_000_000.0
     deltas = [
-        PooledDeltaEntry("r1", "hk_pos1", 1, 0.01, 0.005, now),
-        PooledDeltaEntry("r1", "hk_pos2", 2, 0.005, 0.005, now),
+        PooledDeltaEntry("r1", "hk_z3", 1, 0.015, 0.005, now),    # z = 3.0 -> (3-1)^2 = 4.0
+        PooledDeltaEntry("r1", "hk_z2", 2, 0.010, 0.005, now),    # z = 2.0 -> (2-1)^2 = 1.0
+        PooledDeltaEntry("r1", "hk_z09", 6, 0.0045, 0.005, now),  # z = 0.9 -> 0.0
         PooledDeltaEntry("r1", "hk_neg", 3, -0.02, 0.005, now),
         PooledDeltaEntry("r1", "hk_bad_se", 4, 0.05, 0.0, now),
         PooledDeltaEntry("r1", "hk_neg_se", 5, 0.05, -0.01, now),
     ]
     res = compute_pooled_z2_weights(deltas, [], now_ts=now)
+    assert "hk_z09" not in res.weights_by_hotkey
+    assert res.pooled_by_hotkey["hk_z09"].weight == 0.0
     assert "hk_neg" not in res.weights_by_hotkey
     assert res.pooled_by_hotkey["hk_neg"].weight == 0.0
     assert "hk_bad_se" not in res.pooled_by_hotkey
     assert "hk_neg_se" not in res.pooled_by_hotkey
-    assert res.weights_by_hotkey["hk_pos1"] == pytest.approx(0.8)
-    assert res.weights_by_hotkey["hk_pos2"] == pytest.approx(0.2)
+    assert res.weights_by_hotkey["hk_z3"] == pytest.approx(0.8)
+    assert res.weights_by_hotkey["hk_z2"] == pytest.approx(0.2)
     assert sum(res.weights_by_hotkey.values()) == pytest.approx(1.0)
 
 
-def test_cloning_does_not_gain_weight():
+def test_legacy_zero_margin_preserves_pooled_z2():
+    now = 1_800_000_000.0
+    deltas = [
+        PooledDeltaEntry("r1", "hk_pos1", 1, 0.01, 0.005, now),
+        PooledDeltaEntry("r1", "hk_pos2", 2, 0.005, 0.005, now),
+    ]
+    res = compute_pooled_z2_weights(deltas, [], now_ts=now, z_margin=0.0)
+    assert res.weights_rule == "pooled_z2"
+    assert res.weights_by_hotkey["hk_pos1"] == pytest.approx(0.8)
+    assert res.weights_by_hotkey["hk_pos2"] == pytest.approx(0.2)
+
+
+def test_cloning_loses_weight_under_margin():
     now = 1_800_000_000.0
     single_deltas = [
         PooledDeltaEntry(f"r{i}", "hk_main", 1, 0.01, 0.008, now) for i in range(4)
@@ -131,7 +153,7 @@ def test_cloning_does_not_gain_weight():
     res_clone = compute_pooled_z2_weights(clone_deltas, [], now_ts=now)
 
     combined_clone_w = res_clone.weights_by_hotkey["hk_clone1"] + res_clone.weights_by_hotkey["hk_clone2"]
-    assert combined_clone_w == pytest.approx(res_single.weights_by_hotkey["hk_main"])
+    assert combined_clone_w < res_single.weights_by_hotkey["hk_main"]
     assert res_clone.pooled_by_hotkey["hk_clone1"].z < res_single.pooled_by_hotkey["hk_main"].z
 
 
@@ -184,7 +206,7 @@ def test_sync_public_feed_parity_with_scoring(tmp_path: Path):
             "king_pass_rate": 0.80,
             "king": {"model_id": "king", "n_tasks": 2000, "pass_rate": 0.80, "rarity_score": 100.0},
             "models": [
-                {"model_id": "m1", "hotkey": "hk_a", "uid": 10, "n_tasks": 2000, "pass_rate": 0.81, "delta": 0.01, "se": 0.008, "credit": 0.7, "rarity_score": 105.0, "rarity_diff": 5.0},
+                {"model_id": "m1", "hotkey": "hk_a", "uid": 10, "n_tasks": 2000, "pass_rate": 0.815, "delta": 0.015, "se": 0.008, "credit": 0.7, "rarity_score": 105.0, "rarity_diff": 5.0},
                 {"model_id": "m2", "hotkey": "hk_b", "uid": 20, "n_tasks": 2000, "pass_rate": 0.795, "delta": -0.005, "se": 0.008, "credit": 0.3, "rarity_score": 101.0, "rarity_diff": 1.0},
             ],
             "winner": {"model_id": "m1", "hotkey": "hk_a", "uid": 10},
@@ -201,8 +223,8 @@ def test_sync_public_feed_parity_with_scoring(tmp_path: Path):
             "king_pass_rate": 0.81,
             "king": {"model_id": "king", "n_tasks": 2000, "pass_rate": 0.81, "rarity_score": 100.0},
             "models": [
-                {"model_id": "m3", "hotkey": "hk_a", "uid": 10, "n_tasks": 2000, "pass_rate": 0.82, "delta": 0.01, "se": 0.008, "credit": 0.6, "rarity_score": 104.0, "rarity_diff": 4.0},
-                {"model_id": "m4", "hotkey": "hk_c", "uid": 30, "n_tasks": 2000, "pass_rate": 0.818, "delta": 0.008, "se": 0.008, "credit": 0.4, "rarity_score": 102.0, "rarity_diff": 2.0},
+                {"model_id": "m3", "hotkey": "hk_a", "uid": 10, "n_tasks": 2000, "pass_rate": 0.825, "delta": 0.015, "se": 0.008, "credit": 0.6, "rarity_score": 104.0, "rarity_diff": 4.0},
+                {"model_id": "m4", "hotkey": "hk_c", "uid": 30, "n_tasks": 2000, "pass_rate": 0.822, "delta": 0.012, "se": 0.008, "credit": 0.4, "rarity_score": 102.0, "rarity_diff": 2.0},
             ],
             "winner": {"model_id": "m3", "hotkey": "hk_a", "uid": 10},
             "promoted": True,
@@ -227,18 +249,21 @@ def test_sync_public_feed_parity_with_scoring(tmp_path: Path):
 
     feed_mod = _load_feed_module()
     feed = feed_mod.build(db_path, now_ts=now)
-    assert feed["rules"]["weights_rule"] == "pooled_z2"
+    assert feed["rules"]["weights_rule"] == "pooled_z_minus1_sq"
+    assert feed["rules"]["draw"]["active_frac"] == pytest.approx(0.95)
+    assert feed["rules"]["draw"]["regression_easy_frac"] == pytest.approx(0.05)
     w = feed["weights"]
-    assert w["weights_rule"] == "pooled_z2"
+    assert w["weights_rule"] == "pooled_z_minus1_sq"
+    assert w["z_margin"] == pytest.approx(1.0)
     assert w["fallback_used"] is False
     assert w["head_version_id"] == "head_v2"
 
     expected = compute_pooled_z2_weights(
         [
-            PooledDeltaEntry("sync_0000", "hk_a", 10, 0.01, 0.008, t0),
+            PooledDeltaEntry("sync_0000", "hk_a", 10, 0.015, 0.008, t0),
             PooledDeltaEntry("sync_0000", "hk_b", 20, -0.005, 0.008, t0),
-            PooledDeltaEntry("sync_0001", "hk_a", 10, 0.01, 0.008, t1),
-            PooledDeltaEntry("sync_0001", "hk_c", 30, 0.008, 0.008, t1),
+            PooledDeltaEntry("sync_0001", "hk_a", 10, 0.015, 0.008, t1),
+            PooledDeltaEntry("sync_0001", "hk_c", 30, 0.012, 0.008, t1),
         ],
         [
             CreditEntry("sync_0000", "hk_a", 10, 0.7, t0),

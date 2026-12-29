@@ -124,6 +124,7 @@ class SyncConfig:
     n_tasks: int = 2000
     target_paired_tasks: int = 2000  # critical noise threshold (SE <= ~1.10pp at M=2000)
     samples_per_task: int = 1
+    regression_easy_frac: float = 0.05  # fraction of draw reserved for retired-easy ('high') regression tasks
     eval_budget_s: float | None = None  # None = run all n_tasks; >0 = wall-clock cap (e.g. 5400s)
     train_timeout_s: float = 1200.0
     lora_rank: int = 8
@@ -164,6 +165,8 @@ class SyncConfig:
             raise ValueError("base_hash must be the bf16 serving base, never the fp32 master digest")
         if self.samples_per_task < 1:
             raise ValueError("samples_per_task must be >= 1")
+        if not (0.0 <= self.regression_easy_frac <= 1.0):
+            raise ValueError("regression_easy_frac must be in [0.0, 1.0]")
         if self.layout not in VALID_LAYOUTS:
             raise ValueError(f"layout must be one of {VALID_LAYOUTS}, got {self.layout!r}")
         if self.queue_order not in VALID_QUEUE_ORDERS:

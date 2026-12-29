@@ -30,11 +30,18 @@ RULES = {
     "half_life_hours": 6.0,
     "drought_half_lives": 5.0,
     "scoring_rule": "rarity_1_over_k_mean",
-    "weights_rule": "pooled_z2",
+    "weights_rule": "pooled_z_minus1_sq",
+    "z_margin": 1.0,
     "effective_from_round": "sync_0000",
+    "draw": {
+        "rule": "mostly_active_with_easy_regression",
+        "active_frac": 0.95,
+        "regression_easy_frac": 0.05,
+        "effective_from_round": "sync_0020",
+    },
     "rarity": "r_j = sum over valid tasks t of s_j[t] / k_t, where k_t = number of models (king + challengers) passing t",
     "credit": "within-round mean baseline: raw_i = max(0, pass_i - mean_pass) * max(0, (r_i - mean_r) / M), normalized c_i = raw_i / sum(raw) to sum to 1.0 per round (solo challenger falls back to king baseline)",
-    "weights": "precision-weighted pooled paired delta across recent rounds (6h half-life, 5 half-lives cutoff): w_ir = 0.5^(age_h/6) / se_ir^2, mu_i = sum(w d)/sum(w), se_i = 1/sqrt(sum w), z_i = mu_i / se_i; weight proportional to max(0, z_i)^2 (falls back to 6h rarity credit ledger if no hotkey has z_i > 0)",
+    "weights": "precision-weighted pooled paired delta across recent rounds (6h half-life, 5 half-lives cutoff): w_ir = 0.5^(age_h/6) / se_ir^2, mu_i = sum(w d)/sum(w), se_i = 1/sqrt(sum w), z_i = mu_i / se_i; weight proportional to max(0, z_i - 1)^2 (falls back to 6h rarity credit ledger if no hotkey has z_i > 1)",
     "promotion": "crown the challenger with the highest delta_i > 0 (tie-break: higher r_i - r_king, then earlier commit); no z / SE gate",
 }
 
@@ -55,9 +62,16 @@ def _compute_pooled_z2_weights(
     burn_credit_floor: float = 1e-9,
     burn_uid: int = 0,
     head_version_id: str | None = None,
+    z_margin: float = 1.0,
 ) -> dict:
-    """Compute pooled z^2 miner weights with 6h rarity-credit ledger fallback."""
+    """Compute pooled max(0, z - z_margin)^2 miner weights with 6h rarity-credit ledger fallback."""
     max_age_hours = drought_half_lives * half_life_hours
+    if abs(z_margin - 1.0) < 1e-12:
+        rule_name = "pooled_z_minus1_sq"
+    elif z_margin == 0.0:
+        rule_name = "pooled_z2"
+    else:
+        rule_name = f"pooled_z_minus{z_margin:g}_sq"
 
     decayed_scores: dict[str, float] = {}
     ledger_uid: dict[str, int] = {}
@@ -133,7 +147,7 @@ def _compute_pooled_z2_weights(
         mu = sum_wd[hk] / sw
         se = 1.0 / math.sqrt(sw)
         z = mu / se
-        raw = max(0.0, z) ** 2
+        raw = max(0.0, z - z_margin) ** 2
         uid = pooled_uid.get(hk, burn_uid)
         temp_stats[hk] = (uid, rounds_count[hk], mu, se, z, raw)
         if raw > 0.0:
@@ -170,7 +184,8 @@ def _compute_pooled_z2_weights(
     }
 
     out = {
-        "weights_rule": "pooled_z2",
+        "weights_rule": rule_name,
+        "z_margin": z_margin,
         "fallback_used": fallback_used,
         "now_ts": now_ts,
         "half_life_hours": half_life_hours,
