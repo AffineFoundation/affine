@@ -214,6 +214,12 @@ history: round, UID, hotkey, eval duration, samples, right / wrong / capped / er
 pass rate, paired delta +/- SE, rarity score, credit and outcome. Rounds still running and queued
 submissions are not listed. The same history is shown on https://affine.io/live.
 King batches and king LoRAs are public.
+King LoRAs are listed at https://affine.io/public/kings/index.json.
+Each promoted synchronous-round king batch (run 2) is published automatically at
+https://affine.io/public/kings/<head_version_id>/batch.json, where <head_version_id> is the
+king's full head_version_id. The corresponding entry in https://affine.io/public/kings/index.json
+contains this URL in its "batch" field and the round name (for example sync_0007) in "sync_round".
+Batches of non-winning challengers, queued submissions and failed submissions remain private.
 
 ## Generator · SN120 mechanism 1
 
