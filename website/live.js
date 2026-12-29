@@ -1177,6 +1177,31 @@ async function buildSyncSeries(){
 // Submission history for synchronous rounds (public/telemetry/sync-rounds.json).
 let submissionsExpanded=false;
 const SUBMISSIONS_PAGE=40;
+function timeAgo(seconds){
+  if(seconds<6)return 'just now';
+  if(seconds<60)return Math.floor(seconds)+' secs ago';
+  const [size,unit]=seconds<3600?[60,'min']:seconds<86400?[3600,'hr']:[86400,'day'];
+  const value=(seconds/size).toFixed(1);
+  return value==='1.0'?'1 '+unit+' ago':value+' '+unit+'s ago';
+}
+function finishedTime(value){
+  const finished=Date.parse(value);
+  if(!finite(finished))return '—';
+  const time=document.createElement('time');
+  time.dateTime=new Date(finished).toISOString();
+  time.title=time.dateTime.slice(0,19).replace('T',' ')+' UTC';
+  return time;
+}
+function refreshFinished(){
+  const current=Date.now();
+  for(const time of $('submissionRows').querySelectorAll('time')){
+    const label=timeAgo((current-Date.parse(time.dateTime))/1000);
+    if(time.textContent!==label)time.textContent=label;
+  }
+}
+// A tenth of a minute passes every six seconds, between history refreshes.
+setInterval(refreshFinished,6000);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshFinished()});
 function syncHistory(){
   const body=$('submissionRows');
   if(!body)return;
@@ -1222,17 +1247,18 @@ function syncHistory(){
     const delta=isKing?'—':pp(r.delta);
     const hk=r.hotkey==null?'—':(r.hotkey==='king'?'king':r.hotkey.slice(0,6)+'…'+r.hotkey.slice(-4));
     const kingScore=ok(r.king_pass_rate)?r.king_pass_rate:null;
-    const cells=[r.round??'—',r.finished_at?r.finished_at.replace('T',' ').replace('Z',''):'—',r.uid==null?'—':String(r.uid),hk,
+    const cells=[r.round??'—',finishedTime(r.finished_at),r.uid==null?'—':String(r.uid),hk,
       result(r),
       num(r.samples),num(r.right),num(r.wrong),num(r.capped),num(r.errors),
       isKing?'—':dur(r.train_duration_s),dur(r.eval_duration_s),dur(r.round_duration_s),
       pct(r.pass_rate),pct(kingScore),delta,rar(r.rarity_score),isKing?'—':lift(r.rarity_diff),credit(r.credit)];
-    for(const c of cells){const td=document.createElement('td');td.textContent=c==null?'—':String(c);tr.append(td)}
+    for(const cell of cells)tr.insertCell().append(cell??'—');
     if(r.winner&&r.outcome==='winner_promoted')tr.dataset.winner='1';
     if(isKing)tr.dataset.king='1';
     if(r.outcome==='winner_promoted')tr.dataset.promoted='1';
     body.append(tr);
   }
+  refreshFinished();
   if(more){
     more.hidden=rows.length<=SUBMISSIONS_PAGE;
     more.textContent=submissionsExpanded?`Show latest ${SUBMISSIONS_PAGE}`:`Show all ${rows.length}`;
