@@ -52,12 +52,10 @@ header nav a.live-link[aria-current]{color:var(--green)}
 #health.fresh{display:none}
 header:has(#health:not(.fresh)) .live-link::before{background:var(--muted)}
 #overview{height:calc(100dvh - var(--bar) - var(--holdout-height));min-height:544px;display:grid;grid-template-rows:auto 1fr;grid-template-columns:minmax(0,1fr);padding-top:clamp(16px,2.4vh,30px)}
-.run,.toolbar,footer,.title,.legend,.dialogBar,.stats,.fold{display:flex;align-items:center}
+.run,.toolbar,footer,.title,.legend,.dialogBar,.fold{display:flex;align-items:center}
 .run{justify-content:space-between;flex-wrap:wrap;gap:8px;border-bottom:1px solid var(--line);padding-bottom:clamp(15px,2.3vh,30px)}
 #clearMiner{font:var(--mono);color:var(--green)}
 .toolbar,footer,.dialogBar{justify-content:space-between;gap:12px}
-.stats{gap:6px 26px;flex-wrap:wrap;font-size:13px;color:var(--secondary);line-height:20px}
-.stats b{font:var(--mono);font-size:13px;color:var(--ink)}
 .pos,.up{color:var(--green)}.neg,.down{color:var(--red)}
 /* Six plots share a single canvas, with space between independent axes. */
 #charts{display:grid;grid-template:repeat(2,minmax(0,1fr))/repeat(3,minmax(0,1fr));column-gap:var(--space);min-height:0}
@@ -140,15 +138,8 @@ main > section > h2{margin:0}
 /* Standings */
 #minersPanel{min-height:calc(100dvh - var(--bar) - var(--holdout-height))}
 .toolbar{margin-bottom:18px;align-items:baseline;flex-wrap:wrap}
-#miners .stats{margin-bottom:6px}
-#scoringNote{font:400 13px/1.5 var(--type);margin:4px 0 16px;color:var(--secondary)}
-#scoringNote summary{width:fit-content;cursor:pointer}
-#scoringNote summary::after{content:" +";font-family:Mono,monospace}
-#scoringNote[open] summary::after{content:" −"}
-#scoringNote summary:hover{color:var(--ink)}
-#scoringNote p{max-width:96ch;margin-top:6px}
-#rewardNote{margin-bottom:4px;color:var(--secondary);font:400 13px/1.5 var(--type);text-wrap:pretty}
-#rewardStatus,#feeStatus{color:var(--warning)}
+#rewardStatus:empty,#feeStatus:empty{display:none}
+#rewardStatus,#feeStatus{color:var(--warning);font:var(--action);margin-bottom:6px}
 .views,.compactLabel{display:none}
 table{border-spacing:0;text-align:right;white-space:nowrap;width:100%;font:400 clamp(12px,.9vw,15px)/1.35 Mono,monospace;letter-spacing:-.025em}
 thead{position:sticky;top:var(--bar);background:var(--paper);z-index:3}
@@ -214,7 +205,6 @@ dd{margin:0;font:400 14px/24px Mono,monospace}
   #miners .weight::before{display:none}
 }
 @media(max-width:1199px){
-  #rewardNote{font-size:12px;margin-bottom:8px}
   .compactLabel{display:inline}
   .fullLabel{display:none}
   .views{display:flex;gap:18px}
@@ -224,6 +214,7 @@ dd{margin:0;font:400 14px/24px Mono,monospace}
   #columns th{border-top:1px solid var(--line)}
   table[data-view=summary] .detail,table[data-view=results] .financial,table[data-view=money] .stat{display:none}
   .board .scroll{overflow:auto;max-height:calc(100dvh - var(--bar) - 202px);min-height:230px}
+  #miners .scroll{max-height:calc(100dvh - var(--bar) - var(--holdout-height) - 44px)}
   .board thead{top:0}
   td:first-child,th:first-child{position:sticky;left:0;background:var(--paper);z-index:1}
   .kingWindows button{min-width:25px;padding:3px}
@@ -257,8 +248,6 @@ dd{margin:0;font:400 14px/24px Mono,monospace}
   article+article{border-top:1px solid var(--line)}
   .kingWindows button{padding:5px 2px;min-width:27px}
   .toolbar{gap:6px;margin-bottom:8px}
-  .stats{font-size:12px;gap:12px}
-  .stats b{font-size:12px}
   .views{gap:6px;justify-content:space-between}
   .views button{font-size:12px}
   th,td{padding:0 5px}
@@ -298,7 +287,7 @@ dd{margin:0;font:400 14px/24px Mono,monospace}
   .legend{gap:6px}
   .kingWindows{gap:0}
   .kingWindows button{min-width:24px;padding:5px 1px}
-  .stats,.stats b,.views button{font-size:11px}
+  .views button{font-size:11px}
   .weight{display:block}.weight:before{display:none}
   th,td{font-size:11px;padding:0 3px}
 }

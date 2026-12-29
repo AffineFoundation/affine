@@ -87,17 +87,13 @@ function prices(){
   const q=feeds.prices||{};
   const valid=(x,t)=>finite(x)&&x>0&&finite(t)&&now()-t<900&&now()-t>=-60?x:null;
   const rate=valid(q.alpha_tao,q.alpha_tao_at), dollar=valid(q.tao_usd,q.tao_usd_at);
-  text('alphaPrice',rate?fmt(rate,6)+' τ':'—');
-  text('taoPrice',usd(dollar));
-  text('rates',[rate?'α/TAO '+clock(q.alpha_tao_at)+' UTC':'α/TAO unavailable',
-    dollar?'TAO/USD '+clock(q.tao_usd_at)+' UTC':'TAO/USD unavailable'].join('  ·  '));
   const d=feeds.miner;
   const pool=d?.trainingAlphaPerDay;
   const current=finite(pool)&&pool>=0&&now()-d.updated<150&&now()-d.updated>=-60;
   const convert=(value,quote)=>value===0?0:finite(value)&&finite(quote)?value*quote:null;
   const fees=feeds.fees;
   const covered=fees&&now()-fees.updated<300&&now()-fees.updated>=-60;
-  text('feeStatus',!covered?(fees||faults.has('fees')?'Fee history delayed.':'Loading fees…'):
+  text('feeStatus',!covered?(fees||faults.has('fees')?'Fee history delayed.':''):
     d&&now()-d.updated>=300?'Net unavailable until the earnings feed refreshes.':'');
   for(const r of rows){
     // A missing hotkey is a true zero only in a complete, recent fee ledger.
@@ -418,7 +414,7 @@ function chart(id,{plot,legend,note}){
   const input=index?group:id==='shares'?d.incentiveShares:[d];
   if(!input.length||!input[0].points.length)return empty('No results yet');
   const end=source==='miner'?d.updated:d.points.at(-1)[0];
-  if(faults.has(source)||(now()-end>(id==='king'?1800:150))){
+  if(id!=='king'&&(faults.has(source)||now()-end>150)){
     note.textContent+=(expanded?' · ':'')+'Last '+clock(end)+' UTC';
   }
   let start=Math.min(...input.map(r=>r.points[0][0]));
@@ -444,7 +440,7 @@ function chart(id,{plot,legend,note}){
     const current=trend.at(-1);
     const headline=node('div','kingHeadline');
     metric(headline,fmt(current[1],1)+'%',palette[0]);
-    headline.title=kingWindow+'h rolling mean · Last 15 min '+fmt(last[1],1)+'% ('+fmt(last[2],0)+' of '+fmt(last[3],0)+')';
+    headline.title=kingWindow+'h rolling mean · 15 min '+fmt(last[1],1)+'% ('+fmt(last[2],0)+' of '+fmt(last[3],0)+') · '+stamp(end)+' UTC';
     const controls=node('div','kingWindows');
     controls.setAttribute('role','group');
     controls.setAttribute('aria-label','Smoothing window');
@@ -870,8 +866,7 @@ function benchmarks(){
   const atMiners=location.hash==='#miners'&&Math.abs(miners.getBoundingClientRect().top-document.querySelector('header').offsetHeight)<2;
   const pct=(x,p=1)=>finite(x)?fmt(x,p)+'%':'—';
   const head=d.current||{},base=d.baseline;
-  const when=Date.parse(head.finished_at),hv=head.head_version;
-  const heading=finite(when)?[hv&&'Head '+hv.slice(0,8),stamp(when/1000)+' UTC'].filter(Boolean).join(' · '):'Current head pending';
+  const heading=head.head_version?'Head '+head.head_version.slice(0,8):'Current head pending';
   text('benchRun',(faults.has('bench')?'Delayed · ':'')+heading);
   const results=document.createDocumentFragment();
   const labels=document.createDocumentFragment();

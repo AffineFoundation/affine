@@ -127,13 +127,9 @@
       </button>
     </h2>
     <div id="minersPanel">
-      <div class="stats">
-        <span>SN120 <b id="alphaPrice">—</b></span>
-        <span>TAO <b id="taoPrice">—</b></span>
-      </div>
       <div class="board">
-        <p id="rewardNote">Daily estimates use projected weights. Run totals use settled rewards at current prices. Net is settled earnings minus commitment and registration fees for this run. It excludes compute and transaction costs. <span id="rewardStatus" role="status"></span> <span id="feeStatus" role="status"></span></p>
-        <details id="scoringNote"><summary>How weights are calculated</summary><p>Round columns show each hotkey's latest synchronous round. Projected weights use the repeat-pair rule over the last 16 completed nonempty rounds. The bar B = max(0, median Δ), g = max(0, Δ − B), q = (1 − age/16)·g²/(g² + (0.5·SE)²), paid by the maximum sum of cross-round pair minima per registered hotkey (single rounds cannot earn alone, with a fallback to evaluated batch count if no pairs score, or previous eligible weights if no eligible results).</p></details>
+        <p id="rewardStatus" role="status"></p>
+        <p id="feeStatus" role="status"></p>
         <div class="views" role="group" aria-label="Table columns">
           <button data-view="summary" aria-pressed="true">Overview</button>
           <button data-view="results" aria-pressed="false">Performance</button>
@@ -141,9 +137,9 @@
           <button data-view="full" aria-pressed="false">All columns</button>
         </div>
         <div class="scroll" tabindex="0" role="region" aria-label="Sortable miner standings">
-          <table data-view="summary" aria-describedby="rewardNote"><thead><tr id="groups"></tr><tr id="columns"></tr></thead><tbody id="standings"><tr><td>Loading standings…</td></tr></tbody></table>
+          <table data-view="summary" aria-describedby="rewardStatus feeStatus"><thead><tr id="groups"></tr><tr id="columns"></tr></thead><tbody id="standings"><tr><td>Loading standings…</td></tr></tbody></table>
         </div>
-        <footer><span id="rowCount"></span><span id="rates"></span></footer>
+        <footer><span id="rowCount"></span></footer>
       </div>
     </div>
   </section>
