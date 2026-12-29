@@ -79,7 +79,7 @@ class VllmServeConfig:
     max_num_seqs: int = 512
     max_num_batched_tokens: int | None = None
     enable_chunked_prefill: bool = True
-    max_lora_rank: int = 16
+    max_lora_rank: int = 64
     max_loras: int = 8
     gpu_memory_utilization: float = 0.90
     reasoning_parser: str = "qwen4"
