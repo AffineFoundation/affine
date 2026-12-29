@@ -1,0 +1,13 @@
+[Unit]
+Description=Affine Live finalized commitment and registration fees by hotkey
+After=commitment-series.service
+
+[Service]
+WorkingDirectory=%h/sn120-liquid/continuous
+ExecStart=%h/sn120-liquid/venv/bin/python -u miner_fees.py
+Restart=on-failure
+RestartSec=30
+UMask=0077
+
+[Install]
+WantedBy=default.target

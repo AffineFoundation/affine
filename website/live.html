@@ -29,6 +29,7 @@
   <nav id="links" aria-label="Live">
     <a class="live-link" href="#overview">Affine Live</a>
     <a class="benchLink" href="#benchmarks">Benchmarks</a>
+    <a class="subLink" href="#submissions">Submissions</a>
     <a href="#miners">Miners</a>
   </nav>
   <div id="status"><span id="health">Connecting</span></div>
@@ -53,7 +54,7 @@
   </div>
   <section id="benchmarks" aria-labelledby="benchTitle">
     <h2>
-      <button type="button" id="showBench" aria-expanded="false" aria-controls="benchPanel">
+      <button type="button" id="showBench" class="fold" aria-expanded="false" aria-controls="benchPanel">
         <span id="benchTitle">Holdout benchmarks</span>
         <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
           <path d="M3.5 6.5 9 12l5.5-5.5"/>
@@ -92,43 +93,58 @@
     </div>
   </section>
   <section id="submissions" aria-labelledby="submissionsTitle">
-    <div class="toolbar">
-      <h2 id="submissionsTitle">Submission history</h2>
-      <span id="submissionsRules" class="note"></span>
-    </div>
-    <p id="submissionsLive" class="note" role="status" hidden></p>
-    <div class="board">
-      <div class="scroll" tabindex="0" role="region" aria-label="Submission history">
-        <table aria-describedby="submissionsNote"><thead><tr>
-          <th scope="col">Round</th><th scope="col">Finished (UTC)</th><th scope="col">UID</th><th scope="col">Hotkey</th><th scope="col">Result</th>
-          <th scope="col" title="Rollouts scored for this submission">Rollouts</th><th scope="col">Right</th><th scope="col">Wrong</th><th scope="col" title="Hit the generation cap">Capped</th><th scope="col">Errors</th>
-          <th scope="col" title="Wall time to train this submission's LoRA">Train</th><th scope="col" title="Round evaluation wall time, shared by every submission in the round">Eval</th><th scope="col" title="Round wall time from open to finish">Round time</th>
-          <th scope="col">Score</th><th scope="col" title="King pass rate in the same round">King</th><th scope="col" title="Paired score difference against the king, in percentage points">Delta <span>· pp</span></th><th scope="col" title="Rarity score r = sum over valid tasks of 1 / k_t, where k_t is the number of models (king + challengers) passing the task.">Rarity r</th><th scope="col" title="Rarity score minus the king's rarity score, r - r_king.">Rarity lift</th><th scope="col" title="Normalized within-round rarity credit: raw = max(0, pass - mean_pass) * max(0, (r - mean_r) / M), c = raw / sum(raw) so paying rounds sum to 1.0.">Credit</th>
-        </tr></thead><tbody id="submissionRows"><tr><td colspan="19">Loading submission history…</td></tr></tbody></table>
+    <h2>
+      <button type="button" id="showSubmissions" class="fold" aria-expanded="false" aria-controls="submissionsPanel">
+        <span id="submissionsTitle">Submission history</span>
+        <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+          <path d="M3.5 6.5 9 12l5.5-5.5"/>
+        </svg>
+      </button>
+    </h2>
+    <div id="submissionsPanel" hidden>
+      <p id="submissionsRules" class="note"></p>
+      <p id="submissionsLive" class="note" role="status" hidden></p>
+      <div class="board">
+        <div class="scroll" tabindex="0" role="region" aria-label="Submission history">
+          <table aria-describedby="submissionsNote"><thead><tr>
+            <th scope="col">Round</th><th scope="col">Finished (UTC)</th><th scope="col">UID</th><th scope="col">Hotkey</th><th scope="col">Result</th>
+            <th scope="col" title="Rollouts scored for this submission">Rollouts</th><th scope="col">Right</th><th scope="col">Wrong</th><th scope="col" title="Hit the generation cap">Capped</th><th scope="col">Errors</th>
+            <th scope="col" title="Wall time to train this submission's LoRA">Train</th><th scope="col" title="Round evaluation wall time, shared by every submission in the round">Eval</th><th scope="col" title="Round wall time from open to finish">Round time</th>
+            <th scope="col">Score</th><th scope="col" title="King pass rate in the same round">King</th><th scope="col" title="Paired score difference against the king, in percentage points">Delta <span>· pp</span></th><th scope="col" title="Rarity score r = sum over valid tasks of 1 / k_t, where k_t is the number of models (king + challengers) passing the task.">Rarity r</th><th scope="col" title="Rarity score minus the king's rarity score, r - r_king.">Rarity lift</th><th scope="col" title="Normalized within-round rarity credit: raw = max(0, pass - mean_pass) * max(0, (r - mean_r) / M), c = raw / sum(raw) so paying rounds sum to 1.0.">Credit</th>
+          </tr></thead><tbody id="submissionRows"><tr><td colspan="19">Loading submission history…</td></tr></tbody></table>
+        </div>
+        <footer><span id="submissionsNote">Each row is one submission in a synchronous round, newest round first. Train is that submission's LoRA training time; eval and round time are shared by the whole round. Delta is the paired score difference against the king, in percentage points. Rarity r splits each valid task equally among the models that pass it; raw credit is max(0, pass − mean_pass) × max(0, (r − mean_r) / M) normalized to sum to 1.0 per round (solo challenger uses king baseline); eval draws 1,200 paired tasks: 1,140 (95%) active/informative tasks + 60 (5%) retired-easy regression sample (from sync_0020); and the challenger with the highest delta &gt; 0 is crowned.</span><button type="button" id="submissionsMore" hidden></button></footer>
       </div>
-      <footer><span id="submissionsNote">Each row is one submission in a synchronous round, newest round first. Train is that submission's LoRA training time; eval and round time are shared by the whole round. Delta is the paired score difference against the king, in percentage points. Rarity r splits each valid task equally among the models that pass it; raw credit is max(0, pass − mean_pass) × max(0, (r − mean_r) / M) normalized to sum to 1.0 per round (solo challenger uses king baseline); eval draws 1,200 paired tasks: 1,140 (95%) active/informative tasks + 60 (5%) retired-easy regression sample (from sync_0020); and the challenger with the highest delta &gt; 0 is crowned.</span><button type="button" id="submissionsMore" hidden></button></footer>
     </div>
   </section>
-  <section id="miners">
-    <div class="toolbar">
-      <h1>Miners</h1>
+  <section id="miners" aria-labelledby="minersTitle">
+    <h2>
+      <button type="button" id="showMiners" class="fold" aria-expanded="true" aria-controls="minersPanel">
+        <span id="minersTitle">Miners</span>
+        <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+          <path d="M3.5 6.5 9 12l5.5-5.5"/>
+        </svg>
+      </button>
+    </h2>
+    <div id="minersPanel">
       <div class="stats">
         <span>SN120 <b id="alphaPrice">—</b></span>
         <span>TAO <b id="taoPrice">—</b></span>
       </div>
-    </div>
-    <div class="board">
-      <p id="rewardNote">Round columns show each hotkey's latest synchronous round. Projected weights use the repeat-pair rule over the last 16 completed nonempty rounds: bar B = max(0, median Δ), g = max(0, Δ − B), q = (1 − age/16)·g²/(g² + (0.5·SE)²), paid by the maximum sum of cross-round pair minima per registered hotkey (single rounds cannot earn alone; falls back to evaluated batch count if no pairs score, or previous eligible weights if no eligible results). Daily estimates use projected weights and current emissions. Run totals include only settled rewards. Both use current prices. <span id="rewardStatus" role="status"></span></p>
-      <div class="views" role="group" aria-label="Table columns">
-        <button data-view="summary" aria-pressed="true">Overview</button>
-        <button data-view="results" aria-pressed="false">Performance</button>
-        <button data-view="money" aria-pressed="false">Earnings</button>
-        <button data-view="full" aria-pressed="false">All columns</button>
+      <div class="board">
+        <p id="rewardNote">Daily estimates use projected weights. Run totals use settled rewards at current prices. Net is settled earnings minus commitment and registration fees for this run. It excludes compute and transaction costs. <span id="rewardStatus" role="status"></span> <span id="feeStatus" role="status"></span></p>
+        <details id="scoringNote"><summary>How weights are calculated</summary><p>Round columns show each hotkey's latest synchronous round. Projected weights use the repeat-pair rule over the last 16 completed nonempty rounds. The bar B = max(0, median Δ), g = max(0, Δ − B), q = (1 − age/16)·g²/(g² + (0.5·SE)²), paid by the maximum sum of cross-round pair minima per registered hotkey (single rounds cannot earn alone, with a fallback to evaluated batch count if no pairs score, or previous eligible weights if no eligible results).</p></details>
+        <div class="views" role="group" aria-label="Table columns">
+          <button data-view="summary" aria-pressed="true">Overview</button>
+          <button data-view="results" aria-pressed="false">Performance</button>
+          <button data-view="money" aria-pressed="false">Earnings</button>
+          <button data-view="full" aria-pressed="false">All columns</button>
+        </div>
+        <div class="scroll" tabindex="0" role="region" aria-label="Sortable miner standings">
+          <table data-view="summary" aria-describedby="rewardNote"><thead><tr id="groups"></tr><tr id="columns"></tr></thead><tbody id="standings"><tr><td>Loading standings…</td></tr></tbody></table>
+        </div>
+        <footer><span id="rowCount"></span><span id="rates"></span></footer>
       </div>
-      <div class="scroll" tabindex="0" role="region" aria-label="Sortable miner standings">
-        <table data-view="summary" aria-describedby="rewardNote"><thead><tr id="groups"></tr><tr id="columns"></tr></thead><tbody id="standings"><tr><td>Loading standings…</td></tr></tbody></table>
-      </div>
-      <footer><span id="rowCount"></span><span id="rates"></span></footer>
     </div>
   </section>
 </main>

@@ -52,7 +52,7 @@ header nav a.live-link[aria-current]{color:var(--green)}
 #health.fresh{display:none}
 header:has(#health:not(.fresh)) .live-link::before{background:var(--muted)}
 #overview{height:calc(100dvh - var(--bar) - var(--holdout-height));min-height:544px;display:grid;grid-template-rows:auto 1fr;grid-template-columns:minmax(0,1fr);padding-top:clamp(16px,2.4vh,30px)}
-.run,.toolbar,footer,.title,.legend,.dialogBar,.stats,#showBench{display:flex;align-items:center}
+.run,.toolbar,footer,.title,.legend,.dialogBar,.stats,.fold{display:flex;align-items:center}
 .run{justify-content:space-between;flex-wrap:wrap;gap:8px;border-bottom:1px solid var(--line);padding-bottom:clamp(15px,2.3vh,30px)}
 #clearMiner{font:var(--mono);color:var(--green)}
 .toolbar,footer,.dialogBar{justify-content:space-between;gap:12px}
@@ -95,12 +95,15 @@ article>.note{position:absolute;top:2px;right:0;font:10px/12px Mono,monospace;co
 .tip .emission{color:var(--emission)}
 .tip div:first-of-type{font-weight:500}
 .tip div:nth-of-type(2){color:var(--secondary);margin-bottom:4px}
-/* Holdouts */
-#benchmarks{border-block:1px solid var(--line)}
-#showBench{width:100%;height:calc(var(--holdout-height) - 2px);justify-content:space-between;letter-spacing:inherit;text-align:left}
-#showBench svg{color:var(--secondary)}
-#showBench:hover svg{color:inherit}
-#showBench[aria-expanded=true] svg{transform:rotate(180deg)}
+/* Table sections */
+main > section{border-top:1px solid var(--line)}
+main > section:last-child{padding-bottom:24px}
+main > section > h2{margin:0}
+.fold{width:100%;height:calc(var(--holdout-height) - 2px);justify-content:space-between;letter-spacing:inherit;text-align:left}
+.fold svg{color:var(--secondary);flex-shrink:0}
+.fold:focus-visible{outline-offset:-2px}
+.fold:hover svg{color:inherit}
+.fold[aria-expanded=true] svg{transform:rotate(180deg)}
 #benchPanel{padding-bottom:clamp(18px,3vh,30px)}
 #benchRun{margin:0 0 12px}
 #benchRun,#benchSchedule{font:var(--mono);color:var(--secondary)}
@@ -135,11 +138,17 @@ article>.note{position:absolute;top:2px;right:0;font:10px/12px Mono,monospace;co
   #benchHistory .benchScroll{max-height:300px}
 }
 /* Standings */
-#miners{padding:clamp(16px,3vh,36px) 0 32px;min-height:calc(100dvh - var(--bar))}
+#minersPanel{min-height:calc(100dvh - var(--bar) - var(--holdout-height))}
 .toolbar{margin-bottom:18px;align-items:baseline;flex-wrap:wrap}
-#miners .toolbar{margin-bottom:8px}
-#rewardNote{margin-bottom:16px;color:var(--secondary);font:400 13px/1.5 var(--type);text-wrap:pretty}
-#rewardStatus{color:var(--warning)}
+#miners .stats{margin-bottom:6px}
+#scoringNote{font:400 13px/1.5 var(--type);margin:4px 0 16px;color:var(--secondary)}
+#scoringNote summary{width:fit-content;cursor:pointer}
+#scoringNote summary::after{content:" +";font-family:Mono,monospace}
+#scoringNote[open] summary::after{content:" −"}
+#scoringNote summary:hover{color:var(--ink)}
+#scoringNote p{max-width:96ch;margin-top:6px}
+#rewardNote{margin-bottom:4px;color:var(--secondary);font:400 13px/1.5 var(--type);text-wrap:pretty}
+#rewardStatus,#feeStatus{color:var(--warning)}
 .views,.compactLabel{display:none}
 table{border-spacing:0;text-align:right;white-space:nowrap;width:100%;font:400 clamp(12px,.9vw,15px)/1.35 Mono,monospace;letter-spacing:-.025em}
 thead{position:sticky;top:var(--bar);background:var(--paper);z-index:3}
@@ -196,6 +205,14 @@ dd{margin:0;font:400 14px/24px Mono,monospace}
   #groups th+th,#columns .start,td.start{padding-left:8px}
   .legend{gap:12px}
 }
+@media(min-width:1200px) and (max-width:1450px){
+  #miners table{font-size:12px}
+  #miners th,#miners td{padding-inline:5px}
+  #miners th:first-child,#miners td:first-child{padding-left:0}
+  #miners th:last-child,#miners td:last-child{padding-right:0}
+  #miners .weight{display:block}
+  #miners .weight::before{display:none}
+}
 @media(max-width:1199px){
   #rewardNote{font-size:12px;margin-bottom:8px}
   .compactLabel{display:inline}
@@ -239,7 +256,6 @@ dd{margin:0;font:400 14px/24px Mono,monospace}
   article{padding:18px 0}
   article+article{border-top:1px solid var(--line)}
   .kingWindows button{padding:5px 2px;min-width:27px}
-  #miners{padding-top:16px}
   .toolbar{gap:6px;margin-bottom:8px}
   .stats{font-size:12px;gap:12px}
   .stats b{font-size:12px}
@@ -253,6 +269,13 @@ dd{margin:0;font:400 14px/24px Mono,monospace}
   footer{gap:5px;font-size:11px}
   #details dl{grid-template-columns:1fr}
   #details .legend{gap:12px}
+}
+@media(min-width:768px) and (max-width:840px){
+  #miners table[data-view=summary] .wide{display:none}
+}
+@media(max-width:660px){
+  table[data-view=summary] .compactHide{display:none}
+  .subLink{display:none}
 }
 @media(max-width:510px){
   table[data-view=summary] .medium{display:none}
@@ -280,12 +303,16 @@ dd{margin:0;font:400 14px/24px Mono,monospace}
   th,td{font-size:11px;padding:0 3px}
 }
 
+@media(max-width:345px){
+  #miners table[data-view=summary] :is(td,th){padding-inline:2px}
+  #miners table[data-view=summary] .uid{min-width:26px}
+}
 @media(max-width:359px){.action{padding:5px 7px;font-size:12px}}
 #details a{color:var(--green)}
 #details a:hover{text-decoration:underline}
 
-#submissions{margin-top:24px}
-#submissions h2{margin:0;font-size:clamp(18px,1.6vw,24px)}
+#submissionsPanel{padding-bottom:22px}
+#submissionsRules{margin-bottom:12px}
 #submissions .note{opacity:.75}
 #submissionRows tr[data-winner='1'] td{font-weight:600}
 #submissionRows tr[data-king='1'] td{color:var(--secondary)}

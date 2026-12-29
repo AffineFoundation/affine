@@ -150,3 +150,27 @@ Each line is on stderr of the pull (the journal of `sn120-v2-site-pull.service`)
 - `mining.json` lists the newest 20 heads and the newest 20 closed rounds. A king that the benchmark file does not name gets its `no run yet` row only while it is among these heads. A king that the file names keeps its row.
 - The benchmark service makes rows only for folded heads. With the live value `fold_every_k = 1` each king is folded.
 - The scores of the reference models are those of v1's benchmark service at the time of the archive. Nothing updates them.
+
+### Affine Live miner fees
+
+The user service `v2/systemd/miner-fees.service` runs `v2/site/miner_fees.py` from
+the continuous service directory, beside `live-config.json`. Install both files,
+reload the user units and enable the service. It needs the public archive and
+read access to the finalized `commitments.db` history from one block before
+`min_commit_block`. It uses no signer. The private `miner-fees.db` cache
+resumes after restarts. The public `telemetry/miner-fees.json` snapshot advances
+only when both the paid sequence and the recycled registration total reconcile.
+Check the snapshot block, `commitment-series` and the user journal for
+`miner-fees` if the table shows delayed fees.
+
+For SN120 training, count channel 1 paid commitments, including jobs that later
+fail admission. Attribute the nonrefundable registration burn to the registered
+hotkey. Both histories begin at the run's first eligible block. Never attribute
+earlier registrations to a new owner of the same UID. Run net uses settled
+training rewards at current prices less those fees at current TAO/USD.
+Projected daily earnings do not enter this calculation.
+
+The separate `miner-series` service reads completed evaluations. Its runtime
+`evaluation_settings.py` must accept recorded synchronous sizes of 1,200 and
+2,000 pairs alongside the historical task counts. Keep recorded sizes separate
+from the dispatch ladder.

@@ -24,7 +24,7 @@ const fmt = (x,n=2) => finite(x) ? x.toLocaleString('en-US',{maximumFractionDigi
 const pp = x => finite(x)&&x!==0&&Math.abs(x)<.001 ? x.toExponential(1) : fmt(x,3);
 const signed = x => (x>0?'+':'')+pp(x);
 const pct = x => !finite(x)?'—':x>0&&x<.001?'<0.001%':fmt(x,x===0||x===100?0:3)+'%';
-const usd = x => !finite(x)?'—':x>0&&x<.01?'<$0.01':'$'+fmt(x);
+const usd = x => !finite(x)?'—':x<0?'−'+usd(-x):x>0&&x<.01?'<$0.01':'$'+fmt(x);
 const units = (x,n) => x>0&&x<10**-n?'<'+fmt(10**-n,n):fmt(x,n);
 const stamp = t => new Date(t*1000).toISOString().slice(5,16).replace('T',' ');
 const clock = t => stamp(t).slice(-5);
@@ -66,7 +66,7 @@ function explanation(id){
     case 'rarity':
       return 'Each line shows one miner’s rarity score minus the king’s (r − r_king) in each synchronous round. Each valid task splits 1 point equally among the models that pass it, so solving tasks that few other models solve raises the rarity score.';
     case 'credit':
-      return 'Each line shows one miner’s decayed rarity credit in the 6 h half-life ledger. Each round scores challengers against the round mean with raw = max(0, pass − mean_pass) × max(0, (r − mean_r) / M), normalized to sum to 1.0 per round. Training weights use pooled max(0, z − 1)² over recent rounds (6 h half-life) and fall back to this ledger if no hotkey has pooled z > 1.';
+      return 'Each line shows one miner’s decayed rarity credit in the 6 h half-life ledger. Each round scores challengers against the round mean with raw = max(0, pass − mean_pass) × max(0, (r − mean_r) / M), normalized to sum to 1.0 per round. Projected training weights are calculated separately using repeat performance across rounds.';
   }
 }
 const feeds={}, faults=new Set(), cards={};
@@ -95,12 +95,21 @@ function prices(){
   const pool=d?.trainingAlphaPerDay;
   const current=finite(pool)&&pool>=0&&now()-d.updated<150&&now()-d.updated>=-60;
   const convert=(value,quote)=>value===0?0:finite(value)&&finite(quote)?value*quote:null;
+  const fees=feeds.fees;
+  const covered=fees&&now()-fees.updated<300&&now()-fees.updated>=-60;
+  text('feeStatus',!covered?(fees||faults.has('fees')?'Fee history delayed.':'Loading fees…'):
+    d&&now()-d.updated>=300?'Net unavailable until the earnings feed refreshes.':'');
   for(const r of rows){
+    // A missing hotkey is a true zero only in a complete, recent fee ledger.
+    const costs=covered?fees.byKey[r.key]:null;
+    r.costs=covered?(costs||{commitRao:0,registrationRao:0,commitCount:0,registrationCount:0}):null;
+    r.fees=r.costs?convert((r.costs.commitRao+r.costs.registrationRao)/1e9,dollar):null;
     r.dailyAlpha=current&&finite(r.weight)?pool*r.weight/100:null;
     r.dailyTao=convert(r.dailyAlpha,rate);
     r.dailyUsd=convert(r.dailyTao,dollar);
     r.tao=convert(r.alpha,rate);
     r.usd=convert(r.tao,dollar);
+    r.net=finite(r.usd)&&finite(r.fees)&&!d.settlementDelayed&&now()-d.updated<300?r.usd-r.fees:null;
   }
   text('rewardStatus',d?.settlementDelayed
     ? (d.settledBlock?'Settlement delayed. Totals through block '+fmt(d.settledBlock,0)+'.':'Waiting for settlement data.')
@@ -137,15 +146,17 @@ const trainingCols=[
   ['delta','Delta','Latest round: paired score difference against the king · pp','stat secondary',v=>signed(v*100)],
   ['rarity','Rarity lift','Latest round: rarity score minus the king\'s, r − r_king','stat detail',v=>signed(v)],
   ['credit','Credit','Latest round: normalized rarity credit (sums to 1.0 per round)','stat detail',v=>creditFmt(v)],
-  ['ledger','Ledger','Decayed rarity credit in the 6 h half-life ledger (fallback if no hotkey has pooled z > 1)','stat medium score',v=>creditFmt(v)],
-  ['weight','Projected','Next training weight: pooled max(0, z − 1)² over recent rounds (6 h half-life), falling back to the rarity credit ledger if no hotkey has z > 1','financial start',pct],
-  ['actual','On-chain','Finalized incentive share','financial',pct],
+  ['ledger','Ledger','Decayed rarity credit in the 6 h half-life ledger','stat medium score',v=>creditFmt(v)],
+  ['weight','Projected','Next training weight under the repeat-pair rule','financial start',pct],
+  ['actual','On-chain','Finalized incentive share','financial compactHide',pct],
   ['dailyAlpha','Alpha','Projected training α per day','financial wide start',v=>units(v,3),'α/day'],
   ['dailyTao','TAO','Projected TAO per day at current prices','financial secondary',v=>units(v,4),'TAO/day'],
-  ['dailyUsd','USD','Projected USD per day at current prices','financial',usd,'USD/day'],
+  ['dailyUsd','USD','Projected USD per day at current prices','financial compactHide',usd,'USD/day'],
   ['alpha','Alpha','Training α earned this run','financial wide start',v=>units(v,3),'α total'],
   ['tao','TAO','Current TAO value of training α earned this run','financial secondary',v=>units(v,4),'TAO total'],
-  ['usd','USD','Current USD value of training α earned this run','financial',usd,'USD total']
+  ['usd','USD','Current USD value of training α earned this run','financial',usd,'Earned $'],
+  ['fees','Fees','Paid training commitments and SN120 registrations this run at current TAO/USD','financial start',usd,'Fees $'],
+  ['net','Net','Settled earnings less commitment and registration fees this run, in USD','financial',usd,'Net $']
 ];
 const creditFmt = v => !finite(v)?'—':v===0?'0':v>0&&v<.001?v.toExponential(1):fmt(v,4);
 let cols=trainingCols,labelsDone=false;
@@ -153,7 +164,7 @@ function setScoringLabels(){
   if(labelsDone)return;
   labelsDone=true;
   $('groups').replaceChildren();
-  for(const [label,span] of [['Miner',2],['Latest synchronous round',4],['Weight',2],['Projected per day',3],['Earned this run',3]]){
+  for(const [label,span] of [['Miner',2],['Latest synchronous round',4],['Weight',2],['Projected per day',3],['Earned this run',3],['Run · USD',2]]){
     const th=node('th','',label);
     th.colSpan=span;th.scope='colgroup';$('groups').append(th);
   }
@@ -206,7 +217,7 @@ function renderRows(){
       }else{
         cell.textContent=format(v);
         if(v===0)cell.classList.add('zero');
-        else if(k==='delta'||k==='rarity')cell.classList.add(v>0?'pos':'neg');
+        else if(k==='delta'||k==='rarity'||k==='net')cell.classList.add(v>0?'pos':'neg');
       }
       if(finite(v)&&k!=='uid')cell.title=String(v);
       tr.append(cell);
@@ -820,26 +831,34 @@ function syncChart(id,{plot,legend,note}){
   };
   plot.onpointerleave=()=>{tip.hidden=true;cursor.setAttribute('visibility','hidden')};
 }
-// Keep the disclosure independent of the periodic holdout refresh.
-function setHoldouts(open){
-  $('showBench').setAttribute('aria-expanded',String(open));
-  $('benchPanel').hidden=!open;
+// Refresh panel contents without changing the reader's open sections.
+const sections=[...document.querySelectorAll('main > section')];
+function setOpen(section,open){
+  const toggle=section.querySelector('.fold');
+  toggle.setAttribute('aria-expanded',String(open));
+  $(toggle.getAttribute('aria-controls')).hidden=!open;
   nav();
 }
-$('showBench').onclick=()=>{
-  const open=$('benchPanel').hidden;
-  setHoldouts(open);
-  if(open&&$('benchmarks').getBoundingClientRect().top>innerHeight/2){
-    $('benchmarks').scrollIntoView();
-  }else if(!open&&location.hash==='#benchmarks'){
-    history.replaceState(history.state,'',location.pathname+location.search);
-  }
-};
-function revealHoldouts(){
-  if(location.hash==='#benchmarks')setHoldouts(true);
+for(const section of sections){
+  const toggle=section.querySelector('.fold');
+  toggle.onclick=()=>{
+    const open=toggle.getAttribute('aria-expanded')!=='true';
+    setOpen(section,open);
+    if(open&&section.getBoundingClientRect().top>innerHeight/2)section.scrollIntoView();
+    if(!open&&location.hash==='#'+section.id){
+      history.replaceState(history.state,'',location.pathname+location.search);
+    }
+  };
 }
-window.addEventListener('hashchange',revealHoldouts);
-revealHoldouts();
+function revealSection(){
+  const target=sections.find(section=>location.hash==='#'+section.id);
+  if(target){
+    setOpen(target,true);
+    target.scrollIntoView();
+  }
+}
+window.addEventListener('hashchange',revealSection);
+revealSection();
 
 function benchmarks(){
   const d=feeds.bench;
@@ -923,12 +942,22 @@ function detail(){
     const dl=node('dl');
     for(const [k,title,unit,,format,short] of cols.slice(1)){
       const div=node('div');
-      const label=short?(k.startsWith('daily')?'Projected '+short:title+' earned this run')
+      const label=k==='fees'?'Fees this run · USD':k==='net'?'Net this run · USD':short?(k.startsWith('daily')?'Projected '+short:title+' earned this run')
         :unit.includes(' · pp')?title+' · pp':title;
       div.append(node('dt','',label),node('dd','',finite(r[k])?format(r[k]):'—'));
       dl.append(div);
     }
+    if(r.costs){
+      for(const [label,n,rao] of [['Commitment fees',r.costs.commitCount,r.costs.commitRao],
+                                 ['Registration fees',r.costs.registrationCount,r.costs.registrationRao]]){
+        const div=node('div');
+        const dollars=rao===0?0:finite(r.fees)?r.fees*rao/(r.costs.commitRao+r.costs.registrationRao):null;
+        div.append(node('dt','',label+' ('+n+')'),node('dd','',fmt(rao/1e9,6)+' τ · '+usd(dollars)));
+        dl.append(div);
+      }
+    }
     el.append(dl);
+    if(r.costs)el.append(node('p','','Fees from block '+fmt(feeds.fees.startBlock,0)+' through '+fmt(feeds.fees.block,0)+'. USD values use the current TAO price. Fees exclude refundable collateral.'));
     if(r.active)el.append(button('View miner charts ↑',()=>{dialog.close();choose(r.key);location.hash='overview'},'outline'));
   }else{
     text('dialogTitle',panels[modal][0]);
@@ -956,7 +985,7 @@ function resize(){
 new ResizeObserver(resize).observe($('charts'));
 window.addEventListener('resize',resize);
 function nav(){
-  const section=['miners','benchmarks'].find(id=>$(id).getBoundingClientRect().top<=innerHeight*.3)||'overview';
+  const section=['miners','submissions','benchmarks'].find(id=>$(id).getBoundingClientRect().top<=innerHeight*.3)||'overview';
   document.querySelectorAll('header a[href^="#"]').forEach(link=>{
     if(link.hash==='#'+section)link.setAttribute('aria-current','location');
     else link.removeAttribute('aria-current');
@@ -968,6 +997,19 @@ nav();
 // Fail independently. A malformed or delayed feed cannot reset other panels or turn missing data into zero.
 const validPoints=(arr,size,unordered=false)=>Array.isArray(arr)&&arr.every((p,i)=>Array.isArray(p)&&p.length>=size&&p.slice(0,size).every(finite)&&(unordered||!i||arr[i-1][0]<=p[0]));
 function parse(id,d){
+  if(id==='fees'){
+    const count=x=>Number.isSafeInteger(x)&&x>=0;
+    if(!count(d.block)||!count(d.startBlock)||d.startBlock>d.block||!finite(d.updated)||
+       !d.byKey||typeof d.byKey!=='object'||Array.isArray(d.byKey)||feeds.fees?.block>d.block)throw Error('Missing fee data');
+    let paid=0,registered=0;
+    for(const [key,r] of Object.entries(d.byKey)){
+      if(!/^[0-9a-f]{16}$/.test(key)||![r.commitRao,r.registrationRao,r.commitCount,r.registrationCount].every(count))
+        throw Error('Invalid fee row');
+      paid+=r.commitCount;registered+=r.registrationRao;
+    }
+    if(paid!==d.commitmentCount||registered!==d.registrationRao)throw Error('Incomplete fee history');
+    return d;
+  }
   if(id==='prices'){
     if(!d.incentive_prices)throw Error('Missing prices');
     return d.incentive_prices;
@@ -1022,14 +1064,15 @@ async function poll(id,file,interval){
     return;
   }
   if(id==='miner'&&feeds.miner)standings();
-  if(id==='miner'||id==='prices'){
+  if(id==='miner'||id==='prices'||id==='fees'){
     prices();renderRows();
     if(modal==='miner')detail();
     if(!feeds.miner&&faults.has('miner'))$('standings').rows[0].cells[0].textContent='Standings unavailable · retrying';
   }
-  if(id!=='prices')resize();
+  if(id!=='prices'&&id!=='fees')resize();
 }
 const root='/public/telemetry/';
+poll('fees',root+'miner-fees.json',30000);
 poll('miner',root+'miner-series.json',15000);
 poll('commits',root+'commitments.json',30000);
 poll('king',root+'king-accuracy.json',30000);
