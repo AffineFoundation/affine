@@ -66,7 +66,7 @@ function explanation(id){
     case 'rarity':
       return 'Each line shows one miner’s rarity score minus the king’s (r − r_king) in each synchronous round. Each valid task splits 1 point equally among the models that pass it, so solving tasks that few other models solve raises the rarity score.';
     case 'credit':
-      return 'Each line shows one miner’s decayed credit in the 6 h half-life ledger. Each round scores challengers against the round mean with raw = max(0, pass − mean_pass) × max(0, (r − mean_r) / M), normalized to sum to 1.0 per round, and earlier credit counts half as much every 6 hours. Training weights follow these ledger credits.';
+      return 'Each line shows one miner’s decayed rarity credit in the 6 h half-life ledger. Each round scores challengers against the round mean with raw = max(0, pass − mean_pass) × max(0, (r − mean_r) / M), normalized to sum to 1.0 per round. Training weights use pooled z² over recent rounds (6 h half-life) and fall back to this ledger if no hotkey has pooled z > 0.';
   }
 }
 const feeds={}, faults=new Set(), cards={};
@@ -137,8 +137,8 @@ const trainingCols=[
   ['delta','Delta','Latest round: paired score difference against the king · pp','stat secondary',v=>signed(v*100)],
   ['rarity','Rarity lift','Latest round: rarity score minus the king\'s, r − r_king','stat detail',v=>signed(v)],
   ['credit','Credit','Latest round: normalized rarity credit (sums to 1.0 per round)','stat detail',v=>creditFmt(v)],
-  ['ledger','Ledger','Decayed credit in the 6 h half-life ledger','stat medium score',v=>creditFmt(v)],
-  ['weight','Projected','Next training weight from the credit ledger','financial start',pct],
+  ['ledger','Ledger','Decayed rarity credit in the 6 h half-life ledger (fallback if no hotkey has pooled z > 0)','stat medium score',v=>creditFmt(v)],
+  ['weight','Projected','Next training weight: pooled z² over recent rounds (6 h half-life), falling back to the rarity credit ledger if no hotkey has z > 0','financial start',pct],
   ['actual','On-chain','Finalized incentive share','financial',pct],
   ['dailyAlpha','Alpha','Projected training α per day','financial wide start',v=>units(v,3),'α/day'],
   ['dailyTao','TAO','Projected TAO per day at current prices','financial secondary',v=>units(v,4),'TAO/day'],
@@ -1145,7 +1145,7 @@ function syncHistory(){
   const d=feeds.sync;
   const rows=(d&&Array.isArray(d.submission_history))?d.submission_history.filter(r=>r&&typeof r==='object'):[];
   const rules=$('submissionsRules');
-  if(rules&&d&&d.rules)rules.textContent=`${d.rules.candidates_per_round} submissions per round, M = ${d.rules.paired_tasks_per_round} paired tasks, raw = max(0, pass − mean_pass) × max(0, (r − mean_r) / M) normalized to 1.0/round, best delta > 0 crowned, half-life ${d.rules.half_life_hours} h`;
+  if(rules&&d&&d.rules)rules.textContent=`${d.rules.candidates_per_round} submissions per round, M = ${d.rules.paired_tasks_per_round} paired tasks, weights ∝ max(0, pooled z)² (6 h half-life, rarity ledger fallback), best delta > 0 crowned`;
   const live=$('submissionsLive');
   const cur=d&&d.current_round;
   if(live){

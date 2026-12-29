@@ -118,7 +118,7 @@
       </div>
     </div>
     <div class="board">
-      <p id="rewardNote">Round columns show each hotkey's latest synchronous round; ledger and projected weight come from the 6 h half-life credit ledger. Daily estimates use projected weights and current emissions. Run totals include only settled rewards. Both use current prices. <span id="rewardStatus" role="status"></span></p>
+      <p id="rewardNote">Round columns show each hotkey's latest synchronous round. Projected weights use precision-weighted pooled deltas across recent rounds (6 h half-life, 5 half-lives cutoff), paid ∝ max(0, z)² and falling back to the 6 h rarity credit ledger if no hotkey has z &gt; 0. Daily estimates use projected weights and current emissions. Run totals include only settled rewards. Both use current prices. <span id="rewardStatus" role="status"></span></p>
       <div class="views" role="group" aria-label="Table columns">
         <button data-view="summary" aria-pressed="true">Overview</button>
         <button data-view="results" aria-pressed="false">Performance</button>

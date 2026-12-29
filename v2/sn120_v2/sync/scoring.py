@@ -670,3 +670,248 @@ def analyze_variance(
         result["sigma_within_sq"] = sigma_within_sq
         result["budget_projections"] = projections
     return result
+
+@dataclass(frozen=True)
+class PooledDeltaEntry:
+    """Evaluated challenger delta and paired SE from a completed round."""
+
+    round_id: str
+    hotkey: str
+    uid: int
+    delta: float
+    se: float
+    finished_at: float
+
+
+@dataclass(frozen=True)
+class PooledHotkeyStats:
+    """Precision-weighted pooled delta statistics for one hotkey."""
+
+    hotkey: str
+    uid: int
+    rounds: int
+    mu: float
+    se: float
+    z: float
+    raw_weight: float
+    weight: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "uid": self.uid,
+            "rounds": self.rounds,
+            "mu": self.mu,
+            "se": self.se,
+            "z": self.z,
+            "raw_weight": self.raw_weight,
+            "weight": self.weight,
+        }
+
+
+@dataclass(frozen=True)
+class PooledWeightsResult:
+    """Pooled z^2 miner weights with rarity-ledger fallback and full telemetry."""
+
+    now_ts: float
+    half_life_hours: float
+    drought_half_lives: float
+    burn_credit_floor: float
+    burn_uid: int
+    weights_rule: str
+    fallback_used: bool
+    decayed_scores: dict[str, float]
+    weights_by_hotkey: dict[str, float]
+    weights_by_uid: dict[int, float]
+    pooled_by_hotkey: dict[str, PooledHotkeyStats]
+    ledger_weights_by_hotkey: dict[str, float]
+    ledger_weights_by_uid: dict[int, float]
+    total_decayed_score: float
+    is_burn_fallback: bool
+    burn_reason: str = ""
+    active_credits_count: int = 0
+    expired_credits_count: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "weights_rule": self.weights_rule,
+            "fallback_used": self.fallback_used,
+            "now_ts": self.now_ts,
+            "half_life_hours": self.half_life_hours,
+            "drought_half_lives": self.drought_half_lives,
+            "burn_credit_floor": self.burn_credit_floor,
+            "burn_uid": self.burn_uid,
+            "decayed_scores": dict(self.decayed_scores),
+            "weights_by_hotkey": dict(self.weights_by_hotkey),
+            "weights_by_uid": {str(k): v for k, v in sorted(self.weights_by_uid.items())},
+            "pooled_by_hotkey": {
+                hk: st.to_dict() for hk, st in sorted(self.pooled_by_hotkey.items())
+            },
+            "ledger_weights_by_hotkey": dict(self.ledger_weights_by_hotkey),
+            "ledger_weights_by_uid": {
+                str(k): v for k, v in sorted(self.ledger_weights_by_uid.items())
+            },
+            "total_decayed_score": self.total_decayed_score,
+            "is_burn_fallback": self.is_burn_fallback,
+            "burn_reason": self.burn_reason,
+            "active_credits_count": self.active_credits_count,
+            "expired_credits_count": self.expired_credits_count,
+        }
+
+
+def compute_pooled_z2_weights(
+    deltas: Sequence[PooledDeltaEntry],
+    credits: Sequence[CreditEntry],
+    *,
+    now_ts: float,
+    half_life_hours: float = 6.0,
+    drought_half_lives: float = 5.0,
+    burn_credit_floor: float = 1e-9,
+    burn_uid: int = 0,
+    uid_by_hotkey: Mapping[str, int] | None = None,
+) -> PooledWeightsResult:
+    """Compute miner weights from precision-weighted pooled paired deltas across rounds.
+
+    For each hotkey i over evaluated challenger rounds within drought_half_lives:
+      w_ir = 0.5^((now_ts - finished_at_r) / half_life_hours) / se_ir^2
+      mu_i = sum(w_ir * delta_ir) / sum(w_ir)
+      SE_i = 1 / sqrt(sum(w_ir))
+      z_i  = mu_i / SE_i
+      weight_i proportional to max(0, z_i)^2, normalized to sum to 1.0.
+
+    If no hotkey has z_i > 0, falls back to the 6h decayed rarity-credit ledger
+    (compute_decayed_weights) so miners are always paid when credit exists.
+    """
+    if half_life_hours <= 0:
+        raise ValueError("half_life_hours must be > 0")
+    if drought_half_lives <= 0:
+        raise ValueError("drought_half_lives must be > 0")
+    if burn_credit_floor < 0:
+        raise ValueError("burn_credit_floor must be >= 0")
+
+    ledger = compute_decayed_weights(
+        credits,
+        now_ts=now_ts,
+        half_life_hours=half_life_hours,
+        drought_half_lives=drought_half_lives,
+        burn_credit_floor=burn_credit_floor,
+        burn_uid=burn_uid,
+        uid_by_hotkey=uid_by_hotkey,
+    )
+
+    max_age_hours = drought_half_lives * half_life_hours
+    sum_w: dict[str, float] = {}
+    sum_wd: dict[str, float] = {}
+    rounds_count: dict[str, int] = {}
+    latest_ts: dict[str, float] = {}
+    latest_uid: dict[str, int] = dict(uid_by_hotkey or {})
+
+    for entry in deltas:
+        if not entry.hotkey or entry.hotkey == "king":
+            continue
+        if entry.delta is None or entry.se is None:
+            continue
+        if not (math.isfinite(entry.delta) and math.isfinite(entry.se)):
+            continue
+        if entry.se <= 0.0:
+            continue
+        dt_hours = max(0.0, (now_ts - entry.finished_at) / 3600.0)
+        if dt_hours > max_age_hours:
+            continue
+        w = (2.0 ** (-dt_hours / half_life_hours)) / (entry.se * entry.se)
+        hk = entry.hotkey
+        sum_w[hk] = sum_w.get(hk, 0.0) + w
+        sum_wd[hk] = sum_wd.get(hk, 0.0) + w * entry.delta
+        rounds_count[hk] = rounds_count.get(hk, 0) + 1
+        if hk not in (uid_by_hotkey or {}) and entry.uid >= 0:
+            if hk not in latest_ts or entry.finished_at >= latest_ts[hk]:
+                latest_ts[hk] = entry.finished_at
+                latest_uid[hk] = entry.uid
+
+    raw_by_hk: dict[str, float] = {}
+    temp_stats: dict[str, tuple[int, int, float, float, float, float]] = {}
+    for hk, sw in sorted(sum_w.items()):
+        if sw <= 0.0:
+            continue
+        mu = sum_wd[hk] / sw
+        se = 1.0 / math.sqrt(sw)
+        z = mu / se
+        raw = max(0.0, z) ** 2
+        uid = latest_uid.get(hk, burn_uid)
+        temp_stats[hk] = (uid, rounds_count[hk], mu, se, z, raw)
+        if raw > 0.0:
+            raw_by_hk[hk] = raw
+
+    total_raw = sum(raw_by_hk.values())
+    if total_raw > 0.0:
+        weights_by_hotkey = {hk: raw / total_raw for hk, raw in sorted(raw_by_hk.items())}
+        weights_by_uid: dict[int, float] = {}
+        for hk, w in weights_by_hotkey.items():
+            uid = latest_uid.get(hk, burn_uid)
+            weights_by_uid[uid] = weights_by_uid.get(uid, 0.0) + w
+        pooled_by_hotkey = {
+            hk: PooledHotkeyStats(
+                hotkey=hk,
+                uid=uid,
+                rounds=n_rnd,
+                mu=mu,
+                se=se,
+                z=z,
+                raw_weight=raw,
+                weight=weights_by_hotkey.get(hk, 0.0),
+            )
+            for hk, (uid, n_rnd, mu, se, z, raw) in sorted(temp_stats.items())
+        }
+        return PooledWeightsResult(
+            now_ts=now_ts,
+            half_life_hours=half_life_hours,
+            drought_half_lives=drought_half_lives,
+            burn_credit_floor=burn_credit_floor,
+            burn_uid=burn_uid,
+            weights_rule="pooled_z2",
+            fallback_used=False,
+            decayed_scores=dict(ledger.decayed_scores),
+            weights_by_hotkey=weights_by_hotkey,
+            weights_by_uid=weights_by_uid,
+            pooled_by_hotkey=pooled_by_hotkey,
+            ledger_weights_by_hotkey=dict(ledger.weights_by_hotkey),
+            ledger_weights_by_uid=dict(ledger.weights_by_uid),
+            total_decayed_score=ledger.total_decayed_score,
+            is_burn_fallback=False,
+            burn_reason="",
+            active_credits_count=ledger.active_credits_count,
+            expired_credits_count=ledger.expired_credits_count,
+        )
+
+    pooled_by_hotkey = {
+        hk: PooledHotkeyStats(
+            hotkey=hk,
+            uid=uid,
+            rounds=n_rnd,
+            mu=mu,
+            se=se,
+            z=z,
+            raw_weight=raw,
+            weight=ledger.weights_by_hotkey.get(hk, 0.0),
+        )
+        for hk, (uid, n_rnd, mu, se, z, raw) in sorted(temp_stats.items())
+    }
+    return PooledWeightsResult(
+        now_ts=now_ts,
+        half_life_hours=half_life_hours,
+        drought_half_lives=drought_half_lives,
+        burn_credit_floor=burn_credit_floor,
+        burn_uid=burn_uid,
+        weights_rule="pooled_z2",
+        fallback_used=True,
+        decayed_scores=dict(ledger.decayed_scores),
+        weights_by_hotkey=dict(ledger.weights_by_hotkey),
+        weights_by_uid=dict(ledger.weights_by_uid),
+        pooled_by_hotkey=pooled_by_hotkey,
+        ledger_weights_by_hotkey=dict(ledger.weights_by_hotkey),
+        ledger_weights_by_uid=dict(ledger.weights_by_uid),
+        total_decayed_score=ledger.total_decayed_score,
+        is_burn_fallback=ledger.is_burn_fallback,
+        burn_reason=ledger.burn_reason,
+        active_credits_count=ledger.active_credits_count,
+        expired_credits_count=ledger.expired_credits_count,
+    )
