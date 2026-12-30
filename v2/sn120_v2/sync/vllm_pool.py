@@ -18,6 +18,7 @@ import os
 import queue
 import resource
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -402,10 +403,74 @@ class VllmPool:
         with self._lock:
             pending = dict(self._prewarm_futures)
             self._prewarm_futures.clear()
+        first_error: BaseException | None = None
         for gpu_id, fut in pending.items():
-            handle = fut.result()
+            try:
+                handle = fut.result()
+            except BaseException as exc:  # noqa: BLE001 - keep collecting the other prewarms
+                if first_error is None:
+                    first_error = exc
+                continue
             with self._lock:
                 self._handles[gpu_id] = handle
+        if first_error is not None:
+            raise first_error
+
+    def release_all(self) -> None:
+        """Stop every server this pool owns, including prewarms still starting in the background.
+
+        Prewarmed servers that were never collected into ``_handles`` (for example when the
+        round failed before ``ensure_ready``) otherwise keep their ports and GPU memory, and
+        the next start on that GPU silently talks to the stale base-only server.
+        """
+        try:
+            self._collect_prewarms()
+        except Exception:  # noqa: BLE001
+            pass
+        for gpu_id in list(self._handles.keys()):
+            try:
+                self._stop_server(gpu_id)
+            except Exception:  # noqa: BLE001
+                pass
+
+    @staticmethod
+    def _port_in_use(port: int) -> bool:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(1.0)
+            return sock.connect_ex(("127.0.0.1", port)) == 0
+
+    def _free_stale_port(self, gpu_id: int, port: int) -> None:
+        """Stop an untracked SN120 vLLM container still listening on this GPU's port."""
+        if not self._port_in_use(port):
+            return
+        try:
+            names = subprocess.run(
+                ["docker", "ps", "--format", "{{.Names}}"], capture_output=True, text=True, timeout=30
+            ).stdout.split()
+        except Exception:  # noqa: BLE001
+            names = []
+        stopped = []
+        for name in names:
+            if not name.startswith("sn120-vllm-"):
+                continue
+            try:
+                args = subprocess.run(
+                    ["docker", "inspect", name, "--format", "{{json .Args}}"],
+                    capture_output=True, text=True, timeout=30,
+                ).stdout
+            except Exception:  # noqa: BLE001
+                continue
+            compact = "".join(args.split())
+            if f'"--port","{port}"' in compact or f'"--port={port}"' in compact:
+                subprocess.run(["docker", "stop", "-t", "20", name], capture_output=True, timeout=60)
+                stopped.append(name)
+        deadline = time.monotonic() + 90.0
+        while self._port_in_use(port) and time.monotonic() < deadline:
+            time.sleep(1.0)
+        if self._port_in_use(port):
+            raise RuntimeError(f"port {port} for GPU {gpu_id} is still in use by an untracked process")
+        if stopped:
+            print(json.dumps({"event": "stopped_stale_vllm", "gpu": gpu_id, "port": port, "containers": stopped}), flush=True)
 
     def _wait_ready(self, handle: VllmServerHandle) -> None:
         deadline = time.monotonic() + self.cfg.start_timeout_s
@@ -437,6 +502,7 @@ class VllmPool:
             max_loras=max_loras,
             initial_loras=initial_loras,
         )
+        self._free_stale_port(gpu_id, port)
         env = os.environ.copy()
         # Docker shim forwards CUDA_VISIBLE_DEVICES to the container for this single GPU.
         env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
@@ -460,7 +526,21 @@ class VllmPool:
             log_path=log_path,
         )
         self._wait_ready(handle)
+        if initial_loras:
+            self._verify_served_loras(handle, set(initial_loras))
         return handle
+
+    def _verify_served_loras(self, handle: VllmServerHandle, expected: set[str]) -> None:
+        """Fail closed if the server answering on this port does not serve the requested LoRAs."""
+        if not handle.alive():
+            raise RuntimeError(f"vLLM server on GPU {handle.gpu_id} exited during startup")
+        models = _http_json(f"{handle.url}/v1/models", None, 10.0)
+        served = {str(m.get("id")) for m in (models.get("data") or []) if isinstance(m, dict)}
+        missing = sorted(expected - served)
+        if missing:
+            raise RuntimeError(
+                f"vLLM server on GPU {handle.gpu_id} ({handle.url}) is not serving LoRAs {missing}; served={sorted(served)}"
+            )
 
     def _stop_server(self, gpu_id: int) -> None:
         # Only ever terminates processes spawned by this VllmPool instance.
@@ -519,6 +599,7 @@ class VllmPool:
                     300.0,
                 )
                 handle.loaded_loras.add(name)
+            self._verify_served_loras(handle, desired_names)
             return False
         except Exception:  # noqa: BLE001 - runtime LoRA API unavailable -> fall back to restart with --lora-modules
             self._stop_server(gpu_id)
@@ -582,20 +663,28 @@ class VllmPool:
 
         if to_start:
             with ThreadPoolExecutor(max_workers=len(to_start)) as pool:
-                started = list(
-                    pool.map(
-                        lambda g: self._start_server(
-                            gpu_id=g,
-                            head_version_id=head_version_id,
-                            staged_base_dir=staged_base,
-                            max_loras=max(max_loras_per_gpu, 1),
-                            initial_loras={name: staged_loras_by_name[name] for name in gpu_loras[g]},
-                        ),
-                        to_start,
+                futures = {
+                    g: pool.submit(
+                        self._start_server,
+                        gpu_id=g,
+                        head_version_id=head_version_id,
+                        staged_base_dir=staged_base,
+                        max_loras=max(max_loras_per_gpu, 1),
+                        initial_loras={name: staged_loras_by_name[name] for name in gpu_loras[g]},
                     )
-                )
-            for h in started:
-                self._handles[h.gpu_id] = h
+                    for g in to_start
+                }
+            # Record every server that did start, even if a sibling GPU failed, so the
+            # failure path can stop it instead of leaking an untracked server on its port.
+            start_error: BaseException | None = None
+            for g, fut in futures.items():
+                try:
+                    self._handles[g] = fut.result()
+                except BaseException as exc:  # noqa: BLE001
+                    if start_error is None:
+                        start_error = exc
+            if start_error is not None:
+                raise start_error
         t_serve = time.monotonic()
 
         # Hot-swap LoRAs on warm GPUs (with automatic fallback to restart if runtime API is disabled).

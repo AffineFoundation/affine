@@ -228,14 +228,21 @@ def _round_failed(server: SyncEvalServer, rid: str, exc: Exception, poll_s: floa
     """A round error must not end the persistent loop: release GPUs, log, back off, resume later."""
     print(json.dumps({"event": "round_error", "round": rid, "error": f"{type(exc).__name__}: {exc}"[:400], "at": _utc()}), flush=True)
     # Stop vLLM servers but keep the pool usable for the resumed round.
-    stop = getattr(server.pool, "_stop_server", None)
-    handles = getattr(server.pool, "_handles", None)
-    if callable(stop) and isinstance(handles, dict):
-        for gpu_id in list(handles.keys()):
-            try:
-                stop(gpu_id)
-            except Exception:  # noqa: BLE001
-                pass
+    release_all = getattr(server.pool, "release_all", None)
+    if callable(release_all):
+        try:
+            release_all()
+        except Exception:  # noqa: BLE001
+            pass
+    else:
+        stop = getattr(server.pool, "_stop_server", None)
+        handles = getattr(server.pool, "_handles", None)
+        if callable(stop) and isinstance(handles, dict):
+            for gpu_id in list(handles.keys()):
+                try:
+                    stop(gpu_id)
+                except Exception:  # noqa: BLE001
+                    pass
     time.sleep(max(poll_s, 30.0))
 
 
