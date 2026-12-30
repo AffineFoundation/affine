@@ -123,6 +123,12 @@ def public_failures(db):
     return rows, dict(sorted(counts.items()))
 TEMPLATE=Path('../code-onebox-20261222/epoch/refjob-onebox-4894835e.json')
 def read(p): return json.loads(p.read_bytes())
+def sync_notice(conf):
+    if sync_rules() is None:
+        return conf['text']
+    if conf['state']=='open':
+        return 'SN120 intake is OPEN from Finney block ' + str(conf['min_commit_block']) + ' inclusive.'
+    return 'SN120 intake is PAUSED. Do not upload or pay a commitment burn.'
 def publish(out):
     pub=out/'public'
     conf=read(SITE/'public/epoch-status.json')
@@ -209,7 +215,7 @@ def publish(out):
                      sync=_sr)
     ev=dict(schema='sn120-continuous-evals-1',generated_at=stamp,netuid=120,epoch=live,
             head=dict(version_id=head),counts=summary,evals=results,waiting_count=waiting,
-            rules=rules,live=summary,note='Epoch 8 only. Unfinished and failed submissions are counts only.',
+            rules=rules,live=summary,note='Unfinished and failed submissions are counts only.',
             archive='https://affine.io/public/evals/pre-continuous.json')
     if failures is not None:
         ev['failures']=failures
@@ -222,15 +228,19 @@ def publish(out):
         kl_tok='per-token KL of the trained candidate against the head; null when the continuous eval did not record it',
         avg_tokens='mean challenger output tokens per evaluation task; null when the continuous eval did not record it')
     source=read(TEMPLATE)['contract']
-    params=Params.from_public_dict(source['params'])
+    # Public projection only: synchronous training enforces a 1,200 s limit.
+    # The separate admission template remains unchanged.
+    public_source_params=dict(source['params'])
+    public_source_params['train_time_budget_s']=1200
+    params=Params.from_public_dict(public_source_params)
     public=dict(netuid=120,mode='synchronous-rounds' if sync_rules() else 'continuous',epoch=epoch,epoch_id=epoch,status=state,updated_at=stamp,
         submissions_open=enabled,payments_open=None if pct is None else pct>0,miner_share_percent=pct,
         phase=stage.upper(),queue=dict(accepting_submissions=enabled,status=stage,count=waiting,length=waiting,line=line,next=(line[0] if line else None),running_blocks=running_blocks),
         service=dict(mode='synchronous-rounds' if sync_rules() else 'continuous',state=stage,updated_at=stamp,running_seats=active,waiting_seats=waiting,head=head[:8]),
         failed_submissions=failures if failures is not None else [],
         failed_by_exact_reason=failed_by_exact_reason if failed_by_exact_reason is not None else {},
-        head=manifest,env='math',params=source['params'],params_hash=params.params_hash,recipe_id=params.recipe_id,
-        schema='sn120-v2-public-1',generated_at=now,counts=summary,notice=conf['text'],evaluation=rules,
+        head=manifest,env='math',params=public_source_params,params_hash=params.params_hash,recipe_id=params.recipe_id,
+        schema='sn120-v2-public-1',generated_at=now,counts=summary,notice=sync_notice(conf),evaluation=rules,
         irt_snapshot_id=source['irt_snapshot_id'])
     fields=('miner_settable','lora_contract','outcome_codes')
     contract={k:source['contract'][k] for k in fields}

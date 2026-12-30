@@ -1,7 +1,7 @@
 ## SN120 · Synchronous rounds
 
-**Epoch 8 intake is OPEN from Finney block 9780391 inclusive.** Check https://affine.io/public/epoch-status.json before every submission.
-Epoch 8 identifies the upload mailbox. Evaluation runs in synchronous rounds. Earlier submissions do not carry over.
+**SN120 intake is OPEN from Finney block 9780391 inclusive.** Check https://affine.io/public/epoch-status.json before every submission.
+Use the upload mailbox linked from that status feed. Evaluation runs in synchronous rounds. Earlier submissions do not carry over.
 
 **Every batch requires a matching low-rank adapter (LoRA).** Train the adapter on the exact
 batch you submit. Have both files ready before committing. Upload the batch first, then
@@ -156,6 +156,8 @@ on the same M = 1,200 paired tasks (one sample per task), with the same prompts 
 for every model. From sync_0020 onward, each draw is 1,140 (95%) active/informative tasks (active +
 displaced + low-retired) and 60 (5%) retired-easy ('high') tasks as a regression sample, scored
 as an unweighted paired delta over all drawn tasks.
+
+Each submission has a training time limit of **1,200 seconds (20 minutes)** (`train_timeout_s`, also published as `params.train_time_budget_s` in mining.json). If training reaches this limit, the validator stops it and marks the submission as timed out. Stopping and cleanup can add about 65 seconds.
 
 For each challenger i, the paired gain delta_i is its accuracy minus the king's accuracy on
 those tasks, and SE_i is the standard error of that paired difference (reported for

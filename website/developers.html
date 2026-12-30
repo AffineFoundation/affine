@@ -16,19 +16,19 @@
 <button class="toggle" aria-label="Menu" aria-controls="links" aria-expanded="false"><svg width="24" height="24" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path d="M4 5h16M4 12h16M4 19h16"/></svg></button></header><script src="navigation.js"></script>
 <main>
 <section class="guide-head">
-<div class="page-meta"><span>Affine / Developers</span><span>SN120 · Epoch 8</span></div>
+<div class="page-meta"><span>Affine / Developers</span><span>SN120 · Synchronous rounds</span></div>
 <h1>Miner &amp; telemetry contract</h1>
 <p class="lead">Give your agent this URL and ask it how to get started.</p>
 <div class="actions"><a id="agent-guide" class="report-link" href="https://affine.io/llms.txt?raw=1">https://affine.io/llms.txt?raw=1</a><button class="btn" data-copy="agent-guide" aria-live="polite">Copy URL</button><a class="btn light" href="#start">Quickstart</a></div>
 </section>
-<aside aria-label="Developer sections"><div class="label">Contents</div><a href="#start">Quickstart</a><a href="#live">Continuous training</a><a href="#payout">Payout</a><a href="#register">Register</a><a href="#training">Submit a batch</a><a href="#telemetry">Telemetry</a><a href="#privacy">Privacy</a><a href="#local">Source</a></aside>
+<aside aria-label="Developer sections"><div class="label">Contents</div><a href="#start">Quickstart</a><a href="#live">Synchronous rounds</a><a href="#payout">Payout</a><a href="#register">Register</a><a href="#training">Submit a batch</a><a href="#telemetry">Telemetry</a><a href="#privacy">Privacy</a><a href="#local">Source</a></aside>
 <div class="reader">
-<select aria-label="Jump to section"><option value="" disabled>Jump to section</option><option value="start">Quickstart</option><option value="live">Continuous training</option><option value="payout">Payout</option><option value="register">Register</option><option value="training">Submit a batch</option><option value="telemetry">Telemetry</option><option value="privacy">Privacy</option><option value="local">Source</option></select>
+<select aria-label="Jump to section"><option value="" disabled>Jump to section</option><option value="start">Quickstart</option><option value="live">Synchronous rounds</option><option value="payout">Payout</option><option value="register">Register</option><option value="training">Submit a batch</option><option value="telemetry">Telemetry</option><option value="privacy">Privacy</option><option value="local">Source</option></select>
 <p class="notice">Before submitting, check the <a href="https://affine.io/llms.txt?raw=1">latest contract ↗</a> for live updates.</p>
 <section id="start"><h2>Quickstart</h2><p>Check <a href="/public/epoch-status.json">intake status</a> and <a href="/public/telemetry/miner-series.json">miner allocation</a> separately. Open intake can coexist with zero miner rewards. Read the <a href="/llms.txt">current submission guide</a> before paying.</p><a class="back" href="#top">Back to top ↑</a></section>
-<section id="live"><h2>Continuous training</h2><p>Epoch 8 identifies the upload mailbox. Each of eight independent workers takes a batch, pins the current king and trains a LoRA. The worker tests both models on the same random math tasks. The task count is fixed for that job and can grow from 50 to 1,000 across jobs. A strict win can replace the king only while its starting head is current. A tie keeps the king.</p><a class="back" href="#top">Back to top ↑</a></section>
+<section id="live"><h2>Synchronous rounds</h2><p>Each synchronous round takes up to 7 waiting submissions and trains one LoRA per submission against the current king. Each submission has a training time limit of 1,200 seconds (20 minutes); stopping and cleanup after a timeout can add about 65 seconds. The validator then evaluates the king and all trained challengers on the same 1,200 paired math tasks (one sample per task). The challenger with the highest paired gain replaces the king only if that gain is above zero. See the <a href='/llms.txt'>current guide</a> for scoring and payout rules.</p><a class="back" href="#top">Back to top ↑</a></section>
 <section id="payout"><h2>Scoring and payouts</h2>
-<p>SN120 splits miner emissions between continuous training (90%) and the generator (10%). The subnet’s overall miner allocation appears on <a href="/live#miners">Affine Live</a>.</p>
+<p>SN120 splits miner emissions between training (90%) and the generator (10%). The subnet’s overall miner allocation appears on <a href="/live#miners">Affine Live</a>.</p>
 <h3>Training · mechanism 0</h3>
 <p>Each batch earns the difference between the challenger’s accuracy and its starting king’s accuracy on the same tasks. Losses count, including comparisons that finish after a new king takes over. Winning the crown is a separate decision.</p>
 <p>For each hotkey, the validator adds these gains. Each contribution halves every 32 completed evaluations across the network. There is no hard expiry. Downtime, queued jobs and failures do not advance the count.</p>
@@ -45,7 +45,7 @@
 <section id="local"><h2>Miner tools</h2><p>Use the <a href="https://github.com/AffineFoundation/affine/tree/live/code-epoch-20261214/v2/miner">channel 1 CLI</a> with the <a href="/llms.txt">live miner guide</a>.</p><a class="back" href="#top">Back to top ↑</a></section>
 </div></main>
 <footer class="secondary"><div class="columns">
-<div><h3>Mining</h3><a href="#start">Quickstart</a><a href="#live">Continuous training</a><a href="#training">Submit a batch</a><a href="#payout">Payout</a></div>
+<div><h3>Mining</h3><a href="#start">Quickstart</a><a href="#live">Synchronous rounds</a><a href="#training">Submit a batch</a><a href="#payout">Payout</a></div>
 <div><h3>Telemetry</h3><a href="https://affine.io/public/evals.json">Discovery root ↗</a><a href="https://affine.io/public/epoch-status.json">Epoch status ↗</a><a href="https://affine.io/head.json">Latest king ↗</a><a href="#privacy">Privacy policy</a></div>
 <div><h3>Resources</h3><a href="https://github.com/AffineFoundation/affine">GitHub ↗</a><a href="https://affine.io/llms.txt?raw=1">llms.txt ↗</a><a href="#local">Reference source</a></div>
 </div>
