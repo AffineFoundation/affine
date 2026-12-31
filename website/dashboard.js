@@ -24,7 +24,9 @@ let D,R,J,M,F,N,K,L,now,gate,bar,page,selected,drawer=$('#drawer'),maxed='',clos
 const scored=r=>['win','lost'].includes(r.status)&&r.z!=null
 const win=r=>r.status==='win',gpu=r=>r.gpu_name?.match(/H200|B300/)?.[0]||'—',kl=r=>r.kl_gate?.kl_tok
 const record=seat=>R.find(r=>r.seat===seat)
+// The legacy /data feed may retain an old snapshot; use the current training limit.
 function hydrate(d){
+ if(d.params)d.params={...d.params,train_time_budget_s:3600}
  D=d;R=d.rows;J=R.filter(scored);M=d.market;F=d.fees;N=d.neurons;now=Date.parse(d.asof)/1000;gate=d.params.z_crown;bar=d.params.z_bar
  K=D.kings.map((k,i)=>({...record(k.seat),...k,rank:i+1}))
  L=D.running.concat(D.waiting).map(r=>({...r,start:Date.parse(r.started_at||r.prepared_at)/1000,at:now,status:r.started_at?'running':'waiting'}))
