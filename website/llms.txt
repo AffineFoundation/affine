@@ -157,7 +157,7 @@ for every model. From sync_0020 onward, each draw is 1,140 (95%) active/informat
 displaced + low-retired) and 60 (5%) retired-easy ('high') tasks as a regression sample, scored
 as an unweighted paired delta over all drawn tasks.
 
-Each submission has a training time limit of **1,200 seconds (20 minutes)** (`train_timeout_s`, also published as `params.train_time_budget_s` in mining.json). If training reaches this limit, the validator stops it and marks the submission as timed out. Stopping and cleanup can add about 65 seconds.
+Each submission has a training time limit of **3,600 seconds (60 minutes)** (`train_timeout_s`, also published as `params.train_time_budget_s` in mining.json). If training reaches this limit, the validator stops it and marks the submission as timed out. Stopping and cleanup can add about 65 seconds.
 
 For each challenger i, the paired gain delta_i is its accuracy minus the king's accuracy on
 those tasks, and SE_i is the standard error of that paired difference (reported for

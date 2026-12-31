@@ -228,10 +228,10 @@ def publish(out):
         kl_tok='per-token KL of the trained candidate against the head; null when the continuous eval did not record it',
         avg_tokens='mean challenger output tokens per evaluation task; null when the continuous eval did not record it')
     source=read(TEMPLATE)['contract']
-    # Public projection only: synchronous training enforces a 1,200 s limit.
+    # Public projection only: synchronous training enforces a 3,600 s limit.
     # The separate admission template remains unchanged.
     public_source_params=dict(source['params'])
-    public_source_params['train_time_budget_s']=1200
+    public_source_params['train_time_budget_s']=3600
     params=Params.from_public_dict(public_source_params)
     public=dict(netuid=120,mode='synchronous-rounds' if sync_rules() else 'continuous',epoch=epoch,epoch_id=epoch,status=state,updated_at=stamp,
         submissions_open=enabled,payments_open=None if pct is None else pct>0,miner_share_percent=pct,

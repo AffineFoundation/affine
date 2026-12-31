@@ -18,7 +18,7 @@ Shadow-only R&D implementation of synchronous evaluation rounds ("blocks") on a 
    - Rollout seed: `rollout_seed(round_seed, task_id, sample_idx) = sha256("<round_seed>|<task_id>|<sample>") >> 193`.
    - Every LoRA and the king (`null`) evaluate the **exact same `M` tasks**, prompt ordering, and seeds. From sync_0020 onward, production draws M = 1,200 paired tasks per round (default for --n-tasks and SyncConfig.n_tasks): 1,140 (95%) active/informative tasks and 60 (5%) retired-easy regression tasks.
 3. **Parallel LoRA Training (`trainer.py`)**: Trains up to `N` rank-8 LoRAs on the same king head in parallel, one per GPU (`CUDA_VISIBLE_DEVICES=gpu_id`), mirroring `gpu_worker.train` and `gpu_worker.configure` (`fetch_head(job, work)` -> `LiquidRunner(job, work)` -> `runner.prepare(use_submitted_rewards=True)` -> `TrainRequest(...)` -> `runner.built.trainer.train(request).to_dict()` -> `runner.built.trainer.close()`), and verifies the produced adapter at `work/store/<prefix>` against `artifact["files"]` and `manifest_digest == artifact["lora_hash"]`. Use `--skip-train` when replaying pre-trained adapters for eval-only benchmarks.
-   In production, each submission has a training time limit of 1,200 seconds (`train_timeout_s`).
+   In production, each submission has a training time limit of 3,600 seconds (`train_timeout_s`).
    Stopping and cleanup after a timeout can add about 65 seconds.
 4. **Warm vLLM Pool & `/tmp` Staging (`vllm_pool.py`)**:
    - Uses shadow port range `8300 + gpu` (non-overlapping with live `8100 + gpu`) and never terminates external processes.

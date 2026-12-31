@@ -126,7 +126,7 @@ class SyncConfig:
     samples_per_task: int = 1
     regression_easy_frac: float = 0.05  # fraction of draw reserved for retired-easy ('high') regression tasks
     eval_budget_s: float | None = None  # None = run all n_tasks; >0 = wall-clock cap (e.g. 5400s)
-    train_timeout_s: float = 1200.0
+    train_timeout_s: float = 3600.0
     lora_rank: int = 8
 
     # Scheduler & throughput tuning
